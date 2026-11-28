@@ -17,11 +17,19 @@ test("active product manifests and package recipe agree on Sonante 0.7.4", () =>
   assert.match(read("sonante-arch/PKGBUILD"), /^pkgver=0\.7\.4$/m);
   assert.match(read("sonante-arch/PKGBUILD"), /^pkgrel=1$/m);
   assert.match(read("sonante-arch/PKGBUILD"), /_source_tag="v\$\{pkgver\}"/);
-  for (const filename of [
+  const packageNames = [
     "sonante_0.7.4-1_amd64.deb",
     "sonante-0.7.4-1.x86_64.rpm",
     "sonante-0.7.4-1-x86_64.pkg.tar.zst",
-  ]) assert.ok(read("packaging/COMPLETE_PACKAGES.md").includes(filename));
+  ];
+  const packageAssets = json("docs/releases/0.7.4/PUBLIC-SOURCE-PROVENANCE.json").package_assets;
+  assert.deepEqual(packageAssets.map(asset => asset.filename).sort(), [...packageNames].sort());
+  const checksumNames = read("docs/releases/0.7.4/SHA256SUMS.txt")
+    .trim()
+    .split(/\r?\n/)
+    .map(line => line.trim().split(/\s+/).at(-1))
+    .sort();
+  assert.deepEqual(checksumNames, [...packageNames].sort());
   assert.match(read("src/components/AboutModal.tsx"), /updateCheckerService\.getAppVersion\(\)/);
   assert.doesNotMatch(read("src/components/AboutModal.tsx"), /version: "0\.7\.2"/);
 });
@@ -48,19 +56,24 @@ test("public package metadata retains supported source compatibility", () => {
   assert.match(rpmAssembler, /compatible Subsonic\/OpenSubsonic servers/);
 });
 
-test("current 0.7.4 candidate is distinct from retained historical notes", () => {
+test("published 0.7.4 metadata is current and historical candidate notes remain distinct", () => {
   const readme = read("README.md");
   const changelog = read("CHANGELOG.md");
   const releaseNotes = read("RELEASE-NOTES.md");
-  assert.match(readme, /0\.7\.4 validation candidate — not published/i);
-  assert.match(readme, /latest public release remains \[v0\.7\.1\]\(https:\/\/github\.com\/tiagoalam\/Sonante\/releases\/tag\/v0\.7\.1\)/i);
-  assert.match(changelog, /## 0\.7\.4 — validation candidate \(not published\)/);
-  assert.match(changelog, /## 0\.7\.2 — validation candidate \(not published\)/);
+  const releaseGuide = read("docs/releases/0.7.4/README.md");
+  assert.match(readme, /Sonante 0\.7\.4 is now the latest public release/i);
+  assert.match(readme, /latest public Linux release is \[v0\.7\.4\]\(https:\/\/github\.com\/tiagoalam\/Sonante\/releases\/tag\/v0\.7\.4\)/i);
+  assert.match(changelog, /^## 0\.7\.4$/m);
+  assert.doesNotMatch(changelog, /^## 0\.7\.4.*not published/im);
+  assert.match(changelog, /^## 0\.7\.2$/m);
+  assert.doesNotMatch(changelog, /## 0\.7\.2 — validation candidate \(not published\)/);
+  assert.match(changelog, /## 0\.7\.3 — validation candidate \(not published\)/);
   assert.match(changelog, /## 0\.7\.0 — homologation candidate \(not published\)/);
+  assert.match(releaseNotes, /^# Sonante 0\.7\.4$/m);
+  assert.doesNotMatch(releaseNotes, /Not published\. No installable 0\.7\.4|0\.7\.4 candidate is not yet published/i);
   assert.match(releaseNotes, /## Archived notes — 0\.7\.0 homologation candidate/);
-  for (const document of [readme, changelog, releaseNotes]) {
-    assert.match(document, /not published|not a public release|not yet published/i);
-  }
+  assert.match(releaseGuide, /published download assets/i);
+  assert.match(releaseGuide, /public `v0\.7\.4` tag and its generated source archive provide/i);
   for (const document of [readme, releaseNotes]) {
     assert.match(document, /manual(?:ly)? import/i);
     assert.match(document, /queue is not automatically|old queue is not automatically/i);

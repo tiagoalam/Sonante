@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.4 — validation candidate (not published)
+## 0.7.4
 
 - Strengthen Shared, Direct and Shared+EQ transitions with session-identified DSP failure handling, cancellation, FIFO ownership, and coordinated MPD/CamillaDSP cleanup with recoverable shutdown.
 - Allow up to ten seconds for ALSA to release the device when switching from Shared+EQ to Direct; the wait still returns as soon as the device is available.
@@ -8,16 +8,14 @@
 - Improve album-grid thumbnails to up to 512 pixels at JPEG quality 88%, without enlarging smaller originals.
 - Improve playback controls, seeking, SQLite-backed album actions and saved favorites; harden Plex credential handling across redirects and external authentication URLs.
 - Remove Rust dead-code warnings from helpers used only by tests.
-- Prepare the 0.7.4 version metadata and distribution contracts. No package, tag, or release is published in this step.
 
 ## 0.7.3 — validation candidate (not published)
 
 - Prepare the 0.7.3 version metadata and distribution contracts for qualification. No package, tag, or release is published in this step.
 
-## 0.7.2 — validation candidate (not published)
+## 0.7.2
 
 - Add WavPack and WavPack/CUE catalog support, Subsonic/OpenSubsonic sources, personal collections, and the album carousel.
-- Prepare the 0.7.2 Linux package metadata and candidate qualification. No package, tag, or release is published in this step.
 
 ## 0.7.0 — homologation candidate (not published)
 

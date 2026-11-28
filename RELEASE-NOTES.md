@@ -1,6 +1,6 @@
-# Sonante 0.7.4 — validation candidate
+# Sonante 0.7.4
 
-**Not published. No installable 0.7.4 packages or public tag are available yet.** The latest published release remains [v0.7.2](https://github.com/tiagoalam/Sonante/releases/tag/v0.7.2).
+Stable Linux release for Ubuntu/Debian, Fedora, and Arch Linux/Manjaro. Installers and checksums are available on the [v0.7.4 release page](https://github.com/tiagoalam/Sonante/releases/tag/v0.7.4).
 
 Sonante 0.7.4 focuses on more reliable audio-route changes and clearer artwork and lyrics across local libraries.
 
@@ -12,7 +12,7 @@ Sonante 0.7.4 focuses on more reliable audio-route changes and clearer artwork a
 - Plex credential forwarding across redirects and external authentication URL handling have been hardened.
 - Rust helpers used only by tests no longer produce dead-code warnings.
 
-Audio format and route information are observations, not measurements at the DAC. Sonante makes no bit-perfect guarantee. The 0.7.4 candidate is not yet published; package assembly and release validation remain separate steps. Windows remains in development and is not a 0.7.4 release target.
+Audio format and route information are observations, not measurements at the DAC. Sonante makes no bit-perfect guarantee. Windows remains in development and is not a 0.7.4 release target.
 
 ## Archived notes — 0.7.0 homologation candidate
 

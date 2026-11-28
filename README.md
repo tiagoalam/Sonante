@@ -18,7 +18,7 @@ A modern, open-source music player for enjoying your own albums, Plex and Navidr
 
 </div>
 
-**0.7.4 validation candidate — not published.** No 0.7.4 installation packages or public tag are available. The latest public release remains [v0.7.2](https://github.com/tiagoalam/Sonante/releases/tag/v0.7.2).
+**Sonante 0.7.4 is now the latest public release.** [Download the Linux packages](https://github.com/tiagoalam/Sonante/releases/tag/v0.7.4) and verify their checksums before installation.
 
 ## More music. Less searching.
 
@@ -49,7 +49,7 @@ Some features are specific to certain music sources or interface modes. [See all
 
 ## Download Sonante
 
-**The latest public Linux release is v0.7.2.**
+**The latest public Linux release is [v0.7.4](https://github.com/tiagoalam/Sonante/releases/tag/v0.7.4).**
 
 [**Get the latest release for Linux**](https://github.com/tiagoalam/Sonante/releases/latest)
 
