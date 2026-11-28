@@ -10,7 +10,7 @@ test("Local selection controls are scoped to the opened album track list", () =>
     "the browser-wide header no longer renders the track-selection command");
   assert.match(local, /const selectableTracks = useMemo\(\(\) => selectedAlbum\s*\? albumTracks\.map\(track => localQueueTrack\(track, selectedAlbum, albumCover\)\) : \[\]/,
     "artist/year/genre/grid/folder views do not supply selectable album tracks");
-  assert.match(local, /Boolean\(selectedAlbum && tracksReady[\s\S]*?tracksReady && albumTracks\.length > 0 && selection\.toolbar/,
+  assert.match(local, /Boolean\(selectedAlbum && tracksReady && selectedAlbumCanPlay[\s\S]*?tracksReady && albumTracks\.length > 0 && selectedAlbumCanPlay && selection\.toolbar/,
     "the button belongs to the album track header and appears only after its tracks load");
   assert.doesNotMatch(local, /folderSelectionIndices/);
 });

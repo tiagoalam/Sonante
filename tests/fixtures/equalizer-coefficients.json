@@ -329,9 +329,9 @@
       "preamp_db": -3.0
     },
     "protection": {
-      "attenuation_db": 4.321072649451661,
+      "attenuation_db": 1.321072649451661,
       "ceiling_db": -1.0,
-      "effective_preamp_db": -7.321072649451661,
+      "effective_preamp_db": -4.321072649451661,
       "filter_bound_db": 3.3210726494516614,
       "requested_preamp_db": -3.0,
       "resampler_bound_db": 0.0
@@ -498,9 +498,9 @@
       "preamp_db": -3.0
     },
     "protection": {
-      "attenuation_db": 4.262038196989448,
+      "attenuation_db": 1.2620381969894483,
       "ceiling_db": -1.0,
-      "effective_preamp_db": -7.262038196989448,
+      "effective_preamp_db": -4.262038196989448,
       "filter_bound_db": 3.2620381969894483,
       "requested_preamp_db": -3.0,
       "resampler_bound_db": 0.0
@@ -667,9 +667,9 @@
       "preamp_db": -2.0
     },
     "protection": {
-      "attenuation_db": 1.3783095597351012,
+      "attenuation_db": 0.37830955973510116,
       "ceiling_db": -1.0,
-      "effective_preamp_db": -3.378309559735101,
+      "effective_preamp_db": -2.378309559735101,
       "filter_bound_db": 0.37830955973510116,
       "requested_preamp_db": -2.0,
       "resampler_bound_db": 0.0
@@ -836,9 +836,9 @@
       "preamp_db": -4.0
     },
     "protection": {
-      "attenuation_db": 5.374413714195889,
+      "attenuation_db": 1.374413714195889,
       "ceiling_db": -1.0,
-      "effective_preamp_db": -9.374413714195889,
+      "effective_preamp_db": -5.374413714195889,
       "filter_bound_db": 4.374413714195889,
       "requested_preamp_db": -4.0,
       "resampler_bound_db": 0.0

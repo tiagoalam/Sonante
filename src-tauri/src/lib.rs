@@ -26,6 +26,7 @@ mod opra_catalog;
 mod opra_compat;
 mod opra_online;
 mod equalizer_commands;
+mod update_checker;
 mod shared_dsp;
 mod config_save_operation;
 mod diagnostics;
@@ -89,6 +90,14 @@ mod local_file_info;
 mod album_file_sizes;
 mod player_source_info;
 mod sqlite_library;
+// SACD is created only for an explicit stereo playback request, never during
+// normal app startup.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+mod sacd_media;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+mod sacd_http;
 
 use audio::{
     list_audio_devices, AudioDevice, AudioEngine, AudioState, DeviceSwitchSnapshot,
@@ -156,6 +165,7 @@ impl ProfileServiceRestoreState {
 }
 
 static AUDIO_ROUTE_SNAPSHOT_GENERATION: AtomicU64 = AtomicU64::new(0);
+mod shutdown_attempt;
 pub struct ConfigTransactionState {
     operations: Arc<config_save_operation::Coordinator>,
     initial_plex: initial_plex_playback::Gate,
@@ -166,8 +176,7 @@ pub struct ConfigTransactionState {
     restart_gate: Mutex<()>,
     preparation: managed_preparation::ManagedPreparationCoordinator,
     lifecycle: AtomicU8,
-    shutdown_worker_started: AtomicBool,
-    shutdown_complete: AtomicBool,
+    shutdown_attempt: Arc<shutdown_attempt::State>,
 }
 
 struct RestartPermit<'a> {
@@ -3653,8 +3662,7 @@ impl ConfigTransactionState {
             restart_gate: Mutex::new(()),
             preparation: managed_preparation::ManagedPreparationCoordinator::new(),
             lifecycle: AtomicU8::new(0),
-            shutdown_worker_started: AtomicBool::new(false),
-            shutdown_complete: AtomicBool::new(false),
+            shutdown_attempt: Arc::new(shutdown_attempt::State::default()),
         }
     }
 
@@ -3729,10 +3737,10 @@ impl ConfigTransactionState {
         self.lifecycle.load(Ordering::SeqCst) & SHUTDOWN_STARTED != 0
     }
 
-    fn start_shutdown_worker(&self) -> bool {
-        !self.shutdown_worker_started.swap(true, Ordering::SeqCst)
+    #[cfg(test)]
+    fn start_shutdown_worker(&self)->bool {
+        self.shutdown_attempt.start(shutdown_attempt::Intent{code:0,restart:false}).is_some()
     }
-
     fn wait_for_active_transaction(&self) -> config_save_operation::Transaction<'_> {
         self.operations.wait_for_idle()
     }
@@ -3749,13 +3757,8 @@ impl ConfigTransactionState {
         }
     }
 
-    fn mark_shutdown_complete(&self) {
-        self.shutdown_complete.store(true, Ordering::SeqCst);
-    }
+    fn shutdown_complete(&self) -> bool { self.shutdown_attempt.complete() }
 
-    fn shutdown_complete(&self) -> bool {
-        self.shutdown_complete.load(Ordering::SeqCst)
-    }
 }
 
 #[tauri::command]
@@ -4535,6 +4538,10 @@ async fn resolve_playback_uris(
             Some(MediaLocator::Local { uri }) if uri.starts_with("sqlite-track://") || uri.starts_with("sqlite-cue://") => Some(uri),
             _ => None,
         };
+        let sacd_locator = match &track.media_locator {
+            Some(MediaLocator::Local { uri }) if uri.starts_with("sqlite-sacd://") => Some(uri),
+            _ => None,
+        };
         let uri = if let Some(MediaLocator::Radio { station_id }) = &track.media_locator {
             if !radio::valid_id(station_id) { return Err("RADIO_INVALID".into()); }
             radio::stream_url(&track.uri)?
@@ -4544,6 +4551,13 @@ async fn resolve_playback_uris(
             }
             let library = sqlite_library.ok_or("SQLITE_LIBRARY_UNAVAILABLE")?;
             library.resolve_playback_locator_with_roots(locator, configured_roots)?
+        } else if let Some(locator) = sacd_locator {
+            if !SqliteLibraryState::is_sqlite_sacd_locator(locator)
+                || !audio::is_sacd_dsf_transport_uri(&track.uri)
+            {
+                return Err("SACD_PLAYBACK_SESSION_UNAVAILABLE".into());
+            }
+            track.uri.clone()
         } else if let Some(locator) = &track.media_locator {
             plex_client.resolve_media_locator(locator).await?
         } else {
@@ -4563,6 +4577,208 @@ async fn resolve_playback_uris(
     Ok(uris)
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SacdPlaybackProgressEvent {
+    intent: String,
+    state: &'static str,
+    sectors_indexed: u64,
+    sectors_total: u64,
+    source_bytes_read: u64,
+    restored_from_cache: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn emit_sacd_playback_progress(
+    app: &AppHandle,
+    intent: &str,
+    state: &'static str,
+    progress: Option<&sonante_sqlite_catalog::SacdIndexProgress>,
+) {
+    let progress = progress.cloned();
+    let _ = app.emit("sacd-playback-progress", SacdPlaybackProgressEvent {
+        intent: intent.to_owned(),
+        state,
+        sectors_indexed: progress.as_ref().map_or(0, |value| value.sectors_indexed),
+        sectors_total: progress.as_ref().map_or(0, |value| value.sectors_total),
+        source_bytes_read: progress.as_ref().map_or(0, |value| value.source_bytes_read),
+        restored_from_cache: progress.as_ref().is_some_and(|value| value.restored_from_cache),
+    });
+}
+
+#[cfg(target_os = "linux")]
+async fn prepare_sacd_playback_session(
+    app: &AppHandle,
+    tracks: &[TrackMetadata],
+    sqlite_library: &SqliteLibraryState,
+    intent: &str,
+    diagnostic: Option<&diagnostics::DevSpan>,
+) -> Result<Option<Arc<sacd_http::SacdPlaybackSession>>, String> {
+    if let Some(diagnostic) = diagnostic { diagnostic.phase("sacd.locator_validate"); }
+    let mut seen = std::collections::HashSet::new();
+    let mut locators = Vec::new();
+    for track in tracks {
+        let Some(MediaLocator::Local { uri }) = &track.media_locator else { continue };
+        if !uri.starts_with("sqlite-sacd://") { continue; }
+        let valid_stereo = sonante_sqlite_catalog::SacdTrackLocator::parse(uri)
+            .is_ok_and(|locator| locator.area_slot == sonante_sqlite_catalog::SacdAreaSlot::Stereo);
+        if !SqliteLibraryState::is_sqlite_sacd_locator(uri) {
+            return Err("SACD_TRACK_LOCATOR_INVALID".into());
+        }
+        if !valid_stereo { return Err("SACD_MULTICHANNEL_PLAYBACK_UNSUPPORTED".into()); }
+        if seen.insert(uri.clone()) { locators.push(uri.clone()); }
+    }
+    if locators.is_empty() { return Ok(None); }
+    // SACD sessions are still explicit playback requests. Production builds
+    // may use the qualified stereo path, but only while Local is enabled.
+    music_sources::require_local()?;
+    if locators.len() > 64 { return Err("SACD_PLAYBACK_SESSION_LIMIT".into()); }
+    let (database_path, cache_directory) = sqlite_library.sacd_index_paths()?;
+    let mut readers = Vec::with_capacity(locators.len());
+
+    for locator in locators {
+        if !sacd_playback_intent_current(app, intent) {
+            emit_sacd_playback_progress(app, intent, "cancelled", None);
+            return Err("PLAYBACK_SUPERSEDED".into());
+        }
+        let library = sqlite_library.clone();
+        let locator_for_validation = locator.clone();
+        if let Some(diagnostic) = diagnostic { diagnostic.phase("sacd.source_validate"); }
+        tauri::async_runtime::spawn_blocking(move || {
+            library.verify_sacd_playback_locator(&locator_for_validation)
+        }).await.map_err(|_| "SACD_IMAGE_UNAVAILABLE_OR_CHANGED")??;
+
+        if let Some(diagnostic) = diagnostic { diagnostic.phase("sacd.index_open"); }
+        let mut worker = sacd_media::SacdIndexWorker::start(
+            database_path.clone(),
+            cache_directory.clone(),
+            locator.clone(),
+        )?;
+        let mut last_progress = None;
+        loop {
+            if !sacd_playback_intent_current(app, intent) {
+                worker.cancel();
+                let _ = tauri::async_runtime::spawn_blocking(move || worker.join()).await;
+                emit_sacd_playback_progress(app, intent, "cancelled", None);
+                return Err("PLAYBACK_SUPERSEDED".into());
+            }
+            match worker.status() {
+                sacd_media::SacdWorkerStatus::Indexing(progress) => {
+                    if let Some(diagnostic) = diagnostic { diagnostic.phase("sacd.indexing"); }
+                    if last_progress.as_ref() != Some(&progress) {
+                        emit_sacd_playback_progress(app, intent, "indexing", Some(&progress));
+                        last_progress = Some(progress);
+                    }
+                }
+                sacd_media::SacdWorkerStatus::Ready(progress) => {
+                    if let Some(diagnostic) = diagnostic { diagnostic.phase("sacd.index_ready"); }
+                    emit_sacd_playback_progress(app, intent, "ready", Some(&progress));
+                    let status = tauri::async_runtime::spawn_blocking(move || {
+                        worker.join();
+                        worker.status()
+                    }).await.map_err(|_| "SACD_INDEX_FAILED")?;
+                    if !matches!(status, sacd_media::SacdWorkerStatus::Ready(_)) {
+                        return Err("SACD_INDEX_FAILED".into());
+                    }
+                    break;
+                }
+                sacd_media::SacdWorkerStatus::Failed(_) => {
+                    if let Some(diagnostic) = diagnostic { diagnostic.phase("sacd.index_failed"); }
+                    return Err("SACD_INDEX_FAILED".into());
+                }
+                sacd_media::SacdWorkerStatus::Obsolete(_) => {
+                    if let Some(diagnostic) = diagnostic { diagnostic.phase("sacd.index_obsolete"); }
+                    return Err("SACD_INDEX_OBSOLETE".into());
+                }
+                sacd_media::SacdWorkerStatus::Cancelled => {
+                    if let Some(diagnostic) = diagnostic { diagnostic.phase("sacd.index_cancelled"); }
+                    return Err("SACD_INDEX_CANCELLED".into());
+                }
+                sacd_media::SacdWorkerStatus::NotStarted => {}
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+
+        if !sacd_playback_intent_current(app, intent) {
+            emit_sacd_playback_progress(app, intent, "cancelled", None);
+            return Err("PLAYBACK_SUPERSEDED".into());
+        }
+        let database = database_path.clone();
+        let cache = cache_directory.clone();
+        let locator_for_reader = locator.clone();
+        if let Some(diagnostic) = diagnostic { diagnostic.phase("sacd.reader_open"); }
+        let reader = tauri::async_runtime::spawn_blocking(move || {
+            sacd_media::open_cached_dsf_reader(
+                &database,
+                &cache,
+                &locator_for_reader,
+                sonante_sqlite_catalog::SacdIndexCancellation::default(),
+            )
+        }).await.map_err(|_| "SACD_DSF_READER_FAILED")??;
+
+        let library = sqlite_library.clone();
+        let locator_for_validation = locator.clone();
+        if let Some(diagnostic) = diagnostic { diagnostic.phase("sacd.source_revalidate"); }
+        tauri::async_runtime::spawn_blocking(move || {
+            library.verify_sacd_playback_locator(&locator_for_validation)
+        }).await.map_err(|_| "SACD_IMAGE_UNAVAILABLE_OR_CHANGED")??;
+        readers.push((locator, reader));
+    }
+
+    if !sacd_playback_intent_current(app, intent) {
+        emit_sacd_playback_progress(app, intent, "cancelled", None);
+        return Err("PLAYBACK_SUPERSEDED".into());
+    }
+    if let Some(diagnostic) = diagnostic { diagnostic.phase("sacd.server_bind"); }
+    let session = tauri::async_runtime::spawn_blocking(move || {
+        sacd_http::SacdPlaybackSession::bind(readers)
+            .map(Arc::new)
+            .map_err(|_| "SACD_HTTP_SESSION_FAILED".to_owned())
+    }).await.map_err(|_| "SACD_HTTP_SESSION_FAILED")??;
+    if let Some(diagnostic) = diagnostic { diagnostic.phase("sacd.server_ready"); }
+    emit_sacd_playback_progress(app, intent, "complete", None);
+    Ok(Some(session))
+}
+
+#[cfg(target_os = "linux")]
+fn sacd_playback_intent_current(app: &AppHandle, intent: &str) -> bool {
+    let transactions = app.state::<ConfigTransactionState>();
+    if transactions.shutdown_requested() || transactions.shutdown_started() { return false; }
+    app.state::<AudioState>().0.lock()
+        .is_ok_and(|audio| audio.validate_playback_intent(intent).is_ok())
+}
+
+#[cfg(target_os = "linux")]
+fn install_sacd_transport_uris(
+    tracks: &mut [TrackMetadata],
+    session: Option<&Arc<sacd_http::SacdPlaybackSession>>,
+) -> Result<(), String> {
+    for track in tracks {
+        let Some(MediaLocator::Local { uri }) = &track.media_locator else { continue };
+        if !uri.starts_with("sqlite-sacd://") { continue; }
+        let url = session.and_then(|session| session.url_for(uri))
+            .ok_or_else(|| "SACD_PLAYBACK_SESSION_UNAVAILABLE".to_owned())?;
+        track.uri = url.to_owned();
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn publish_sacd_queue_resource<T>(
+    audio: &mut AudioEngine,
+    session: Option<&Arc<sacd_http::SacdPlaybackSession>>,
+    result: &Result<T, String>,
+) {
+    let Some(session) = session else { return };
+    match result {
+        Ok(_) => audio.adopt_queue_media_resource(session.clone()),
+        Err(error) if error == "PLAYBACK_PERSISTENCE_FAILED" => audio.adopt_queue_media_resource(session.clone()),
+        Err(error) if error == "PLAYBACK_QUEUE_UNCERTAIN" => audio.retain_uncertain_queue_media_resource(session.clone()),
+        _ => {}
+    }
+}
+
 fn revalidate_sqlite_playback_bindings(
     tracks: &[TrackMetadata],
     uris: &[String],
@@ -4572,6 +4788,17 @@ fn revalidate_sqlite_playback_bindings(
     if tracks.len() != uris.len() { return Err("SQLITE_TRACK_RESOLUTION_UNCONFIRMED".into()); }
     for (track, uri) in tracks.iter().zip(uris) {
         let Some(MediaLocator::Local { uri: locator }) = &track.media_locator else { continue };
+        if locator.starts_with("sqlite-sacd://") {
+            if !SqliteLibraryState::is_sqlite_sacd_locator(locator)
+                || track.uri != *uri
+                || !audio::is_sacd_dsf_transport_uri(uri)
+            {
+                return Err("SACD_TRACK_RESOLUTION_UNCONFIRMED".into());
+            }
+            music_sources::require_local()?;
+            sqlite_library.verify_sacd_playback_locator(locator)?;
+            continue;
+        }
         if !locator.starts_with("sqlite-track://") && !locator.starts_with("sqlite-cue://") { continue; }
         if !SqliteLibraryState::is_sqlite_track_locator(locator) {
             return Err("SQLITE_TRACK_LOCATOR_INVALID".into());
@@ -4581,6 +4808,10 @@ fn revalidate_sqlite_playback_bindings(
         }
     }
     Ok(())
+}
+
+fn sacd_diagnostic_phase(diagnostic: Option<&diagnostics::DevSpan>, phase: &'static str) {
+    if let Some(diagnostic) = diagnostic { diagnostic.phase(phase); }
 }
 
 async fn resolve_device_switch_queue(
@@ -4600,8 +4831,8 @@ async fn resolve_device_switch_queue(
 
 async fn restore_cached_queue_after_ready(app: AppHandle) {
     let audio_state = app.state::<AudioState>();
-    let queue = match audio_state.0.lock() {
-        Ok(audio) if audio.startup_queue_pending() => audio.get_queue(),
+    let (queue, restore_intent) = match audio_state.0.lock() {
+        Ok(audio) if audio.startup_queue_pending() => (audio.get_queue(), audio.current_playback_intent()),
         Ok(_) => return,
         Err(_) => {
             eprintln!("[Audio] Failed to access queue for startup restoration.");
@@ -4628,6 +4859,8 @@ async fn restore_cached_queue_after_ready(app: AppHandle) {
             return;
         }
     };
+    #[cfg(target_os = "linux")]
+    let mut sacd_session: Option<Arc<sacd_http::SacdPlaybackSession>> = None;
     let resolved = async {
         let mut rebound = queue.clone();
         if rebound.iter().any(|track| matches!(track.media_locator, Some(MediaLocator::Navidrome { .. }))) {
@@ -4637,10 +4870,21 @@ async fn restore_cached_queue_after_ready(app: AppHandle) {
             navidrome::navidrome_status(app.clone()).await?;
             navidrome::bind_tracks(&mut rebound)?;
         }
+        #[cfg(target_os = "linux")]
+        {
+            sacd_session = prepare_sacd_playback_session(
+                &app, &rebound, &sqlite_library, &restore_intent, None,
+            ).await?;
+            install_sacd_transport_uris(&mut rebound, sacd_session.as_ref())?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        if rebound.iter().any(|track| matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if uri.starts_with("sqlite-sacd://"))) {
+            return Err("SACD_PLAYBACK_REQUIRES_LINUX".into());
+        }
         let uris = resolve_playback_uris(&rebound, &plex_client, Some(&sqlite_library), &configured_roots).await?;
         revalidate_sqlite_playback_bindings(&rebound, &uris, &sqlite_library, &configured_roots)?;
         for (track, uri) in rebound.iter_mut().zip(&uris) {
-            if matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if SqliteLibraryState::is_sqlite_track_locator(uri)) {
+            if matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if SqliteLibraryState::is_sqlite_track_locator(uri) || SqliteLibraryState::is_sqlite_sacd_locator(uri)) {
                 track.uri = uri.clone();
             }
         }
@@ -4654,10 +4898,17 @@ async fn restore_cached_queue_after_ready(app: AppHandle) {
                 if let Err(error) = local_diagnostics::timed(local_diagnostics::Stage::QueueApply, || {
                     // Audio -> Navidrome lease matches explicit playback. A
                     // reconnect cannot retire the proxy during the MPD effect.
-                    sqlite_library.with_playback_generation_guard(&source_generations, || {
+                    let result = sqlite_library.with_playback_generation_guard(&source_generations, || {
                         revalidate_sqlite_playback_bindings(&rebound, &uris, &sqlite_library, &configured_roots)?;
                         navidrome::with_bound_tracks(rebound, |tracks| audio.restore_startup_queue_references(&queue, tracks, &uris))
-                    })
+                    });
+                    #[cfg(target_os = "linux")]
+                    if result.is_err() {
+                        if let Some(session) = sacd_session.as_ref() { audio.retain_uncertain_queue_media_resource(session.clone()); }
+                    } else {
+                        publish_sacd_queue_resource(&mut audio, sacd_session.as_ref(), &result);
+                    }
+                    result
                 }) {
                     audio.fail_startup_queue_restore();
                     eprintln!(
@@ -4810,6 +5061,14 @@ async fn enqueue_tracks(app: AppHandle, mut tracks: Vec<TrackMetadata>, placemen
     let client = app.state::<PlexState>().0.lock().map_err(|_| "QUEUE_INSERT_UNAVAILABLE")?.clone();
     let sqlite_library = app.state::<SqliteLibraryState>().inner().clone();
     let configured_roots = app.state::<ConfigState>().0.lock().map_err(|_| "QUEUE_INSERT_UNAVAILABLE")?.local_folders.clone();
+    #[cfg(target_os = "linux")]
+    let sacd_session = prepare_sacd_playback_session(&app, &tracks, &sqlite_library, &token, None).await?;
+    #[cfg(target_os = "linux")]
+    install_sacd_transport_uris(&mut tracks, sacd_session.as_ref())?;
+    #[cfg(not(target_os = "linux"))]
+    if tracks.iter().any(|track| matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if uri.starts_with("sqlite-sacd://"))) {
+        return Err("SACD_PLAYBACK_REQUIRES_LINUX".into());
+    }
     let resolved = resolve_playback_uris(&tracks, &client, Some(&sqlite_library), &configured_roots).await;
     let source_generations = sqlite_library.playback_source_generations(&tracks)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -4830,10 +5089,15 @@ async fn enqueue_tracks(app: AppHandle, mut tracks: Vec<TrackMetadata>, placemen
         let state = app.state::<AudioState>();
         let mut audio = state.0.lock().map_err(|_| "QUEUE_INSERT_UNAVAILABLE")?;
         audio.validate_playback_intent(&token)?;
-        sqlite_library.with_playback_generation_guard(&source_generations, || {
+        #[cfg(target_os = "linux")]
+        if sacd_session.is_some() { audio.ensure_queue_media_capacity(false)?; }
+        let result = sqlite_library.with_playback_generation_guard(&source_generations, || {
             revalidate_sqlite_playback_bindings(&tracks, &uris, &sqlite_library, &configured_roots)?;
             navidrome::with_bound_tracks(tracks, |tracks| audio.enqueue_tracks(tracks, uris, placement))
-        })
+        });
+        #[cfg(target_os = "linux")]
+        publish_sacd_queue_resource(&mut audio, sacd_session.as_ref(), &result);
+        result
     }).await.map_err(|_| "QUEUE_INSERT_UNAVAILABLE".to_string())?
 }
 
@@ -4910,7 +5174,9 @@ async fn get_queue_edit_snapshot(app: AppHandle) -> Result<audio::QueueEditSnaps
         if transactions.shutdown_requested() || transactions.shutdown_started() { return Err("PLAYBACK_SUPERSEDED".into()); }
         transactions.manual_check_playback.admit()?;
         let state = app.state::<AudioState>(); let mut audio = state.0.lock().map_err(|_| "QUEUE_EDIT_UNAVAILABLE")?;
-        audio.queue_edit_snapshot()
+        let mut snapshot = audio.queue_edit_snapshot()?;
+        redact_sacd_transport_uris(&mut snapshot.tracks);
+        Ok(snapshot)
     }).await.map_err(|_| "QUEUE_EDIT_UNAVAILABLE".to_string())?
 }
 #[tauri::command]
@@ -4929,14 +5195,41 @@ async fn edit_queue(app: AppHandle, revision: String, action: audio::QueueEditAc
 #[tauri::command]
 async fn play_tracks(
     app: AppHandle,
-    mut tracks: Vec<TrackMetadata>,
+    tracks: Vec<TrackMetadata>,
     start_index: usize,
     intent: Option<String>,
     transactions: State<'_, ConfigTransactionState>,
     audio_state: State<'_, AudioState>,
     plex_state: State<'_, PlexState>,
+    diagnostic_id: Option<u64>,
 ) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let has_sacd = tracks.iter().any(|track|
+        matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if uri.starts_with("sqlite-sacd://"))
+    );
+    #[cfg(not(target_os = "linux"))]
+    let has_sacd = false;
+    let mut diagnostic = has_sacd.then(|| diagnostics::DevSpan::ipc("sacd.play_tracks", diagnostic_id));
+    let result = play_tracks_impl(
+        app, tracks, start_index, intent, transactions, audio_state, plex_state, diagnostic.as_ref(),
+    ).await;
+    if let Some(diagnostic) = diagnostic.as_mut() { diagnostic.result(&result); }
+    result
+}
+
+async fn play_tracks_impl<'a>(
+    app: AppHandle,
+    mut tracks: Vec<TrackMetadata>,
+    start_index: usize,
+    intent: Option<String>,
+    transactions: State<'a, ConfigTransactionState>,
+    audio_state: State<'a, AudioState>,
+    plex_state: State<'a, PlexState>,
+    diagnostic: Option<&diagnostics::DevSpan>,
+) -> Result<(), String> {
+    sacd_diagnostic_phase(diagnostic, "intent.admission");
     let token = admit_or_validate_playback(&audio_state.0, &transactions, intent)?;
+    sacd_diagnostic_phase(diagnostic, "playback.context");
     let plex_client = plex_state
         .0
         .lock()
@@ -4948,12 +5241,25 @@ async fn play_tracks(
     if music_sources::navidrome() && tracks.iter().any(|t|matches!(t.media_locator,Some(MediaLocator::Navidrome{..}))) { navidrome::navidrome_status(app.clone()).await?; navidrome::bind_tracks(&mut tracks)?; }
     let sqlite_library = app.state::<SqliteLibraryState>().clone();
     let configured_roots = app.state::<ConfigState>().0.lock().map_err(|_| "LOCAL_PLAYBACK_UNAVAILABLE")?.local_folders.clone();
+    #[cfg(target_os = "linux")]
+    let sacd_session = prepare_sacd_playback_session(&app, &tracks, &sqlite_library, &token, diagnostic).await?;
+    #[cfg(target_os = "linux")]
+    sacd_diagnostic_phase(diagnostic, "sacd.transport_install");
+    #[cfg(target_os = "linux")]
+    install_sacd_transport_uris(&mut tracks, sacd_session.as_ref())?;
+    #[cfg(not(target_os = "linux"))]
+    if tracks.iter().any(|track| matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if uri.starts_with("sqlite-sacd://"))) {
+        return Err("SACD_PLAYBACK_REQUIRES_LINUX".into());
+    }
+    sacd_diagnostic_phase(diagnostic, "media.resolve");
     let resolved = resolve_playback_uris(&tracks, &plex_client, Some(&sqlite_library), &configured_roots).await;
     // Supersession/revocation wins even over a resolver error.
     { let audio = audio_state.0.lock().map_err(|_| "Playback unavailable")?;
       initial_playback_context(&transactions, Some(&token))?; audio.validate_playback_intent(&token)?; }
     let uris = resolved?;
+    sacd_diagnostic_phase(diagnostic, "media.revalidate");
     revalidate_sqlite_playback_bindings(&tracks, &uris, &sqlite_library, &configured_roots)?;
+    sacd_diagnostic_phase(diagnostic, "source.generation");
     let source_generations = sqlite_library.playback_source_generations(&tracks)?;
     for (track, uri) in tracks.iter_mut().zip(&uris) {
         if matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if SqliteLibraryState::is_sqlite_track_locator(uri)) {
@@ -4965,12 +5271,16 @@ async fn play_tracks(
         if !scope.accepts_resolved(&tracks, &uris, &plex) { return Err(initial_plex_playback::WAIT.into()); }
     }
     let effect = if initial { InitialPlaybackEffect::VerifiedMedia(uris.clone()) } else { InitialPlaybackEffect::Queue };
+    sacd_diagnostic_phase(diagnostic, "mpd.queue_submit");
     finish_playback_effect(&audio_state.0, &transactions, &token, effect,
         |audio| {
-            sqlite_library.with_playback_generation_guard(&source_generations, || {
+            let result = sqlite_library.with_playback_generation_guard(&source_generations, || {
                 revalidate_sqlite_playback_bindings(&tracks, &uris, &sqlite_library, &configured_roots)?;
                 navidrome::with_bound_tracks(tracks, |tracks| audio.play_tracks(tracks, uris, start_index))
-            })
+            });
+            #[cfg(target_os = "linux")]
+            publish_sacd_queue_resource(audio, sacd_session.as_ref(), &result);
+            result
         })
 }
 
@@ -5154,7 +5464,44 @@ fn read_queue_from_audio(audio: &Mutex<AudioEngine>, diagnostic: &diagnostics::D
     let audio = audio.lock().map_err(|_| "Estado de reprodução indisponível.".to_string())?;
     diagnostic.phase("queue.read");
     audio.ensure_queue_coherent()?;
-    Ok(audio.get_queue())
+    let mut tracks = audio.get_queue();
+    redact_sacd_transport_uris(&mut tracks);
+    Ok(tracks)
+}
+
+fn redact_sacd_transport_uris(tracks: &mut [TrackMetadata]) {
+    for track in tracks {
+        if matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if SqliteLibraryState::is_sqlite_sacd_locator(uri)) {
+            track.uri.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod sacd_transport_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn logical_queue_views_do_not_expose_temporary_dsf_capabilities() {
+        let locator = sonante_sqlite_catalog::SacdTrackLocator {
+            source_id: 4,
+            relative_path: PathBuf::from("album.iso"),
+            area_slot: sonante_sqlite_catalog::SacdAreaSlot::Stereo,
+            track_number: 2,
+            toc_fingerprint: 0xabcd,
+        }.encode().unwrap();
+        let capability = format!("http://127.0.0.1:43123/s/{}/r00.dsf", "b".repeat(64));
+        let mut tracks = vec![TrackMetadata {
+            title: "Track".into(), artist: "Artist".into(), album: "Album".into(),
+            thumb: None, plex_image: None,
+            media_locator: Some(MediaLocator::Local { uri: locator.clone() }),
+            uri: capability.clone(), duration: Some(1.0),
+        }];
+        redact_sacd_transport_uris(&mut tracks);
+        assert!(tracks[0].uri.is_empty());
+        assert_eq!(tracks[0].media_locator, Some(MediaLocator::Local { uri: locator }));
+        assert!(!serde_json::to_string(&tracks).unwrap().contains(&capability));
+    }
 }
 
 #[tauri::command]
@@ -5177,6 +5524,14 @@ async fn play_queue_index(
         }
         _ => None,
     };
+    let sacd_locator = match &queued_track.media_locator {
+        Some(MediaLocator::Local { uri }) if SqliteLibraryState::is_sqlite_sacd_locator(uri) => Some(uri.clone()),
+        _ => None,
+    };
+    if sacd_locator.is_some() {
+        music_sources::require_local()?;
+    }
+    let sacd_uri = sacd_locator.as_ref().map(|_| queued_track.uri.clone());
     let sqlite_uri = if let Some(locator) = &sqlite_locator {
         let library = app.state::<SqliteLibraryState>().inner().clone();
         let locator = locator.clone();
@@ -5195,6 +5550,10 @@ async fn play_queue_index(
     tauri::async_runtime::spawn_blocking(move || {
         let sqlite_library = app.state::<SqliteLibraryState>().inner().clone();
         let configured_roots = app.state::<ConfigState>().0.lock().map_err(|_| "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED")?.local_folders.clone();
+        let sacd_generations = if sacd_locator.is_some() {
+            let track = queued_track.clone();
+            Some(sqlite_library.playback_source_generations(std::slice::from_ref(&track))?)
+        } else { None };
         let transactions = app.state::<ConfigTransactionState>();
         finish_playback_intent(
             &app.state::<AudioState>().0,
@@ -5206,6 +5565,14 @@ async fn play_queue_index(
                     let current = sqlite_library.resolve_playback_locator_with_roots(locator, &configured_roots)?;
                     if current != *uri { return Err("SQLITE_TRACK_CHANGED_DURING_RESOLUTION".into()); }
                     audio.play_sqlite_index(index, locator, uri, is_shared)
+                } else if let (Some(locator), Some(uri), Some(generations)) =
+                    (&sacd_locator, &sacd_uri, &sacd_generations)
+                {
+                    sqlite_library.with_playback_generation_guard(generations, || {
+                        music_sources::require_local()?;
+                        sqlite_library.verify_sacd_playback_locator(locator)?;
+                        audio.play_sacd_index(index, locator, uri, is_shared)
+                    })
                 } else {
                     audio.play_index(index, is_shared)
                 }
@@ -6144,7 +6511,7 @@ async fn play_playlist(
         thumb: None, plex_image: None, media_locator: Some(item.media_locator.clone()), uri: String::new(), duration: item.metadata.duration
     }).collect::<Vec<_>>();
     if context.as_ref().is_some_and(|scope| !scope.accepts_tracks(&reference_tracks, &plex_client)) { return Err(initial_plex_playback::WAIT.into()); }
-    if music_sources::navidrome() && playlist.items.iter().any(|t|matches!(t.media_locator,MediaLocator::Navidrome{..})) { let _ = navidrome::navidrome_status(app).await; }
+    if music_sources::navidrome() && playlist.items.iter().any(|t|matches!(t.media_locator,MediaLocator::Navidrome{..})) { let _ = navidrome::navidrome_status(app.clone()).await; }
     let mut resolved_uris = Vec::with_capacity(playlist.items.len());
     for item in &mut playlist.items {
         if music_sources::require_locator(&item.media_locator).is_err() { resolved_uris.push(None); continue; }
@@ -6152,7 +6519,17 @@ async fn play_playlist(
             MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } => None,
             MediaLocator::Navidrome { .. } => match navidrome::resolve_saved(&item.media_locator).await { Ok((uri, locator)) => { item.media_locator=locator; Some((uri,None)) }, Err(_) => None },
             MediaLocator::Local { uri } => {
-                if SqliteLibraryState::is_sqlite_track_locator(uri) {
+                if SqliteLibraryState::is_sqlite_sacd_locator(uri) {
+                    let stereo = sonante_sqlite_catalog::SacdTrackLocator::parse(uri)
+                        .is_ok_and(|locator| locator.area_slot == sonante_sqlite_catalog::SacdAreaSlot::Stereo);
+                    match stereo && sqlite_library.verify_sacd_playback_locator(uri).is_ok() {
+                        true => Some((String::new(), None)),
+                        false => {
+                            eprintln!("[Playlist] SACD item {} is unavailable or not stereo-playable.", item.id);
+                            None
+                        }
+                    }
+                } else if SqliteLibraryState::is_sqlite_track_locator(uri) {
                     match sqlite_library.resolve_playback_locator_with_roots(uri, &configured_roots) {
                         Ok(path) => Some((path, None)),
                         Err(_) => {
@@ -6209,6 +6586,21 @@ async fn play_playlist(
             .map_err(|error| format!("Falha ao obter aleatoriedade para a playlist: {error}"))?;
         shuffle_prepared_playlist_playback(&mut prepared, |upper| random_playlist_index(upper, &mut source))?;
     }
+    #[cfg(target_os = "linux")]
+    let sacd_session = {
+        let session = prepare_sacd_playback_session(&app, &prepared.tracks, &sqlite_library, &token, None).await?;
+        install_sacd_transport_uris(&mut prepared.tracks, session.as_ref())?;
+        for (track, uri) in prepared.tracks.iter().zip(&mut prepared.playback_uris) {
+            if matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if SqliteLibraryState::is_sqlite_sacd_locator(uri)) {
+                *uri = track.uri.clone();
+            }
+        }
+        session
+    };
+    #[cfg(not(target_os = "linux"))]
+    if prepared.tracks.iter().any(|track| matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if SqliteLibraryState::is_sqlite_sacd_locator(uri))) {
+        return Err("SACD_PLAYBACK_REQUIRES_LINUX".into());
+    }
     if let Some(scope) = &context {
         let plex = plex_state.0.lock().map_err(|_| "Plex unavailable")?;
         if !scope.accepts_resolved(&prepared.tracks, &prepared.playback_uris, &plex) { return Err(initial_plex_playback::WAIT.into()); }
@@ -6217,9 +6609,14 @@ async fn play_playlist(
     let source_generations = sqlite_library.playback_source_generations(&prepared.tracks)?;
     finish_playback_effect(&audio_state.0, &transactions, &token, effect,
         |audio| {
+            #[cfg(target_os = "linux")]
+            if sacd_session.is_some() { audio.ensure_queue_media_capacity(true)?; }
             sqlite_library.with_playback_generation_guard(&source_generations, || {
                 revalidate_sqlite_playback_bindings(&prepared.tracks, &prepared.playback_uris, &sqlite_library, &configured_roots)?;
-                navidrome::with_bound_tracks(prepared.tracks, |tracks| audio.play_tracks(tracks, prepared.playback_uris, prepared.start_index))
+                let result = navidrome::with_bound_tracks(prepared.tracks, |tracks| audio.play_tracks(tracks, prepared.playback_uris, prepared.start_index));
+                #[cfg(target_os = "linux")]
+                publish_sacd_queue_resource(audio, sacd_session.as_ref(), &result);
+                result
             })
         })?;
     Ok(PlaylistPlaybackResult {
@@ -6817,6 +7214,9 @@ async fn plex_get_servers(auth_token: String) -> Result<Vec<plex::PlexServerReso
 
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
+    if !plex::is_valid_auth_url(&url) {
+        return Err("PLEX_AUTH_URL_INVALID".into());
+    }
     std::process::Command::new("xdg-open")
         .arg(&url)
         .spawn()
@@ -7209,7 +7609,7 @@ async fn save_config_inner(
                 || sup_state.0.lock()
                     .map_err(|e| format!("Falha ao acessar o supervisor para liberar a rota: {e}"))?
                     .stop(),
-                || alsa_observation::wait_for_pcm_release(identity, Duration::from_secs(5))
+                || alsa_observation::wait_for_pcm_release(identity, Duration::from_secs(10))
                     .map_err(|reason| alsa_transition_error("shared_release", reason)),
                 start_direct,
             )
@@ -8066,12 +8466,18 @@ async fn get_plex_image(
     Ok(tauri::ipc::Response::new(bytes))
 }
 
-fn shutdown_controlled_resources(app_handle: &AppHandle) {
-    navidrome::shutdown();
-    app_handle.state::<remote::State>().shutdown();
-    app_handle.state::<upnp::State>().shutdown();
-    mpris::shutdown(app_handle);
-    if app_handle.state::<library_recovery::State>().should_persist_shutdown_queue() {
+fn shutdown_controlled_resources(app_handle: &AppHandle) -> shutdown_attempt::Evidence {
+    let mut evidence=shutdown_attempt::Evidence::default();
+    let mut failed=false;
+    let progress=&app_handle.state::<ConfigTransactionState>().shutdown_attempt;
+    if !progress.done(1){
+        navidrome::shutdown();
+        app_handle.state::<remote::State>().shutdown();
+        app_handle.state::<upnp::State>().shutdown();
+        mpris::shutdown(app_handle);
+        progress.confirmed(1);
+    }
+    if !progress.done(2) && app_handle.state::<library_recovery::State>().should_persist_shutdown_queue() {
     if let Some(audio_state) = app_handle.try_state::<AudioState>() {
         match audio_state.0.lock() {
             Ok(mut audio) => {
@@ -8082,30 +8488,42 @@ fn shutdown_controlled_resources(app_handle: &AppHandle) {
                     );
                 }
             }
-            Err(_) => eprintln!("[Audio] Failed to access position during shutdown."),
+            Err(_) => {eprintln!("[Audio] Failed to access position during shutdown.");},
         }
     }
     }
+    progress.confirmed(2); // Resume persistence keeps its existing warning-only contract.
+    if !progress.done(4) {
     if let Some(state) = app_handle.try_state::<AnalyzerState>() {
         if let Ok(mut analyzer) = state.0.lock() {
             if let Err(error) = analyzer.stop(Some(app_handle)) {
+                failed=true;
                 eprintln!(
                     "[Analyzer] Application shutdown failed: {}",
                     crate::diagnostics::error_summary(&error)
                 );
-            }
-        }
+            } else {progress.confirmed(4);}
+        } else {failed=true;}
+    } else {progress.confirmed(4);}
     }
     if let Some(sup_state) = app_handle.try_state::<SupervisorState>() {
         if let Ok(mut supervisor) = sup_state.0.lock() {
-            if let Err(error) = supervisor.stop() {
+            let stopped=if progress.done(8){Ok(())}else{supervisor.stop()};
+            if stopped.is_ok(){progress.confirmed(8);}
+            evidence.mpd_stopped=stopped.is_ok();
+            if let Err(error) = stopped {
+                failed=true;
                 eprintln!(
                     "[Supervisor] Application shutdown failed: {}",
                     crate::diagnostics::error_summary(&error)
                 );
             }
-        }
-    }
+            evidence.fifo_released=supervisor.confirm_eq_fifo_release().is_ok();
+            if !evidence.fifo_released{failed=true;}
+        } else {failed=true;}
+    } else {failed=true;}
+    evidence.other_confirmed=!failed;
+    evidence
 }
 
 fn start_coordinated_shutdown(app_handle: &AppHandle, exit_code: i32) {
@@ -8119,32 +8537,55 @@ fn start_coordinated_shutdown(app_handle: &AppHandle, exit_code: i32) {
         .begin_shutdown();
     scrobbling::shutdown(app_handle);
     app_handle.state::<shared_dsp::State>().begin_shutdown();
-    if !transaction_state.start_shutdown_worker() {
-        return;
-    }
-    let shutdown_app = app_handle.clone();
+    let intent=shutdown_attempt::Intent{code:exit_code,restart:app_handle.state::<profile_lease::State>().reopen_requested()};
+    let Some(attempt)=transaction_state.shutdown_attempt.admit(intent) else{return;};
+    let shutdown_app=app_handle.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        {
-            if let Some(watcher_state) = shutdown_app.try_state::<LocalWatcherState>() {
-                watcher_state.stop_and_join();
-            }
-            let transaction_state = shutdown_app.state::<ConfigTransactionState>();
-            transaction_state.begin_effective_shutdown();
-            let _transaction_guard = transaction_state.wait_for_active_transaction();
-            if transaction_state.initial_plex.drain().is_err() || transaction_state.addition_playback.drain().is_err() {
-                eprintln!("[Audio] Initial playback shutdown drain unconfirmed.");
+        loop {
+            let result=(||->Result<shutdown_attempt::Evidence, &'static str>{
+                if let Some(watcher)=shutdown_app.try_state::<LocalWatcherState>() {watcher.stop_and_join();}
+                let transactions=shutdown_app.state::<ConfigTransactionState>();
+                transactions.begin_effective_shutdown();
+                let _guard=transactions.wait_for_active_transaction();
+                if transactions.initial_plex.drain().is_err()||transactions.addition_playback.drain().is_err(){return Err("SHUTDOWN_DRAIN_UNCONFIRMED")}
+                sleep_timer::shutdown(&shutdown_app);
+                let dsp=shutdown_app.state::<shared_dsp::State>();
+                let evidence=shutdown_attempt::coordinate(
+                    ||shutdown_controlled_resources(&shutdown_app),
+                    ||{
+                        if dsp.stop().is_err(){
+                            // Settle the actual actor before releasing this attempt or offering Retry.
+                            // FIFO release was confirmed above; residual ownership remains in State.
+                            dsp.join();
+                            return Err("SHUTDOWN_DSP_CLEANUP_UNCONFIRMED");
+                        }
+                        let outcome=dsp.cleanup_observation().ok_or("SHUTDOWN_DSP_CLEANUP_UNCONFIRMED")?;
+                        Ok((outcome.process_stopped,outcome.artifacts_removed,outcome.error.is_some()))
+                    },
+                    ||{dsp.join();dsp.snapshot().phase==shared_dsp::Phase::Off},
+                )?;
+                if !transactions.operations.reconcile_dsp_shutdown(&_guard,evidence){return Err("SHUTDOWN_PENDING_UNCONFIRMED")}
+                Ok(evidence)
+            })();
+            if let Ok(evidence)=result{
+                if let Some(intent)=attempt.finish_with(evidence){
+                    if intent.restart {shutdown_app.state::<profile_lease::State>().release();shutdown_app.restart();}
+                    shutdown_app.exit(intent.code);
+                }
                 return;
             }
-            sleep_timer::shutdown(&shutdown_app);
-            shutdown_controlled_resources(&shutdown_app);
-            shutdown_app.state::<shared_dsp::State>().join();
-            transaction_state.mark_shutdown_complete();
+            attempt.failed();
+            if let Some(window)=shutdown_app.get_webview_window("main"){let _=window.show();let _=window.unminimize();}
+            eprintln!("[Shutdown] {}",result.err().unwrap_or("SHUTDOWN_UNCONFIRMED"));
+            let choice=rfd::MessageDialog::new().set_title("Sonante")
+                .set_description("Não foi possível confirmar o encerramento dos recursos de áudio. O encerramento permanece pendente; novas operações estão bloqueadas.
+
+Audio resource shutdown could not be confirmed. Shutdown remains pending; new operations are blocked.")
+                .set_level(rfd::MessageLevel::Error)
+                .set_buttons(rfd::MessageButtons::OkCancelCustom("Tentar novamente / Retry".into(),"Manter aberto / Keep open".into())).show();
+            if choice==rfd::MessageDialogResult::Custom("Tentar novamente / Retry".into()){attempt.retry_explicit();continue;}
+            return;
         }
-        if shutdown_app.state::<profile_lease::State>().reopen_requested() {
-            shutdown_app.state::<profile_lease::State>().release();
-            shutdown_app.restart();
-        }
-        shutdown_app.exit(exit_code);
     });
 }
 
@@ -8861,6 +9302,9 @@ pub fn run() {
         remote::State::default()
     };
 
+    let update_checker = update_checker::UpdateChecker::new(
+        MpdSupervisor::sonante_config_dir().join("update-check.json"),
+    );
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
         .setup(move |app| {
@@ -8877,6 +9321,7 @@ pub fn run() {
         .manage(PlexState(Mutex::new(plex_client)))
         .manage(SupervisorState(Mutex::new(supervisor)))
         .manage(ConfigState(Mutex::new(initial_config)))
+        .manage(update_checker)
         .manage(transactions)
         .manage(ProfileServiceRestoreState::default())
         .manage(playback_gate)
@@ -9027,6 +9472,11 @@ pub fn run() {
             get_local_watch_needs_check,
             get_local_index_coverage,
             get_config,
+            update_checker::get_app_version,
+            update_checker::get_update_check_settings,
+            update_checker::set_update_check_enabled,
+            update_checker::check_for_updates,
+            update_checker::dismiss_update_version,
             get_local_source_availability,
             equalizer_commands::get_equalizer,
             equalizer_commands::pick_equalizer_preset,
@@ -9068,6 +9518,7 @@ pub fn run() {
             sqlite_library::sqlite_library_choose_folder,
             sqlite_library::sqlite_library_cancel_folder_selection,
             sqlite_library::sqlite_library_sources,
+            sqlite_library::sqlite_library_artwork_cache_namespace,
             sqlite_library::personal_collection_add_subsonic,
             sqlite_library::personal_collection_add_plex,
             sqlite_library::personal_collection_add_local,
@@ -9101,7 +9552,7 @@ pub fn run() {
             sqlite_library_tag_album_apply,
         ])
         .on_window_event(|window, event| {
-            if matches!(event, WindowEvent::CloseRequested { .. }) {
+            if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "now-playing" {
                     if let Some(state) = window.app_handle().try_state::<AnalyzerState>() {
                         if let Ok(mut analyzer) = state.0.lock() {
@@ -9114,6 +9565,7 @@ pub fn run() {
                         }
                     }
                 } else if should_exit_application_on_window_close(window.label()) {
+                    if !window.app_handle().state::<ConfigTransactionState>().shutdown_complete(){api.prevent_close();}
                     window.app_handle().exit(0);
                 }
             }
@@ -9176,6 +9628,7 @@ pub fn run() {
                 }
             }
             RunEvent::ExitRequested { api, code, .. } => {
+                app_handle.state::<update_checker::UpdateChecker>().shutdown();
                 let transaction_state = app_handle.state::<ConfigTransactionState>();
                 if !transaction_state.shutdown_complete() {
                     api.prevent_exit();

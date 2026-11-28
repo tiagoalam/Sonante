@@ -53,7 +53,7 @@ function mount({ cover = async () => "local-cover", cached = async () => null, i
   const hook = compile("utils/useLocalPlaybackArtwork.ts", {
     react, "./localPlaybackThumbnail": { localPlaybackThumbnail: thumbnail }, "./playerNavigation": {currentMediaKey,localAlbumForMedia}, "./localArtwork": {artworkReadBlocked},
     "./localArtworkSession": {localArtworkResolver:resolver,localAlbumThumbnails:{get:cardCover}}, "../services/audio": {audioService},
-    "../services/sqliteLibrary": {sqliteLibrary:{albumForTrack:async locator=>{calls.push(["sqlite_library_album_for_track",{trackLocator:locator}]);return albumForTrack(locator);}}},
+    "../services/sqliteLibrary": {sqliteLibrary:{albumForTrack:async locator=>{calls.push(["sqlite_library_album_for_track",{trackLocator:locator}]);return albumForTrack(locator);},albumCover:async path=>{calls.push(["sqlite_library_album_cover",{virtualAlbumPath:path}]);return cover(path);}}},
     "./frontendDiagnostics": {logError},
   }).useLocalPlaybackArtwork;
   const ensure = ()=>catalog.ensureLoaded(false,true);
@@ -197,6 +197,21 @@ test("SQLite/CUE Now Playing upgrades its queued thumbnail to the original album
  assert.equal(f.status.thumb,"queued-small-thumbnail","raw queue metadata stays unchanged");
  assert.deepEqual(coverPaths(f.calls),[folder]);
  assert.equal(f.resolver.get(albumId),`full-art:${folder}`);
+ f.dispose();
+});
+
+test("SQLite/SACD Now Playing resolves the exact stereo ISO album and upgrades its thumbnail",async()=>{
+ const albumId="sqlite-sacd-album:7:stereo:0123456789abcdef:QWxidW0uaXNv",folder=`sqlite-sacd-album://${albumId}`;
+ const sqliteAlbum={...album(albumId,folder),source_id:"sqlite-7",media_kind:"sacd_iso",area_slot:"stereo",channel_count:2};
+ const locator="sqlite-sacd://7/stereo/1/0123456789abcdef/416c62756d2e69736f";
+ const f=mount({sqliteMode:true,inventory:[sqliteAlbum],albumForTrack:async value=>value===locator?albumId:null,cover:async path=>`original-art:${path}`});
+ f.status={...f.status,current_media:{kind:"local",uri:locator,queue_index:0},title:"SACD track",album:"Album",thumb:"queued-small-thumbnail"};
+ const displayed=await ready(f);
+ assert.equal(displayed.thumb,`original-art:${folder}`);
+ assert.equal(f.status.thumb,"queued-small-thumbnail","raw queue metadata stays unchanged");
+ assert.deepEqual(f.calls.filter(call=>call[0]==="sqlite_library_album_for_track").map(call=>call[1].trackLocator),[locator]);
+ assert.deepEqual(f.calls.filter(call=>call[0]==="sqlite_library_album_cover").map(call=>call[1].virtualAlbumPath),[folder]);
+ assert.deepEqual(coverPaths(f.calls),[],"SACD artwork is fetched through its generation and ISO-validated IPC");
  f.dispose();
 });
 

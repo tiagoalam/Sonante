@@ -44,7 +44,7 @@ function moduleUrl(url) {
   const path = new URL(url); const filename = path.pathname.split("/").at(-1);
   if (componentMocks.has(filename)) return componentMocks.get(filename);
   if (moduleCache.has(path.href)) return moduleCache.get(path.href);
-  const code = compile(readFileSync(path, "utf8")).replace(/from "([^"]+)"/g, (_, name) => {
+  const code = compile(readFileSync(path, "utf8").replaceAll("import.meta.env.DEV", "false")).replace(/from "([^"]+)"/g, (_, name) => {
     if (name === "react") return `from ${JSON.stringify(hooksUrl)}`;
     if (name === "react-i18next") return `from ${JSON.stringify(translationUrl)}`;
     if (!name.startsWith(".")) return `from ${JSON.stringify(import.meta.resolve(name))}`;
@@ -242,6 +242,7 @@ test("App leaves Escape to an open Local dialog instead of unmounting the player
     const scope = { nowPlayingHosting: { getSnapshot: () => ({ mode }) }, showSettings: modal === "settings", showAbout: modal === "about",
       showQueue: false, playerTarget: player, exploreDetail: null, discoverAlbum: null, discoverArtist: null,
       centralSection: "local", plexArea: "library", searchQuery: "", document: { activeElement: { tagName: "BUTTON" }, querySelector: selector => selector === "[data-local-tag-dialog-open]" ? dialog : null },
+      configSaveInProgressRef: { current: false },
       playerNavigationRequests: { invalidate: () => calls.push("invalidated") },
       closePlayerNavigation: () => calls.push("close-player"), setShowSettings: value => calls.push(["settings", value]),
       setLocalFoldersDraft: value => calls.push(["folder-draft", value]), setShowAbout: value => calls.push(["about", value]) };

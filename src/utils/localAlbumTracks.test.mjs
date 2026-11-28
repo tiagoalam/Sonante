@@ -76,8 +76,11 @@ test("UI gates playback, selects only surviving albums and translates waiting/lo
   assert.match(view, /confirmedCatalogPlaybackAllowed\(catalog, isLibraryUpdating\)/);
   assert.match(view, /tracksLoader\.select\(exists \? selectedAlbum\.id : null, catalogConfirmed, albums\)/);
   assert.match(view, /const tracksReady = catalogConfirmed && trackState\.catalogVersion === albums/);
-  assert.match(view, /disabled=\{!isPlaybackAvailable \|\| !catalogConfirmed \|\| !tracksReady\}/);
-  assert.match(view, /if \(!isPlaybackAvailable \|\| !catalogConfirmed \|\| \(trackItems && !tracksReady\)\) return/);
+  assert.match(view, /disabled=\{!selectedAlbumCanPlay \|\| !catalogConfirmed \|\| !tracksReady\}/);
+  assert.match(view, /if \(!canPlayLocalAlbum\(album, isPlaybackAvailable\) \|\| !catalogConfirmed/);
+  assert.doesNotMatch(view, /if \(album\.playback_available === false \|\| !isPlaybackAvailable/);
+  assert.match(view, /selectedAlbumAreaLabel.*sacdPlaybackUnavailable/s);
+  assert.match(view, /mediaBadge=\{mediaBadge\} favoriteDisabled=\{sacdAlbum\}/);
   assert.match(view, /currentCatalog\.albums !== albums/);
   const app = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
   assert.match(app, /if \(operation\.phase === "uncertain"\) localAlbumCatalog\.setSaveBlocked\(true\)/);

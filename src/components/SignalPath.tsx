@@ -20,6 +20,10 @@ export function SignalPathInfo({ children, title, openLabel, closeLabel }: {
   const [open, setOpen] = React.useState(false);
   const dialog = React.useRef<HTMLDialogElement>(null);
   const trigger = React.useRef<HTMLButtonElement>(null);
+  const dismiss = () => {
+    if (dialog.current?.open) dialog.current.close();
+    setOpen(false);
+  };
   React.useEffect(() => {
     if (!open || !dialog.current) return;
     const element = dialog.current;
@@ -35,12 +39,12 @@ export function SignalPathInfo({ children, title, openLabel, closeLabel }: {
     {open && <dialog ref={dialog} aria-label={title} aria-modal="true" tabIndex={-1}
       className="m-auto max-h-[85dvh] w-11/12 max-w-2xl overflow-y-auto rounded-xl border border-[color:var(--theme-border-soft,rgb(255_255_255_/_0.15))] bg-[var(--theme-surface-panel,#181818)] p-0 text-[color:var(--theme-fg-primary,rgb(255_255_255_/_0.85))] shadow-2xl backdrop:bg-black/75"
       onKeyDown={event => event.stopPropagation()}
-      onCancel={event => { event.preventDefault(); setOpen(false); }} onClose={() => setOpen(false)}
-      onClick={event => { event.stopPropagation(); if (event.target === event.currentTarget) setOpen(false); }}>
+      onCancel={event => { event.preventDefault(); dismiss(); }} onClose={() => setOpen(false)}
+      onClick={event => { event.stopPropagation(); if (event.target === event.currentTarget) dismiss(); }}>
       <div className="p-5">
         <header className="mb-4 flex items-center justify-between gap-4">
           <h2 className="text-lg font-semibold">{title}</h2>
-          <button type="button" autoFocus aria-label={closeLabel} onClick={() => setOpen(false)}
+          <button type="button" autoFocus aria-label={closeLabel} onClick={event => { event.preventDefault(); event.stopPropagation(); dismiss(); }}
             className="rounded p-2 text-[color:var(--theme-fg-secondary,rgb(255_255_255_/_0.7))] hover:bg-[var(--theme-surface-subtle,rgb(255_255_255_/_0.1))] focus-visible:outline focus-visible:outline-[color:var(--theme-border-accent,#E5A00D)]"><X size={20} /></button>
         </header>
         {children}

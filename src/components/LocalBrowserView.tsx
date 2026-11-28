@@ -10,6 +10,10 @@ import { useQueueInsertion } from "./QueueInsertionMenu";
 import { localQueueTrack } from "../utils/queueActions";
 import { loadQueuedAlbum } from "../utils/queueAlbumLoader";
 import { usePlaybackAttempt } from "../utils/usePlaybackAttempt";
+import { playbackIntentToken } from "../utils/playbackIntent";
+import { listen } from "@tauri-apps/api/event";
+import { canPlayLocalAlbum } from "../utils/sacdPlaybackAvailability";
+import { scheduleSacdProgressReveal } from "../utils/sacdPreparationPresentation";
 import { logError } from "../utils/frontendDiagnostics";
 import React, { useEffect, useLayoutEffect, useMemo, useState, useRef, useSyncExternalStore } from "react";
 import { createPlayerAlbumLookup, type PlayerNavigationTarget } from "../utils/playerNavigation";
@@ -107,6 +111,15 @@ import { usePersonalCollectionSelection } from "./PersonalCollectionSelection";
 
 export { localAlbumCatalog } from "../utils/localAlbumCatalogSession";
 
+type SacdPlaybackProgress = {
+  intent: string;
+  state: "indexing" | "ready" | "complete" | "cancelled";
+  sectorsIndexed: number;
+  sectorsTotal: number;
+  sourceBytesRead: number;
+  restoredFromCache: boolean;
+};
+
 async function getLocalAlbumCover(album: LocalAlbum, onlineEnabled: boolean | (() => boolean), libraryUpdating: boolean | (() => boolean), consumerActive: () => boolean = () => true, sqliteBacked = false, preferOriginal = false): Promise<string | null> {
   const version = localAlbumCatalog.getSnapshot().albums;
   return localArtworkResolver.resolve(album, sqliteBacked ? false : onlineEnabled, () => {
@@ -136,6 +149,14 @@ const LocalAlbumCard: React.FC<{
   preferFullArtwork?: boolean;
 }> = ({ layout = "grid", album, isFavorite, onToggleFavorite, onClick, onPlayQuick, isPlaybackAvailable, onlineArtworkEnabled, isLibraryUpdating, readEnabled, sqliteBacked = false, preferFullArtwork = false }) => {
   const { t } = useTranslation();
+  const sacdAlbum = album.media_kind === "sacd_iso";
+  const albumCanPlay = canPlayLocalAlbum(album, isPlaybackAvailable);
+  const mediaBadge = sacdAlbum
+    ? t("localBrowser.sacdArea", {
+        area: t(album.area_slot === "stereo" ? "localBrowser.sacdStereo" : "localBrowser.sacdMultichannel"),
+        channels: album.channel_count ?? "?",
+      })
+    : undefined;
   const collectionSelection = usePersonalCollectionSelection();
   const collectionAlbum = sqliteBacked && (album.id.startsWith("sqlite:") || album.id.startsWith("sqlite-cue-album:"))
     ? { source: "local" as const, albumId: album.id, title: album.title, artist: album.artist }
@@ -143,7 +164,8 @@ const LocalAlbumCard: React.FC<{
   const selectedForCollection = collectionAlbum ? collectionSelection.isSelected(collectionAlbum) : false;
   const artworkEnabled = layout !== "details";
   const cardContext = useMemo(() => ({}), [album, readEnabled, layout]);
-  const cardActions = useQueueInsertion(cardContext, readEnabled && isPlaybackAvailable);
+  const cardQueueAllowed = albumCanPlay && !sacdAlbum;
+  const cardActions = useQueueInsertion(cardContext, readEnabled && cardQueueAllowed);
   const albumRequest = { track: { title: album.title, artist: album.artist, album: album.title }, scope: "album" as const, load: () => loadLocalAlbumQueue(album) };
   // A saved thumbnail is a temporary paint fallback, never proof that the
   // full-resolution album artwork has been resolved for this view.
@@ -273,20 +295,21 @@ const LocalAlbumCard: React.FC<{
         ) : (
           <AlbumArtworkPlaceholder />
         );
-  if (layout !== 'grid') return <div ref={cardRef} onContextMenu={event => cardActions.open(event, albumRequest)} className="relative h-full min-w-0">
-    {cardActions.menu}{cardActions.notice && <div className="absolute inset-x-0 bottom-0 z-20">{cardActions.notice}</div>}
-    <AlbumCatalogRow title={album.title} artist={album.artist} year={album.year} trackCount={album.track_count}
+  if (layout !== 'grid') return <div ref={cardRef} onContextMenu={event => { if (cardQueueAllowed) cardActions.open(event, albumRequest); }} className="relative h-full min-w-0">
+    {cardQueueAllowed && cardActions.menu}{cardQueueAllowed && cardActions.notice && <div className="absolute inset-x-0 bottom-0 z-20">{cardActions.notice}</div>}
+    <AlbumCatalogRow title={album.title} artist={album.artist || t("localBrowser.unknownArtist")} year={album.year} trackCount={album.track_count}
       discCount={album.discs.length} genres={album.genres} library={album.source_label} addedAt={album.added_at}
       detailed={layout==='details'} artwork={layout==='list'?artwork:undefined} favorite={isFavorite}
-      readable={readEnabled} playable={readEnabled&&isPlaybackAvailable} onOpen={onClick} onPlay={onPlayQuick}
-      onFavorite={event=>onToggleFavorite(event,album,cover)} queueAction={cardActions.trigger(albumRequest)} />
+      mediaBadge={mediaBadge} favoriteDisabled={sacdAlbum}
+      readable={readEnabled} playable={readEnabled&&albumCanPlay} onOpen={onClick} onPlay={onPlayQuick}
+      onFavorite={event=>onToggleFavorite(event,album,cover)} queueAction={cardQueueAllowed ? cardActions.trigger(albumRequest) : null} />
   </div>;
 
   return (
-    <div ref={cardRef} data-album-open onContextMenu={event => cardActions.open(event, albumRequest)} onClick={readEnabled ? onClick : undefined} aria-disabled={!readEnabled} className={`group flex flex-col relative ${readEnabled ? "cursor-pointer" : "cursor-default"}`}>
-      {cardActions.menu}{cardActions.notice}
+    <div ref={cardRef} data-album-open onContextMenu={event => { if (cardQueueAllowed) cardActions.open(event, albumRequest); }} onClick={readEnabled ? onClick : undefined} aria-disabled={!readEnabled} className={`group flex flex-col relative ${readEnabled ? "cursor-pointer" : "cursor-default"}`}>
+      {cardQueueAllowed && cardActions.menu}{cardQueueAllowed && cardActions.notice}
       <div className="relative aspect-square w-full rounded-lg bg-[var(--theme-surface-raised,#202020)] overflow-hidden mb-2.5 shadow-md">
-        <span className="album-queue-trigger">{cardActions.trigger(albumRequest)}</span>
+        <span className="album-queue-trigger">{cardQueueAllowed ? cardActions.trigger(albumRequest) : null}</span>
         {artwork}
 
         {collectionSelection.enabled && collectionAlbum && <button type="button" data-theme-surface="contrast"
@@ -300,7 +323,7 @@ const LocalAlbumCard: React.FC<{
 
         <button data-theme-surface="contrast"
           onClick={(e) => onToggleFavorite(e, album, cover)}
-          disabled={!readEnabled}
+          disabled={!readEnabled || sacdAlbum}
           className={`absolute top-2 right-2 p-1.5 rounded-full backdrop-blur-xs transition-transform active:scale-90 cursor-pointer shadow z-10 ${
             isFavorite
               ? "bg-black/60 text-[color:var(--theme-fg-accent,#E5A00D)]"
@@ -313,7 +336,7 @@ const LocalAlbumCard: React.FC<{
         <div data-theme-surface="contrast" className="absolute inset-0 bg-[var(--theme-surface-subtle,rgb(0_0_0_/_0.4))] opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
           <button
             onClick={onPlayQuick}
-            disabled={!isPlaybackAvailable || !readEnabled}
+            disabled={!albumCanPlay || !readEnabled}
             className="w-12 h-12 rounded-full bg-[#E5A00D] hover:bg-[#F5B01D] text-black flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Play size={20} className="ml-1" fill="black" />
@@ -324,8 +347,9 @@ const LocalAlbumCard: React.FC<{
       <span className="album-card-caption text-sm font-semibold text-[color:var(--theme-fg-primary,#ffffff)] truncate" title={album.title}>
         {album.title}
       </span>
-      <span className="album-card-caption text-xs text-[color:var(--theme-fg-secondary,#999999)] truncate mt-0.5" title={album.artist}>
-        {album.artist}
+      {mediaBadge && <span className="album-card-caption text-[10px] font-semibold text-[color:var(--theme-fg-accent,#E5A00D)] truncate mt-0.5">{mediaBadge}</span>}
+      <span className="album-card-caption text-xs text-[color:var(--theme-fg-secondary,#999999)] truncate mt-0.5" title={album.artist || t("localBrowser.unknownArtist")}>
+        {album.artist || t("localBrowser.unknownArtist")}
       </span>
       <span className="album-card-caption album-card-detail text-[11px] text-[color:var(--theme-fg-muted,#666666)] mt-0.5">
         {album.year ? `${album.year} • ` : ""}
@@ -468,6 +492,16 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   const [selectedYear, setSelectedYear] = useState<number | null>(null);
   const [unknownYearSelected, setUnknownYearSelected] = useState(false);
   const [selectedAlbum, setSelectedAlbum] = useState<LocalAlbum | null>(playerTarget?.view === "album" ? playerAlbum : initialAlbum);
+  const selectedAlbumIsSacd = selectedAlbum?.media_kind === "sacd_iso";
+  const selectedAlbumCanPlay = selectedAlbum
+    ? canPlayLocalAlbum(selectedAlbum, isPlaybackAvailable)
+    : false;
+  const selectedAlbumAreaLabel = selectedAlbumIsSacd
+    ? t("localBrowser.sacdArea", {
+        area: t(selectedAlbum.area_slot === "stereo" ? "localBrowser.sacdStereo" : "localBrowser.sacdMultichannel"),
+        channels: selectedAlbum.channel_count ?? "?",
+      })
+    : null;
   const [albumLocations, setAlbumLocations] = useState<{
     album: LocalAlbum;
     paths: { label: string | null; absolutePath: string }[];
@@ -690,6 +724,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
 
   const handleToggleFavoriteLocal = async (e: React.MouseEvent, album: LocalAlbum, cov: string | null) => {
     e.stopPropagation();
+    if (album.media_kind === "sacd_iso") return;
     const current = localAlbumCatalog.getSnapshot();
     if (!current.loaded || !current.albums.includes(album)) return;
     const favItem: FavoriteAlbum = {
@@ -754,18 +789,42 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   const localPlayback = usePlaybackAttempt(playbackContext, "local.album-play");
   const runLocalPlayback = localPlayback.run;
   const playbackFailure = localPlayback.failure;
-  const queueActions = useQueueInsertion(playbackContext, localPlaybackAvailable && catalogConfirmed && !isLibraryUpdating && !catalog.manualCheckPlayback);
+  const [sacdPlaybackProgress, setSacdPlaybackProgress] = useState<SacdPlaybackProgress | null>(null);
+  const [sacdProgressVisible, setSacdProgressVisible] = useState(false);
+  const sacdProgressIntent = useRef<string | null>(null);
+  const sacdProgressTimer = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (!sqliteBacked) return;
+    let live = true;
+    let unlisten = () => {};
+    void listen<SacdPlaybackProgress>("sacd-playback-progress", event => {
+      if (live && event.payload.intent === sacdProgressIntent.current) setSacdPlaybackProgress(event.payload);
+    }).then(stop => { if (live) unlisten = stop; else stop(); }).catch(() => {});
+    return () => { live = false; unlisten(); };
+  }, [sqliteBacked]);
+  useEffect(() => {
+    sacdProgressIntent.current = null;
+    setSacdPlaybackProgress(null);
+    setSacdProgressVisible(false);
+    sacdProgressTimer.current?.();
+    sacdProgressTimer.current = null;
+    return () => {
+      sacdProgressTimer.current?.();
+      sacdProgressTimer.current = null;
+    };
+  }, [playbackContext]);
+  const queueActions = useQueueInsertion(playbackContext, selectedAlbumCanPlay && !selectedAlbumIsSacd && catalogConfirmed && !isLibraryUpdating && !catalog.manualCheckPlayback);
   const selectableTracks = useMemo(() => selectedAlbum
     ? albumTracks.map(track => localQueueTrack(track, selectedAlbum, albumCover)) : [], [selectedAlbum, albumTracks, albumCover]);
   const selection = useTrackSelection(playbackContext, selectableTracks,
-    Boolean(selectedAlbum && tracksReady && localPlaybackAvailable && catalogConfirmed && !isLibraryUpdating && !catalog.manualCheckPlayback));
+    Boolean(selectedAlbum && tracksReady && selectedAlbumCanPlay && !selectedAlbumIsSacd && catalogConfirmed && !isLibraryUpdating && !catalog.manualCheckPlayback));
   const queueRequest = (track: LocalItem, album?: LocalAlbum | null) => ({
     track: localQueueTrack(track, album, album ? albumCover : folderCover),
     album: album && tracksReady ? async () => albumTracks.map(item => localQueueTrack(item, album, albumCover)) : () => loadQueuedAlbum(localQueueTrack(track, album)),
   });
 
   const handlePlayEntireAlbum = (album: LocalAlbum, trackItems?: LocalItem[], startIdx = 0) => runLocalPlayback(async intent => {
-    if (!isPlaybackAvailable || !catalogConfirmed || (trackItems && !tracksReady)) return;
+    if (!canPlayLocalAlbum(album, isPlaybackAvailable) || !catalogConfirmed || (trackItems && !tracksReady)) return;
     const files = trackItems ?? flattenAlbumDiscs(await loadAlbumDiscTracks(album)).tracks;
     const cov = (selectedAlbum?.id === album.id ? albumCover : null)
       || (sqliteBacked ? localAlbumThumbnails.get(album) : null)
@@ -786,7 +845,30 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
       duration: f.duration,
     }));
     if (meta.length > 0) {
-      await audioService.playTracks(meta, startIdx, intent);
+      const isSacd = meta.some(track => track.media_locator?.kind === "local" && track.media_locator.uri.startsWith("sqlite-sacd://"));
+      let progressIntent: string | null = null;
+      if (isSacd) {
+        progressIntent = await playbackIntentToken(intent);
+        if (progressIntent) {
+          sacdProgressIntent.current = progressIntent;
+          setSacdProgressVisible(false);
+          setSacdPlaybackProgress({ intent: progressIntent, state: "indexing", sectorsIndexed: 0, sectorsTotal: 0, sourceBytesRead: 0, restoredFromCache: false });
+          sacdProgressTimer.current?.();
+          sacdProgressTimer.current = scheduleSacdProgressReveal(() => {
+            if (sacdProgressIntent.current === progressIntent) setSacdProgressVisible(true);
+          });
+        }
+      }
+      try { await audioService.playTracks(meta, startIdx, intent); }
+      finally {
+        if (progressIntent && sacdProgressIntent.current === progressIntent) {
+          sacdProgressIntent.current = null;
+          sacdProgressTimer.current?.();
+          sacdProgressTimer.current = null;
+          setSacdProgressVisible(false);
+          setSacdPlaybackProgress(null);
+        }
+      }
     }
   });
 
@@ -1379,6 +1461,22 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
           {t(`player.requestError.${playbackFailure}`)}
         </div>
       )}
+      {sacdPlaybackProgress && sacdProgressVisible && (
+        <div role="status" aria-live="polite" className="flex items-center gap-3 border-b border-[color:var(--theme-border-soft,#222222)] px-8 py-2 text-xs text-[color:var(--theme-fg-secondary,#BBBBBB)]">
+          <Disc3 size={14} className={sacdPlaybackProgress.state === "indexing" ? "animate-spin" : ""} aria-hidden="true" />
+          <span>{t("localBrowser.sacdPreparingAudio")}</span>
+          <button type="button" onClick={() => {
+            localPlayback.cancel();
+            sacdProgressIntent.current = null;
+            sacdProgressTimer.current?.();
+            sacdProgressTimer.current = null;
+            setSacdProgressVisible(false);
+            setSacdPlaybackProgress(null);
+          }} className="rounded px-2 py-1 text-[color:var(--theme-fg-accent,#E5A00D)] hover:bg-[var(--theme-surface-hover,#282828)]">
+            {t("localBrowser.sacdCancelPreparation")}
+          </button>
+        </div>
+      )}
       {catalog.error && (
         <LocalCatalogReadError catalog={catalog} updating={isLibraryUpdating} available={isPlaybackAvailable} onRetry={() => {
           if (canRetryLocalCatalog(localAlbumCatalog.getSnapshot(), libraryUpdatingRef.current, isPlaybackAvailable)) localAlbumCatalog.requestRefresh();
@@ -1403,7 +1501,10 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                   <span>{t("localBrowser.albumsTitle")}</span>
                 </span>
                 <h1 className="text-3xl font-black text-[color:var(--theme-fg-primary,#ffffff)]">{selectedAlbum.title}</h1>
-                <button
+                {selectedAlbumAreaLabel && <p role="status" className="text-xs font-semibold text-[color:var(--theme-fg-accent,#E5A00D)]">
+                  {selectedAlbumAreaLabel} · {t(selectedAlbumCanPlay ? "localBrowser.sacdPlaybackAvailable" : "localBrowser.sacdPlaybackUnavailable")}
+                </p>}
+                {selectedAlbumIsSacd ? <span className="text-base text-[color:var(--theme-fg-secondary,#CCCCCC)] font-medium">{selectedAlbum.artist || t("localBrowser.unknownArtist")}</span> : <button
                   type="button"
                   onClick={() => {
                     setSelectedArtist(selectedAlbum.artist);
@@ -1418,7 +1519,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                   title={t("localBrowser.viewDiscography")}
                 >
                   {selectedAlbum.artist}
-                </button>
+                </button>}
                 <p className="text-xs text-[color:var(--theme-fg-muted,#777777)]">
                   {selectedAlbum.year ? `${selectedAlbum.year} • ` : ""}
                   {t("localBrowser.trackCount", { count: tracksReady ? albumTracks.length : selectedAlbum.track_count })}
@@ -1443,20 +1544,20 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                 <div className="pt-2 flex flex-wrap items-center gap-3">
                   <button
                     onClick={() => handlePlayEntireAlbum(selectedAlbum, albumTracks.length ? albumTracks : undefined, 0)}
-                    disabled={!isPlaybackAvailable || !catalogConfirmed || !tracksReady}
+                    disabled={!selectedAlbumCanPlay || !catalogConfirmed || !tracksReady}
                     className="flex items-center space-x-2 px-6 py-2.5 rounded-xl bg-[#E5A00D] hover:bg-[#F5B01D] text-black font-bold text-xs shadow-lg transition-transform active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <Play size={16} fill="black" />
                     <span>{t("localBrowser.playAlbum")}</span>
                   </button>
-                  {sqliteBacked && experimentalEnabled && <button
+                  {sqliteBacked && experimentalEnabled && !selectedAlbumIsSacd && <button
                     type="button"
                     disabled={!canDiagnoseAlbum(selectedAlbum.id) || Boolean(tagEditorAlbum || tagEditorTrack || doctorAlbum || fileInfoTrack)}
                     onClick={() => diagnoseMetadataAlbum(selectedAlbum.id)}
                     className="flex items-center gap-1.5 rounded px-2 py-1.5 text-xs text-[color:var(--theme-fg-secondary,#BBBBBB)] hover:bg-[var(--theme-surface-hover,#282828)] disabled:cursor-not-allowed disabled:opacity-40"
                     title={t("libraryDoctor.open")}
                   ><Stethoscope size={15} /><span>{t("libraryDoctor.open")}</span></button>}
-                  {sqliteBacked && experimentalEnabled && sqliteTagEditorEarlyAccessEnabled && <button
+                  {sqliteBacked && experimentalEnabled && sqliteTagEditorEarlyAccessEnabled && !selectedAlbumIsSacd && <button
                     type="button"
                     disabled={!albumTagEditingAvailable(selectedAlbum.id) || Boolean(tagEditorAlbum || tagEditorTrack || doctorAlbum || fileInfoTrack)}
                     onClick={() => openMetadataEditor(selectedAlbum.id)}
@@ -1471,7 +1572,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                         albumTracks.map((track) => toPlaylistItem(track, selectedAlbum)),
                       )
                     }
-                    disabled={albumTracks.length === 0}
+                    disabled={albumTracks.length === 0 || !selectedAlbumCanPlay || selectedAlbumIsSacd}
                     className="flex items-center space-x-2 rounded-xl border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-raised,#1E1E1E)] px-4 py-2.5 text-xs font-bold text-[color:var(--theme-fg-primary,#ffffff)] hover:bg-[var(--theme-surface-hover,#282828)] disabled:opacity-50"
                     title={t("playlists.addAlbum")}
                   >
@@ -1479,8 +1580,9 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                     <span>{t("playlists.addAlbum")}</span>
                   </button>
 
-                  <AlbumEditionsButton album={selectedAlbum} source="local" albumId={selectedAlbum.id} disabled={Boolean(tagEditorAlbum || tagEditorTrack || doctorAlbum || fileInfoTrack)} />
+                  {!selectedAlbumIsSacd && <AlbumEditionsButton album={selectedAlbum} source="local" albumId={selectedAlbum.id} disabled={Boolean(tagEditorAlbum || tagEditorTrack || doctorAlbum || fileInfoTrack)} />}
                   <button
+                    disabled={selectedAlbumIsSacd}
                     onClick={(e) => handleToggleFavoriteLocal(e, selectedAlbum, albumCover)}
                     className="p-2.5 rounded-xl bg-[var(--theme-surface-raised,#1E1E1E)] border border-[color:var(--theme-border-soft,#2B2B2B)] hover:bg-[var(--theme-surface-hover,#282828)] text-[color:var(--theme-fg-primary,#ffffff)] transition-colors cursor-pointer"
                     title={isLocalAlbumFavorite(selectedAlbum) ? t("favorites.removeFavorite") : t("favorites.title")}
@@ -1520,7 +1622,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                 <span className="text-center">#</span>
                 <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1">
                   <span className="min-w-0">{t("plex.tracks")} ({tracksReady ? albumTracks.length : selectedAlbum.track_count})</span>
-                  {tracksReady && albumTracks.length > 0 && selection.toolbar}
+                  {tracksReady && albumTracks.length > 0 && selectedAlbumCanPlay && selection.toolbar}
                 </div>
                 <span className="text-right flex items-center justify-end space-x-1">
                   <Clock size={12} />
@@ -1538,11 +1640,11 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                   {section.tracks.map((track, idx) => (
                     <div
                       key={track.path}
-                      onClick={event => { if (!selection.click(event, section.startIndex + idx)) void handlePlayEntireAlbum(selectedAlbum, albumTracks, section.startIndex + idx); }}
-                      onContextMenu={event => queueActions.open(event, queueRequest(track, selectedAlbum))}
-                  aria-disabled={!isPlaybackAvailable || !catalogConfirmed}
+                      onClick={event => { if (!selectedAlbumCanPlay) return; if (!selection.click(event, section.startIndex + idx)) void handlePlayEntireAlbum(selectedAlbum, albumTracks, section.startIndex + idx); }}
+                      onContextMenu={event => { if (selectedAlbumCanPlay && !selectedAlbumIsSacd) queueActions.open(event, queueRequest(track, selectedAlbum)); }}
+                  aria-disabled={!selectedAlbumCanPlay || !catalogConfirmed}
                   className={`${selection.checked(section.startIndex + idx) ? "track-selected " : ""}grid grid-cols-[2rem_minmax(0,1fr)_auto] px-4 py-3 text-xs items-center transition-colors group ${
-                    isPlaybackAvailable && catalogConfirmed
+                    selectedAlbumCanPlay && catalogConfirmed
                       ? "hover:bg-[var(--theme-surface-raised,#1E1E1E)] cursor-pointer"
                       : "opacity-60 cursor-not-allowed"
                   }`}
@@ -1555,7 +1657,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                       {track.title || track.name}
                     </span>
                     <span className="text-[11px] text-[color:var(--theme-fg-muted,#777777)] truncate">
-                      {track.artist || selectedAlbum.artist}
+                      {track.artist || selectedAlbum.artist || t("localBrowser.unknownArtist")}
                     </span>
                   </div>
                   <div className="flex items-center justify-end gap-1.5">
@@ -1564,6 +1666,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                     </span>
                     <button
                       type="button"
+                      disabled={!selectedAlbumCanPlay || selectedAlbumIsSacd}
                       onClick={(event) => {
                         event.stopPropagation();
                         setPlaylistItems([toPlaylistItem(track, selectedAlbum)]);
@@ -1573,12 +1676,12 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                     >
                       <ListPlus size={15} />
                     </button>
-                    {queueActions.trigger(queueRequest(track, selectedAlbum))}
-                    <button type="button" disabled={!catalogInspectionAllowed} onClick={(event) => { event.stopPropagation(); setFileInfoTrack({ track: track, catalog: localAlbumCatalog.getSnapshot() }); }}
+                    {selectedAlbumCanPlay && !selectedAlbumIsSacd ? queueActions.trigger(queueRequest(track, selectedAlbum)) : null}
+                    {!selectedAlbumIsSacd && <button type="button" disabled={!catalogInspectionAllowed} onClick={(event) => { event.stopPropagation(); setFileInfoTrack({ track: track, catalog: localAlbumCatalog.getSnapshot() }); }}
                       title={t("fileInfo.title")} aria-label={t("fileInfo.forTrack", { title: track.title || track.name })}
                       className="rounded-md p-1.5 text-[color:var(--theme-fg-muted,#777777)] hover:bg-[var(--theme-surface-hover,#2A2A2A)] hover:text-[color:var(--theme-fg-accent,#E5A00D)]">
                       <Info size={14} />
-                    </button>
+                    </button>}
                     <button
                       type="button"
                       disabled={sqliteBacked || !catalogInspectionAllowed}

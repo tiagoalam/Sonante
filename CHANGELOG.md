@@ -1,25 +1,39 @@
 # Changelog
 
-## 0.7.2
+## 0.7.4 — validation candidate (not published)
 
-- Add WavPack metadata and Local library support, including supported single-image and multi-file WavPack/CUE albums.
-- Generalize the Navidrome integration into a Subsonic/OpenSubsonic source while preserving existing Navidrome connections.
-- Add persistent personal Collections that can combine Local, Plex and Subsonic albums.
-- Add the Discotheque album Carousel with keyboard navigation and source-aware album presentation.
-- Add an About / Help dialog with separate About and keyboard-shortcut tabs.
-- Improve Local metadata and artwork handling, source navigation and compatibility checks.
+- Strengthen Shared, Direct and Shared+EQ transitions with session-identified DSP failure handling, cancellation, FIFO ownership, and coordinated MPD/CamillaDSP cleanup with recoverable shutdown.
+- Allow up to ten seconds for ALSA to release the device when switching from Shared+EQ to Direct; the wait still returns as soon as the device is available.
+- Resolve full source artwork for SACD playback, improve automatic online lyrics lookup for SACD, and preserve local lyrics access across incremental library updates.
+- Improve album-grid thumbnails to up to 512 pixels at JPEG quality 88%, without enlarging smaller originals.
+- Improve playback controls, seeking, SQLite-backed album actions and saved favorites; harden Plex credential handling across redirects and external authentication URLs.
+- Remove Rust dead-code warnings from helpers used only by tests.
+- Prepare the 0.7.4 version metadata and distribution contracts. No package, tag, or release is published in this step.
 
-## 0.7.1
+## 0.7.3 — validation candidate (not published)
 
-- Add a persistent SQLite catalog for local music and a manual import path for folders saved by earlier public versions.
-- Add optional local LRC lyrics and online lyrics lookup with per-track source selection.
-- Add local AutoEQ ParametricEQ import and a read-only OPRA headphone-profile browser.
-- Improve library navigation, metadata diagnostics, artwork feedback, equalizer availability and Now Playing controls.
+- Prepare the 0.7.3 version metadata and distribution contracts for qualification. No package, tag, or release is published in this step.
+
+## 0.7.2 — validation candidate (not published)
+
+- Add WavPack and WavPack/CUE catalog support, Subsonic/OpenSubsonic sources, personal collections, and the album carousel.
+- Prepare the 0.7.2 Linux package metadata and candidate qualification. No package, tag, or release is published in this step.
+
+## 0.7.0 — homologation candidate (not published)
+
+- Make the Local catalog persistent in SQLite, with explicit source registration, progress reporting, navigation and metadata tools.
+- Add a manual import action for Local folders saved by the previous public configuration. Import does not change configuration files or music files; unavailable roots remain pending.
+- Preserve old favorites and queue data. Local favorites that cannot be matched by exact identity may need to be added again; the old queue is not automatically rebound to SQLite locators.
+- Unify Shared, Direct and EQ audio controls while preserving the existing playback engine and route checks.
+- Add content-based automatic sample alignment to the optional A/B comparison, retaining manual timing adjustment when confidence is insufficient.
+- Add DSF DSD64 mono/stereo input to A/B comparison through PCM conversion only; this is not native DSD playback and does not establish bit-perfect output.
+- Improve library activity, navigation, artwork presentation and playback lifecycle feedback.
 
 ## 0.6.3
 
-- Generate more varied smart-playlist previews while preserving filters, limits and queue state.
-- Show online-artwork enrichment progress in the Albums header.
-- Add contextual multi-track selection and improve navigation contrast.
+- Generate more varied smart-playlist previews while preserving filters, limits, and queue state.
+- Show compact, real online-artwork enrichment progress in the Albums header.
+- Add contextual multi-track selection and improve available-item contrast in navigation.
 - Surface current MPD playback errors while suppressing stale errors after successful playback.
-- Keep Signal Path focused on route, format and observed-output details, without bit-perfect certification.
+- Simplify Signal Path presentation: retain objective route, format, and observed-output details; remove bit-perfect certification.
+- Use the ALSA Direct compatibility setting validated on the FiiO K17 and Astro A50. The interface makes no bit-perfect guarantee.

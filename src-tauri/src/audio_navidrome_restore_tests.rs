@@ -53,6 +53,7 @@ fn engine(queue: Vec<TrackMetadata>) -> AudioEngine {
         socket_path: "/no-fixture-peer".into(),
         music_dir: String::new(),
         queue,
+        queue_media_resources: Vec::new(),
         restored_resume: None,
         startup_restore: StartupQueueRestore::Pending,
         queue_structure_reserved: Arc::new(AtomicU8::new(0)),

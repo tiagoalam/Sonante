@@ -64,6 +64,15 @@ const safeCodes = new Set([
   "playback_error", "read_failed", "refresh_task_failed",
   "revision_conflict", "transaction_failed", "unauthorized",
   "local_artwork_busy", "favorites_busy",
+  "PLAYBACK_SUPERSEDED", "PLAYBACK_QUEUE_UNCERTAIN", "PLAYBACK_PERSISTENCE_FAILED",
+  "EXPERIMENTAL_DISABLED", "SACD_TRACK_LOCATOR_INVALID", "SACD_MULTICHANNEL_PLAYBACK_UNSUPPORTED",
+  "SACD_PLAYBACK_SESSION_LIMIT", "SACD_IMAGE_UNAVAILABLE_OR_CHANGED",
+  "SACD_INDEX_FAILED", "SACD_INDEX_OBSOLETE", "SACD_INDEX_CANCELLED", "SACD_DSF_READER_FAILED",
+  "SACD_HTTP_SESSION_FAILED", "SACD_PLAYBACK_SESSION_UNAVAILABLE", "SACD_TRACK_RESOLUTION_UNCONFIRMED",
+  "SACD_PLAYBACK_REQUIRES_LINUX", "SACD_SOURCE_ROOT_NOT_AUTHORIZED", "SACD_CATALOG_STALE",
+  "SACD_SOURCE_NOT_FOUND", "SACD_CACHE_PARENT_UNAVAILABLE", "SQLITE_TRACK_RESOLUTION_UNCONFIRMED",
+  "SQLITE_TRACK_CHANGED_DURING_RESOLUTION", "SQLITE_TRACK_LOCATOR_INVALID", "LOCAL_PLAYBACK_UNAVAILABLE",
+  "QUEUE_INDEX_INVALID", "QUEUE_INSERT_UNAVAILABLE", "QUEUE_INSERT_INVALID",
   "unavailable", "unsupported_format", "update_command_failed"
 ]);
 
@@ -151,6 +160,24 @@ export function logError(operation: DiagnosticOperation, error?: unknown): void 
 
 export function logWarning(operation: DiagnosticOperation, error?: unknown): void {
   report("warn", operation, error);
+}
+
+const sacdPlaybackStages = new Set([
+  "playback_intent", "local_read_gate", "output_preflight", "backend_command",
+]);
+export function logSacdPlaybackStage(
+  stage: string,
+  result: "ok" | "failed" | "completed",
+  elapsedMs: number,
+  error?: unknown,
+): void {
+  if (!import.meta.env?.DEV || !sacdPlaybackStages.has(stage)) return;
+  const elapsed_ms = Number.isSafeInteger(elapsedMs) && elapsedMs >= 0 ? elapsedMs : 0;
+  const code = error === undefined ? undefined : summarizeDiagnostic(error).code;
+  console.info("[Sonante] dev.sacd-playback", {
+    stage, result, elapsed_ms,
+    ...(code ? { code } : {}),
+  });
 }
 
 // This existing mix event is DEV-only, independent of Explore's extra opt-in.

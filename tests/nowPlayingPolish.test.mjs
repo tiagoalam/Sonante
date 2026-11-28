@@ -8,7 +8,7 @@ import {NowPlayingFullscreen} from '../src/utils/nowPlayingFullscreen.ts';
 import * as layouts from '../src/utils/nowPlayingLayout.ts';
 const flush=async()=>{for(let i=0;i<60;i++)await Promise.resolve()};
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return{promise,resolve,reject}};
-function compile(file,deps){const ex={};new Function('require','exports',ts.transpileModule(readFileSync(new URL('../src/'+file,import.meta.url),'utf8'),{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText)(name=>{assert.ok(name in deps,name);return deps[name]},ex);return ex;}
+function compile(file,deps){const ex={},resolved={'../utils/playbackIntent':{isPlaybackSuperseded:error=>error==='PLAYBACK_SUPERSEDED'},...deps};new Function('require','exports',ts.transpileModule(readFileSync(new URL('../src/'+file,import.meta.url),'utf8'),{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText)(name=>{assert.ok(name in resolved,name);return resolved[name]},ex);return ex;}
 
 test('fullscreen suppresses duplicate requests, fences stale initial state, and reports only confirmed transitions',async()=>{
  const initial=deferred(),changed=[],failures=[],sets=[];let reads=0,actual=false;

@@ -291,7 +291,7 @@ test("Local UI keeps saved cards inert, and configuration binding precedes React
   const call = toggle(false, { getSnapshot: () => ({ loaded: false, albums: [album("old")] }) }, { toggleFavorite: () => { writes++; } }, () => {}, () => {});
   void call({ stopPropagation() {} }, album("old"), null);
   assert.equal(writes, 0);
-  assert.match(source, /disabled=\{!isPlaybackAvailable \|\| !readEnabled\}/);
+  assert.match(source, /disabled=\{!albumCanPlay \|\| !readEnabled\}/);
   assert.match(source, /const albums = localCatalogPresentationAlbums\(catalog\)/);
   assert.match(source, /onClick=\{readEnabled \? onClick : undefined\}/);
   assert.equal((source.match(/readEnabled=\{!metadataMode && catalog.loaded\}/g) ?? []).length, 4);

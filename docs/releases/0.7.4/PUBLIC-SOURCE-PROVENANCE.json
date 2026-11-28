@@ -1,0 +1,93 @@
+{
+  "schema": 1,
+  "release_tag": "v0.7.4",
+  "public_source_snapshot": {
+    "repository": "tiagoalam/Sonante",
+    "base_branch": "main",
+    "base_commit": "6a8a5039dc3e6cafa19de1e6df0ce4f10411fa1a",
+    "source_tag": "v0.7.4",
+    "source_archive": "https://github.com/tiagoalam/Sonante/archive/refs/tags/v0.7.4.tar.gz",
+    "history_policy": "Public history continues from the v0.7.2 release commit; the private candidate history is not merged."
+  },
+  "approved_linux_build_source": {
+    "commit": "0cc4310f97181e40be142d11b103f696f8b36ce3",
+    "tree": "6b99e24d9bfc0fbdb6611cb7324b592738163d83",
+    "ci_run_id": "46180567961",
+    "ci_jobs_passed": "7/7",
+    "candidate_artifact_name": "sonante-0.7.4-candidate-0cc4310f97181e40be142d11b103f696f8b36ce3",
+    "candidate_artifact_id": "15278218718",
+    "packages_rebuilt_for_publication": false,
+    "runtime_pins_unchanged": true,
+    "candidate_artifact_receipt_sha256": "a5d419604263668da759a2c8cf0d2f43ae324bd49f563dcff0f92a30ad5fda3f",
+    "candidate_artifact_receipt_hash_origin": "SHA256SUMS.txt included in the approved CI artifact"
+  },
+  "source_relationship": {
+    "linux_application_and_package_inputs_from_approved_candidate": true,
+    "package_relevant_functional_sources_retained_in_public_snapshot": true,
+    "public_history_preserved_from_main": true,
+    "private_candidate_history_merged": false,
+    "public_source_archive_generated_from_public_v0_7_4_tag": true,
+    "candidate_ci_source_archives_reused": false,
+    "license_and_third_party_notices_retained": true,
+    "previous_public_release_records_preserved": [
+      "docs/releases/0.7.2/"
+    ],
+    "runtime_pins_unchanged": true,
+    "source_details": "The public tag is the corresponding source for the Linux application and build inputs retained in this snapshot. Pinned runtime source material remains linked by SOURCE-MATERIALS.json and was already published with the v0.5.5 source release."
+  },
+  "intentional_exclusions": [
+    ".github/workflows/private-test-packages.yml",
+    "docs/DEVELOPMENT-0.7.1.md",
+    "docs/EQ-PRESETS-02-response.tsv",
+    "docs/EQ-PRESETS-03.md",
+    "docs/sonante-0.7.2-qualification.md",
+    "experiments/sacd-iso/",
+    "packaging/PRIVATE_TEST_PACKAGES.md",
+    "scripts/build-and-inspect-arch-container.sh",
+    "scripts/ci-private-release-smoke.py",
+    "scripts/ci-private-release.py",
+    "scripts/download-arch-archive.sh",
+    "scripts/export-arch-ci-outputs.sh",
+    "scripts/verify-arch-candidate-manifest.py",
+    "tests/arch_archive_download_test.py",
+    "tests/arch_candidate_manifest_test.py",
+    "tests/arch_ci_outputs_test.py",
+    "tests/private_release_assets_test.py",
+    "tests/private_release_smoke_test.py",
+    "windows/"
+  ],
+  "package_assets": [
+    {
+      "filename": "sonante-0.7.4-1-x86_64.pkg.tar.zst",
+      "bytes": 107436653,
+      "sha256": "c3c2212e1d3b03eaba86999429579620adfbb702903f14390d6a405b3ead06fe",
+      "variant": "arch"
+    },
+    {
+      "filename": "sonante-0.7.4-1.x86_64.rpm",
+      "bytes": 86739825,
+      "sha256": "ca53742ffa4911f97bcfe015251e75e93763defd91dc7a0b45baf5207640ee79",
+      "variant": "fedora"
+    },
+    {
+      "filename": "sonante_0.7.4-1_amd64.deb",
+      "bytes": 87763976,
+      "sha256": "d3d905879e4ad02d986a25e67bd79daa59b0ad23502479433b47ba85ab3e7643",
+      "variant": "ubuntu"
+    }
+  ],
+  "runtime_corresponding_sources": [
+    {
+      "filename": "runtime-source-materials-consumer-clock.tar.zst",
+      "url": "https://github.com/tiagoalam/Sonante/releases/download/v0.5.5/runtime-source-materials-consumer-clock.tar.zst",
+      "sha256": "0b0f8a91f965711398a36b912b7ae8d193c1230622fd14d67f8c3a8c5e503af6",
+      "bytes": 272635700
+    },
+    {
+      "filename": "fedora-compat-source-materials-20261020.3.tar.zst",
+      "url": "https://github.com/tiagoalam/Sonante/releases/download/v0.5.5/fedora-compat-source-materials-20261020.3.tar.zst",
+      "sha256": "b6ed25e1c11614ab5e07c3112710f9309a1ad211a321d05220dc18c187880533",
+      "bytes": 1071301
+    }
+  ]
+}

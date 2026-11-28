@@ -169,7 +169,7 @@ pub(crate) fn assess(p: &EqPreset, rate: u32) -> Result<Protection, ()> {
     let resampler=if rate==48000{RESAMPLER_BOUND}else{4.};
     let resampler_bound_db=20.*resampler.log10();
     let allowed = CEILING_DB - filter_bound_db - resampler_bound_db;
-    let effective = p.preamp_db.min(0.) + allowed;
+    let effective = p.preamp_db.min(allowed);
     let attenuation = p.preamp_db - effective;
     if !attenuation.is_finite() || attenuation > MAX_ATTENUATION_DB {
         return Err(());
@@ -253,13 +253,53 @@ mod tests {
         }
     }
     #[test]
-    fn headroom_flat_keeps_reserve_manual_attenuation_and_rate_scope(){
-        let mut p=crate::equalizer::flat_preset();let flat=assess(&p,48000).unwrap();
+    fn requested_preamp_is_clamped_only_when_it_exceeds_the_strict_budget(){
+        let mut p=crate::equalizer::flat_preset();
+        let flat=assess(&p,48000).unwrap();
         assert!((flat.effective_preamp_db-(-1.)).abs()<1e-10);
-        assert!((assess(&p,44100).unwrap().effective_preamp_db-(-1.-20.*4f64.log10())).abs()<1e-10);
-        p.preamp_db=-6.;assert!((assess(&p,48000).unwrap().effective_preamp_db-(flat.effective_preamp_db-6.)).abs()<1e-10);
-        p.preamp_db=6.;assert_eq!(assess(&p,48000).unwrap().effective_preamp_db,flat.effective_preamp_db);
-        p.bands[0].gain_db=f64::NAN;assert!(assess(&p,48000).is_err());
+        assert!((flat.attenuation_db-1.).abs()<1e-10);
+
+        p.preamp_db=-6.;
+        let manual=assess(&p,48000).unwrap();
+        assert!((manual.effective_preamp_db-(-6.)).abs()<1e-10);
+        assert!(manual.attenuation_db.abs()<1e-10);
+
+        p.preamp_db=6.;
+        let positive=assess(&p,48000).unwrap();
+        assert!((positive.effective_preamp_db-(-1.)).abs()<1e-10);
+        assert!((positive.attenuation_db-7.).abs()<1e-10);
+
+        p.bands[0].enabled=true;
+        p.bands[0].frequency_hz=1000.;
+        p.bands[0].q=0.707;
+        p.bands[0].gain_db=12.;
+        p.preamp_db=-6.;
+        let insufficient=assess(&p,48000).unwrap();
+        let allowed=CEILING_DB-insufficient.filter_bound_db-insufficient.resampler_bound_db;
+        assert!(allowed < -6.);
+        assert!((insufficient.effective_preamp_db-allowed).abs()<1e-10);
+        assert!((insufficient.attenuation_db-(-6.-allowed)).abs()<1e-10);
+        assert!(insufficient.attenuation_db>0.);
+        assert!(insufficient.effective_preamp_db+insufficient.filter_bound_db+insufficient.resampler_bound_db<=CEILING_DB+1e-9);
+
+        p.preamp_db=-24.;
+        let sufficient=assess(&p,48000).unwrap();
+        assert!((sufficient.effective_preamp_db-(-24.)).abs()<1e-10);
+        assert!(sufficient.attenuation_db.abs()<1e-10);
+
+        for rate in [44_100,48_000,96_000,192_000] {
+            let mut flat=crate::equalizer::flat_preset();
+            flat.preamp_db=-6.;
+            let protection=assess(&flat,rate).unwrap();
+            let expected=(-6.0_f64).min(CEILING_DB-protection.filter_bound_db-protection.resampler_bound_db);
+            assert!((protection.effective_preamp_db-expected).abs()<1e-10,"{rate} Hz");
+            assert!(protection.effective_preamp_db<=flat.preamp_db,"{rate} Hz");
+            assert!(protection.effective_preamp_db+protection.filter_bound_db+protection.resampler_bound_db<=CEILING_DB+1e-9,"{rate} Hz");
+            assert!((protection.attenuation_db-(flat.preamp_db-protection.effective_preamp_db)).abs()<1e-10,"{rate} Hz");
+        }
+
+        p.bands[0].gain_db=f64::NAN;
+        assert!(assess(&p,48000).is_err());
     }
     #[test]
     fn headroom_cascade_cancellation_has_a_bounded_infinite_tail(){

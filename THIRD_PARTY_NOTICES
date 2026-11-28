@@ -17,14 +17,17 @@ source remains available under MPL-2.0; Sonante's GPL does not replace it.
 System libraries and external programs (including MPD, ALSA, GTK and WebKit)
 are supplied by the distribution under their respective licenses.
 
-scarletbook-pcm 0.5.7
----------------------
+scarletbook 1.1.1 and scarletbook-pcm 0.5.7
+--------------------------------------------
 
 Copyright (c) 2026 The scarletbook-rs authors
 https://github.com/aclater/scarletbook-rs
 
-Licensed under MIT OR Apache-2.0. The complete MIT license text is included
-below; the corresponding source archive contains both upstream license files.
+The ISO parser is scarletbook 1.1.1 at Git revision
+6ae5e0aacdd6da423c9cf8c7c4019d89c7dca4a6. The application also includes
+scarletbook-pcm 0.5.7. Both are licensed under MIT OR Apache-2.0. The complete
+MIT license text is included below; the corresponding source archive contains
+both upstream license files.
 
 MIT License
 

@@ -50,7 +50,7 @@ export const TrackLyrics: React.FC<{ track: PlaybackStatus | null }> = ({ track 
   const choiceKey = stableChoiceKey(media);
   const snapshotReliable = track?.snapshot_consistent !== false && track?.playback_error?.code !== "queue_uncertain";
   const query = snapshotReliable ? lyricsQuery(track) : null;
-  const localReadEligible = media?.kind === "local" && !media.uri.startsWith("sqlite-cue://");
+  const localReadEligible = media?.kind === "local" && !media.uri.startsWith("sqlite-cue://") && !media.uri.startsWith("sqlite-sacd://");
   const onlineIdentityReady = snapshotReliable && hasSupportedLyricsIdentity(media);
   const onlineEligible = Boolean(onlineIdentityReady && query);
   const onlineSourceUnsupported = Boolean(media && media.kind !== "local" && media.kind !== "plex");
@@ -81,8 +81,8 @@ export const TrackLyrics: React.FC<{ track: PlaybackStatus | null }> = ({ track 
     onlineSequence.current++;
     setOnline(null);
     setSelectionOpen(false);
-    // Plex and CUE use metadata-only online lookup; neither is passed to the local sidecar reader.
-    if (!snapshotReliable || !media || media.kind !== "local" || media.uri.startsWith("sqlite-cue://")) {
+    // Plex, CUE and SACD use metadata-only online lookup; none is passed to the local sidecar reader.
+    if (!snapshotReliable || !localReadEligible) {
       if (!snapshotReliable && media) setStored({ key, kind: "loading" });
       return () => { current = false; };
     }

@@ -136,7 +136,16 @@ pub struct MpdSupervisor {
     playback_gate: Option<Arc<crate::direct_playback::Gate>>,
     shared_software_volume: Option<u32>,
     engine_evidence: Option<crate::mpd_engine::EngineEvidence>,
+    // The published pipe belongs to an admitted MPD output. Startup requests
+    // are staged separately until the existing startup contract succeeds.
     shared_eq_pipe: Option<PathBuf>,
+    eq_reservation: Option<crate::shared_dsp::fifo::Consumed>,
+    pending_eq_reservation: Option<crate::shared_dsp::fifo::Consumed>,
+    reserved_start_in_progress: bool,
+    requested_shared_eq_pipe: Option<Option<PathBuf>>,
+    // None means the owned child exists but its output identity is unknown;
+    // Some(None) proves it was started without the EQ FIFO.
+    owned_process_eq_pipe: Option<Option<PathBuf>>,
     output_only_restart: bool,
     startup_early_exit: bool,
     startup_cleanup_confirmed: bool,
@@ -268,6 +277,11 @@ impl MpdSupervisor {
             shared_software_volume: None,
             engine_evidence: None,
             shared_eq_pipe: None,
+            eq_reservation: None,
+            pending_eq_reservation: None,
+            reserved_start_in_progress: false,
+            requested_shared_eq_pipe: None,
+            owned_process_eq_pipe: None,
             output_only_restart: false,
             startup_early_exit: false,
             startup_cleanup_confirmed: false,
@@ -296,6 +310,11 @@ impl MpdSupervisor {
             shared_software_volume: None,
             engine_evidence: None,
             shared_eq_pipe: None,
+            eq_reservation: None,
+            pending_eq_reservation: None,
+            reserved_start_in_progress: false,
+            requested_shared_eq_pipe: None,
+            owned_process_eq_pipe: None,
             output_only_restart: false,
             startup_early_exit: false,
             startup_cleanup_confirmed: false,
@@ -309,6 +328,7 @@ impl MpdSupervisor {
     #[cfg(test)]
     pub(crate) fn set_process_for_test(&mut self, child: Child, owns_runtime_files: bool) {
         self.process = Some(child);
+        self.owned_process_eq_pipe = Some(self.requested_eq_pipe().map(Path::to_path_buf));
         self.owns_runtime_files = owns_runtime_files;
         self.health = MpdHealth::Available;
     }
@@ -349,6 +369,37 @@ impl MpdSupervisor {
             null_output_test: self.null_output_test_mode,
             eq_pipe_configured: self.shared_eq_pipe.is_some(),
         }
+    }
+
+    /// A live owned child with unknown output identity may still hold an EQ
+    /// FIFO. Callers must preserve the DSP session until that uncertainty ends.
+    pub(crate) fn process_may_use_shared_eq_pipe(&self) -> bool {
+        if self.process.is_none() {
+            return false;
+        }
+        match self.owned_process_eq_pipe.as_ref() {
+            Some(Some(_)) | None => true,
+            Some(None) => false,
+        }
+    }
+
+    fn requested_eq_pipe(&self) -> Option<&Path> {
+        self.requested_shared_eq_pipe
+            .as_ref()
+            .unwrap_or(&self.shared_eq_pipe)
+            .as_deref()
+    }
+
+    fn clear_stopped_output_association(&mut self) {
+        if self.reserved_start_in_progress {
+            if self.pending_eq_reservation.is_none(){self.pending_eq_reservation=self.eq_reservation.take();}
+        } else {
+            if self.eq_reservation.as_ref().is_some_and(|r|r.release().is_ok()){self.eq_reservation.take();}
+            if self.pending_eq_reservation.as_ref().is_some_and(|r|r.release().is_ok()){self.pending_eq_reservation.take();}
+        }
+        self.shared_eq_pipe = None;
+        self.owned_process_eq_pipe = None;
+        self.applied_audio_route = None;
     }
 
     pub(crate) fn shared_mute_context(&self) -> Option<String> {
@@ -452,6 +503,7 @@ impl MpdSupervisor {
                     Ok(PidFileIdentity::Matches)
                 );
                 self.process.take();
+                self.clear_stopped_output_association();
                 if let Some(session) = self.direct_volume.take() { session.invalidate(); }
                 if let Some(gate)=&self.playback_gate {gate.clear();}
                 self.volume_backend = VolumeBackend::Unavailable;
@@ -681,7 +733,7 @@ impl MpdSupervisor {
     ) -> Result<(PathBuf, VolumeBackend, LibrarySyncResult), String> {
         let dir = crate::diagnostics::startup_stage("config.profile", crate::persistence::ensure_sonante_config_dir())?;
 
-        if self.null_output_test_mode && self.shared_eq_pipe.is_some() {
+        if self.null_output_test_mode && self.requested_eq_pipe().is_some() {
             return Err("NULL_OUTPUT_TEST_EQ_DISABLED".into());
         }
         let library_sync = if self.null_output_test_mode {
@@ -786,8 +838,35 @@ impl MpdSupervisor {
 
     pub(crate) fn shared_eq_pipe(&self) -> Option<PathBuf> { self.shared_eq_pipe.clone() }
 
-    pub(crate) fn clear_shared_eq_pipe(&mut self) { self.shared_eq_pipe = None; }
-
+    pub(crate) fn start_reserved_eq_output(&mut self,cfg:&AppConfig,reservation:crate::shared_dsp::fifo::Reservation)->Result<LibrarySyncResult,String>{
+        if self.eq_reservation.is_some() || self.pending_eq_reservation.is_some(){return Err("EQ_FIFO_USE_UNCONFIRMED".into())}
+        let attempt=self.route_generation.checked_add(1).ok_or("EQ_ATTEMPT_EXHAUSTED")?;
+        let consumed=reservation.consume(attempt).map_err(|e|e.to_string())?;
+        let pipe=consumed.pipe().to_path_buf();
+        let (root_id,pipe_id)=consumed.identities();
+        self.pending_eq_reservation=Some(consumed);
+        self.reserved_start_in_progress=true;
+        let result=(||{
+            use std::os::unix::fs::MetadataExt;
+            let root=fs::symlink_metadata(pipe.parent().ok_or("EQ_FIFO_INVALID")?).map_err(|_|"EQ_FIFO_INVALID")?;
+            let file=fs::symlink_metadata(&pipe).map_err(|_|"EQ_FIFO_INVALID")?;
+            if (root.dev(),root.ino())!=root_id || (file.dev(),file.ino())!=pipe_id {return Err("EQ_FIFO_INVALID".into())}
+            self.start_shared_eq_output(cfg,Some(pipe))
+        })();
+        self.reserved_start_in_progress=false;
+        if !self.process_may_use_shared_eq_pipe(){
+            if self.pending_eq_reservation.as_ref().is_some_and(|r|r.release().is_ok()){self.pending_eq_reservation.take();}
+        }
+        result
+    }
+    pub(crate) fn has_eq_reservation(&self)->bool{self.eq_reservation.is_some()||self.pending_eq_reservation.is_some()}
+    pub(crate) fn confirm_eq_fifo_release(&mut self)->Result<(),String>{
+        if self.reserved_start_in_progress{return Err("EQ_FIFO_START_PENDING".into())}
+        if self.process_may_use_shared_eq_pipe(){return Err("EQ_FIFO_USE_UNCONFIRMED".into())}
+        if let Some(reservation)=self.eq_reservation.as_ref(){reservation.release().map_err(|e|e.to_string())?;self.eq_reservation.take();}
+        if let Some(reservation)=self.pending_eq_reservation.as_ref(){reservation.release().map_err(|e|e.to_string())?;self.pending_eq_reservation.take();}
+        Ok(())
+    }
     pub(crate) fn start_shared_eq_output(&mut self, cfg: &AppConfig, pipe: Option<PathBuf>) -> Result<LibrarySyncResult, String> {
         if self.null_output_test_mode { return Err("NULL_OUTPUT_TEST_EQ_DISABLED".into()); }
         if !crate::is_shared_output(cfg) { return Err("EQ_SHARED_ONLY".into()); }
@@ -812,10 +891,10 @@ impl MpdSupervisor {
                 }
             }
         }
-        self.shared_eq_pipe = pipe;
+        let previous_output_only_restart = self.output_only_restart;
         self.output_only_restart = true;
-        let result = self.start(cfg);
-        self.output_only_restart = false;
+        let result = self.start_admitted_with_eq_pipe(cfg, None, pipe);
+        self.output_only_restart = previous_output_only_restart;
         result
     }
 
@@ -954,7 +1033,7 @@ decoder {{
         if self.null_output_test_mode {
             return Ok(Self::null_test_output_section());
         }
-        if let Some(pipe) = &self.shared_eq_pipe {
+        if let Some(pipe) = self.requested_eq_pipe() {
             return Self::shared_eq_output_section(is_shared, pipe, shared_volume_backend);
         }
         Self::audio_output_section(is_shared, alsa_device_value, dop_flag, shared_volume_backend)
@@ -1076,11 +1155,24 @@ decoder {{
         self.start_admitted(cfg,Some(admission))
     }
     fn start_admitted(&mut self,cfg:&AppConfig,existing:Option<&crate::InitialManagedGeneration<'_>>)->Result<LibrarySyncResult,String> {
+        let requested_pipe = self.shared_eq_pipe.clone();
+        self.start_admitted_with_eq_pipe(cfg, existing, requested_pipe)
+    }
+    fn start_admitted_with_eq_pipe(&mut self,cfg:&AppConfig,existing:Option<&crate::InitialManagedGeneration<'_>>,requested_pipe:Option<PathBuf>)->Result<LibrarySyncResult, String> {
+        self.start_admitted_with(cfg, requested_pipe, |supervisor| {
+            supervisor.start_inner(cfg, existing)
+        })
+    }
+    fn start_admitted_with<F>(&mut self,cfg:&AppConfig,requested_pipe:Option<PathBuf>,start:F)->Result<LibrarySyncResult,String>
+    where F: FnOnce(&mut Self)->Result<LibrarySyncResult,String> {
         self.route_generation = self.route_generation.saturating_add(1);
         self.route_operation = crate::audio_route::RouteOperationState::Transitioning;
-        let result = self.start_inner(cfg,existing);
+        self.requested_shared_eq_pipe = Some(requested_pipe.clone());
+        let result = start(self);
+        self.requested_shared_eq_pipe = None;
         match result {
             Ok(library_sync) => {
+                self.shared_eq_pipe = requested_pipe;
                 self.health = MpdHealth::Available;
                 self.applied_audio_route = if self.null_output_test_mode {
                     None
@@ -1104,12 +1196,13 @@ decoder {{
 
     fn start_inner(&mut self, cfg: &AppConfig, existing:Option<&crate::InitialManagedGeneration<'_>>) -> Result<LibrarySyncResult, String> {
         if let Some(admission)=existing {admission.validate(cfg)?;}
-        if self.null_output_test_mode && self.shared_eq_pipe.is_some() {
+        if self.null_output_test_mode && self.requested_eq_pipe().is_some() {
             return Err("NULL_OUTPUT_TEST_EQ_DISABLED".into());
         }
         // Resolve/validate an explicit development engine before stopping
         // the current owned MPD. No override keeps the established path.
-        let eq_output = self.shared_eq_pipe.is_some();
+        let eq_output = self.requested_eq_pipe().is_some();
+        if eq_output && (self.pending_eq_reservation.is_none() || !self.reserved_start_in_progress) {return Err("EQ_FIFO_RESERVATION_REQUIRED".into())}
         let resolve_started = Instant::now();
         let engine_result = crate::diagnostics::startup_stage("engine.resolve", crate::local_diagnostics::timed(crate::local_diagnostics::Stage::StartupEngineResolve, || if eq_output { crate::mpd_engine::MpdEngine::resolve_eq() } else { crate::mpd_engine::MpdEngine::resolve() }));
         if eq_output {
@@ -1121,7 +1214,7 @@ decoder {{
             );
         }
         let engine = engine_result?;
-        if self.shared_eq_pipe.is_some() && !crate::is_shared_output(cfg) { return Err("EQ_SHARED_ONLY".into()); }
+        if self.requested_eq_pipe().is_some() && !crate::is_shared_output(cfg) { return Err("EQ_SHARED_ONLY".into()); }
 
         let is_shared = self.null_output_test_mode || cfg.audio_output_type == "pipewire"
             || cfg.audio_output_type == "shared"
@@ -1167,7 +1260,7 @@ decoder {{
                 "mpd.eq_config_generated",
                 "ok",
                 None,
-                serde_json::json!({"private_fifo_output": self.shared_eq_pipe.is_some(), "shared_route": crate::is_shared_output(cfg), "analyzer_control_enabled": self.analyzer_control_enabled()}),
+                serde_json::json!({"private_fifo_output": self.requested_eq_pipe().is_some(), "shared_route": crate::is_shared_output(cfg), "analyzer_control_enabled": self.analyzer_control_enabled()}),
             );
         }
         crate::diagnostics::startup_stage("runtime.prepare", crate::local_diagnostics::timed(crate::local_diagnostics::Stage::StartupEngineRuntime, || self.prepare_runtime_files()))?;
@@ -1279,6 +1372,11 @@ decoder {{
             };
             let identity = crate::local_diagnostics::timed(crate::local_diagnostics::Stage::StartupEngineVerify,
                 || engine.verify_child(&child));
+            self.owned_process_eq_pipe = identity
+                .as_ref()
+                .ok()
+                .map(|_| self.requested_eq_pipe().map(Path::to_path_buf));
+            if self.requested_eq_pipe().is_some(){self.eq_reservation=self.pending_eq_reservation.take();}
             self.process = Some(child);
             let result = match identity {
                 Ok(()) => {
@@ -1386,6 +1484,7 @@ decoder {{
         let mut command = Command::new(program);
         command.arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         let child = spawn_private_mpd(&mut command).map_err(|_| "MPD_STARTUP_PROBE_UNCONFIRMED")?;
+        self.owned_process_eq_pipe = Some(None);
         self.process = Some(child);
         let result = (|| {
             let mut stderr = self.process.as_mut().and_then(|child| child.stderr.take())
@@ -1958,9 +2057,11 @@ decoder {{
                 }
             }
 
+            self.clear_stopped_output_association();
             return self.cleanup_owned_runtime_files(Some(child_pid), pid_was_confirmed);
         }
 
+        self.clear_stopped_output_association();
         self.cleanup_owned_runtime_files(None, false)
     }
 }
@@ -1973,6 +2074,7 @@ impl Drop for MpdSupervisor {
                 crate::diagnostics::error_summary(&e)
             );
         }
+        let _=self.confirm_eq_fifo_release();
     }
 }
 
@@ -3172,6 +3274,206 @@ mod tests {
         assert_eq!(MpdSupervisor::shared_eq_output_section(false,Path::new("/no-path"),None),Err("EQ_SHARED_ONLY".into()));
     }
 
+    fn test_library_sync(root: &Path) -> LibrarySyncResult {
+        LibrarySyncResult {
+            library_dir: root.to_path_buf(),
+            changed: false,
+        }
+    }
+
+    #[test]
+    fn shared_eq_pipe_is_published_only_after_start_confirmation() {
+        let (root, socket, pid) = test_runtime_paths("eq-pipe-publish-after-start");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let requested = root.join("shared-eq-new/pcm.s32le");
+        let cfg = AppConfig::default();
+        let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
+
+        supervisor
+            .start_admitted_with(&cfg, Some(requested.clone()), |supervisor| {
+                assert!(supervisor.shared_eq_pipe().is_none());
+                assert_eq!(supervisor.requested_eq_pipe(), Some(requested.as_path()));
+                supervisor.set_process_for_test(spawn_sleeping_child(), false);
+                Ok(test_library_sync(&root))
+            })
+            .unwrap();
+
+        assert_eq!(supervisor.shared_eq_pipe(), Some(requested));
+        assert!(supervisor.process_may_use_shared_eq_pipe());
+        assert_eq!(supervisor.route_operation, crate::audio_route::RouteOperationState::Stable);
+        supervisor.stop().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_start_before_previous_stop_preserves_live_process_and_effective_pipe() {
+        let (root, socket, pid) = test_runtime_paths("eq-pipe-before-stop-failure");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let previous = root.join("shared-eq-previous/pcm.s32le");
+        let requested = root.join("shared-eq-requested/pcm.s32le");
+        let cfg = AppConfig::default();
+        let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
+        supervisor.shared_eq_pipe = Some(previous.clone());
+        supervisor.set_process_for_test(spawn_sleeping_child(), false);
+        let previous_pid = supervisor.process.as_ref().unwrap().id();
+
+        let result = supervisor.start_admitted_with(&cfg, Some(requested), |_| {
+            Err("fixture: engine resolution failed".into())
+        });
+
+        assert_eq!(result.err().as_deref(), Some("fixture: engine resolution failed"));
+        assert_eq!(supervisor.shared_eq_pipe(), Some(previous));
+        assert!(supervisor.process_may_use_shared_eq_pipe());
+        assert!(supervisor.process.as_mut().unwrap().try_wait().unwrap().is_none());
+        assert_eq!(supervisor.process.as_ref().unwrap().id(), previous_pid);
+        assert!(supervisor.audio_route_observation().applied.is_none());
+        assert_eq!(supervisor.route_operation, crate::audio_route::RouteOperationState::Failed);
+        supervisor.stop().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn confirmed_previous_process_stop_clears_effective_pipe_before_new_start() {
+        let (root, socket, pid) = test_runtime_paths("eq-pipe-cleared-after-stop");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let previous = root.join("shared-eq-previous/pcm.s32le");
+        let requested = root.join("shared-eq-requested/pcm.s32le");
+        let cfg = AppConfig::default();
+        let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
+        supervisor.shared_eq_pipe = Some(previous);
+        supervisor.set_process_for_test(spawn_sleeping_child(), false);
+
+        let result = supervisor.start_admitted_with(&cfg, Some(requested), |supervisor| {
+            supervisor.stop()?;
+            assert!(supervisor.shared_eq_pipe().is_none());
+            Err("fixture: new start did not begin".into())
+        });
+
+        assert_eq!(result.err().as_deref(), Some("fixture: new start did not begin"));
+        assert!(supervisor.shared_eq_pipe().is_none());
+        assert!(!supervisor.process_may_use_shared_eq_pipe());
+        assert!(supervisor.process.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_new_start_does_not_publish_requested_pipe() {
+        let (root, socket, pid) = test_runtime_paths("eq-pipe-new-start-failure");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let requested = root.join("shared-eq-requested/pcm.s32le");
+        let cfg = AppConfig::default();
+        let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
+
+        let result = supervisor.start_admitted_with(&cfg, Some(requested), |supervisor| {
+            supervisor.stop()?;
+            Err("fixture: MPD spawn failed".into())
+        });
+
+        assert_eq!(result.err().as_deref(), Some("fixture: MPD spawn failed"));
+        assert!(supervisor.shared_eq_pipe().is_none());
+        assert!(!supervisor.process_may_use_shared_eq_pipe());
+        assert_eq!(supervisor.route_operation, crate::audio_route::RouteOperationState::Failed);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_cleanup_retains_unconfirmed_child_fifo_without_publishing_it() {
+        let (root, socket, pid) = test_runtime_paths("eq-pipe-cleanup-uncertain");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let requested = root.join("shared-eq-requested/pcm.s32le");
+        let cfg = AppConfig::default();
+        let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
+
+        let result = supervisor.start_admitted_with(&cfg, Some(requested.clone()), |supervisor| {
+            supervisor.set_process_for_test(spawn_sleeping_child(), false);
+            Err("fixture: cleanup could not be confirmed".into())
+        });
+
+        assert!(result.is_err());
+        assert!(supervisor.shared_eq_pipe().is_none());
+        assert_eq!(supervisor.owned_process_eq_pipe, Some(Some(requested)));
+        assert!(supervisor.process_may_use_shared_eq_pipe());
+        assert!(supervisor.process.as_mut().unwrap().try_wait().unwrap().is_none());
+        assert!(supervisor.audio_route_observation().applied.is_none());
+        supervisor.stop().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shutdown_cancellation_clears_request_but_retains_live_child_identity() {
+        let (root, socket, pid) = test_runtime_paths("eq-pipe-shutdown-cancelled-start");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let requested = root.join("shared-eq-requested/pcm.s32le");
+        let cfg = AppConfig::default();
+        let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
+
+        let result = supervisor.start_admitted_with(&cfg, Some(requested.clone()), |supervisor| {
+            supervisor.set_process_for_test(spawn_sleeping_child(), false);
+            Err("EQ_CANCELLED".into())
+        });
+
+        assert_eq!(result.err().as_deref(), Some("EQ_CANCELLED"));
+        assert!(supervisor.requested_shared_eq_pipe.is_none());
+        assert!(supervisor.shared_eq_pipe().is_none());
+        assert_eq!(supervisor.owned_process_eq_pipe, Some(Some(requested)));
+        assert!(supervisor.process_may_use_shared_eq_pipe());
+        assert_eq!(supervisor.route_operation, crate::audio_route::RouteOperationState::Failed);
+        supervisor.stop().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unknown_live_process_output_identity_preserves_fifo_and_route_uncertainty() {
+        let (root, socket, pid) = test_runtime_paths("eq-pipe-process-identity-unknown");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
+        supervisor.process = Some(spawn_sleeping_child());
+        supervisor.owned_process_eq_pipe = None;
+        supervisor.health = MpdHealth::Unavailable(MpdUnavailableReason::StartupFailed);
+        supervisor.route_operation = crate::audio_route::RouteOperationState::Uncertain;
+
+        assert!(supervisor.shared_eq_pipe().is_none());
+        assert!(supervisor.process_may_use_shared_eq_pipe());
+        let observation = supervisor.audio_route_observation();
+        assert!(observation.applied.is_none());
+        assert!(!observation.eq_pipe_configured);
+        assert_eq!(observation.operation, crate::audio_route::RouteOperationState::Uncertain);
+        supervisor.stop().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn next_output_transition_reaps_uncertain_eq_child_before_using_no_eq_output() {
+        let (root, socket, pid) = test_runtime_paths("eq-pipe-subsequent-transition");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let old_request = root.join("shared-eq-obsolete/pcm.s32le");
+        let cfg = AppConfig::default();
+        let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
+        let failed = supervisor.start_admitted_with(&cfg, Some(old_request.clone()), |supervisor| {
+            supervisor.set_process_for_test(spawn_sleeping_child(), false);
+            Err("fixture: post-spawn startup failure".into())
+        });
+        assert!(failed.is_err());
+        assert!(supervisor.process_may_use_shared_eq_pipe());
+        assert!(supervisor.shared_eq_pipe().is_none());
+
+        supervisor
+            .start_admitted_with(&cfg, None, |supervisor| {
+                assert!(supervisor.process_may_use_shared_eq_pipe());
+                supervisor.stop()?;
+                assert!(!supervisor.process_may_use_shared_eq_pipe());
+                supervisor.set_process_for_test(spawn_sleeping_child(), false);
+                Ok(test_library_sync(&root))
+            })
+            .unwrap();
+
+        assert!(supervisor.shared_eq_pipe().is_none());
+        assert!(!supervisor.process_may_use_shared_eq_pipe());
+        assert_eq!(supervisor.route_operation, crate::audio_route::RouteOperationState::Stable);
+        supervisor.stop().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn shared_output_with_pipewire_backend_disables_mpd_mixer() {
         let section = MpdSupervisor::audio_output_section(
@@ -3493,4 +3795,74 @@ mod tests {
 
     include!("supervisor_startup_tests.rs");
 
+}
+
+#[cfg(test)]
+mod fifo_reservation_tests {
+ use super::*;
+ use std::os::unix::ffi::OsStrExt;
+ fn pipe(parent:&std::path::Path)->PathBuf{let path=parent.join("pcm.s32le");let c=std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();assert_eq!(unsafe{libc::mkfifo(c.as_ptr(),0o600)},0);path}
+ #[test]fn failed_validation_releases_new_reservation_without_stopping_old_shared_child(){
+  let root=tempfile::tempdir().unwrap();let path=pipe(root.path());let lease=crate::shared_dsp::fifo::test_reservation(path.clone());
+  let mut supervisor=MpdSupervisor::new_with_runtime_paths(&root.path().join("socket"),&root.path().join("pid"));
+  let child=std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();let pid=child.id();supervisor.set_process_for_test(child,false);
+  let mut cfg=AppConfig::default();cfg.audio_output_type="alsa".into();cfg.alsa_device="hw:CARD=fixture,DEV=0".into();
+  assert!(supervisor.start_reserved_eq_output(&cfg,lease).is_err());assert_eq!(supervisor.process.as_ref().unwrap().id(),pid);assert!(!supervisor.has_eq_reservation());assert!(path.exists());supervisor.stop().unwrap();
+ }
+ #[test]fn uncertain_child_blocks_release_and_second_start_until_stop_confirmed(){
+  let root=tempfile::tempdir().unwrap();let path=pipe(root.path());
+  let mut supervisor=MpdSupervisor::new_with_runtime_paths(&root.path().join("socket"),&root.path().join("pid"));
+  supervisor.process=Some(std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap());supervisor.owned_process_eq_pipe=None;
+  let mut cfg=AppConfig::default();cfg.audio_output_type="alsa".into();cfg.alsa_device="hw:CARD=fixture,DEV=0".into();
+  assert!(supervisor.start_reserved_eq_output(&cfg,crate::shared_dsp::fifo::test_reservation(path.clone())).is_err());
+  assert!(supervisor.has_eq_reservation());assert!(supervisor.confirm_eq_fifo_release().is_err());
+  assert!(supervisor.start_reserved_eq_output(&cfg,crate::shared_dsp::fifo::test_reservation(path)).is_err());
+  supervisor.stop().unwrap();supervisor.confirm_eq_fifo_release().unwrap();assert!(!supervisor.has_eq_reservation());
+ }
+}
+
+#[cfg(test)]
+mod fifo_retry_tests {
+ use super::*;
+ use std::os::unix::ffi::OsStrExt;
+ #[test]
+ fn intermediate_startup_cleanup_keeps_reservation_for_compatibility_retry(){
+  let root=tempfile::tempdir().unwrap();let path=root.path().join("pcm.s32le");let c=std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();assert_eq!(unsafe{libc::mkfifo(c.as_ptr(),0o600)},0);
+  let consumed=crate::shared_dsp::fifo::test_reservation(path.clone()).consume(1).unwrap_or_else(|_|panic!("consume"));
+  let mut supervisor=MpdSupervisor::new_with_runtime_paths(&root.path().join("socket"),&root.path().join("pid"));
+  supervisor.eq_reservation=Some(consumed);supervisor.reserved_start_in_progress=true;
+  supervisor.set_process_for_test(std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap(),false);
+  supervisor.owned_process_eq_pipe=Some(Some(path));supervisor.stop().unwrap();
+  assert!(supervisor.eq_reservation.is_none());assert!(supervisor.pending_eq_reservation.is_some());assert!(supervisor.confirm_eq_fifo_release().is_err());
+  // A retry transfers the same consumed grant; it does not consume a released grant.
+  supervisor.eq_reservation=supervisor.pending_eq_reservation.take();
+  supervisor.set_process_for_test(std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap(),false);
+  supervisor.stop().unwrap();assert!(supervisor.pending_eq_reservation.is_some());
+  supervisor.reserved_start_in_progress=false;supervisor.confirm_eq_fifo_release().unwrap();assert!(!supervisor.has_eq_reservation());
+ }
+}
+
+#[cfg(test)]
+mod fifo_new_child_tests {
+ use super::*;use std::os::unix::ffi::OsStrExt;
+ #[test]fn spawned_unconfirmed_child_keeps_consumed_reservation_without_published_pipe(){
+  let root=tempfile::tempdir().unwrap();let path=root.path().join("pcm.s32le");let c=std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();assert_eq!(unsafe{libc::mkfifo(c.as_ptr(),0o600)},0);
+  let mut supervisor=MpdSupervisor::new_with_runtime_paths(&root.path().join("socket"),&root.path().join("pid"));
+  supervisor.eq_reservation=Some(crate::shared_dsp::fifo::test_reservation(path.clone()).consume(1).unwrap_or_else(|_|panic!("consume")));
+  supervisor.process=Some(std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap());let pid=supervisor.process.as_ref().unwrap().id();
+  supervisor.owned_process_eq_pipe=None;assert!(supervisor.shared_eq_pipe().is_none());assert!(supervisor.confirm_eq_fifo_release().is_err());assert_eq!(supervisor.process.as_ref().unwrap().id(),pid);assert!(path.exists());
+  supervisor.stop().unwrap();supervisor.confirm_eq_fifo_release().unwrap();assert!(!supervisor.has_eq_reservation());assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+ }
+}
+
+#[cfg(test)]
+mod fifo_pending_restart_tests {
+ use super::*;use std::os::unix::ffi::OsStrExt;
+ #[test]fn raw_eq_restart_cannot_reuse_an_old_pending_reservation(){
+  let root=tempfile::tempdir().unwrap();let path=root.path().join("pcm.s32le");let c=std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();assert_eq!(unsafe{libc::mkfifo(c.as_ptr(),0o600)},0);
+  let mut supervisor=MpdSupervisor::new_with_runtime_paths(&root.path().join("socket"),&root.path().join("pid"));
+  supervisor.pending_eq_reservation=Some(crate::shared_dsp::fifo::test_reservation(path.clone()).consume(1).unwrap_or_else(|_|panic!("consume")));
+  assert_eq!(supervisor.start_admitted_with_eq_pipe(&AppConfig::default(),None,Some(path)).err().as_deref(),Some("EQ_FIFO_RESERVATION_REQUIRED"));
+  assert!(supervisor.process.is_none());supervisor.confirm_eq_fifo_release().unwrap();assert!(!supervisor.has_eq_reservation());
+ }
 }

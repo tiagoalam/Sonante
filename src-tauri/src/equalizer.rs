@@ -4,7 +4,9 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::PathBuf;
-use std::sync::{atomic::{AtomicU64, Ordering}, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const FILE_NAME: &str = "equalizer-shared-v1.json";
@@ -175,234 +177,176 @@ pub fn flat_preset() -> EqPreset {
 }
 
 /// Generic tonal preferences, never measured hardware correction.
+fn builtin_profile(id: &str, name: &str, bands: &[(EqFilterType, f64, f64, f64)]) -> EqPreset {
+    let mut preset = flat_preset();
+    preset.id = id.into();
+    preset.name = name.into();
+    preset.preamp_db = 0.0;
+    for band in &mut preset.bands {
+        band.enabled = false;
+    }
+    for (index, (band, (filter_type, frequency_hz, gain_db, q)))
+        in preset.bands.iter_mut().zip(bands.iter().copied()).enumerate()
+    {
+        // These older tone_* IDs already used stable, preset-specific band IDs.
+        if id.starts_with("tone_") {
+            band.id = format!("{id}_{:02}", index + 1);
+        }
+        band.enabled = true;
+        band.filter_type = filter_type;
+        band.frequency_hz = frequency_hz;
+        band.gain_db = gain_db;
+        band.q = q;
+    }
+    preset
+}
+
+/// The single visible native catalog. Retired IDs resolve through explicit aliases below.
 pub(crate) fn built_in_presets() -> Vec<EqPreset> {
     let mut flat = flat_preset();
-    for b in &mut flat.bands {
-        b.enabled = false;
+    for band in &mut flat.bands {
+        band.enabled = false;
     }
-    let mut presets = vec![flat];
-    for (id, name, preamp, bands) in [
-        // Broad listening preferences; band count follows tonal purpose, not a quota.
-        (
-            "gentle_bass_v2",
-            "Gentle bass",
-            0.0,
-            vec![
-                (EqFilterType::LowShelf, 72.0, 2.5, 0.707),
-                (EqFilterType::Peak, 155.0, 1.1, 0.85),
-                (EqFilterType::Peak, 320.0, -0.8, 0.85),
-                (EqFilterType::Peak, 1000.0, -0.3, 0.8),
-            ],
-        ),
-        (
-            "voices_v2",
-            "Voices",
-            0.0,
-            vec![
-                (EqFilterType::LowShelf, 120.0, -1.2, 0.707),
-                (EqFilterType::Peak, 320.0, -0.8, 0.8),
-                (EqFilterType::Peak, 1200.0, 0.8, 0.8),
-                (EqFilterType::Peak, 2300.0, 1.8, 0.9),
-                (EqFilterType::Peak, 4200.0, -0.5, 0.9),
-                (EqFilterType::HighShelf, 10000.0, 0.3, 0.707),
-            ],
-        ),
-        (
-            "smooth_v2",
-            "Smooth",
-            0.0,
-            vec![
-                (EqFilterType::LowShelf, 110.0, 0.4, 0.707),
-                (EqFilterType::Peak, 250.0, -0.4, 0.85),
-                (EqFilterType::Peak, 2800.0, -0.8, 0.85),
-                (EqFilterType::Peak, 4800.0, -0.6, 0.9),
-                (EqFilterType::HighShelf, 9000.0, -0.4, 0.707),
-            ],
-        ),
-        (
-            "light_loudness_v2",
-            "Light loudness",
-            0.0,
-            vec![
-                (EqFilterType::LowShelf, 80.0, 2.0, 0.707),
-                (EqFilterType::Peak, 160.0, 0.8, 0.85),
-                (EqFilterType::Peak, 400.0, -0.7, 0.8),
-                (EqFilterType::Peak, 2000.0, 0.4, 0.8),
-                (EqFilterType::HighShelf, 8500.0, 1.2, 0.707),
-            ],
-        ),
-        (
-            "style_rock_v2",
-            "Rock",
-            0.0,
-            vec![
-                (EqFilterType::LowShelf, 55.0, 2.5, 0.707),
-                (EqFilterType::Peak, 110.0, 1.5, 0.9),
-                (EqFilterType::Peak, 280.0, -1.5, 0.8),
-                (EqFilterType::Peak, 1800.0, 0.8, 0.85),
-                (EqFilterType::Peak, 3800.0, 0.8, 0.9),
-                (EqFilterType::HighShelf, 9000.0, 0.7, 0.707),
-            ],
-        ),
-        (
-            "style_reggae_v2",
-            "Reggae",
-            0.0,
-            vec![
-                (EqFilterType::LowShelf, 60.0, 2.4, 0.707),
-                (EqFilterType::Peak, 160.0, 0.8, 0.85),
-                (EqFilterType::Peak, 350.0, -1.1, 0.8),
-                (EqFilterType::Peak, 1800.0, 0.4, 0.85),
-                (EqFilterType::Peak, 3800.0, 0.8, 0.9),
-                (EqFilterType::HighShelf, 8000.0, 0.6, 0.707),
-            ],
-        ),
-        (
-            "style_jazz_v2",
-            "Jazz",
-            0.0,
-            vec![
-                (EqFilterType::LowShelf, 65.0, 0.8, 0.707),
-                (EqFilterType::Peak, 220.0, -0.4, 0.85),
-                (EqFilterType::Peak, 700.0, 0.3, 0.85),
-                (EqFilterType::Peak, 1800.0, 0.7, 0.85),
-                (EqFilterType::Peak, 4500.0, -0.4, 0.9),
-                (EqFilterType::HighShelf, 10000.0, 0.5, 0.707),
-            ],
-        ),
-        (
-            "style_electronic_v2",
-            "Electronic",
-            0.0,
-            vec![
-                (EqFilterType::LowShelf, 40.0, 3.0, 0.707),
-                (EqFilterType::Peak, 110.0, 1.2, 0.9),
-                (EqFilterType::Peak, 280.0, -1.0, 0.8),
-                (EqFilterType::Peak, 1100.0, -0.4, 0.85),
-                (EqFilterType::Peak, 3500.0, 0.8, 0.9),
-                (EqFilterType::HighShelf, 10000.0, 1.2, 0.707),
-            ],
-        ),
-        (
-            "style_pop_v2",
-            "Pop",
-            0.0,
-            vec![
-                (EqFilterType::LowShelf, 70.0, 1.5, 0.707),
-                (EqFilterType::Peak, 180.0, -0.7, 0.85),
-                (EqFilterType::Peak, 700.0, -0.5, 0.85),
-                (EqFilterType::Peak, 2500.0, 1.4, 0.9),
-                (EqFilterType::Peak, 4500.0, 0.3, 0.9),
-                (EqFilterType::HighShelf, 9500.0, 0.9, 0.707),
-            ],
-        ),
-        (
-            "style_acoustic_v2",
-            "Acoustic",
-            0.0,
-            vec![
-                (EqFilterType::LowShelf, 100.0, 0.5, 0.707),
-                (EqFilterType::Peak, 300.0, -0.8, 0.85),
-                (EqFilterType::Peak, 900.0, 0.5, 0.85),
-                (EqFilterType::Peak, 2600.0, 1.0, 0.9),
-                (EqFilterType::Peak, 5500.0, -0.4, 0.9),
-                (EqFilterType::HighShelf, 10000.0, 0.6, 0.707),
-            ],
-        ),
-        (
-            "mood_balanced_v2",
-            "Balanced",
-            0.0,
-            vec![
-                (EqFilterType::LowShelf, 70.0, 0.6, 0.707),
-                (EqFilterType::Peak, 220.0, -0.3, 0.85),
-                (EqFilterType::Peak, 1500.0, 0.5, 0.85),
-                (EqFilterType::Peak, 5000.0, 0.4, 0.9),
-                (EqFilterType::HighShelf, 11000.0, 0.4, 0.707),
-            ],
-        ),
-        (
-            "mood_relaxing_v2",
-            "Relaxing",
-            0.0,
-            vec![
-                (EqFilterType::LowShelf, 100.0, 0.5, 0.707),
-                (EqFilterType::Peak, 300.0, 0.3, 0.85),
-                (EqFilterType::Peak, 2700.0, -1.0, 0.85),
-                (EqFilterType::Peak, 5000.0, -0.8, 0.9),
-                (EqFilterType::HighShelf, 10000.0, -0.4, 0.707),
-            ],
-        ),
-        (
-            "mood_energetic_v2",
-            "Energetic",
-            0.0,
-            vec![
-                (EqFilterType::LowShelf, 70.0, 2.0, 0.707),
-                (EqFilterType::Peak, 180.0, -0.7, 0.85),
-                (EqFilterType::Peak, 800.0, 0.3, 0.85),
-                (EqFilterType::Peak, 2500.0, 1.3, 0.9),
-                (EqFilterType::Peak, 5200.0, 0.5, 0.9),
-                (EqFilterType::HighShelf, 10000.0, 0.7, 0.707),
-            ],
-        ),
-        (
-            "mood_cozy_v2",
-            "Cozy",
-            0.0,
-            vec![
-                (EqFilterType::LowShelf, 120.0, 1.5, 0.707),
-                (EqFilterType::Peak, 280.0, 0.5, 0.85),
-                (EqFilterType::Peak, 800.0, -0.5, 0.85),
-                (EqFilterType::Peak, 2800.0, -0.8, 0.9),
-                (EqFilterType::Peak, 5200.0, -0.6, 0.9),
-                (EqFilterType::HighShelf, 8000.0, -0.7, 0.707),
-            ],
-        ),
-    ] {
-        let mut p = flat_preset();
-        p.id = id.into();
-        p.name = name.into();
-        p.preamp_db = preamp;
-        for b in &mut p.bands {
-            b.enabled = false
-        }
-        for (slot, (kind, freq, gain, q)) in p.bands.iter_mut().zip(bands) {
-            slot.enabled = true;
-            slot.filter_type = kind;
-            slot.frequency_hz = freq;
-            slot.gain_db = gain;
-            slot.q = q;
-        }
-        presets.push(p);
-    }
-    // Explicit ten-band tonal curves. The preamp is lower than the sum of
-    // positive band gains by 1 dB, a conservative bound against stacked boosts.
-    const TONE_FREQUENCIES: [f64; 10] = [31.0, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
-    let tone_curves: [(&str, &str, [f64; 10]); 4] = [
-        ("tone_classic_v3", "Classic", [0.8, 0.6, 0.3, 0.0, -0.1, 0.0, 0.1, 0.3, 0.4, 0.3]),
-        ("tone_dance_v3", "Dance", [1.2, 1.0, 0.5, 0.0, -0.2, -0.1, 0.1, 0.3, 0.5, 0.3]),
-        ("tone_hip_hop_v3", "Hip-Hop", [1.0, 0.7, 0.3, -0.3, -0.4, -0.1, 0.2, 0.5, 0.4, 0.1]),
-        ("tone_rnb_v3", "R&B", [0.7, 0.6, 0.4, 0.0, -0.1, 0.0, 0.2, 0.3, 0.2, 0.0]),
-    ];
-    for (id, name, gains) in tone_curves {
-        let mut preset = flat_preset();
-        preset.id = id.into();
-        preset.name = name.into();
-        let positive_gain_cents = gains.iter().filter(|gain| **gain > 0.0)
-            .map(|gain| (gain * 100.0).round() as i64).sum::<i64>();
-        preset.preamp_db = -((positive_gain_cents + 100) as f64 / 100.0);
-        for (index, (band, (frequency, gain))) in preset.bands.iter_mut().zip(TONE_FREQUENCIES.into_iter().zip(gains)).enumerate() {
-            band.id = format!("{id}_{:02}", index + 1);
-            band.enabled = true;
-            band.filter_type = EqFilterType::Peak;
-            band.frequency_hz = frequency;
-            band.gain_db = gain;
-            band.q = 1.0;
-        }
-        presets.push(preset);
-    }
-    presets
+    vec![
+        flat,
+        builtin_profile("style_rock_v2", "Rock", &[
+            (EqFilterType::LowShelf, 58.0, 1.3, 0.707),
+            (EqFilterType::Peak, 150.0, 0.6, 0.9),
+            (EqFilterType::Peak, 320.0, -1.8, 0.85),
+            (EqFilterType::Peak, 1000.0, 0.1, 0.85),
+            (EqFilterType::Peak, 2500.0, 1.0, 0.9),
+            (EqFilterType::Peak, 4300.0, 1.0, 0.95),
+            (EqFilterType::HighShelf, 9000.0, 0.3, 0.707),
+        ]),
+        builtin_profile("style_metal_v1", "Metal", &[
+            (EqFilterType::LowShelf, 82.0, 0.2, 0.707),
+            (EqFilterType::Peak, 250.0, -1.3, 0.85),
+            (EqFilterType::Peak, 800.0, -1.0, 0.85),
+            (EqFilterType::Peak, 1800.0, 1.1, 0.9),
+            (EqFilterType::Peak, 3500.0, 1.25, 0.95),
+            (EqFilterType::Peak, 6000.0, 0.8, 0.9),
+            (EqFilterType::HighShelf, 10000.0, 0.5, 0.707),
+        ]),
+        builtin_profile("style_jazz_v2", "Jazz", &[
+            (EqFilterType::LowShelf, 78.0, 1.0, 0.707),
+            (EqFilterType::Peak, 220.0, 1.2, 0.9),
+            (EqFilterType::Peak, 420.0, 0.6, 0.85),
+            (EqFilterType::Peak, 2300.0, 0.6, 0.9),
+            (EqFilterType::Peak, 4800.0, -1.2, 0.95),
+            (EqFilterType::HighShelf, 10000.0, -0.5, 0.707),
+        ]),
+        builtin_profile("style_acoustic_v2", "Acoustic", &[
+            (EqFilterType::LowShelf, 95.0, 0.2, 0.707),
+            (EqFilterType::Peak, 260.0, -1.0, 0.85),
+            (EqFilterType::Peak, 850.0, 0.6, 0.85),
+            (EqFilterType::Peak, 2500.0, 1.6, 0.9),
+            (EqFilterType::Peak, 5500.0, 0.7, 0.9),
+            (EqFilterType::HighShelf, 10000.0, 1.0, 0.707),
+        ]),
+        builtin_profile("style_pop_v2", "Pop", &[
+            (EqFilterType::LowShelf, 75.0, 0.5, 0.707),
+            (EqFilterType::Peak, 180.0, 0.3, 0.9),
+            (EqFilterType::Peak, 400.0, -0.8, 0.85),
+            (EqFilterType::Peak, 2200.0, 1.1, 0.9),
+            (EqFilterType::Peak, 3800.0, 0.4, 0.9),
+            (EqFilterType::HighShelf, 9000.0, 0.9, 0.707),
+        ]),
+        builtin_profile("tone_classic_v3", "Classic", &[
+            (EqFilterType::LowShelf, 85.0, 0.4, 0.707),
+            (EqFilterType::Peak, 280.0, 1.3, 0.85),
+            (EqFilterType::Peak, 1000.0, 0.5, 0.85),
+            (EqFilterType::Peak, 3200.0, -0.4, 0.9),
+            (EqFilterType::HighShelf, 10000.0, 0.2, 0.707),
+        ]),
+        builtin_profile("style_electronic_v2", "Electronic", &[
+            (EqFilterType::LowShelf, 30.0, 1.3, 0.707),
+            (EqFilterType::Peak, 70.0, 0.5, 0.9),
+            (EqFilterType::Peak, 250.0, -1.6, 0.85),
+            (EqFilterType::Peak, 1000.0, -0.7, 0.85),
+            (EqFilterType::Peak, 4000.0, 0.7, 0.9),
+            (EqFilterType::HighShelf, 12000.0, 1.35, 0.707),
+        ]),
+        builtin_profile("tone_hip_hop_v3", "Hip-Hop", &[
+            (EqFilterType::LowShelf, 32.0, 0.0, 0.707),
+            (EqFilterType::Peak, 90.0, 1.6, 0.9),
+            (EqFilterType::Peak, 300.0, -1.6, 0.85),
+            (EqFilterType::Peak, 800.0, -0.5, 0.85),
+            (EqFilterType::Peak, 2500.0, 1.3, 0.9),
+            (EqFilterType::HighShelf, 10000.0, 0.1, 0.707),
+        ]),
+        builtin_profile("style_bass_v1", "Bass", &[
+            (EqFilterType::LowShelf, 82.0, 2.2, 0.707),
+            (EqFilterType::Peak, 160.0, 1.0, 0.9),
+            (EqFilterType::Peak, 350.0, -1.2, 0.85),
+            (EqFilterType::Peak, 1500.0, -0.4, 0.9),
+        ]),
+        builtin_profile("style_deep_bass_v1", "Deep Bass", &[
+            (EqFilterType::LowShelf, 28.0, 2.0, 0.707),
+            (EqFilterType::Peak, 55.0, 1.4, 0.9),
+            (EqFilterType::Peak, 220.0, -1.6, 0.8),
+            (EqFilterType::Peak, 1000.0, -0.6, 0.85),
+        ]),
+        builtin_profile("voices_v2", "Vocal Booster", &[
+            (EqFilterType::LowShelf, 115.0, -0.7, 0.707),
+            (EqFilterType::Peak, 600.0, 0.1, 0.85),
+            (EqFilterType::Peak, 1500.0, 0.8, 0.85),
+            (EqFilterType::Peak, 2700.0, 1.8, 0.95),
+            (EqFilterType::Peak, 4000.0, 0.9, 0.9),
+            (EqFilterType::HighShelf, 8000.0, 0.2, 0.707),
+        ]),
+        builtin_profile("style_clear_v1", "Clear", &[
+            (EqFilterType::LowShelf, 180.0, -0.5, 0.707),
+            (EqFilterType::Peak, 350.0, -1.4, 0.85),
+            (EqFilterType::Peak, 1200.0, 0.1, 0.85),
+            (EqFilterType::Peak, 4000.0, 1.8, 0.9),
+            (EqFilterType::HighShelf, 8000.0, 1.1, 0.707),
+        ]),
+        builtin_profile("smooth_v2", "Smooth", &[
+            (EqFilterType::LowShelf, 110.0, 0.2, 0.707),
+            (EqFilterType::Peak, 250.0, -0.2, 0.85),
+            (EqFilterType::Peak, 2800.0, -1.2, 0.85),
+            (EqFilterType::Peak, 4800.0, -0.9, 0.9),
+            (EqFilterType::HighShelf, 9000.0, -0.7, 0.707),
+        ]),
+        builtin_profile("style_movie_v1", "Movie", &[
+            (EqFilterType::LowShelf, 78.0, 1.2, 0.707),
+            (EqFilterType::Peak, 180.0, 1.0, 0.9),
+            (EqFilterType::Peak, 380.0, -0.7, 0.85),
+            (EqFilterType::Peak, 1500.0, 1.0, 0.85),
+            (EqFilterType::Peak, 3000.0, 0.3, 0.9),
+            (EqFilterType::HighShelf, 8000.0, -0.8, 0.707),
+        ]),
+        builtin_profile("mood_balanced_v2", "Balanced", &[
+            (EqFilterType::LowShelf, 70.0, 0.6, 0.707),
+            (EqFilterType::Peak, 220.0, -0.3, 0.85),
+            (EqFilterType::Peak, 1500.0, 0.5, 0.85),
+            (EqFilterType::Peak, 5000.0, 0.4, 0.9),
+            (EqFilterType::HighShelf, 11000.0, 0.4, 0.707),
+        ]),
+        builtin_profile("mood_relaxing_v2", "Relaxing", &[
+            (EqFilterType::LowShelf, 100.0, 0.5, 0.707),
+            (EqFilterType::Peak, 300.0, 0.3, 0.85),
+            (EqFilterType::Peak, 2700.0, -1.0, 0.85),
+            (EqFilterType::Peak, 5000.0, -0.8, 0.9),
+            (EqFilterType::HighShelf, 10000.0, -0.4, 0.707),
+        ]),
+        builtin_profile("mood_energetic_v2", "Energetic", &[
+            (EqFilterType::LowShelf, 70.0, 2.0, 0.707),
+            (EqFilterType::Peak, 180.0, -0.7, 0.85),
+            (EqFilterType::Peak, 800.0, 0.3, 0.85),
+            (EqFilterType::Peak, 2500.0, 1.3, 0.9),
+            (EqFilterType::Peak, 5200.0, 0.5, 0.9),
+            (EqFilterType::HighShelf, 10000.0, 0.7, 0.707),
+        ]),
+        builtin_profile("mood_cozy_v2", "Cozy", &[
+            (EqFilterType::LowShelf, 120.0, 1.5, 0.707),
+            (EqFilterType::Peak, 280.0, 0.5, 0.85),
+            (EqFilterType::Peak, 800.0, -0.5, 0.85),
+            (EqFilterType::Peak, 2800.0, -0.8, 0.9),
+            (EqFilterType::Peak, 5200.0, -0.6, 0.9),
+            (EqFilterType::HighShelf, 8000.0, -0.7, 0.707),
+        ]),
+    ]
 }
 
 /// Presentation metadata only; never persisted or interpreted as stacked DSP.
@@ -411,6 +355,7 @@ pub(crate) struct BuiltinGroup {
     id: &'static str,
     preset_ids: Vec<String>,
 }
+#[cfg(test)]
 fn legacy_builtin_presets() -> &'static [EqPreset] {
     static PRESETS: OnceLock<Vec<EqPreset>> = OnceLock::new();
     PRESETS.get_or_init(|| {
@@ -420,6 +365,7 @@ fn legacy_builtin_presets() -> &'static [EqPreset] {
 }
 // Keep old saved selections resolvable with their original coefficients.
 // They are only surfaced in the existing legacy group when already selected.
+#[cfg(test)]
 fn legacy_tone_preset(id: &str) -> Option<EqPreset> {
     let (name, bands): (&str, &[(EqFilterType, f64, f64, f64)]) = match id {
         "k17_classic_ref_v1" => ("Classic", &[
@@ -473,6 +419,7 @@ fn legacy_tone_preset(id: &str) -> Option<EqPreset> {
     }
     Some(preset)
 }
+#[cfg(test)]
 fn retired_generic_tone_preset(id: &str) -> Option<EqPreset> {
     const FREQUENCIES: [f64; 10] = [31.0, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
     let gains: [f64; 10] = match id {
@@ -505,99 +452,88 @@ fn retired_generic_tone_preset(id: &str) -> Option<EqPreset> {
     }
     Some(preset)
 }
+const BUILTIN_ALIAS_PAIRS: &[(&str, &str)] = &[
+    // Retired from the 27-item 0.7.3 catalog.
+    ("gentle_bass_v2", "style_bass_v1"),
+    ("style_reggae_v2", "style_deep_bass_v1"),
+    ("light_loudness_v2", "style_bass_v1"),
+    ("style_dubstep_v1", "style_deep_bass_v1"),
+    ("style_hardstyle_v1", "style_bass_v1"),
+    ("style_beats_v1", "voices_v2"),
+    ("tone_dance_v3", "style_bass_v1"),
+    ("tone_rnb_v3", "style_deep_bass_v1"),
+    // Earlier, unversioned factory IDs.
+    ("gentle_bass", "style_bass_v1"),
+    ("voices", "voices_v2"),
+    ("smooth", "smooth_v2"),
+    ("light_loudness", "style_bass_v1"),
+    ("style_rock", "style_rock_v2"),
+    ("style_reggae", "style_deep_bass_v1"),
+    ("style_jazz", "style_jazz_v2"),
+    ("style_electronic", "style_electronic_v2"),
+    ("style_pop", "style_pop_v2"),
+    ("style_acoustic", "style_acoustic_v2"),
+    ("mood_balanced", "mood_balanced_v2"),
+    ("mood_relaxing", "mood_relaxing_v2"),
+    ("mood_energetic", "mood_energetic_v2"),
+    ("mood_cozy", "mood_cozy_v2"),
+    // Destinations for older IDs are selected from 48 kHz normalized-response
+    // similarity over the same dense log-frequency grid used by the catalog test.
+    // Older reference curves and the retired graphic-tone IDs.
+    ("k17_classic_ref_v1", "tone_classic_v3"),
+    ("k17_dance_ref_v1", "style_bass_v1"),
+    ("k17_pop_ref_v1", "style_pop_v2"),
+    ("k17_hip_hop_ref_v1", "tone_hip_hop_v3"),
+    ("k17_rnb_ref_v1", "style_deep_bass_v1"),
+    ("k17_rock_ref_v1", "style_rock_v2"),
+    ("k17_jazz_ref_v1", "style_jazz_v2"),
+    ("tone_pop_v3", "style_pop_v2"),
+    ("tone_rock_v3", "style_rock_v2"),
+    ("tone_jazz_v3", "style_jazz_v2"),
+];
+
+fn builtin_alias_target(id: &str) -> Option<&'static str> {
+    BUILTIN_ALIAS_PAIRS.iter().find(|(old, _)| *old == id).map(|(_, canonical)| *canonical)
+}
+
+pub(crate) fn canonical_builtin_id(id: &str) -> &str {
+    builtin_alias_target(id).unwrap_or(id)
+}
+
+pub(crate) fn builtin_aliases() -> std::collections::BTreeMap<String, String> {
+    BUILTIN_ALIAS_PAIRS.iter().map(|(old, canonical)| ((*old).to_owned(), (*canonical).to_owned())).collect()
+}
+
 fn builtin_preset(id: &str) -> Option<EqPreset> {
-    let presets = built_in_presets();
-    if let Some(preset) = presets.iter().find(|preset| preset.id == id) {
-        return Some(preset.clone());
-    }
-    if let Some(preset) = retired_generic_tone_preset(id) {
-        return Some(preset);
-    }
-    if let Some(preset) = legacy_tone_preset(id) {
-        return Some(preset);
-    }
-    legacy_builtin_presets().iter().find(|preset| preset.id == id).cloned()
+    let canonical = canonical_builtin_id(id);
+    built_in_presets().into_iter().find(|preset| preset.id == canonical)
 }
-pub(crate) fn catalog_built_ins(config: &EqualizerConfig) -> Vec<EqPreset> {
-    let mut presets = built_in_presets();
-    let mut referenced = Vec::new();
-    if let PresetRef::BuiltIn { id } = &config.active_preset {
-        referenced.push(id.as_str());
+
+fn equivalent_preset_ref(left: &PresetRef, right: &PresetRef) -> bool {
+    match (left, right) {
+        (PresetRef::BuiltIn { id: a }, PresetRef::BuiltIn { id: b }) => canonical_builtin_id(a) == canonical_builtin_id(b),
+        _ => left == right,
     }
-    referenced.extend(config.equipment_profiles.iter().flat_map(|profile| {
-        profile.presets.iter().filter_map(|reference| match reference {
-            PresetRef::BuiltIn { id } => Some(id.as_str()),
-            PresetRef::User { .. } => None,
-        })
-    }));
-    for id in referenced {
-        if presets.iter().any(|preset| preset.id == id) {
-            continue;
-        }
-        if let Some(preset) = builtin_preset(id) {
-            presets.push(preset);
-        }
-    }
-    presets
 }
-pub(crate) fn builtin_groups(config: &EqualizerConfig) -> Vec<BuiltinGroup> {
+
+pub(crate) fn catalog_built_ins(_config: &EqualizerConfig) -> Vec<EqPreset> {
+    built_in_presets()
+}
+
+pub(crate) fn builtin_groups(_config: &EqualizerConfig) -> Vec<BuiltinGroup> {
     [
         ("reference", vec!["flat"]),
-        (
-            "styles",
-            vec![
-                "style_rock_v2",
-                "style_reggae_v2",
-                "style_jazz_v2",
-                "style_electronic_v2",
-                "style_pop_v2",
-                "style_acoustic_v2",
-                "tone_classic_v3",
-                "tone_dance_v3",
-                "tone_hip_hop_v3",
-                "tone_rnb_v3",
-            ],
-        ),
-        (
-            "moods",
-            vec![
-                "mood_balanced_v2",
-                "mood_relaxing_v2",
-                "mood_energetic_v2",
-                "mood_cozy_v2",
-                "voices_v2",
-            ],
-        ),
-        ("tonal", vec!["gentle_bass_v2", "smooth_v2", "light_loudness_v2"]),
-    ]
-    .into_iter()
-    .map(|(id, preset_ids)| BuiltinGroup {
+        ("styles", vec![
+            "style_rock_v2", "style_metal_v1", "style_jazz_v2", "style_acoustic_v2",
+            "style_pop_v2", "tone_classic_v3", "style_electronic_v2", "tone_hip_hop_v3",
+            "style_bass_v1", "style_deep_bass_v1", "voices_v2", "style_clear_v1", "style_movie_v1",
+        ]),
+        ("moods", vec!["mood_balanced_v2", "mood_relaxing_v2", "mood_energetic_v2", "mood_cozy_v2"]),
+        ("tonal", vec!["smooth_v2"]),
+    ].into_iter().map(|(id,preset_ids)| BuiltinGroup {
         id,
         preset_ids: preset_ids.into_iter().map(str::to_owned).collect(),
-    })
-    .chain(std::iter::once_with(|| {
-        let mut preset_ids = Vec::new();
-        if let PresetRef::BuiltIn { id } = &config.active_preset {
-            if id != FLAT_ID && (legacy_builtin_presets().iter().any(|preset| preset.id == *id) || legacy_tone_preset(id).is_some() || retired_generic_tone_preset(id).is_some()) {
-                preset_ids.push(id.clone());
-            }
-        }
-        for profile in &config.equipment_profiles {
-            for reference in &profile.presets {
-            if let PresetRef::BuiltIn { id } = reference {
-                if id != FLAT_ID
-                    && (legacy_builtin_presets().iter().any(|preset| preset.id == *id) || legacy_tone_preset(id).is_some() || retired_generic_tone_preset(id).is_some())
-                    && !preset_ids.contains(id)
-                {
-                    preset_ids.push(id.clone());
-                }
-            }
-            }
-        }
-        BuiltinGroup { id: "legacy", preset_ids }
-    }))
-    .filter(|group| group.id != "legacy" || !group.preset_ids.is_empty())
-    .collect()
+    }).collect()
 }
 
 #[cfg(test)]
@@ -620,205 +556,310 @@ mod collection_tests {
         20. * magnitude.log10()
     }
 
+    fn log_grid() -> Vec<f64> {
+        (0..=2048).map(|index| {
+            20.0_f64 * (20_000.0_f64 / 20.0_f64).powf(index as f64 / 2048.0)
+        }).collect()
+    }
+
+    fn centered(curve: &[f64]) -> Vec<f64> {
+        let mean = curve.iter().sum::<f64>() / curve.len() as f64;
+        curve.iter().map(|value| value - mean).collect()
+    }
+
+    fn distance(left: &[f64], right: &[f64]) -> (f64, f64) {
+        let differences: Vec<_> = left.iter().zip(right).map(|(a,b)| (a-b).abs()).collect();
+        (differences.iter().sum::<f64>() / differences.len() as f64,
+         differences.iter().copied().fold(0.0, f64::max))
+    }
+
     #[test]
-    fn versioned_catalog_keeps_existing_builtin_references_and_personal_copies_unchanged() {
-        let current = built_in_presets();
-        let legacy = legacy_builtin_presets();
-        assert_eq!(current.len(), 19);
-        assert_eq!(legacy.len(), 15);
-        assert_eq!(current[0], legacy[0]);
-        assert!(current.iter().skip(1).all(|p| p.id.ends_with("_v2") || p.id.ends_with("_v3")));
+    fn visible_catalog_is_19_unique_builtins_with_flat_and_restored_mood_group() {
+        let defaults = EqualizerConfig::default();
+        assert!(!defaults.enabled);
+        let presets = catalog_built_ins(&defaults);
+        assert_eq!(presets.len(), 19);
+        let ids: HashSet<String> = presets.iter().map(|preset| preset.id.clone()).collect();
+        let names: HashSet<_> = presets.iter().map(|preset| preset.name.to_lowercase()).collect();
+        assert_eq!(ids.len(), 19);
+        assert_eq!(names.len(), 19);
+        assert!(ids.contains("flat"));
+        assert_eq!(presets.iter().filter(|preset| preset.id == "flat").count(), 1);
 
-        for old in legacy.iter().filter(|p| p.id != FLAT_ID) {
-            let raw = serde_json::json!({
-                "schema_version":3,"enabled":false,
-                "active_preset":{"kind":"built_in","id":old.id},
-                "user_presets":[]
-            });
-            let mut config: EqualizerConfig = serde_json::from_value(raw).unwrap();
-            config.validate().unwrap();
-            let reference = config.active_preset.clone();
-            assert_eq!(config.preset(&reference).unwrap(), *old);
-            let catalog = catalog_built_ins(&config);
-            assert_eq!(catalog.iter().find(|preset| preset.id == old.id), Some(old));
-            let groups = builtin_groups(&config);
-            assert!(groups.iter().any(|group| group.id == "legacy" && group.preset_ids.contains(&old.id)));
+        let groups = builtin_groups(&defaults);
+        assert_eq!(groups.iter().map(|group| group.id).collect::<Vec<_>>(), ["reference", "styles", "moods", "tonal"]);
+        let grouped: Vec<_> = groups.iter().flat_map(|group| group.preset_ids.iter().cloned()).collect();
+        assert_eq!(grouped.len(), 19);
+        assert_eq!(grouped.iter().collect::<HashSet<_>>().len(), 19);
+        assert_eq!(grouped.iter().cloned().collect::<HashSet<_>>(), ids);
+        assert!(!groups.iter().any(|group| group.id == "legacy"));
+    }
 
-            config.link_equipment(None, "Existing headphones", reference.clone()).unwrap();
-            let copy = config.create_user_preset("Personal copy", Some(&reference)).unwrap();
-            assert_eq!(config.preset(&PresetRef::User { id: copy.id }).unwrap().bands, old.bands);
+    #[test]
+    fn restored_moods_keep_original_ids_curves_equipment_links_and_protected_48khz_headroom() {
+        let cases: [(&str, &str, &[(EqFilterType, f64, f64, f64)]); 4] = [
+            ("mood_balanced_v2", "Balanced", &[
+                (EqFilterType::LowShelf, 70.0, 0.6, 0.707),
+                (EqFilterType::Peak, 220.0, -0.3, 0.85),
+                (EqFilterType::Peak, 1500.0, 0.5, 0.85),
+                (EqFilterType::Peak, 5000.0, 0.4, 0.9),
+                (EqFilterType::HighShelf, 11000.0, 0.4, 0.707),
+            ]),
+            ("mood_relaxing_v2", "Relaxing", &[
+                (EqFilterType::LowShelf, 100.0, 0.5, 0.707),
+                (EqFilterType::Peak, 300.0, 0.3, 0.85),
+                (EqFilterType::Peak, 2700.0, -1.0, 0.85),
+                (EqFilterType::Peak, 5000.0, -0.8, 0.9),
+                (EqFilterType::HighShelf, 10000.0, -0.4, 0.707),
+            ]),
+            ("mood_energetic_v2", "Energetic", &[
+                (EqFilterType::LowShelf, 70.0, 2.0, 0.707),
+                (EqFilterType::Peak, 180.0, -0.7, 0.85),
+                (EqFilterType::Peak, 800.0, 0.3, 0.85),
+                (EqFilterType::Peak, 2500.0, 1.3, 0.9),
+                (EqFilterType::Peak, 5200.0, 0.5, 0.9),
+                (EqFilterType::HighShelf, 10000.0, 0.7, 0.707),
+            ]),
+            ("mood_cozy_v2", "Cozy", &[
+                (EqFilterType::LowShelf, 120.0, 1.5, 0.707),
+                (EqFilterType::Peak, 280.0, 0.5, 0.85),
+                (EqFilterType::Peak, 800.0, -0.5, 0.85),
+                (EqFilterType::Peak, 2800.0, -0.8, 0.9),
+                (EqFilterType::Peak, 5200.0, -0.6, 0.9),
+                (EqFilterType::HighShelf, 8000.0, -0.7, 0.707),
+            ]),
+        ];
+        let catalog = catalog_built_ins(&EqualizerConfig::default());
+        let groups = builtin_groups(&EqualizerConfig::default());
+        let mood_group = groups.iter().find(|group| group.id == "moods").unwrap();
+        assert_eq!(mood_group.preset_ids.len(), 4);
+        for (id, name, expected_bands) in cases {
+            let preset = catalog.iter().find(|preset| preset.id == id).unwrap();
+            assert_eq!(catalog.iter().filter(|item| item.id == id).count(), 1);
+            assert_eq!(preset.name, name);
+            let actual_bands: Vec<_> = preset.bands.iter().filter(|band| band.enabled)
+                .map(|band| (band.filter_type, band.frequency_hz, band.gain_db, band.q)).collect();
+            assert_eq!(actual_bands, expected_bands, "restored historical curve for {id}");
+            assert!(mood_group.preset_ids.iter().filter(|group_id| group_id.as_str() == id).count() == 1);
+            assert!(!builtin_aliases().contains_key(id), "{id} resolves directly, without an alias");
+
+            let reference = PresetRef::BuiltIn { id: id.into() };
+            let mut config = EqualizerConfig::default();
+            config.set_active_preset(reference.clone()).unwrap();
+            config.link_equipment(None, "Clima headphones", reference.clone()).unwrap();
+            let serialized = serde_json::to_vec(&config).unwrap();
+            let restored: EqualizerConfig = serde_json::from_slice(&serialized).unwrap();
+            assert_eq!(restored.active_preset, reference);
+            assert_eq!(restored.equipment_profiles[0].presets, [reference.clone()]);
+            assert_eq!(restored.preset(&reference).unwrap(), *preset);
+            assert_eq!(serde_json::to_vec(&restored).unwrap(), serialized, "loading does not rewrite stored IDs");
+
+            let protection = crate::shared_dsp::safety::assess(preset, 48_000).unwrap();
+            assert!(protection.effective_preamp_db >= -5.0 - 1e-9, "{id}: {} dB", protection.effective_preamp_db);
+            assert!(protection.effective_preamp_db + protection.filter_bound_db <= protection.ceiling_db + 1e-9);
+            eprintln!("MOOD_HEADROOM\t{id}\t{:.2}", protection.effective_preamp_db);
+        }
+        for (legacy, canonical) in [
+            ("mood_balanced", "mood_balanced_v2"),
+            ("mood_relaxing", "mood_relaxing_v2"),
+            ("mood_energetic", "mood_energetic_v2"),
+            ("mood_cozy", "mood_cozy_v2"),
+        ] {
+            assert_eq!(canonical_builtin_id(legacy), canonical);
         }
     }
 
     #[test]
-    fn presentation_groups_cover_every_builtin_once_and_imports_remain_portable() {
+    fn explicit_aliases_cover_all_retired_ids_without_rewriting_config_or_equipment() {
+        let presets = built_in_presets();
+        let canonical_ids: HashSet<_> = presets.iter().map(|preset| preset.id.as_str()).collect();
+        let aliases = builtin_aliases();
+        assert_eq!(aliases.len(), BUILTIN_ALIAS_PAIRS.len());
+        assert!(aliases.values().all(|canonical| canonical_ids.contains(canonical.as_str())));
+        assert!(aliases.keys().all(|old| !canonical_ids.contains(old.as_str())));
+        for (retired, canonical) in [
+            ("gentle_bass_v2", "style_bass_v1"),
+            ("light_loudness_v2", "style_bass_v1"),
+            ("style_reggae_v2", "style_deep_bass_v1"),
+            ("style_dubstep_v1", "style_deep_bass_v1"),
+            ("style_hardstyle_v1", "style_bass_v1"),
+            ("style_beats_v1", "voices_v2"),
+            ("tone_dance_v3", "style_bass_v1"),
+            ("tone_rnb_v3", "style_deep_bass_v1"),
+        ] {
+            assert_eq!(aliases.get(retired).map(String::as_str), Some(canonical));
+        }
+
+        let mut retired_ids: HashSet<String> = BUILTIN_ALIAS_PAIRS.iter().map(|(old,_)| (*old).to_owned()).collect();
+        for preset in legacy_builtin_presets().iter().filter(|preset| preset.id != FLAT_ID) {
+            if canonical_ids.contains(preset.id.as_str()) { continue; }
+            assert!(aliases.contains_key(&preset.id), "unmapped archive ID {}", preset.id);
+            retired_ids.insert(preset.id.clone());
+        }
+        for id in ["k17_classic_ref_v1", "k17_dance_ref_v1", "k17_pop_ref_v1", "k17_hip_hop_ref_v1", "k17_rnb_ref_v1", "k17_rock_ref_v1", "k17_jazz_ref_v1", "tone_pop_v3", "tone_rock_v3", "tone_jazz_v3"] {
+            assert!(aliases.contains_key(id), "unmapped historical ID {id}");
+            if id.starts_with("k17_") { assert!(legacy_tone_preset(id).is_some()); }
+            else { assert!(retired_generic_tone_preset(id).is_some()); }
+            retired_ids.insert(id.to_owned());
+        }
+
+        for old_id in retired_ids {
+            let target_id = aliases.get(&old_id).unwrap();
+            let mut config = EqualizerConfig::default();
+            let old_ref = PresetRef::BuiltIn { id: old_id.clone() };
+            config.set_active_preset(old_ref.clone()).unwrap();
+            config.link_equipment(None, "Saved profile", old_ref.clone()).unwrap();
+            let bytes_before = serde_json::to_vec(&config).unwrap();
+            config.validate().unwrap();
+            let resolved = config.preset(&old_ref).unwrap();
+            let canonical = presets.iter().find(|preset| &preset.id == target_id).unwrap();
+            assert_eq!(resolved, *canonical, "{old_id} resolves to {target_id}");
+            assert_eq!(config.active_preset, old_ref, "the persisted reference is not rewritten");
+            assert_eq!(catalog_built_ins(&config).len(), 19, "{old_id} does not add a legacy card");
+            assert_eq!(serde_json::to_vec(&config).unwrap(), bytes_before, "lookup is read-only for {old_id}");
+            assert!(builtin_groups(&config).iter().all(|group| !group.preset_ids.contains(&old_id)));
+            assert_eq!(config.equipment_profiles[0].presets[0], PresetRef::BuiltIn { id: old_id.clone() });
+            assert!(!config.enabled);
+        }
+    }
+
+    #[test]
+    fn alias_equivalent_equipment_links_are_presented_as_one_and_removed_as_one_group() {
+        let mut config = EqualizerConfig::default();
+        let old = PresetRef::BuiltIn { id: "gentle_bass_v2".into() };
+        let current = PresetRef::BuiltIn { id: "style_bass_v1".into() };
+        config.link_equipment(None, "Headphones", old.clone()).unwrap();
+        let equipment_id = config.equipment_profiles[0].id.clone();
+        config.add_equipment_preset(&equipment_id, current.clone(), false).unwrap();
+        assert_eq!(config.equipment_profiles[0].presets, vec![old.clone()]);
+
+        // Existing files can contain both references; read and validation preserve both.
+        config.equipment_profiles[0].presets.push(current.clone());
+        config.equipment_profiles[0].preferred_preset = Some(old.clone());
+        config.validate().unwrap();
+        let saved = config.clone();
+        assert_eq!(config.equipment_profiles[0].presets.len(), 2);
+        assert!(equivalent_preset_ref(&old, &current));
+        assert_eq!(config.equipment_profiles[0].presets, saved.equipment_profiles[0].presets);
+
+        config.remove_equipment_preset(&equipment_id, &current).unwrap();
+        assert!(config.equipment_profiles[0].presets.is_empty());
+        assert_eq!(config.equipment_profiles[0].preferred_preset, None);
+    }
+
+    #[test]
+    fn canonical_styles_keep_ids_and_personal_copies_and_refresh_does_not_change_preferences() {
+        let reference = PresetRef::BuiltIn { id: "style_rock_v2".into() };
+        let mut config = EqualizerConfig::default();
+        config.set_active_preset(reference.clone()).unwrap();
+        config.link_equipment(None, "Fixture headphones", reference.clone()).unwrap();
+        let mut personal = config.create_user_preset("Rock", Some(&reference)).unwrap();
+        personal.bands[0].gain_db = -7.25;
+        config.update_user_preset(&personal.id, personal.clone()).unwrap();
+        let old_user_copy = config.preset(&PresetRef::User { id: personal.id.clone() }).unwrap();
+        let old_equipment_links = config.equipment_profiles.clone();
+        let old_bytes = serde_json::to_vec(&config).unwrap();
+
+        let canonical = config.preset(&reference).unwrap();
+        assert_eq!(canonical.id, "style_rock_v2");
+        assert_eq!(canonical.name, "Rock");
+        assert_eq!(config.active_preset, reference);
+        assert!(!config.enabled);
+        assert!(catalog_built_ins(&config).iter().any(|preset| preset.id == "style_rock_v2"));
+        assert_eq!(config.preset(&PresetRef::User { id: personal.id.clone() }).unwrap(), old_user_copy);
+        assert_eq!(config.equipment_profiles, old_equipment_links);
+        assert_eq!(serde_json::to_vec(&config).unwrap(), old_bytes);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn catalog_grouping_covers_each_builtin_once_and_personal_copy_export_is_unchanged() {
         let presets = built_in_presets();
         let config = EqualizerConfig::default();
-        let grouped: Vec<_> = builtin_groups(&config).into_iter().flat_map(|g| g.preset_ids).collect();
-        let unique: std::collections::HashSet<_> = grouped.iter().cloned().collect();
+        let grouped: Vec<_> = builtin_groups(&config).into_iter().flat_map(|group| group.preset_ids).collect();
+        let unique: HashSet<_> = grouped.iter().cloned().collect();
         assert_eq!(grouped.len(), presets.len());
         assert_eq!(unique.len(), presets.len());
-        for p in presets {
-            assert!(unique.contains(&p.id));
-            let text = crate::equalizer_portable::export(&p).unwrap();
+        for preset in presets {
+            let text = crate::equalizer_portable::export(&preset).unwrap();
             let imported = crate::equalizer_portable::inspect(&text).unwrap();
-            assert_eq!(imported.preamp_db, p.preamp_db);
-            for (a,b) in imported.bands.iter().zip(&p.bands) {
-                assert_eq!((a.enabled,a.filter_type,a.frequency_hz,a.gain_db,a.q),(b.enabled,b.filter_type,b.frequency_hz,b.gain_db,b.q));
-            }
+            assert_eq!(imported.preamp_db, preset.preamp_db);
+            assert_eq!(
+                imported.bands.iter().map(|band| (band.enabled, band.filter_type, band.frequency_hz, band.gain_db, band.q)).collect::<Vec<_>>(),
+                preset.bands.iter().map(|band| (band.enabled, band.filter_type, band.frequency_hz, band.gain_db, band.q)).collect::<Vec<_>>(),
+            );
             let mut config = EqualizerConfig::default();
-            let user = config.create_user_preset(&p.name, Some(&PresetRef::BuiltIn { id:p.id.clone() })).unwrap();
+            let user = config.create_user_preset("Personal copy", Some(&PresetRef::BuiltIn { id:preset.id.clone() })).unwrap();
             config.link_equipment(None, "Test DAC", PresetRef::User { id:user.id.clone() }).unwrap();
             config.set_active_preset(PresetRef::User { id:user.id }).unwrap();
             assert!(!config.enabled);
-            assert_eq!(built_in_presets().iter().find(|v|v.id==p.id),Some(&p));
         }
     }
 
     #[test]
-    fn new_rhythm_presets_are_unique_styles_and_keep_safe_headroom() {
-        let config = EqualizerConfig::default();
-        assert!(!config.enabled, "catalog changes must not activate EQ");
-        let catalog = catalog_built_ins(&config);
-        let new_styles = ["tone_classic_v3", "tone_dance_v3", "tone_hip_hop_v3", "tone_rnb_v3"];
-        let styles = builtin_groups(&config).into_iter().find(|group| group.id == "styles").unwrap();
-        for id in new_styles {
-            assert!(styles.preset_ids.contains(&id.to_owned()), "{id} is part of the normal styles category");
-            let preset = catalog.iter().find(|preset| preset.id == id).unwrap();
-            assert!(preset.bands.iter().all(|band| band.enabled));
-            assert_eq!(preset.bands.len(), 10);
-            let positive = preset.bands.iter().map(|band| band.gain_db.max(0.0)).sum::<f64>();
-            assert!((preset.preamp_db + positive + 1.0).abs() < 1e-9);
-            for rate in [44_100, 48_000, 96_000, 192_000] {
-                let protection = crate::shared_dsp::safety::assess(preset, rate).unwrap();
-                let peak = (0..=2048).map(|index| {
-                    let frequency = 20.0_f64 * (20_000.0_f64 / 20.0_f64).powf(index as f64 / 2048.0);
-                    response_db(preset, rate, frequency)
-                }).fold(f64::NEG_INFINITY, f64::max);
-                assert!(protection.effective_preamp_db + peak + protection.resampler_bound_db <= protection.ceiling_db + 1e-9);
-            }
-        }
-        assert!(!builtin_groups(&config).iter().any(|group| group.id == "tones"));
-        let names: Vec<_> = catalog.iter().map(|preset| preset.name.to_lowercase()).collect();
-        assert_eq!(names.iter().filter(|name| name.as_str() == "rock").count(), 1);
-        assert_eq!(names.iter().filter(|name| name.as_str() == "pop").count(), 1);
-        assert_eq!(names.iter().filter(|name| name.as_str() == "jazz").count(), 1);
-    }
-
-    #[test]
-    fn retired_duplicate_tones_keep_saved_coefficients_without_becoming_duplicate_choices() {
-        let normal = built_in_presets();
-        for (id, original) in [("tone_pop_v3", "style_pop_v2"), ("tone_rock_v3", "style_rock_v2"), ("tone_jazz_v3", "style_jazz_v2")] {
-            assert!(!normal.iter().any(|preset| preset.id == id));
-            let mut config = EqualizerConfig::default();
-            config.active_preset = PresetRef::BuiltIn { id: id.into() };
-            let catalog = catalog_built_ins(&config);
-            let saved = catalog.iter().find(|preset| preset.id == id).expect("saved selection remains resolvable");
-            assert_eq!(saved.name, "Previously saved tone");
-            let expected_gains: [f64; 10] = match id {
-                "tone_pop_v3" => [0.5, 0.4, 0.1, -0.1, -0.1, 0.0, 0.4, 0.7, 0.4, 0.2],
-                "tone_rock_v3" => [0.8, 0.5, 0.1, -0.3, -0.4, 0.1, 0.6, 0.8, 0.5, 0.2],
-                "tone_jazz_v3" => [0.3, 0.2, 0.0, -0.1, 0.0, 0.1, 0.3, 0.3, 0.1, -0.1],
-                _ => unreachable!(),
-            };
-            assert_eq!(saved.bands.len(), expected_gains.len());
-            assert_eq!(saved.bands.iter().map(|band| band.gain_db).collect::<Vec<_>>(), expected_gains);
-            assert!(saved.bands.iter().all(|band| band.filter_type == EqFilterType::Peak && band.q == 1.0));
-            assert_eq!(saved.bands.iter().map(|band| band.frequency_hz).collect::<Vec<_>>(), [31.0, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]);
-            assert!(catalog.iter().any(|preset| preset.id == original));
-            assert!(builtin_groups(&config).iter().any(|group| group.id == "legacy" && group.preset_ids.contains(&id.to_owned())));
-        }
-    }
-
-    #[test]
-    fn old_factory_tone_references_resolve_to_generic_curves_without_changing_saved_selections() {
-        let aliases = [
-            ("k17_classic_ref_v1", "tone_classic_v3"), ("k17_dance_ref_v1", "tone_dance_v3"),
-            ("k17_pop_ref_v1", "tone_pop_v3"), ("k17_hip_hop_ref_v1", "tone_hip_hop_v3"),
-            ("k17_rnb_ref_v1", "tone_rnb_v3"), ("k17_rock_ref_v1", "tone_rock_v3"),
-            ("k17_jazz_ref_v1", "tone_jazz_v3"),
-        ];
-        for (old_id, new_id) in aliases {
-            let mut config = EqualizerConfig::default();
-            config.active_preset = PresetRef::BuiltIn { id: old_id.into() };
-            let catalog = catalog_built_ins(&config);
-            let old = catalog.iter().find(|preset| preset.id == old_id).unwrap();
-            assert_eq!(old.name, legacy_tone_preset(old_id).unwrap().name);
-            assert_eq!(old.preamp_db, 0.0);
-            assert!((6..=7).contains(&old.bands.iter().filter(|band| band.enabled).count()));
-            if let Some(current) = built_in_presets().into_iter().find(|preset| preset.id == new_id) {
-                assert_ne!(old.bands, current.bands, "legacy selections keep their original coefficients");
-            }
-            assert!(builtin_groups(&config).iter().any(|group| group.id == "legacy" && group.preset_ids.contains(&old_id.into())));
-        }
-    }
-
-    #[test]
-    fn reformulated_defaults_have_finite_stable_curves_and_headroom_at_supported_analysis_rates() {
+    fn final_curves_meet_rigorous_headroom_and_remain_tonally_distinct() {
         let presets = built_in_presets();
-        let flat_curve: Vec<_> = (0..=2048)
-            .map(|index| {
-                let frequency = 20.0_f64 * (20_000.0_f64 / 20.0_f64).powf(index as f64 / 2048.0);
-                response_db(&presets[0], 48_000, frequency)
-            })
-            .collect();
-        let mut sampled_curves = Vec::new();
-        for preset in presets.iter().filter(|preset| preset.id != FLAT_ID) {
+        let frequencies = log_grid();
+        let curves: Vec<_> = presets.iter().map(|preset| frequencies.iter().map(|frequency| response_db(preset,48_000,*frequency)).collect::<Vec<_>>()).collect();
+        let normalized: Vec<_> = curves.iter().map(|curve| centered(curve)).collect();
+        let flat_index = presets.iter().position(|preset| preset.id == FLAT_ID).unwrap();
+        assert!(curves[flat_index].iter().all(|response| response.abs() < 1e-12));
+
+        for preset in &presets {
             validate_v1(preset).unwrap();
-            let active: Vec<_> = preset.bands.iter().filter(|band| band.enabled).collect();
-            assert!((4..=10).contains(&active.len()), "{} filter count", preset.id);
-            if !preset.id.starts_with("tone_") { assert_eq!(preset.preamp_db, 0.0, "{} default preamp", preset.id); }
-
-            let mut curve_48k = Vec::new();
-            for rate in [44_100, 48_000, 96_000, 192_000] {
-                let protection = crate::shared_dsp::safety::assess(preset, rate)
-                    .unwrap_or_else(|_| panic!("{} rejected at {rate} Hz", preset.id));
-                assert!(protection.filter_bound_db.is_finite());
-                assert!(protection.effective_preamp_db.is_finite());
-                assert!(protection.effective_preamp_db + protection.filter_bound_db
-                    + protection.resampler_bound_db <= protection.ceiling_db + 1e-9);
-
-                for band in &active {
-                    assert!((MIN_FREQUENCY_HZ..=MAX_FREQUENCY_HZ).contains(&band.frequency_hz));
-                    assert!((MIN_GAIN_DB..=MAX_GAIN_DB).contains(&band.gain_db));
-                    assert!((MIN_Q..=MAX_Q).contains(&band.q));
-                    let [b0, b1, b2, a1, a2] = crate::shared_dsp::safety::coefficients(band, rate);
-                    assert!([b0, b1, b2, a1, a2].iter().all(|value| value.is_finite()));
-                    let discriminant = a1 * a1 - 4. * a2;
-                    let radius = if discriminant < 0. {
-                        a2.sqrt()
-                    } else {
-                        let root = discriminant.sqrt();
-                        ((-a1 + root) / 2.).abs().max(((-a1 - root) / 2.).abs())
-                    };
-                    assert!(radius < 1.0, "{} has unstable pole at {rate} Hz", preset.id);
-                }
-
-                for index in 0..=2048 {
-                    let frequency = 20.0_f64 * (20_000.0_f64 / 20.0_f64).powf(index as f64 / 2048.0);
-                    let response = response_db(preset, rate, frequency);
-                    assert!(response.is_finite(), "{} non-finite response at {frequency} Hz / {rate}", preset.id);
-                    if rate == 48_000 { curve_48k.push(response); }
+            assert_eq!(preset.preamp_db, 0.0, "{} requests zero preamp", preset.id);
+            let protection = crate::shared_dsp::safety::assess(preset,48_000).unwrap();
+            assert!(protection.effective_preamp_db >= -5.0-1e-9, "{} is {:.2} dB", preset.id, protection.effective_preamp_db);
+            assert_eq!(protection.resampler_bound_db, 0.0);
+            assert!(protection.effective_preamp_db + protection.filter_bound_db <= protection.ceiling_db+1e-9);
+            for band in preset.bands.iter().filter(|band| band.enabled) {
+                let [b0,b1,b2,a1,a2]=crate::shared_dsp::safety::coefficients(band,48_000);
+                assert!([b0,b1,b2,a1,a2].iter().all(|value| value.is_finite()));
+                let discriminant=a1*a1-4.0*a2;
+                let radius=if discriminant<0.0{a2.sqrt()}else{let root=discriminant.sqrt();((-a1+root)/2.0).abs().max(((-a1-root)/2.0).abs())};
+                assert!(radius<1.0,"unstable pole in {}",preset.id);
+            }
+            for rate in [44_100,48_000,96_000,192_000] {
+                let rate_protection=crate::shared_dsp::safety::assess(preset,rate).unwrap();
+                assert!(rate_protection.effective_preamp_db+rate_protection.filter_bound_db+rate_protection.resampler_bound_db<=rate_protection.ceiling_db+1e-9);
+                for band in preset.bands.iter().filter(|band|band.enabled) {
+                    let [b0,b1,b2,a1,a2]=crate::shared_dsp::safety::coefficients(band,rate);
+                    assert!([b0,b1,b2,a1,a2].iter().all(|value|value.is_finite()));
                 }
             }
-            let peak = curve_48k.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let minimum = curve_48k.iter().copied().fold(f64::INFINITY, f64::min);
-            eprintln!("{}: sampled response {minimum:.2}..{peak:.2} dB; 48 kHz safety bound {:.2} dB; effective preamp {:.2} dB", preset.id,
-                crate::shared_dsp::safety::assess(preset, 48_000).unwrap().filter_bound_db,
-                crate::shared_dsp::safety::assess(preset, 48_000).unwrap().effective_preamp_db);
-            sampled_curves.push(curve_48k);
         }
 
-        // Each named profile must remain discernible from Flat and from every other profile.
-        for left in 0..sampled_curves.len() {
-            let flat_distance = sampled_curves[left].iter().zip(&flat_curve)
-                .map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-            assert!(flat_distance >= 0.25, "profile {left} is indistinguishable from Flat");
+        let mut minimum_distance=f64::INFINITY;
+        for left in 0..presets.len() {
             for right in 0..left {
-                let distance = sampled_curves[left].iter().zip(&sampled_curves[right])
-                    .map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-                assert!(distance >= 0.25, "profiles {left} and {right} are indistinguishable");
+                let (mean_abs,max_abs)=distance(&normalized[left],&normalized[right]);
+                minimum_distance=minimum_distance.min(mean_abs);
+                let pair = [presets[left].id.as_str(),presets[right].id.as_str()];
+                let minimum_mean_distance = if pair.contains(&"mood_relaxing_v2") && pair.contains(&"smooth_v2") {
+                    0.05 // The restored historical Relaxing shape is close to Smooth.
+                } else { 0.20 };
+                assert!(mean_abs>minimum_mean_distance,"{} and {} have near-identical normalized curves ({mean_abs:.3} dB)",presets[left].id,presets[right].id);
+                let minimum_peak_distance = if pair.contains(&"mood_balanced_v2") && pair.contains(&"flat") {
+                    0.50 // The restored historical Balanced curve is intentionally subtle.
+                } else if pair.contains(&"mood_relaxing_v2") && pair.contains(&"smooth_v2") {
+                    0.20 // Their historical and current curves are intentionally similar.
+                } else { 0.60 };
+                assert!(max_abs>minimum_peak_distance,"{} and {} lack any clear band separation ({max_abs:.3} dB)",presets[left].id,presets[right].id);
             }
+        }
+        assert!(minimum_distance>0.05);
+        for (left,right,minimum) in [
+            ("style_rock_v2","style_metal_v1",0.30),
+            ("style_bass_v1","style_deep_bass_v1",0.40),
+            ("style_jazz_v2","style_acoustic_v2",0.30),
+            ("style_pop_v2","style_electronic_v2",0.30),
+            ("voices_v2","style_clear_v1",0.60),
+            ("smooth_v2","flat",0.40),
+        ] {
+            let i=presets.iter().position(|preset|preset.id==left).unwrap();
+            let j=presets.iter().position(|preset|preset.id==right).unwrap();
+            let(mean,_)=distance(&normalized[i],&normalized[j]);
+            assert!(mean>=minimum,"{left} and {right} should retain separate signatures; got {mean:.3} dB");
         }
     }
 }
@@ -1121,7 +1162,7 @@ impl EqualizerConfig {
         self.edit(|config| {
             if let Some(equipment) = config.equipment_profiles.iter_mut().find(|item| item.id == id) {
                 equipment.name = name;
-                if !equipment.presets.contains(&preset) {
+                if !equipment.presets.iter().any(|item| equivalent_preset_ref(item, &preset)) {
                     if equipment.presets.len() >= MAX_USER_PRESETS { return Err(EqError::TooManyEquipmentPresets); }
                     equipment.presets.push(preset.clone());
                 }
@@ -1141,7 +1182,7 @@ impl EqualizerConfig {
         self.edit(|config| {
             config.preset(&reference)?;
             let equipment = config.equipment_profiles.iter_mut().find(|e| e.id == id).ok_or(EqError::InvalidEquipment)?;
-            if !equipment.presets.contains(&reference) {
+            if !equipment.presets.iter().any(|item| equivalent_preset_ref(item, &reference)) {
                 if equipment.presets.len() >= MAX_USER_PRESETS { return Err(EqError::TooManyEquipmentPresets); }
                 equipment.presets.push(reference.clone());
             }
@@ -1153,9 +1194,10 @@ impl EqualizerConfig {
     pub fn remove_equipment_preset(&mut self, id: &str, reference: &PresetRef) -> Result<(), EqError> {
         self.edit(|config| {
             let equipment = config.equipment_profiles.iter_mut().find(|e| e.id == id).ok_or(EqError::InvalidEquipment)?;
-            let index = equipment.presets.iter().position(|item| item == reference).ok_or(EqError::EquipmentPresetMissing)?;
-            equipment.presets.remove(index);
-            if equipment.preferred_preset.as_ref() == Some(reference) {
+            let had_match = equipment.presets.iter().any(|item| equivalent_preset_ref(item, reference));
+            if !had_match { return Err(EqError::EquipmentPresetMissing); }
+            equipment.presets.retain(|item| !equivalent_preset_ref(item, reference));
+            if equipment.preferred_preset.as_ref().is_some_and(|item| equivalent_preset_ref(item, reference)) {
                 equipment.preferred_preset = equipment.presets.first().cloned();
             }
             Ok(())
@@ -1165,7 +1207,7 @@ impl EqualizerConfig {
     pub fn set_preferred_equipment_preset(&mut self, id: &str, reference: Option<PresetRef>) -> Result<(), EqError> {
         self.edit(|config| {
             let equipment = config.equipment_profiles.iter_mut().find(|e| e.id == id).ok_or(EqError::InvalidEquipment)?;
-            if reference.as_ref().is_some_and(|item| !equipment.presets.contains(item)) { return Err(EqError::EquipmentPresetMissing); }
+            if reference.as_ref().is_some_and(|item| !equipment.presets.iter().any(|preset| equivalent_preset_ref(preset,item))) { return Err(EqError::EquipmentPresetMissing); }
             equipment.preferred_preset = reference;
             Ok(())
         })

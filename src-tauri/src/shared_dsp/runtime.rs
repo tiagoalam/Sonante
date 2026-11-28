@@ -1078,6 +1078,63 @@ mod tests {
     }
 
     #[test]
+    fn selected_canonical_style_is_rendered_once_and_published_with_the_same_id() {
+        let (controller, state) = fixture(48_000);
+        let preset = crate::equalizer::built_in_presets().into_iter()
+            .find(|preset| preset.id == "style_rock_v2").unwrap();
+        let expected = convert_preset(&preset, pcm(48_000)).unwrap();
+        controller.apply_preset(7, &preset, pcm(48_000)).unwrap();
+        let actual = state.config.lock().unwrap();
+        assert_eq!(actual["filters"], serde_json::to_value(&expected.filters).unwrap());
+        assert_eq!(actual["pipeline"], serde_json::to_value(&expected.pipeline).unwrap());
+        assert_eq!(actual["pipeline"].as_array().unwrap().len(),
+            preset.bands.iter().filter(|band| band.enabled).count() + 1);
+        assert_eq!(controller.published_preset().unwrap(), Some("style_rock_v2".into()));
+    }
+
+    #[test]
+    fn restored_moods_resolve_and_apply_once_in_the_simulated_dsp() {
+        let (controller, state) = fixture(48_000);
+        let mood_ids = [
+            "mood_balanced_v2", "mood_relaxing_v2", "mood_energetic_v2", "mood_cozy_v2",
+        ];
+        for id in mood_ids {
+            let mut config = crate::equalizer::EqualizerConfig::default();
+            let reference = crate::equalizer::PresetRef::BuiltIn { id: id.into() };
+            config.set_active_preset(reference.clone()).unwrap();
+            config.validate().unwrap();
+            let selected = config.active().unwrap();
+            assert_eq!(selected.id, id, "saved mood ID resolves directly");
+            let expected = convert_preset(&selected, pcm(48_000)).unwrap();
+            assert_eq!(expected.filters.len(), selected.bands.iter().filter(|band| band.enabled).count() + 1);
+            controller.apply_preset(7, &selected, pcm(48_000)).unwrap();
+            let actual = state.config.lock().unwrap();
+            assert_eq!(actual["filters"], serde_json::to_value(&expected.filters).unwrap());
+            assert_eq!(actual["pipeline"], serde_json::to_value(&expected.pipeline).unwrap());
+            assert_eq!(controller.published_preset().unwrap(), Some(id.into()));
+            drop(actual);
+        }
+    }
+
+    #[test]
+    fn retired_active_style_resolves_and_publishes_its_single_canonical_profile() {
+        let (controller, state) = fixture(48_000);
+        let mut config = crate::equalizer::EqualizerConfig::default();
+        config.active_preset = crate::equalizer::PresetRef::BuiltIn {
+            id: "style_reggae_v2".into(),
+        };
+        config.validate().unwrap();
+        let resolved = config.active().unwrap();
+        assert_eq!(resolved.id, "style_deep_bass_v1");
+        let expected = convert_preset(&resolved, pcm(48_000)).unwrap();
+        controller.apply_preset(7, &resolved, pcm(48_000)).unwrap();
+        let actual = state.config.lock().unwrap();
+        assert_eq!(actual["filters"], serde_json::to_value(&expected.filters).unwrap());
+        assert_eq!(actual["pipeline"], serde_json::to_value(&expected.pipeline).unwrap());
+        assert_eq!(controller.published_preset().unwrap(), Some("style_deep_bass_v1".into()));
+    }
+
+    #[test]
     fn zero_gain_enable_disable_and_frequency_gain_q_update_do_not_leave_old_filters() {
         let (controller, state) = fixture(48_000);
         let mut preset = flat_preset();

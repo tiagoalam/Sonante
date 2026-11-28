@@ -16,9 +16,20 @@ mod metadata;
 mod path_codec;
 mod scanner;
 mod cue;
+mod sacd;
+mod sacd_index;
+mod sacd_backend;
 pub mod collections;
 
 pub use metadata::{AttemptStatus as MetadataStatus, Values as TrackMetadataValues};
+pub use sacd::{
+    SacdAlbumRecord, SacdAreaSlot, SacdResolvedTrack, SacdTrackLocator, SacdTrackRecord,
+};
+pub use sacd_index::{
+    SacdIndexCancellation, SacdIndexJob, SacdIndexManager, SacdIndexProgress, SacdIndexedArea,
+    SacdIndexState, MAX_INDEX_STEP_SECTORS,
+};
+pub use sacd_backend::{SacdDsfReader, SacdReadError};
 
 const SCHEMA_V2_VERSION: i64 = 2;
 const SCHEMA_V3_VERSION: i64 = 3;
@@ -28,7 +39,8 @@ const SCHEMA_V6_VERSION: i64 = 6;
 const SCHEMA_V7_VERSION: i64 = 7;
 const SCHEMA_V8_VERSION: i64 = 8;
 const SCHEMA_V9_VERSION: i64 = 9;
-const CURRENT_SCHEMA_VERSION: i64 = 10;
+const SCHEMA_V10_VERSION: i64 = 10;
+const CURRENT_SCHEMA_VERSION: i64 = 11;
 const BASE_SCHEMA_SQL: &str = "CREATE TABLE sources(\
     id INTEGER PRIMARY KEY AUTOINCREMENT, path_format INTEGER NOT NULL CHECK(path_format IN (1,2)),\
     canonical_path BLOB NOT NULL CHECK(typeof(canonical_path)='blob'), display_name TEXT NOT NULL,\
@@ -89,6 +101,34 @@ const CUE_SCHEMA_SQL: &str = "CREATE TABLE cue_sheets(\
     value TEXT NOT NULL CHECK(length(value)>0),\
     PRIMARY KEY(source_id,cue_path,track_number,artist_role,ordinal),\
     FOREIGN KEY(source_id,cue_path,track_number) REFERENCES cue_tracks(source_id,cue_path,track_number) ON DELETE CASCADE);";
+const SACD_SCHEMA_SQL: &str = "CREATE TABLE sacd_images(\
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,\
+    relative_path BLOB NOT NULL CHECK(typeof(relative_path)='blob' AND length(relative_path)>0),\
+    size INTEGER NOT NULL CHECK(size >= 0), mtime_ns INTEGER NOT NULL,\
+    device BLOB NOT NULL CHECK(typeof(device)='blob' AND length(device)=8),\
+    inode BLOB NOT NULL CHECK(typeof(inode)='blob' AND length(inode)=8), ctime_ns INTEGER NOT NULL,\
+    parser_version INTEGER NOT NULL CHECK(parser_version >= 1),\
+    status INTEGER NOT NULL CHECK(status IN (1,2)), rejection_code TEXT,\
+    toc_fingerprint BLOB, image_sectors INTEGER, sector_format INTEGER,\
+    album_title TEXT, album_artist TEXT, disc_title TEXT, disc_artist TEXT,\
+    PRIMARY KEY(source_id,relative_path),\
+    CHECK((status=1 AND rejection_code IS NULL AND toc_fingerprint IS NOT NULL AND length(toc_fingerprint)=8 AND image_sectors IS NOT NULL AND image_sectors>0 AND sector_format IS NOT NULL AND sector_format IN (1,2,3)) OR\
+          (status=2 AND rejection_code IS NOT NULL AND toc_fingerprint IS NULL AND image_sectors IS NULL AND sector_format IS NULL)));\
+    CREATE TABLE sacd_areas(\
+    source_id INTEGER NOT NULL, relative_path BLOB NOT NULL, area_slot INTEGER NOT NULL CHECK(area_slot IN (1,2)),\
+    area_kind INTEGER NOT NULL CHECK(area_kind IN (1,2)), channel_count INTEGER NOT NULL CHECK(channel_count BETWEEN 1 AND 8),\
+    sample_frequency_code INTEGER NOT NULL CHECK(sample_frequency_code BETWEEN 0 AND 255),\
+    frame_format INTEGER NOT NULL CHECK(frame_format BETWEEN 0 AND 15), area_config INTEGER NOT NULL CHECK(area_config BETWEEN 0 AND 255),\
+    audio_start_lsn INTEGER NOT NULL CHECK(audio_start_lsn >= 0), audio_end_lsn INTEGER NOT NULL CHECK(audio_end_lsn >= audio_start_lsn),\
+    description TEXT, PRIMARY KEY(source_id,relative_path,area_slot),\
+    FOREIGN KEY(source_id,relative_path) REFERENCES sacd_images(source_id,relative_path) ON DELETE CASCADE);\
+    CREATE TABLE sacd_tracks(\
+    source_id INTEGER NOT NULL, relative_path BLOB NOT NULL, area_slot INTEGER NOT NULL,\
+    track_number INTEGER NOT NULL CHECK(track_number BETWEEN 1 AND 255),\
+    start_frame INTEGER NOT NULL CHECK(start_frame >= 0), duration_frames INTEGER NOT NULL CHECK(duration_frames >= 0),\
+    title TEXT, performer TEXT, PRIMARY KEY(source_id,relative_path,area_slot,track_number),\
+    FOREIGN KEY(source_id,relative_path,area_slot) REFERENCES sacd_areas(source_id,relative_path,area_slot) ON DELETE CASCADE);\
+    CREATE INDEX sacd_tracks_source_area ON sacd_tracks(source_id,relative_path,area_slot,track_number);";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
@@ -122,6 +162,9 @@ impl VerifiedTrackFile {
     pub fn try_clone_file(&self) -> std::io::Result<File> { self.file.try_clone() }
     pub fn identity_is_current(&self) -> bool { scanner::identity_matches(&self.file, self.identity) }
     pub fn same_object(&self, other: &Self) -> bool { self.identity == other.identity }
+    pub(crate) fn matches_identity(&self, identity: (u64, u64, i64, i64, i64)) -> bool {
+        self.identity == identity
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackMetadata {
@@ -430,6 +473,31 @@ fn has_cue_schema_objects(connection: &Connection) -> Result<bool> {
         .map_err(|error| format!("sqlite CUE schema inspection: {error}"))
 }
 
+fn validate_sacd_schema(connection: &Connection) -> Result<()> {
+    let mut statement = connection
+        .prepare(
+            "SELECT type,name FROM sqlite_master WHERE name IN ('sacd_images','sacd_areas','sacd_tracks','sacd_tracks_source_area') ORDER BY type,name",
+        )
+        .map_err(|error| format!("SACD schema validation: {error}"))?;
+    let objects = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| format!("SACD schema validation: {error}"))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| format!("SACD schema validation: {error}"))?;
+    let expected = vec![
+        ("index".to_owned(), "sacd_tracks_source_area".to_owned()),
+        ("table".to_owned(), "sacd_areas".to_owned()),
+        ("table".to_owned(), "sacd_images".to_owned()),
+        ("table".to_owned(), "sacd_tracks".to_owned()),
+    ];
+    if objects != expected {
+        return Err("catalog SACD schema is incomplete or incompatible".into());
+    }
+    Ok(())
+}
+
 fn ensure_schema(connection: &mut Connection) -> Result<()> {
     let mut version = schema_version(connection)?;
 
@@ -517,9 +585,20 @@ fn ensure_schema(connection: &mut Connection) -> Result<()> {
     if version == SCHEMA_V9_VERSION {
         validate_schema_v8(connection)?;
         collections::validate_schema(connection)?;
-        apply_schema_change(connection, CURRENT_SCHEMA_VERSION, |tx| {
+        apply_schema_change(connection, SCHEMA_V10_VERSION, |tx| {
             tx.execute_batch(collections::EVIDENCE_SCHEMA).map_err(|e| e.to_string())?;
             collections::validate_evidence_schema(tx)
+        })?;
+        version = SCHEMA_V10_VERSION;
+    }
+
+    if version == SCHEMA_V10_VERSION {
+        validate_schema_v8(connection)?;
+        collections::validate_schema(connection)?;
+        collections::validate_evidence_schema(connection)?;
+        apply_schema_change(connection, CURRENT_SCHEMA_VERSION, |tx| {
+            tx.execute_batch(SACD_SCHEMA_SQL).map_err(|e| e.to_string())?;
+            validate_sacd_schema(tx)
         })?;
         version = CURRENT_SCHEMA_VERSION;
     }
@@ -533,6 +612,7 @@ fn ensure_schema(connection: &mut Connection) -> Result<()> {
     validate_schema_v8(connection)?;
     collections::validate_schema(connection)?;
     collections::validate_evidence_schema(connection)?;
+    validate_sacd_schema(connection)?;
     validate_path_formats(connection)
 }
 
@@ -556,14 +636,23 @@ fn initialize_current_schema(connection: &mut Connection) -> Result<()> {
             .execute_batch(CUE_SCHEMA_SQL)
             .map_err(|error| format!("create CUE schema: {error}"))
             ?;
+        transaction
+            .execute_batch(SACD_SCHEMA_SQL)
+            .map_err(|error| format!("create SACD schema: {error}"))?;
         add_cue_audio_identity_columns(transaction)?;
         transaction.execute_batch(collections::SCHEMA).map_err(|e| e.to_string())?;
         collections::validate_schema(transaction)?;
         transaction.execute_batch(collections::EVIDENCE_SCHEMA).map_err(|e| e.to_string())?;
-        collections::validate_evidence_schema(transaction)
+        collections::validate_evidence_schema(transaction)?;
+        validate_sacd_schema(transaction)
     })
     .map_err(|error| format!("sqlite schema initialization: {error}"))
-    .and_then(|()| { validate_schema_v8(connection)?; collections::validate_schema(connection)?; collections::validate_evidence_schema(connection) })
+    .and_then(|()| {
+        validate_schema_v8(connection)?;
+        collections::validate_schema(connection)?;
+        collections::validate_evidence_schema(connection)?;
+        validate_sacd_schema(connection)
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -1079,6 +1168,26 @@ fn validate_schema_base(
     let found = evidence_objects.iter().filter(|(kind, name)| objects.contains(&(kind.to_string(), name.to_string()))).count();
     if found != 0 && found != evidence_objects.len() { return Err("incomplete collection evidence schema".into()); }
     if found != 0 { expected_objects.extend(evidence_objects.iter().map(|(kind, name)| (kind.to_string(), name.to_string()))); }
+    let sacd_objects = [
+        ("index", "sacd_tracks_source_area"),
+        ("table", "sacd_areas"),
+        ("table", "sacd_images"),
+        ("table", "sacd_tracks"),
+    ];
+    let found = sacd_objects
+        .iter()
+        .filter(|(kind, name)| objects.contains(&(kind.to_string(), name.to_string())))
+        .count();
+    if found != 0 && found != sacd_objects.len() {
+        return Err("incomplete SACD schema".into());
+    }
+    if found != 0 {
+        expected_objects.extend(
+            sacd_objects
+                .iter()
+                .map(|(kind, name)| (kind.to_string(), name.to_string())),
+        );
+    }
     expected_objects.sort();
     if objects != expected_objects {
         return Err(format!(
@@ -1738,6 +1847,7 @@ pub(crate) struct DiskFile {
 pub(crate) struct WalkResult {
     pub(crate) files: Vec<DiskFile>,
     pub(crate) cue_files: Vec<DiskFile>,
+    pub(crate) sacd_files: Vec<DiskFile>,
     pub(crate) entries: usize,
     pub(crate) files_examined: usize,
 }
@@ -1745,6 +1855,11 @@ fn is_cue(p: &Path) -> bool {
     p.extension()
         .and_then(|value| value.to_str())
         .is_some_and(|value| value.eq_ignore_ascii_case("cue"))
+}
+fn is_sacd_candidate(p: &Path) -> bool {
+    p.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("iso"))
 }
 fn is_audio(p: &Path) -> bool {
     matches!(
@@ -3716,6 +3831,13 @@ impl Catalog {
             &self.db.connection,
             false,
         )?;
+        let sacd_work = sacd::prepare_work(
+            &root,
+            None,
+            &scanned.sacd_files,
+            &self.db.connection,
+            true,
+        )?;
         let mut latest_preview = IndexPreviewSummary::default();
         let metadata_work = prepare_metadata_with_progress(
             &root,
@@ -3778,6 +3900,7 @@ impl Catalog {
             write_metadata_update(&tx, id, update)?;
         }
         replace_cue_catalog(&tx, id, &cue_work)?;
+        sacd::replace_catalog(&tx, id, &sacd_work)?;
         tx.commit()?;
         progress(IndexProgress {
             phase: IndexPhase::Completed,
@@ -4225,6 +4348,13 @@ impl Catalog {
             &self.db.connection,
             force,
         )?;
+        let sacd_work = sacd::prepare_work(
+            &root,
+            Some(id),
+            &scanned.sacd_files,
+            &self.db.connection,
+            force,
+        )?;
         let metadata_work = prepare_metadata_with_progress(
             &root,
             &scanned.files,
@@ -4273,7 +4403,14 @@ impl Catalog {
         let removed = old.keys().filter(|p| !found.contains(*p)).count();
         after_scan();
 
-        if !force && new == 0 && modified == 0 && removed == 0 && metadata_work.updates.is_empty() && !cue_work.changed {
+        if !force
+            && new == 0
+            && modified == 0
+            && removed == 0
+            && metadata_work.updates.is_empty()
+            && !cue_work.changed
+            && !sacd_work.changed
+        {
             progress(IndexProgress {
                 phase: IndexPhase::Persisting,
                 entries_visited: scanned.entries,
@@ -4347,6 +4484,7 @@ impl Catalog {
             write_metadata_update(&tx, id, update)?;
         }
         replace_cue_catalog(&tx, id, &cue_work)?;
+        sacd::replace_catalog(&tx, id, &sacd_work)?;
         for p in old.keys().filter(|p| !found.contains(*p)) {
             tx.execute(
                 "DELETE FROM tracks WHERE source_id=? AND relative_path=?",
@@ -4427,7 +4565,9 @@ impl Catalog {
     /// track. The audio locator/path is never supplied by an external caller.
     /// Source generation and the audio file identity are checked on both sides
     /// of the bounded sidecar read; all filesystem opens use the scanner's
-    /// descriptor-anchored, no-symlink reader.
+    /// descriptor-anchored, no-symlink reader. Unchanged track rows can retain
+    /// an older positive generation while remaining valid for the source's
+    /// current generation.
     pub fn read_verified_track_lrc(
         &self,
         source_id: i64,
@@ -4452,8 +4592,8 @@ impl Catalog {
             return Err("source requires reconciliation after a tag edit".into());
         }
         let track = source_track_row(&self.db.connection, source_id, relative)?;
-        if track.generation != generation {
-            return Err("track does not belong to the requested source generation".into());
+        if track.generation <= 0 || track.generation > generation {
+            return Err("track generation is invalid for the requested source generation".into());
         }
         let (audio_before, audio_identity) = scanner::open_verified_file(
             &source.canonical_path,
@@ -5588,6 +5728,104 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_lrc_read_accepts_unchanged_track_from_prior_source_generation() {
+        let f = Fixture::new();
+        let root = f.dir("incremental-lrc");
+        let unchanged_audio = root.join("unchanged.flac");
+        let unchanged_lrc = root.join("unchanged.lrc");
+        let modified_audio = root.join("modified.flac");
+        let modified_lrc = root.join("modified.lrc");
+        Fixture::file(&unchanged_audio, b"unchanged audio bytes");
+        Fixture::file(&unchanged_lrc, b"[00:01.00]unchanged lyrics");
+        Fixture::file(&modified_audio, b"original audio");
+        Fixture::file(&modified_lrc, b"[00:02.00]modified lyrics");
+
+        let mut catalog = Catalog::open(f.db()).unwrap();
+        let source_id = catalog.add_source(&root, "incremental LRC").unwrap().source_id;
+        let initial_source = catalog
+            .sources()
+            .unwrap()
+            .into_iter()
+            .find(|source| source.id == source_id)
+            .unwrap();
+        fs::write(&modified_audio, b"modified audio with a different size").unwrap();
+        let report = catalog.verify_source(source_id).unwrap();
+        let current_source = catalog
+            .sources()
+            .unwrap()
+            .into_iter()
+            .find(|source| source.id == source_id)
+            .unwrap();
+        let tracks = catalog.tracks(source_id).unwrap();
+        let unchanged_track = tracks
+            .iter()
+            .find(|track| track.relative_path == Path::new("unchanged.flac"))
+            .unwrap();
+        let modified_track = tracks
+            .iter()
+            .find(|track| track.relative_path == Path::new("modified.flac"))
+            .unwrap();
+
+        assert_eq!(report.generation, current_source.generation);
+        assert!(current_source.generation > initial_source.generation);
+        assert_eq!(unchanged_track.generation, initial_source.generation);
+        assert_eq!(modified_track.generation, current_source.generation);
+        assert_eq!(
+            catalog
+                .read_verified_track_lrc(
+                    source_id,
+                    current_source.generation,
+                    Path::new("unchanged.flac"),
+                    512 * 1024,
+                )
+                .unwrap()
+                .as_deref(),
+            Some(&b"[00:01.00]unchanged lyrics"[..])
+        );
+        assert_eq!(
+            catalog
+                .read_verified_track_lrc(
+                    source_id,
+                    current_source.generation,
+                    Path::new("modified.flac"),
+                    512 * 1024,
+                )
+                .unwrap()
+                .as_deref(),
+            Some(&b"[00:02.00]modified lyrics"[..])
+        );
+        assert!(catalog
+            .read_verified_track_lrc(
+                source_id,
+                initial_source.generation,
+                Path::new("unchanged.flac"),
+                512 * 1024,
+            )
+            .is_err());
+
+        Connection::open(f.db())
+            .unwrap()
+            .execute(
+                "UPDATE tracks SET generation=?1 WHERE source_id=?2 AND relative_path=?3",
+                rusqlite::params![
+                    current_source.generation + 1,
+                    source_id,
+                    path_codec::encode_relative(Path::new("unchanged.flac")).unwrap(),
+                ],
+            )
+            .unwrap();
+        assert!(catalog
+            .read_verified_track_lrc(
+                source_id,
+                current_source.generation,
+                Path::new("unchanged.flac"),
+                512 * 1024,
+            )
+            .is_err());
+    }
+
     #[test]
     fn add_source_parses_and_persists_wav_metadata_across_reopen() {
         let f = Fixture::new();
@@ -5986,7 +6224,7 @@ mod tests {
 
         let connection = Connection::open(fixture.db()).unwrap();
         connection.execute_batch(
-            "DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections;\
+            "DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections;\
              ALTER TABLE cue_tracks DROP COLUMN audio_device;\
              ALTER TABLE cue_tracks DROP COLUMN audio_inode;\
              ALTER TABLE cue_tracks DROP COLUMN audio_ctime_ns;\
@@ -8477,7 +8715,7 @@ mod tests {
         let connection = Connection::open(path).unwrap();
         connection
             .execute_batch(
-                "DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; DROP TABLE track_metadata; ALTER TABLE tracks DROP COLUMN first_seen_ns; PRAGMA user_version=2;",
+                "DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; DROP TABLE track_metadata; ALTER TABLE tracks DROP COLUMN first_seen_ns; PRAGMA user_version=2;",
             )
             .unwrap();
     }
@@ -8485,7 +8723,7 @@ mod tests {
     fn downgrade_fixture_to_v3(path: &Path) {
         let connection = Connection::open(path).unwrap();
         connection
-            .execute_batch("DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; ALTER TABLE tracks DROP COLUMN first_seen_ns; PRAGMA user_version=3;")
+            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; ALTER TABLE tracks DROP COLUMN first_seen_ns; PRAGMA user_version=3;")
             .unwrap();
     }
 
@@ -8495,7 +8733,7 @@ mod tests {
         let fixture = Fixture::new();
         drop(Catalog::open(fixture.db()).unwrap());
         let db = Connection::open(fixture.db()).unwrap();
-        db.execute_batch("DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; PRAGMA user_version=8;").unwrap();
+        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; PRAGMA user_version=8;").unwrap();
         drop(db);
         let mut catalog = Catalog::open(fixture.db()).unwrap();
         let first = catalog.collection_create("Favorites").unwrap();
@@ -8540,7 +8778,7 @@ mod tests {
         }).unwrap();
         drop(catalog);
         let db = Connection::open(fixture.db()).unwrap();
-        db.execute_batch("DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; PRAGMA user_version=9;").unwrap();
+        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; PRAGMA user_version=9;").unwrap();
         drop(db);
         let catalog = Catalog::open(fixture.db()).unwrap();
         assert_eq!(catalog.collection_members(collection).unwrap().len(), 2);
@@ -8548,7 +8786,7 @@ mod tests {
         drop(catalog);
         let mut db = Connection::open(fixture.db()).unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-        assert_eq!(schema_version(&db).unwrap(), 10);
+        assert_eq!(schema_version(&db).unwrap(), CURRENT_SCHEMA_VERSION);
         let tx = db.transaction().unwrap();
         tx.execute("INSERT INTO collection_local_snapshots VALUES(?1,2,'sqlite:fixture')", [member]).unwrap();
         for n in 0..300_i64 {
@@ -8578,7 +8816,7 @@ mod tests {
             assert_eq!(remaining, 0);
         }
         drop(catalog);
-        assert_eq!(schema_version(&Connection::open(fixture.db()).unwrap()).unwrap(), 10);
+        assert_eq!(schema_version(&Connection::open(fixture.db()).unwrap()).unwrap(), CURRENT_SCHEMA_VERSION);
     }
 
     #[test]
@@ -8602,7 +8840,7 @@ mod tests {
         let before_tracks = Catalog::open(f.db()).unwrap().tracks(source_id).unwrap();
         {
             let connection = Connection::open(f.db()).unwrap();
-            connection.execute_batch("DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; PRAGMA user_version=6;").unwrap();
+            connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; PRAGMA user_version=6;").unwrap();
         }
         let before_schema = schema_signature(&Connection::open(f.db()).unwrap());
         let mut connection = Connection::open(f.db()).unwrap();
@@ -8629,7 +8867,7 @@ mod tests {
         assert!(before_tracks.iter().all(|track| track.first_seen_ns.is_some()));
 
         let connection = Connection::open(f.db()).unwrap();
-        connection.execute_batch("DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; ALTER TABLE tracks DROP COLUMN first_seen_ns; PRAGMA user_version=5;").unwrap();
+        connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; ALTER TABLE tracks DROP COLUMN first_seen_ns; PRAGMA user_version=5;").unwrap();
         drop(connection);
         let before_schema = schema_signature(&Connection::open(f.db()).unwrap());
         let mut connection = Connection::open(f.db()).unwrap();
@@ -9031,7 +9269,7 @@ mod tests {
         }
         Connection::open(f.db())
             .unwrap()
-            .execute_batch("DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; ALTER TABLE tracks DROP COLUMN first_seen_ns; PRAGMA user_version=4;")
+            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; ALTER TABLE tracks DROP COLUMN first_seen_ns; PRAGMA user_version=4;")
             .unwrap();
         let before = schema_signature(&Connection::open(f.db()).unwrap());
 

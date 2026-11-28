@@ -24,7 +24,7 @@ import { analyzerOwnerMatches } from '../src/utils/nowPlayingHosting.ts';
 import { signalPathInformation, requiresDeviceVolumeControl } from '../src/utils/signalPath.ts';
 const i18n=i18next.createInstance();await i18n.init({lng:'en',resources:Object.fromEntries(['en','pt-BR'].map(l=>[l,{translation:JSON.parse(readFileSync(new URL(`../src/locales/${l}.json`,import.meta.url)))}]))});
 globalThis.window={localStorage:{getItem:()=>null,setItem(){}},screen:{availWidth:1920,availHeight:1040},crypto:{randomUUID:()=> 'synthetic-session'},setTimeout,clearTimeout,addEventListener(){},removeEventListener(){}};
-const dependencies={'../utils/nowPlayingFullscreen':{NowPlayingFullscreen},'./TrackLyrics':{TrackLyrics:()=>null},'./SleepTimerControl':{SleepTimerControl:()=>null},'./playerBar.css':{},'../utils/nowPlayingLayout':layoutHelpers,'../../utils/psychoScene':psychoScene,...passiveQueueInsertion,'../utils/queuePresentation':queuePresentationHelpers,'../utils/localCoverBatch':{createLocalCoverBatch},'../utils/localSourceReadQueue':{createLocalSourceReadQueue,localSourceReadQueue:createLocalSourceReadQueue()},'../utils/sqliteExperimentalMode':{isSqliteCatalogEnabled:()=>true},'./config':{ensureDirectOutputChoice:async()=>{}},'../utils/playbackIntent':{...playbackIntents,beginPlaybackIntent:()=>({current:()=>true,confirmCurrent:async()=>true,token:Promise.resolve(null),cancel(){}}),configurePlaybackIntents(){}},'../utils/useNavidromeQueueArtwork':{useNavidromeQueueArtwork:()=>item=>item},'../utils/useLocalQueueArtwork':{useLocalQueueArtwork:()=>item=>item},'react':{...React,default:React},'react/jsx-runtime':jsx,'lucide-react':icons,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'../utils/nowPlayingHosting':{analyzerOwnerMatches},'../utils/signalPath':{...directVolumeHelpers,signalPathInformation,requiresDeviceVolumeControl},'../utils/nowPlayingPresentation':{nowPlayingWindowBounds,queueItemArtwork,queueItemIsCurrent,queueVisibleRange,QueuePreviewReader,playConfirmedQueuePosition},'./nowPlaying.css':{},'../utils/frontendDiagnostics':{logError(){}}};
+const dependencies={'../utils/nowPlayingFullscreen':{NowPlayingFullscreen},'./TrackLyrics':{TrackLyrics:()=>null},'./DirectVolumeChoiceDialog':{DirectVolumeChoiceDialog:()=>null},'./SleepTimerControl':{SleepTimerControl:()=>null},'./playerBar.css':{},'../utils/nowPlayingLayout':layoutHelpers,'../../utils/psychoScene':psychoScene,...passiveQueueInsertion,'../utils/queuePresentation':queuePresentationHelpers,'../utils/localCoverBatch':{createLocalCoverBatch},'../utils/localSourceReadQueue':{createLocalSourceReadQueue,localSourceReadQueue:createLocalSourceReadQueue()},'../utils/sqliteExperimentalMode':{isSqliteCatalogEnabled:()=>true},'./config':{ensureDirectOutputChoice:async()=>{}},'../utils/playbackIntent':{...playbackIntents,beginPlaybackIntent:()=>({current:()=>true,confirmCurrent:async()=>true,token:Promise.resolve(null),cancel(){}}),configurePlaybackIntents(){}},'../utils/useNavidromeQueueArtwork':{useNavidromeQueueArtwork:()=>item=>item},'../utils/useLocalQueueArtwork':{useLocalQueueArtwork:()=>item=>item},'react':{...React,default:React},'react/jsx-runtime':jsx,'lucide-react':icons,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'../utils/nowPlayingHosting':{analyzerOwnerMatches},'../utils/signalPath':{...directVolumeHelpers,signalPathInformation,requiresDeviceVolumeControl},'../utils/nowPlayingPresentation':{nowPlayingWindowBounds,queueItemArtwork,queueItemIsCurrent,queueVisibleRange,QueuePreviewReader,playConfirmedQueuePosition},'./nowPlaying.css':{},'../utils/frontendDiagnostics':{logError(){}}};
 const compile=(file,extra={})=>{const js=ts.transpileModule(readFileSync(new URL(`../src/${file}`,import.meta.url),'utf8'),{fileName:file,compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;const ex={};new Function('require','exports',js)(name=>{assert.ok(name in extra||name in dependencies,name);return extra[name]??dependencies[name];},ex);return ex;};
 dependencies['./PlexImage']={PlexImage:({alt,className})=>React.createElement('div',{'data-plex-artwork':true,'aria-label':alt,className})};
 dependencies['./TrackArtwork']=compile('components/TrackArtwork.tsx');
@@ -172,16 +172,16 @@ test('PlayerBar and both Now Playing controls send identical single seeks across
   let playback={...snapshot.playback,duration:445.215};
   for(const target of [260,312,342]){
    let seek=render(playback);
-   (kind==='bar'?seek.props.onMouseDown:seek.props.onPointerDown)();seek=render(playback);
+   seek.props.onPointerDown(kind==='bar'?{pointerId:1,currentTarget:{value:String(seek.props.value)}}:undefined);seek=render(playback);
    seek.props.onChange({target:{value:String(target)}});seek=render(playback);
    playback={...playback,elapsed:playback.elapsed+1};seek=render(playback);
    assert.equal(seek.props.value,target,'normal telemetry does not overwrite the drag');
    const count=calls.length;
    const release={target:{value:String(target)},currentTarget:{value:String(target)}};
-   (kind==='bar'?seek.props.onMouseUp:seek.props.onPointerUp)(release);
+   seek.props.onPointerUp(kind==='bar'?{...release,pointerId:1}:release);
    await flush();assert.deepEqual(calls.slice(count),[['seek_playback',{seconds:target}]]);
-   // The other compatibility event cannot submit another request.
-   assert.equal(kind==='bar'?seek.props.onPointerUp:seek.props.onMouseUp,undefined);
+   assert.equal(typeof seek.props.onPointerUp,'function');
+   assert.equal(seek.props.onMouseUp,undefined);
    playback={...playback,elapsed:target+.073};render(playback);
    playback={...playback,elapsed:target+.157};render(playback);
    acknowledge();await flush();render(playback);
@@ -198,10 +198,10 @@ test('all three seek controls preserve paused/stopped state and never compensate
  for(const kind of ['bar','embedded','detached'])for(const state of ['pause','stop']){
   const calls=[];const render=seekControlHarness(kind,async(command,args)=>{calls.push([command,args]);throw new Error('synthetic seek rejection');});
   const playback={...snapshot.playback,state};let seek=render(playback);
-  (kind==='bar'?seek.props.onMouseDown:seek.props.onPointerDown)();seek=render(playback);
+  seek.props.onPointerDown(kind==='bar'?{pointerId:1,currentTarget:{value:String(seek.props.value)}}:undefined);seek=render(playback);
   seek.props.onChange({target:{value:'62.5'}});seek=render(playback);
   const release={target:{value:'62.5'},currentTarget:{value:'62.5'}};
-  (kind==='bar'?seek.props.onMouseUp:seek.props.onPointerUp)(release);
+  seek.props.onPointerUp(kind==='bar'?{...release,pointerId:1}:release);
   await flush();render(playback);
   assert.deepEqual(calls,[['seek_playback',{seconds:62.5}]]);assert.equal(playback.state,state);
  }
@@ -276,11 +276,12 @@ test('detached requests require runtime/transition and reject delayed activation
  const {NowPlayingWindow}=compile('components/NowPlayingWindow.tsx',{'react':hooks,'./NowPlayingHost':{NowPlayingHost:()=>null},'@tauri-apps/api/event':{listen:async(name,fn)=>{handlers.set(name,fn);return()=>handlers.delete(name);},emitTo:async(target,event,payload)=>replies.push([event,payload])},'../services/nowPlayingWindow':{HOST_REQUEST_EVENT:'request',HOST_REPLY_EVENT:'reply',NAVIGATE_EVENT:'navigate',NOW_PLAYING_READY_EVENT:'ready',NOW_PLAYING_SNAPSHOT_EVENT:'snapshot',REINCORPORATE_EVENT:'reincorporate'}});
  const render=()=>{cursor=0;return NowPlayingWindow();};render();const cleanup=effects[0]();await flush();
  handlers.get('snapshot')({payload:snapshot});
+ const hostElement=tree=>Array.isArray(tree.props.children)?tree.props.children[0]:tree;
  const request=data=>handlers.get('request')({payload:data});const target={...owner,host:'now-playing'};
  request({action:'activate',requestId:'a',runtime:'wrong',owner:target,transition:1});assert.equal(replies.at(-1)[1].ok,false);
- request({action:'activate',requestId:'b',runtime:'synthetic-session',owner:target,transition:2});const active=render();assert.equal(active.props.owner,target);active.props.onReady(target);await flush();assert.equal(replies.at(-1)[1].requestId,'b');assert.equal(replies.at(-1)[1].ok,true);
- request({action:'suspend',requestId:'c',runtime:'synthetic-session',transition:3});assert.equal(render().props.owner,null);
- active.props.onReady(target);request({action:'activate',requestId:'d',runtime:'synthetic-session',owner:target,transition:2});assert.equal(render().props.owner,null);assert.equal(replies.at(-1)[1].ok,false);cleanup();assert.equal(handlers.size,0);
+ request({action:'activate',requestId:'b',runtime:'synthetic-session',owner:target,transition:2});const active=hostElement(render());assert.equal(active.props.owner,target);active.props.onReady(target);await flush();assert.equal(replies.at(-1)[1].requestId,'b');assert.equal(replies.at(-1)[1].ok,true);
+ request({action:'suspend',requestId:'c',runtime:'synthetic-session',transition:3});assert.equal(hostElement(render()).props.owner,null);
+ active.props.onReady(target);request({action:'activate',requestId:'d',runtime:'synthetic-session',owner:target,transition:2});assert.equal(hostElement(render()).props.owner,null);assert.equal(replies.at(-1)[1].ok,false);cleanup();assert.equal(handlers.size,0);
 });
 test('App uses one visible primary control set, keeps previous page mounted and gates the shared drawer',()=>{
  const source=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');const ast=ts.createSourceFile('App.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);let bar,embedded,page;

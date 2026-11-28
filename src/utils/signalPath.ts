@@ -2,6 +2,18 @@ import type { AppConfig } from "../types/config";
 import type { ConfiguredSignalRoute, MpdHealth, PlaybackStatus } from "../types/audio";
 import { interpretLegacyAudioRoute } from "./audioRoute.ts";
 
+function isPhysicalSignalAlsaEndpoint(endpoint: unknown): boolean {
+  if (typeof endpoint !== "string") return false;
+  const match = /^hw:(?:CARD=)?([A-Za-z0-9_-]{1,32}),(?:DEV=)?([0-9]{1,3})$/.exec(endpoint);
+  if (!match) return false;
+  const [, card, deviceText] = match;
+  const cardNumber = /^[0-9]+$/.test(card) ? Number(card) : null;
+  const device = Number(deviceText);
+  if ((cardNumber !== null && (!Number.isSafeInteger(cardNumber) || cardNumber > 1023))
+    || device > 255) return false;
+  return true;
+}
+
 // Only a known ALSA hardware identifier may cross the window boundary here.
 // Arbitrary PCM names can contain private paths or plugin configuration.
 export function configuredSignalRoute(config: AppConfig | null): ConfiguredSignalRoute | null {
@@ -9,8 +21,7 @@ export function configuredSignalRoute(config: AppConfig | null): ConfiguredSigna
   const route = interpretLegacyAudioRoute(config.audio_output_type, config.alsa_device).route;
   const shared = route.access === "shared";
   const configuredDevice = route.destination.kind === "device" ? route.destination.deviceId : "default";
-  const endpoint = /^hw:(?:CARD=)?[A-Za-z0-9_]+,(?:DEV=)?\d+$/.test(configuredDevice)
-    ? configuredDevice : null;
+  const endpoint = isPhysicalSignalAlsaEndpoint(configuredDevice) ? configuredDevice : null;
   return { mode: shared ? "shared" : "direct", endpoint: shared ? "default" : endpoint };
 }
 
@@ -67,9 +78,9 @@ export function signalPathInformation(status: PlaybackStatus, health: MpdHealth)
 export function observedAlsaOutput(route: ConfiguredSignalRoute | null, status: PlaybackStatus, health: MpdHealth) {
   const output = status.output_observation;
   const endpoint = route?.endpoint;
-  const match = typeof endpoint === "string" ? /^hw:(?:CARD=)?[A-Za-z0-9_-]{1,32},(?:DEV=)?([0-9]{1,3})$/.exec(endpoint) : null;
+  const validEndpoint = isPhysicalSignalAlsaEndpoint(endpoint);
   if (health.state !== "available" || status.state !== "play" || status.snapshot_consistent === false
-    || route?.mode !== "direct" || !match || Number(match[1]) > 255
+    || route?.mode !== "direct" || !validEndpoint
     || output?.state !== "observed" || output.configured_endpoint !== endpoint
     || !Number.isInteger(output.card) || output.card < 0 || output.card > 1023
     || !Number.isInteger(output.device) || output.device < 0 || output.device > 255

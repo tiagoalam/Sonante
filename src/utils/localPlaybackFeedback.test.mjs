@@ -43,7 +43,10 @@ function load(path){
  if(cache.has(path))return cache.get(path);
  const module={};cache.set(path,module);
  const source=readFileSync(path,'utf8');
- const js=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2022}}).outputText;
+ // The component uses Vite's import.meta.env.DEV gate. This focused CommonJS
+ // harness runs under Node, so model the production build as non-development.
+ const harnessSource=source.replaceAll('import.meta.env.DEV','false');
+ const js=ts.transpileModule(harnessSource,{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2022}}).outputText;
  const localRequire=name=>{
   if(name in replacements)return replacements[name];
   if(!name.startsWith('.'))return nativeRequire(name);

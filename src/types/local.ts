@@ -30,6 +30,11 @@ export interface LocalAlbum {
   tag_presence?: LocalAlbumTagPresence | null;
   /** Why SQLite grouped this release according to the legacy Local rules. */
   grouping_notes?: string[];
+  /** Catalog media kind; only stereo SACD areas use the dedicated player route. */
+  media_kind?: "sacd_iso";
+  area_slot?: "stereo" | "multichannel";
+  channel_count?: number;
+  playback_available?: boolean;
 }
 
 export interface LocalAlbumDisc {

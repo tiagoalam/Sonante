@@ -217,7 +217,8 @@ test("navigation, playback, seek, volume and actions retain their handlers", asy
   await click(t("player.previous")); await click(t("player.pause")); await click(t("player.next"));
   const ranges = all.filter(node => node.type === "input" && node.props.type === "range");
   assert.equal(ranges.length, 2);
-  await ranges[0].props.onMouseUp({ target: { value: "42.5" } });
+  ranges[0].props.onPointerDown({ pointerId: 1, currentTarget: { value: "12" } });
+  await ranges[0].props.onPointerUp({ pointerId: 1, currentTarget: { value: "42.5" } });
   await ranges[1].props.onChange({ target: { value: "25" } });
   await click(t("player.mute")); await click(t("player.openNowPlaying")); await click(t("player.queue"));
   assert.deepEqual(calls, [["album"], ["album"], ["artist"], ["previous"], ["togglePlay"], ["next"], ["seek", 42.5], ["setVolume", 25], ["setSharedMute", { muted: true, token: status.volume.shared_token }], ["now-playing"], ["queue"]]);

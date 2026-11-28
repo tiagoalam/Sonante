@@ -321,7 +321,7 @@ fn isolated_continuity_actor_probe() {
     assert_eq!(root.parent(),Some(std::path::Path::new("/tmp")));assert!(root.file_name().unwrap().to_string_lossy().starts_with("seq-"));
     assert_eq!(std::env::var("XDG_RUNTIME_DIR").unwrap(),root.to_string_lossy());assert_eq!(std::env::var("PIPEWIRE_REMOTE").unwrap(),"sonante-eq-isolated");
     let state=State::new();let failures=Arc::new(AtomicU64::new(0));let count=failures.clone();
-    let prepared=state.prepare(crate::equalizer::flat_preset(),Arc::new(move||{count.fetch_add(1,Ordering::SeqCst);})).unwrap();
+    let prepared=state.prepare(crate::equalizer::flat_preset(),Arc::new(move|_,_|{count.fetch_add(1,Ordering::SeqCst);})).unwrap();
     state.commit().unwrap();state.observe_playing(true);
     fs::write(root.join("actor-ready.json"),json!({"pipe":prepared.pipe}).to_string()).unwrap();
     let deadline=Instant::now()+Duration::from_secs(25);let mut checked=false;
@@ -341,7 +341,7 @@ fn isolated_continuity_actor_probe() {
 #[ignore = "explicit private A/B capture and lifecycle proof only"]
 fn isolated_comparison_probe() {
  let root=PathBuf::from(std::env::var("SONANTE_EQ_TEST_ROOT").unwrap());assert_eq!(root.parent(),Some(std::path::Path::new("/tmp")));assert!(root.file_name().unwrap().to_string_lossy().starts_with("seq-"));assert_eq!(std::env::var("XDG_RUNTIME_DIR").unwrap(),root.to_string_lossy());assert_eq!(std::env::var("XDG_CONFIG_HOME").unwrap(),root.join("config").to_string_lossy());assert_eq!(std::env::var("PIPEWIRE_REMOTE").unwrap(),"sonante-eq-isolated");
- let source=crate::equalizer::built_in_presets()[2].clone();let state=State::new();let failed=Arc::new(AtomicBool::new(false));let flag=failed.clone();let prepared=state.prepare(source.clone(),Arc::new(move||{flag.store(true,Ordering::Release)})).unwrap();state.commit().unwrap();
+ let source=crate::equalizer::built_in_presets()[2].clone();let state=State::new();let failed=Arc::new(AtomicBool::new(false));let flag=failed.clone();let prepared=state.prepare(source.clone(),Arc::new(move|_,_|{flag.store(true,Ordering::Release)})).unwrap();state.commit().unwrap();
  let mut audio=crate::audio::AudioEngine::new(root.join("mpd.sock").to_str().unwrap(),root.join("media").to_str().unwrap());
  fs::write(root.join("ab-ready.json"),json!({"pipe":prepared.pipe,"source":source,"protection":safety::assess(&source,48000).unwrap(),"reference_dsp":peq::convert_reference(&source,pcm()).unwrap(),"equalized_dsp":peq::convert_preset(&source,pcm()).unwrap(),"reference_cases":crate::equalizer::built_in_presets().iter().map(|p|json!({"preset":p,"protection":safety::assess(p,48000).unwrap(),"dsp":peq::convert_reference(p,pcm()).unwrap()})).collect::<Vec<_>>(),"coefficients":source.bands.iter().filter(|b|b.enabled).map(|b|safety::coefficients(b,48000)).collect::<Vec<_>>()} ).to_string()).unwrap();
  let deadline=Instant::now()+Duration::from_secs(90);let mut last=0;

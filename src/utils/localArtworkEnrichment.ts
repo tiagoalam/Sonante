@@ -1,6 +1,6 @@
 import { logError } from "./frontendDiagnostics.ts";
 import type { LocalAlbum } from "../types/local";
-import type { ArtworkPhase } from "./localArtwork";
+import { onlineArtworkCacheKey, type ArtworkPhase } from "./localArtwork.ts";
 import type { ArtworkProgressChange, ArtworkProgressEntry, ArtworkProgressResult } from "../services/artworkProgress";
 
 export interface ArtworkEnrichmentStatus {
@@ -115,10 +115,11 @@ export class LocalArtworkEnrichment {
     });
   }
 
-  private remember(albumId: string, result: ArtworkProgressResult, onlineComplete: boolean): void {
+  private remember(album: LocalAlbum, result: ArtworkProgressResult, onlineComplete: boolean): void {
     if (!this.progressStore) return;
-    this.persisted?.set(albumId, { result, online_complete: onlineComplete, checked_at: Math.floor(Date.now() / 1000) });
-    this.dirty.push({ album_id: albumId, result, online_complete: onlineComplete });
+    const profileKey = onlineArtworkCacheKey(album);
+    this.persisted?.set(profileKey, { result, online_complete: onlineComplete, checked_at: Math.floor(Date.now() / 1000) });
+    this.dirty.push({ album_id: profileKey, result, online_complete: onlineComplete });
     if (this.dirty.length >= 200) this.flush();
   }
 
@@ -192,7 +193,10 @@ export class LocalArtworkEnrichment {
     const retryIds = new Set<string>();
     for (const album of albums) {
       if (this.resolver.get(album.id)) continue;
-      const previous = this.persisted?.get(album.id);
+      const profileKey = onlineArtworkCacheKey(album);
+      const current = this.persisted?.get(profileKey);
+      const legacy = this.persisted?.get(album.id);
+      const previous = current ?? (legacy && ["local", "embedded"].includes(legacy.result) ? legacy : undefined);
       if (!previous || previous.result === "none") {
         retryIds.add(album.id);
         this.processed.delete(album.id);
@@ -234,16 +238,22 @@ export class LocalArtworkEnrichment {
     this.offlineMissing = new Set([...this.offlineMissing].filter((id) => this.ids.has(id)));
     for (const album of this.albums) {
       if (this.manualRun?.retryIds.has(album.id)) continue;
-      const entry = persisted.get(album.id);
-      if (entry && (["local", "embedded", "ineligible"].includes(entry.result)
-          || entry.online_complete || (entry.result === "none" && !this.onlineEnabled))) {
+      const profileKey = onlineArtworkCacheKey(album);
+      const currentEntry = persisted.get(profileKey);
+      const legacyEntry = persisted.get(album.id);
+      const entry = currentEntry ?? (legacyEntry && (["local", "embedded"].includes(legacyEntry.result)
+        || (legacyEntry.result === "none" && !legacyEntry.online_complete)) ? legacyEntry : undefined);
+      if (entry && (["local", "embedded"].includes(entry.result)
+          || (entry.result === "none" && !entry.online_complete && !this.onlineEnabled)
+          || (currentEntry && (entry.result === "ineligible" || entry.online_complete
+            || (entry.result === "none" && !this.onlineEnabled))))) {
         this.processed.add(album.id);
         if (entry.result === "none" && !entry.online_complete) this.offlineMissing.add(album.id);
       } else if (this.resolver.get(album.id)) {
         this.processed.add(album.id);
         const source = this.resolver.getSource?.(album.id) ?? "local";
         if (source === "online") this.onlineFoundIds.add(album.id);
-        this.remember(album.id, source, source === "online");
+        this.remember(album, source, source === "online");
       }
     }
     this.publish({
@@ -339,7 +349,7 @@ export class LocalArtworkEnrichment {
           const onlineComplete = phase === "online_request" || phase === "online_cache_negative"
             || (phase === "online_cache_positive" && !!cover) || phase === "online_ineligible"
             || (!!cover && this.resolver.getSource?.(album.id) === "online");
-          this.remember(album.id, result, onlineComplete);
+          this.remember(album, result, onlineComplete);
           if (cover && result === "online") this.onlineFoundIds.add(album.id);
         }
         manualRun?.retryIds.delete(album.id);

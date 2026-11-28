@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { PlexCatalogCoordinator } from "./plexCatalogCoordinator.ts";
+import { findCanonicalPlexAlbum, PlexCatalogCoordinator } from "./plexCatalogCoordinator.ts";
 
 const library = key => ({ key, title: `Library ${key}` });
 const album = (id, artist = "Artist") => ({ rating_key: id, artist_rating_key: "artist", title: `Album ${id}`, artist, genres: ["Rock"] });
@@ -14,6 +14,16 @@ function fixture() {
 }
 const allAlbums = snapshot => snapshot.libraries.filter(l=>l.phase==="complete").flatMap(l=>l.albums);
 const loadMany = (c,libraries) => { for(const l of libraries)void c.loadLibrary(l).catch(()=>{}); };
+
+test("canonical album resolution uses source, library and rating key rather than display metadata", () => {
+  const expected = { server_id: "server-a", library_id: "7", rating_key: "42" };
+  const sameTitleDifferentEdition = { ...expected, ...album("43"), server_id: "server-a", library_id: "7", title: "Pet Sounds" };
+  const sameRatingOtherSource = { ...album("42"), server_id: "server-b", library_id: "7", title: "Pet Sounds" };
+  const canonical = { ...album("42"), ...expected, title: "Pet Sounds", year: 1966, thumb: { server_id: "server-a", path: "/art/42" } };
+  assert.equal(findCanonicalPlexAlbum([sameTitleDifferentEdition, sameRatingOtherSource, canonical], expected), canonical);
+  assert.equal(findCanonicalPlexAlbum([sameTitleDifferentEdition], expected), null);
+  assert.equal(findCanonicalPlexAlbum([canonical, { ...canonical }], expected), null);
+});
 
 test("two libraries share browser promises, preserve provenance and reuse complete session inventory", async () => {
   const { coordinator: c, calls } = fixture();

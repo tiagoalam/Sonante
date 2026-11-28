@@ -60,6 +60,7 @@ function fixture(language = "en", initialTab = "about") {
     "react-i18next": { useTranslation: () => ({ t }) },
     "lucide-react": new Proxy({}, { get: (_target, icon) => icon }),
     "@tauri-apps/plugin-opener": { openUrl: async () => {} },
+    "../services/updateChecker": { updateCheckerService: { getAppVersion: async () => "0.7.3", check: async () => ({ status: "up_to_date" }) }, officialReleaseUrl: () => null },
     "./LocalDiagnostics": { LocalDiagnostics: () => null },
     "./KeyboardShortcutsHelp": { KeyboardShortcutsHelp: shortcut },
   }).AboutModal;

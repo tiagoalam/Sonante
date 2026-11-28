@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import type { AnalyzerOwner, NowPlayingSnapshot } from "../types/audio";
 import { NowPlayingHost } from "./NowPlayingHost";
+import { DirectVolumeChoiceDialog } from "./DirectVolumeChoiceDialog";
 import { analyzerOwnerMatches } from "../utils/nowPlayingHosting";
 import { logError } from "../utils/frontendDiagnostics";
 import { HOST_REQUEST_EVENT, HOST_REPLY_EVENT, NAVIGATE_EVENT, NOW_PLAYING_READY_EVENT, NOW_PLAYING_SNAPSHOT_EVENT, REINCORPORATE_EVENT } from "../services/nowPlayingWindow";
@@ -52,7 +53,10 @@ export const NowPlayingWindow: React.FC = () => {
       requests.current.delete(id); void reply(id, true);
     }
   };
-  return <NowPlayingHost snapshot={snapshot} owner={owner} embedded={false} busy={waiting} onReady={ready}
-    onReincorporate={() => { if (waiting || !owner) return; setWaiting(true); void emitTo("main", REINCORPORATE_EVENT, { runtime }).catch(err => { setWaiting(false); logError("now-playing.open", err); }); }}
-    onNavigate={view => { if (!waiting) void emitTo("main", NAVIGATE_EVENT, { runtime, view }).catch(err => logError("now-playing.open", err)); }} />;
+  return <>
+    <NowPlayingHost snapshot={snapshot} owner={owner} embedded={false} busy={waiting} onReady={ready}
+      onReincorporate={() => { if (waiting || !owner) return; setWaiting(true); void emitTo("main", REINCORPORATE_EVENT, { runtime }).catch(err => { setWaiting(false); logError("now-playing.open", err); }); }}
+      onNavigate={view => { if (!waiting) void emitTo("main", NAVIGATE_EVENT, { runtime, view }).catch(err => logError("now-playing.open", err)); }} />
+    <DirectVolumeChoiceDialog />
+  </>;
 };

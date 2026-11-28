@@ -32,6 +32,7 @@ new Function("require", "exports", componentCode)(name => {
   if (name === "./LocalDiagnostics") return { LocalDiagnostics: () => null };
   if (name === "./KeyboardShortcutsHelp") return { KeyboardShortcutsHelp: () => null };
   if (name === "@tauri-apps/plugin-opener") return { openUrl: async url => { opened(url); } };
+  if (name === "../services/updateChecker") return { updateCheckerService: { getAppVersion: async () => "0.7.3", check: async () => ({ status: "up_to_date" }) }, officialReleaseUrl: () => null };
   if (name === "lucide-react") return new Proxy({}, { get: (_target, icon) => icon });
   if (name === "react-i18next") return { useTranslation: () => ({ t: key => key }) };
   throw new Error(`Unexpected AboutModal dependency: ${name}`);

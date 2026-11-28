@@ -3,9 +3,9 @@ import { localAlbumPresentationContext, MAX_PRESENTATION_ALBUMS } from "./localA
 
 export const LOCAL_ALBUM_THUMBNAILS_KEY = "sonante.localAlbumThumbnails.v1";
 export const MAX_THUMBNAILS = 250;
-export const MAX_THUMBNAIL_BYTES = 24 * 1024;
-export const MAX_THUMBNAILS_BYTES = 1024 * 1024;
-export const THUMBNAIL_EDGE = 160;
+export const MAX_THUMBNAIL_BYTES = 512 * 1024;
+export const MAX_THUMBNAILS_BYTES = 4 * 1024 * 1024;
+export const THUMBNAIL_EDGE = 512;
 type ThumbnailStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 type Schedule = (task: () => void) => () => void;
 type RejectReason = "context" | "admission" | "key" | "image_incomplete" | "source_type" | "source_size"
@@ -36,7 +36,7 @@ function albumKey(album: LocalAlbum): string | null {
   return key.length <= 32_768 ? key : null;
 }
 
-// Only bounded JPEG data, including an actual small SOF frame. Never accept
+// Only bounded JPEG data, including an actual bounded SOF frame. Never accept
 // SVG, remote/file/asset URLs or an unbounded image hidden behind a data URL.
 export function validThumbnail(value: unknown): value is string {
   if (typeof value !== "string" || value.length > MAX_THUMBNAIL_BYTES
@@ -84,7 +84,7 @@ export function thumbnailFromLoadedImage(image: HTMLImageElement,
     context.fillStyle = "#202020";
     context.fillRect(0, 0, canvas.width, canvas.height);
     context.drawImage(image, 0, 0, canvas.width, canvas.height);
-    const result = canvas.toDataURL("image/jpeg", 0.7);
+    const result = canvas.toDataURL("image/jpeg", 0.88);
     if (result.length > MAX_THUMBNAIL_BYTES) { reject("thumbnail_size"); return null; }
     if (!validThumbnail(result)) { reject("jpeg_invalid"); return null; }
     return result;
@@ -141,7 +141,7 @@ export class LocalAlbumThumbnails {
       if (raw.length > MAX_THUMBNAILS_BYTES || bytes(raw) > MAX_THUMBNAILS_BYTES) return "oversized";
       let record: unknown;
       try { record = JSON.parse(raw); } catch { return "invalid_record"; }
-      if (!object(record) || record.version !== 1 || !Array.isArray(record.images) || record.images.length > MAX_THUMBNAILS) return "invalid_record";
+      if (!object(record) || record.version !== 2 || !Array.isArray(record.images) || record.images.length > MAX_THUMBNAILS) return "invalid_record";
       if (record.context !== this.context) return "context_mismatch";
       const restored = new Map<string, string>();
       for (const entry of record.images) {
@@ -215,7 +215,7 @@ export class LocalAlbumThumbnails {
   private queueWrite(): void {
     const generation = this.generation;
     this.images = new Map([...this.images].sort(([a], [b]) => this.rank(a) - this.rank(b) || (a < b ? -1 : a > b ? 1 : 0)));
-    const record = () => JSON.stringify({ version: 1, context: this.context, images: [...this.images] });
+    const record = () => JSON.stringify({ version: 2, context: this.context, images: [...this.images] });
     let serialized = record();
     while (this.images.size > MAX_THUMBNAILS || bytes(serialized) > MAX_THUMBNAILS_BYTES) {
       if (this.images.size > MAX_THUMBNAILS) this.stats.evicted_count++; else this.stats.evicted_bytes++;

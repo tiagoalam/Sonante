@@ -70,6 +70,7 @@ enum Purpose {
 #[derive(Default)]
 struct Inner {
     busy: bool,
+    dsp_pending: Option<Arc<dyn crate::shared_dsp::request::Pending>>,
     shutdown: bool,
     next_id: u64,
     next_audio_transition_id: u64,
@@ -260,9 +261,16 @@ impl Coordinator {
         }
     }
 
-    fn admission_error(inner: &Inner) -> Option<String> {
+    fn dsp_pending(inner: &mut Inner) -> bool {
+        if inner.dsp_pending.as_ref().is_some_and(|r| r.resolved()) { inner.dsp_pending = None; }
+        inner.dsp_pending.is_some()
+    }
+    fn admission_error(inner: &mut Inner) -> Option<String> {
+        let dsp_pending = Self::dsp_pending(inner);
         if inner.shutdown {
             Some("A aplicação está sendo encerrada; a transação não foi iniciada.".into())
+        } else if dsp_pending {
+            Some("DSP_REQUEST_PENDING".into())
         } else if inner
             .operation
             .as_ref()
@@ -278,7 +286,7 @@ impl Coordinator {
     /// reader. Busy retains a bounded batch; Uncertain/shutdown never retries.
     pub(crate) fn try_begin_background(&self) -> Result<Transaction<'_>, BackgroundAdmission> {
         let mut inner = self.inner.lock().map_err(|_| BackgroundAdmission::Blocked)?;
-        if Self::admission_error(&inner).is_some() { return Err(BackgroundAdmission::Blocked); }
+        if Self::admission_error(&mut inner).is_some() { return Err(BackgroundAdmission::Blocked); }
         if inner.busy { return Err(BackgroundAdmission::Busy); }
         inner.busy = true;
         Ok(Transaction { coordinator: self, audio_transition_id: None })
@@ -290,7 +298,7 @@ impl Coordinator {
             .lock()
             .map_err(|_| "Controle de Save indisponível.")?;
         loop {
-            if let Some(error) = Self::admission_error(&inner) {
+            if let Some(error) = Self::admission_error(&mut inner) {
                 return Err(error);
             }
             if !inner.busy {
@@ -317,7 +325,7 @@ impl Coordinator {
             .inner
             .lock()
             .map_err(|_| "Controle de Save indisponível.")?;
-        if let Some(error) = Self::admission_error(&inner) {
+        if let Some(error) = Self::admission_error(&mut inner) {
             return Err(error);
         }
         if inner.busy {
@@ -357,6 +365,8 @@ impl Coordinator {
             .lock()
             .map_err(|_| "Controle de Save indisponível.")?;
         if inner.shutdown { return Err(INTERRUPTED.into()); }
+        // Library recovery cannot bypass an unrelated DSP request.
+        if Self::dsp_pending(&mut inner) { return Err("DSP_REQUEST_PENDING".into()); }
         if inner.busy {
             return Err(BUSY.into());
         }
@@ -497,8 +507,8 @@ impl Coordinator {
     /// Same refusal, with actionable playback feedback only after saved
     /// first-run preferences have handed ownership to the catalog worker.
     pub(crate) fn initial_catalog_id(&self) -> Result<Option<String>, String> {
-        let inner = self.inner.lock().map_err(|_| "Playback unavailable")?;
-        if let Some(error) = Self::admission_error(&inner) { return Err(error); }
+        let mut inner = self.inner.lock().map_err(|_| "Playback unavailable")?;
+        if let Some(error) = Self::admission_error(&mut inner) { return Err(error); }
         Ok(inner.operation.as_ref().filter(|op| !op.phase.terminal()
             && matches!(inner.purpose, Purpose::InitialCatalog)).map(|op| op.id.clone()))
     }
@@ -508,11 +518,11 @@ impl Coordinator {
     }
 
     fn reject_active_with_feedback(&self, playback: bool) -> Result<(), String> {
-        let inner = self
+        let mut inner = self
             .inner
             .lock()
             .map_err(|_| "Controle de Save indisponível.")?;
-        if let Some(error) = Self::admission_error(&inner) {
+        if let Some(error) = Self::admission_error(&mut inner) {
             return Err(error);
         }
         if inner
@@ -531,6 +541,52 @@ impl Coordinator {
         }
     }
 
+    // Registered before enqueue; lexical admission does not own unresolved effects.
+    #[allow(dead_code)]
+    pub(crate) fn register_dsp_pending(
+        &self, owner: &Transaction<'_>, record: Arc<dyn crate::shared_dsp::request::Pending>,
+    ) -> Result<(), String> {
+        if !owner.belongs_to(self) { return Err("DSP_PENDING_WRONG_OWNER".into()); }
+        if record.transition().is_some() && record.transition() != owner.audio_transition_id {
+            return Err("DSP_PENDING_WRONG_TRANSITION".into());
+        }
+        let mut inner = self.inner.lock().map_err(|_| "DSP_PENDING_UNAVAILABLE")?;
+        if inner.shutdown || !inner.busy { return Err("DSP_PENDING_NOT_ADMITTED".into()); }
+        if inner.dsp_pending.as_ref().is_some_and(|r| !r.resolved()) { return Err("DSP_REQUEST_PENDING".into()); }
+        inner.dsp_pending = Some(record);
+        Ok(())
+    }
+    #[allow(dead_code)]
+    pub(crate) fn recover_dsp_pending(&self, id: u64) -> Result<DspRecovery<'_>, String> {
+        let mut inner = self.inner.lock().map_err(|_| "DSP_PENDING_UNAVAILABLE")?;
+        if inner.shutdown || inner.busy { return Err("DSP_PENDING_RECOVERY_BUSY".into()); }
+        if !inner.dsp_pending.as_ref().is_some_and(|r| r.id() == id && !r.resolved()) {
+            return Err("DSP_PENDING_STALE".into());
+        }
+        inner.busy = true;
+        Ok(DspRecovery { coordinator: self, id })
+    }
+    pub(crate) fn begin_dsp_finish(&self)->Result<Transaction<'_>,String>{
+        let mut inner=self.inner.lock().map_err(|_|"DSP_PENDING_UNAVAILABLE")?;
+        loop {
+            if let Some(error)=Self::admission_error(&mut inner){return Err(error)}
+            if !inner.busy{inner.busy=true;return Ok(Transaction{coordinator:self,audio_transition_id:None})}
+            inner=self.idle.wait(inner).map_err(|_|"DSP_PENDING_UNAVAILABLE")?;
+        }
+    }
+    pub(crate) fn pending_dsp(&self)->Option<Arc<dyn crate::shared_dsp::request::Pending>> {
+        self.inner.lock().ok()?.dsp_pending.clone().filter(|r|!r.resolved())
+    }
+    pub(crate) fn reconcile_dsp_shutdown(
+        &self, owner:&Transaction<'_>, evidence:crate::shutdown_attempt::Evidence,
+    )->bool {
+        if !owner.belongs_to(self)||owner.audio_transition_id.is_some()||!evidence.complete(){return false;}
+        let mut inner=self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !inner.shutdown||!inner.busy{return false;}
+        if let Some(record)=inner.dsp_pending.as_ref(){record.reconcile_shutdown();}
+        inner.dsp_pending=None;
+        true
+    }
     pub(crate) fn request_shutdown(&self, mark: impl FnOnce()) {
         let mut inner = self
             .inner
@@ -560,6 +616,8 @@ impl Coordinator {
 }
 
 impl Transaction<'_> {
+    pub(crate) fn register_dsp(&self,record:Arc<dyn crate::shared_dsp::request::Pending>)->Result<(),String>{self.coordinator.register_dsp_pending(self,record)}
+    pub(crate) fn transition_id(&self)->Option<u64>{self.audio_transition_id}
     pub(crate) fn belongs_to(&self, coordinator: &Coordinator) -> bool {
         std::ptr::eq(self.coordinator, coordinator)
     }
@@ -612,6 +670,13 @@ impl Transaction<'_> {
 }
 
 impl AudioTransitionHandle {
+    pub(crate) fn register_dsp(&self, record:Arc<dyn crate::shared_dsp::request::Pending>)->Result<(),String>{
+        let mut inner=self.coordinator.inner.lock().map_err(|_|"DSP_PENDING_UNAVAILABLE")?;
+        if inner.shutdown || !inner.busy || inner.active_audio_transition_generation!=Some(self.generation)
+            || record.transition()!=Some(self.generation){return Err("DSP_PENDING_WRONG_OWNER".into())}
+        if Coordinator::dsp_pending(&mut inner){return Err("DSP_REQUEST_PENDING".into())}
+        inner.dsp_pending=Some(record);Ok(())
+    }
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
@@ -641,6 +706,33 @@ fn set_audio_transition_state(
         let can_update = snapshot.state == RouteOperationState::Transitioning
             || (refine_uncertain && snapshot.state == RouteOperationState::Uncertain);
         if can_update { snapshot.state = state; }
+    }
+}
+
+/// Restricted recovery has no route-activation or playback admission methods.
+#[allow(dead_code)]
+pub(crate) struct DspRecovery<'a> { coordinator: &'a Coordinator, id: u64 }
+impl DspRecovery<'_> {
+    pub(crate) fn cleaned(&self, evidence:crate::shutdown_attempt::Evidence)->bool{
+        if !evidence.complete(){return false;}
+        let mut inner=self.coordinator.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(record)=inner.dsp_pending.as_ref().filter(|r|r.id()==self.id){record.reconcile_shutdown();inner.dsp_pending=None;true}else{false}
+    }
+    // The future caller must first reconcile effects/cleanup using FIFO evidence.
+    #[allow(dead_code)]
+    pub(crate) fn reconciled(&self) -> bool {
+        let mut inner = self.coordinator.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.dsp_pending.as_ref().is_some_and(|r| r.id() == self.id && r.reconcile()) {
+            inner.dsp_pending = None;
+            true
+        } else { false }
+    }
+}
+impl Drop for DspRecovery<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.coordinator.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.busy = false;
+        self.coordinator.idle.notify_all();
     }
 }
 
@@ -1141,4 +1233,130 @@ mod tests {
         }
         assert!(state.reserve().is_err());
     }
+}
+
+#[cfg(test)]
+mod dsp_pending_tests {
+    use super::*;
+    use crate::shared_dsp::{request::{Record, Kind, Pending}, Error};
+    #[test]
+    fn pending_survives_transaction_drop_and_blocks_normal_admission() {
+        let coordinator = Coordinator::new();
+        let record = Record::<()>::new(Kind::Commit, Some(7), None);
+        let transaction = coordinator.begin().unwrap();
+        coordinator.register_dsp_pending(&transaction, record.clone()).unwrap();
+        drop(transaction);
+        assert!(coordinator.begin().is_err());
+        assert!(matches!(coordinator.try_begin_background(), Err(BackgroundAdmission::Blocked)));
+        assert!(coordinator.recover_dsp_pending(record.identity.id + 1).is_err());
+        record.finish(Ok(()), false);
+        assert!(coordinator.begin().is_err());
+        let recovery = coordinator.recover_dsp_pending(record.identity.id).unwrap();
+        assert!(coordinator.try_begin_background().is_err());
+        assert!(recovery.reconciled());
+        drop(recovery);
+        drop(coordinator.begin().unwrap());
+        assert!(coordinator.recover_dsp_pending(record.identity.id).is_err());
+    }
+    #[test]
+    fn unresolved_recovery_drop_does_not_clear_the_pending_request() {
+        let coordinator = Coordinator::new();
+        let record = Record::<()>::new(Kind::Prepare, None, None);
+        let tx = coordinator.begin().unwrap();
+        coordinator.register_dsp_pending(&tx, record.clone()).unwrap();
+        drop(tx);
+        record.disconnected();
+        let recovery = coordinator.recover_dsp_pending(record.identity.id).unwrap();
+        assert!(!recovery.reconciled());
+        drop(recovery);
+        assert!(coordinator.begin().is_err());
+        assert!(coordinator.recover_dsp_pending(record.identity.id).is_ok());
+    }
+    #[test]
+    fn record_can_complete_while_lexical_transaction_is_owned_elsewhere() {
+        let coordinator = Coordinator::new();
+        let record = Record::<()>::new(Kind::Apply, Some(7), None);
+        let tx = coordinator.begin().unwrap();
+        coordinator.register_dsp_pending(&tx, record.clone()).unwrap();
+        let worker_record = record.clone();
+        std::thread::spawn(move || { worker_record.running(); worker_record.finish(Ok(()), false); }).join().unwrap();
+        assert_eq!(record.result(), Some(Ok(())));
+        drop(tx);
+        let recovery = coordinator.recover_dsp_pending(record.identity.id).unwrap();
+        assert!(recovery.reconciled());
+    }
+    #[test]
+    fn wrong_coordinator_and_shutdown_cannot_obtain_recovery_admission() {
+        let coordinator = Coordinator::new();
+        let other = Coordinator::new();
+        let tx = other.begin().unwrap();
+        let record = Record::<()>::new(Kind::Stop, Some(7), None);
+        assert!(coordinator.register_dsp_pending(&tx, record.clone()).is_err());
+        drop(tx);
+        let tx = coordinator.begin().unwrap();
+        coordinator.register_dsp_pending(&tx, record.clone()).unwrap();
+        drop(tx);
+        coordinator.request_shutdown(|| {});
+        assert!(coordinator.recover_dsp_pending(record.identity.id).is_err());
+    }
+    #[test]
+    fn mismatched_transition_identity_cannot_register_a_pending_request() {
+        let coordinator = Coordinator::new();
+        let tx = coordinator.begin().unwrap();
+        let record = Record::<()>::new(Kind::Commit, Some(7), Some(999));
+        assert!(coordinator.register_dsp_pending(&tx, record).is_err());
+    }
+    #[test]
+    fn safely_not_started_records_release_the_barrier_and_references() {
+        let coordinator = Coordinator::new();
+        let tx = coordinator.begin().unwrap();
+        let record = Record::<()>::new(Kind::Prepare, None, None);
+        let weak = Arc::downgrade(&record);
+        coordinator.register_dsp_pending(&tx, record.clone()).unwrap();
+        record.finish(Err(Error::Busy), true);
+        assert!(record.resolved());
+        drop(record); drop(tx);
+        drop(coordinator.begin().unwrap());
+        assert!(weak.upgrade().is_none());
+    }
+}
+
+#[cfg(test)]
+mod dsp_shutdown_tests {
+ use super::*;
+ use crate::shared_dsp::request::{Record,Kind,Pending};
+ #[test]fn shutdown_resolves_effects_only_after_full_cleanup_without_ordinary_recovery(){
+  let state=Coordinator::new();let record=Record::<()>::new(Kind::Commit,Some(1),None);
+  let tx=state.begin().unwrap();state.register_dsp_pending(&tx,record.clone()).unwrap();drop(tx);record.disconnected();
+  state.request_shutdown(||{});assert!(state.recover_dsp_pending(record.identity.id).is_err());
+  let shutdown=state.wait_for_idle();assert!(!state.reconcile_dsp_shutdown(&shutdown,crate::shutdown_attempt::Evidence::default()));assert!(!record.resolved());
+  let proof=crate::shutdown_attempt::Evidence{mpd_stopped:true,fifo_released:true,dsp_stopped:true,artifacts_removed:true,residual:false,other_confirmed:true};
+  assert!(state.reconcile_dsp_shutdown(&shutdown,proof));assert!(record.resolved());assert!(record.result().is_none());
+  drop(shutdown);assert!(state.begin().is_err());
+ }
+}
+
+#[cfg(test)]
+mod dsp_route_owner_tests{
+ use super::*;
+ use crate::shared_dsp::request::{Record,Kind};
+ #[test]
+ fn old_route_handle_cannot_register_under_a_new_lexical_transaction(){
+  let coordinator=Arc::new(Coordinator::new());let mut owner=coordinator.begin().unwrap();
+  let route=AudioRoute{destination:crate::audio_route::AudioDestination::SystemDefault,access:crate::audio_route::AudioAccess::Shared,processing:crate::audio_route::AudioProcessing::Equalizer};
+  let id=owner.begin_audio_transition(route,AudioTransitionKind::Equalizer).unwrap();
+  let handle=coordinator.audio_transition_handle(id);owner.mark_audio_transition_uncertain();drop(owner);
+  let _new_owner=coordinator.begin().unwrap();
+  assert!(handle.register_dsp(Record::<()>::new(Kind::Commit,Some(23),Some(id))).is_err());
+  assert!(coordinator.pending_dsp().is_none());
+ }
+ #[test]
+ fn exact_live_route_owner_registers_before_enqueue_and_rejects_wrong_transition(){
+  let coordinator=Arc::new(Coordinator::new());let mut owner=coordinator.begin().unwrap();
+  let route=AudioRoute{destination:crate::audio_route::AudioDestination::SystemDefault,access:crate::audio_route::AudioAccess::Shared,processing:crate::audio_route::AudioProcessing::Equalizer};
+  let id=owner.begin_audio_transition(route,AudioTransitionKind::Equalizer).unwrap();let handle=coordinator.audio_transition_handle(id);
+  assert!(handle.register_dsp(Record::<()>::new(Kind::Commit,Some(23),Some(id+1))).is_err());
+  let record=Record::<()>::new(Kind::Commit,Some(23),Some(id));handle.register_dsp(record.clone()).unwrap();
+  assert_eq!(coordinator.pending_dsp().unwrap().id(),record.identity.id);drop(owner);assert!(coordinator.begin().is_err());
+ }
 }

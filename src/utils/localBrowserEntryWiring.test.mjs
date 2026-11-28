@@ -15,6 +15,12 @@ test("all Local album detail routes use the required catalog-context entry", () 
     "main Local, player navigation, and Explore detail share the Local catalog state");
   assert.match(app, /localBrowserCatalogContext=\{localBrowserCatalogContext\}/g);
   assert.match(history, /<LocalBrowserEntry catalogContext=\{localBrowserCatalogContext\} initialAlbumId=\{currentDetail\.local\}/);
+  assert.match(history, /resolveSqliteAlbumForTrack\(locator\.uri\)/,
+    "History resolves opaque SQLite media through the exact catalog locator before opening the album");
+  assert.match(history, /album: \(\) => loadQueuedAlbum\(entry\.track\)/,
+    "Local History entries expose the same identity-checked whole-album queue action");
+  assert.match(history, /current: \(\) => live\.current === context && sourceLocatorEnabled/,
+    "a source/context change invalidates an in-flight History queue action");
   assert.match(editions, /<LocalBrowserEntry catalogContext=\{localBrowserCatalogContext\} initialAlbumId=\{detail\.album\.id\}/);
   assert.match(search, /<LocalBrowserEntry[\s\S]*?catalogContext=\{\{[\s\S]*?sqliteBacked,[\s\S]*?sqliteSources/);
   assert.doesNotMatch(`${app}\n${history}\n${editions}\n${search}`, /<LocalBrowserView\b/,

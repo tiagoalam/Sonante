@@ -7,9 +7,11 @@ import { logLocalThumbnailDiagnostic } from "./frontendDiagnostics";
 import { sqliteLibrary } from "../services/sqliteLibrary";
 import { isSqliteCatalogEnabled } from "./sqliteExperimentalMode";
 
-const getLocalCover = (path: string) => isSqliteCatalogEnabled() && path.startsWith("sqlite-album://")
-  ? sqliteLibrary.albumCover(path)
-  : audioService.getLocalCover(path);
+const getLocalCover = (path: string) => {
+  if (isSqliteCatalogEnabled() && path.startsWith("sqlite-sacd-album://")) return sqliteLibrary.albumCover(path);
+  if (isSqliteCatalogEnabled() && path.startsWith("sqlite-album://")) return sqliteLibrary.albumCover(path);
+  return audioService.getLocalCover(path);
+};
 
 export const localArtworkResolver = new LocalArtworkResolver(
   getLocalCover,

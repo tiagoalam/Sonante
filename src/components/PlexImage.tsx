@@ -23,6 +23,7 @@ interface PlexImageProps
   cacheScope?: object;
   fallback?: React.ReactNode;
   onLoadError?: () => void;
+  onLoad?: React.ReactEventHandler<HTMLImageElement>;
 }
 
 export const PlexImage: React.FC<PlexImageProps> = ({
@@ -30,6 +31,7 @@ export const PlexImage: React.FC<PlexImageProps> = ({
   cacheScope,
   fallback = null,
   onLoadError,
+  onLoad,
   ...imgProps
 }) => {
   const containerRef = useRef<HTMLSpanElement>(null);
@@ -119,6 +121,7 @@ export const PlexImage: React.FC<PlexImageProps> = ({
         <img
           {...imgProps}
           src={objectUrl}
+          onLoad={onLoad}
           onError={() => {
             const lease = leaseRef.current;
             leaseRef.current = null;

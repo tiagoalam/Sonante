@@ -15,8 +15,15 @@ https://github.com/HEnquist/camilladsp — GPL-3.0-only OR MPL-2.0.
 Default websocket plus pipewire-backend remain enabled with the exact lock/vendor.
 Private curl 8.12.1, fmt 12.0.0, liburing 2.14 and PipeWire client/SPA 0.3.65
 are built from the recorded inputs; Ubuntu package descriptors/original tarballs
-and distribution patches cover the compatibility libraries. Installed licenses
-include distribution copyright files; further original notices remain in sources.
+and distribution patches cover the original compatibility libraries. For the
+0.7.4 Ubuntu/Arch runtime overlay, `SOURCE-MATERIALS.json` pins the original
+Ubuntu 22.04 binary packages `libshout3` 2.4.5-1build3, `libssh2-1`
+1.10.0-3ubuntu0.1, `libsndio7.0` 1.8.1-1.1, and `libtheora0`
+1.1.1+dfsg.1-15ubuntu4 by exact archive URL, size and SHA256. The package
+installs each package's copyright file beside the corresponding private ELF;
+the runtime descriptor separately pins each installed ELF hash and SONAME.
+MPD's sndio output plugin remains compiled in, but the managed Sonante output
+routes continue to select only ALSA/FIFO. Fedora keeps its qualified profile.
 
 These are newly built identities, compiled in Ubuntu 22.04 with GCC 11.4 and
 Rust 1.90 using path remapping. GLIBC <=2.35, GLIBCXX <=3.4.30,

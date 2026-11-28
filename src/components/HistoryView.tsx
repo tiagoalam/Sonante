@@ -6,6 +6,7 @@ import { historyService, type HistoryEntry, type HistoryFile } from "../services
 import { audioService } from "../services/audio";
 import { localAlbumCatalog } from "../utils/localAlbumCatalogSession";
 import { localAlbumForMedia } from "../utils/playerNavigation";
+import { loadQueuedAlbum, resolveSqliteAlbumForTrack } from "../utils/queueAlbumLoader";
 import { usePlaybackAttempt } from "../utils/usePlaybackAttempt";
 import { PlaybackRequestNotice } from "./PlaybackRequestNotice";
 import { useQueueInsertion } from "./QueueInsertionMenu";
@@ -56,11 +57,16 @@ export function HistoryView({ config, plexIdentity, status, active, isPlaybackAv
       const locator = entry.track.media_locator;
       if (!sourceLocatorEnabled(config, locator)) return;
       if (locator?.kind === "local") {
-        const catalog = localAlbumCatalog.getSnapshot();
-        const albums = catalog.loaded ? catalog.albums : await audioService.getLocalAlbums();
-        const album = localAlbumForMedia({ kind: "local", uri: locator.uri, queue_index: 0 }, albums);
-        if (!album) throw "HISTORY_UNAVAILABLE";
-        if (live.current === context) setDetail({ context, local: album.id });
+        const sqliteLocator = locator.uri.startsWith("sqlite-track://") || locator.uri.startsWith("sqlite-cue://");
+        let albumId: string | null;
+        if (sqliteLocator) albumId = (await resolveSqliteAlbumForTrack(locator.uri)).album.id;
+        else {
+          const catalog = localAlbumCatalog.getSnapshot();
+          const albums = catalog.loaded ? catalog.albums : await audioService.getLocalAlbums();
+          albumId = localAlbumForMedia({ kind: "local", uri: locator.uri, queue_index: 0 }, albums)?.id ?? null;
+        }
+        if (!albumId) throw "HISTORY_UNAVAILABLE";
+        if (live.current === context) setDetail({ context, local: albumId });
       } else if (locator?.kind === "navidrome") {
         const navigation = await navidromeService.songNavigation(locator);
         if (live.current === context) setDetail({context,navidrome:{account_id:navigation.account_id,id:navigation.album_id}});
@@ -93,7 +99,11 @@ export function HistoryView({ config, plexIdentity, status, active, isPlaybackAv
     <nav aria-label={t("history.sources")} className="flex gap-3 px-8 py-5">{(["all", "local", "plex", "navidrome"] as const).filter(item => item === "all" || sourceEnabled(config, item)).map(item => <button key={item} type="button" aria-pressed={visibleSource === item} onClick={() => setSource(item)} className={`rounded-lg border px-5 py-2 text-sm ${visibleSource === item ? "border-[color:var(--theme-border-accent,#e5a00d)] bg-[var(--theme-surface-accent,#332b15)]" : "border-[color:var(--theme-border-soft,#333)]"}`}>{t(`history.${item}`)}</button>)}</nav>
     {!data && !error && <p role="status" className="px-8 text-sm">{t("plex.loading")}</p>}
     {data && !entries.length && <p className="px-8 py-10 text-sm text-[color:var(--theme-fg-muted,#888)]">{t("history.empty")}</p>}
-    <ol className="px-8 pb-8">{entries.map(entry => <li key={entry.id} onContextMenu={event => actions.open(event, { track: entry.track })} className="flex items-center gap-4 border-b border-[color:var(--theme-border-soft,#222)] py-3">
+    <ol className="px-8 pb-8">{entries.map(entry => <li key={entry.id} onContextMenu={event => actions.open(event, {
+      track: entry.track,
+      current: () => live.current === context && sourceLocatorEnabled(config, entry.track.media_locator),
+      ...(entry.track.media_locator?.kind === "local" ? { album: () => loadQueuedAlbum(entry.track) } : {}),
+    })} className="flex items-center gap-4 border-b border-[color:var(--theme-border-soft,#222)] py-3">
       <button type="button" className="shrink-0 rounded-lg p-3 hover:bg-[var(--theme-surface-raised,#252525)]" disabled={!active || !isPlaybackAvailable} aria-label={t("history.play", { title: entry.track.title })} onClick={() => void request.run(intent => audioService.playTracks([entry.track], 0, intent))}><Play size={17} /></button>
       <div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold">{entry.track.title}</p><p className="truncate text-xs text-[color:var(--theme-fg-muted,#888)]">{entry.track.artist} · {entry.track.album}</p>
         <p className="mt-1 text-[11px] text-[color:var(--theme-fg-muted,#888)]">{t(`history.${entry.track.media_locator?.kind ?? "local"}`)} · {new Date(entry.played_at).toLocaleString(i18n.language)}</p></div>

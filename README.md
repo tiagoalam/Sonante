@@ -8,9 +8,9 @@
 
 **Your music collection, all together.**
 
-A modern, open-source music player for local albums, Plex and compatible Subsonic/OpenSubsonic servers.
+A modern, open-source music player for enjoying your own albums, Plex and Navidrome in one place.
 
-[**Explore the website**](https://tiagoalam.github.io/Sonante/) · [**Download Sonante**](https://github.com/tiagoalam/Sonante/releases/tag/v0.7.2) · [**Get started**](docs/GETTING_STARTED.md)
+[**Explore the website**](https://tiagoalam.github.io/Sonante/) · [**Download Sonante**](https://github.com/tiagoalam/Sonante/releases/latest) · [**Get started**](docs/GETTING_STARTED.md)
 
 **Available for Linux** · Windows in development
 
@@ -18,11 +18,11 @@ A modern, open-source music player for local albums, Plex and compatible Subsoni
 
 </div>
 
-**Latest stable release: [Sonante 0.7.2](https://github.com/tiagoalam/Sonante/releases/tag/v0.7.2).** Linux packages are available for Ubuntu/Debian, Fedora and Arch.
+**0.7.4 validation candidate — not published.** No 0.7.4 installation packages or public tag are available. The latest public release remains [v0.7.2](https://github.com/tiagoalam/Sonante/releases/tag/v0.7.2).
 
 ## More music. Less searching.
 
-Your albums deserve more than a folder list. Sonante brings your collection together, whether it's stored on your computer, a network drive, Plex or a compatible Subsonic server.
+Your albums deserve more than a folder list. Sonante brings your collection together, whether it's stored on your computer, a network drive, Plex or Navidrome.
 
 Browse your favorite artists, rediscover forgotten albums and spend more time listening.
 
@@ -37,31 +37,31 @@ Browse your favorite artists, rediscover forgotten albums and spend more time li
 
 ## What can Sonante do?
 
-- **Bring your libraries together:** a persistent SQLite catalog for local folders and mounted shares, plus Plex and Subsonic/OpenSubsonic.
+- **Bring your libraries together:** a persistent SQLite catalog for local folders and mounted shares, plus Plex and Navidrome.
 - **Rediscover your collection:** Explore, suggestions, albums, artists, genres and decades.
-- **Create your own listening experience:** personal Collections for Local, Plex and Subsonic albums, alongside queues, favorites and playlists.
+- **Create your own listening experience:** queues, favorites, manual playlists and smart playlists.
 - **Customize your player:** Simple and Full modes, six themes, library layouts and immersive Now Playing screens.
 - **Look after your music:** local album diagnostics and reviewed FLAC metadata editing.
 - **Choose how to listen:** Shared and Direct audio-output options, EQ, audio-device selection and playback controls.
-- **Go further when you want:** WavPack and supported WavPack/CUE albums, online radio, lyrics, Last.fm and ListenBrainz.
+- **Go further when you want:** online radio, Last.fm and ListenBrainz, and optional advanced features.
 
 Some features are specific to certain music sources or interface modes. [See all the details](docs/LINUX_GUIDE.md).
 
-The 0.7.2 Discotheque adds a keyboard-navigable album Carousel. Personal Collections can mix albums from Local, Plex and Subsonic sources. See the [release notes](RELEASE-NOTES.md) and [release source and provenance information](docs/releases/0.7.2/README.md).
-
 ## Download Sonante
 
-[**Get Sonante 0.7.2 for Linux**](https://github.com/tiagoalam/Sonante/releases/tag/v0.7.2) · [Release notes](RELEASE-NOTES.md) · [Checksums and source information](docs/releases/0.7.2/README.md)
+**The latest public Linux release is v0.7.2.**
 
-| Distribution | Package |
+[**Get the latest release for Linux**](https://github.com/tiagoalam/Sonante/releases/latest)
+
+| Distribution | Download |
 | --- | --- |
-| Ubuntu 22.04 or newer and compatible derivatives | `.deb` |
-| Fedora 44 or newer and compatible derivatives | `.rpm` |
-| Current Arch Linux with GLIBC 2.43 compatibility and OpenSSL 3 SONAMEs | `.pkg.tar.zst` |
+| Ubuntu 22.04 or newer, and compatible derivatives (e.g. Linux Mint) | `.deb` |
+| Fedora 43 or newer, and compatible derivatives | `.rpm` |
+| Arch Linux / Manjaro (updated rolling releases) | `.pkg.tar.zst` |
 
-Install the package that matches your distribution. Verify its SHA-256 against `SHA256SUMS.txt` before installation. The listed distributions describe expected compatibility; system library requirements still apply.
+Download the package that matches your distribution and install it using your package manager. The latest release also provides a checksum file for download verification. Versions and derivatives listed here describe expected package compatibility, not a guarantee of testing on every distribution: native library requirements still apply.
 
-**Windows is in development** and is not part of the public release.
+**Windows is being developed** and isn't part of the current public release. Other platforms are not available yet.
 
 ### Updating from an earlier public version
 
@@ -83,7 +83,7 @@ Switch between modes without losing your music collection, playback state or sav
 
 Sonante is open source and actively evolving. If you try it, we'd like to know how it works with your distribution, music library and audio setup.
 
-[**Report a problem**](https://github.com/tiagoalam/Sonante/issues/new/choose) · [Full Linux documentation](docs/LINUX_GUIDE.md)
+[**Report a problem**](https://github.com/tiagoalam/Sonante/issues/new/choose) · [Release notes](RELEASE-NOTES.md) · [Full Linux documentation](docs/LINUX_GUIDE.md)
 
 Please review logs and screenshots before posting them publicly, and remove any personal information or credentials.
 
@@ -92,10 +92,9 @@ Please review logs and screenshots before posting them publicly, and remove any 
 <details>
 <summary><strong>For developers and technical readers</strong></summary>
 
-Sonante is built with React, TypeScript, Tauri and Rust. Linux playback uses a supervised MPD engine and ALSA. The public v0.7.2 source tag includes the application and package build inputs; corresponding sources for bundled runtimes are linked from the release source and provenance guide.
+Sonante is built with React, TypeScript, Tauri and Rust. Linux playback uses a supervised private MPD engine and ALSA.
 
 - [Detailed Linux guide, requirements and source builds](docs/LINUX_GUIDE.md)
-- [AutoEQ import and online catalog notes](docs/autoeq-import.md)
 - [UPnP receiver](docs/UPNP_RECEIVER.md)
 - [Remote-control API](docs/remote-control-api.md)
 - [Gapless validation notes](docs/GAPLESS_VALIDATION.md)

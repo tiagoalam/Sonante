@@ -8,6 +8,8 @@ const local = read("components/LocalBrowserView.tsx");
 const plex = app.slice(app.indexOf("const PlexAlbumCard"), app.indexOf("PlexAlbumCard.displayName"));
 const subsonic = read("components/NavidromeView.tsx");
 const collections = read("components/PersonalCollectionsView.tsx");
+const mosaic = read("components/PersonalCollectionMosaic.tsx");
+const mosaicCache = read("utils/personalCollectionMosaic.ts");
 const selection = read("components/PersonalCollectionSelection.tsx");
 const service = read("services/sqliteLibrary.ts");
 
@@ -19,6 +21,7 @@ test("personal collections are a persisted main section gated by SQLite mode", (
 
 test("source album cards collect only source-scoped identifiers and selection does not trigger album opening", () => {
   assert.match(local, /sqliteBacked && \(album\.id\.startsWith\("sqlite:"\) \|\| album\.id\.startsWith\("sqlite-cue-album:"\)\)/);
+  assert.match(local, /album\.id\.startsWith\("sqlite:"\) \|\| album\.id\.startsWith\("sqlite-cue-album:"\)/, "SACD projections stay outside personal Local collection selection");
   assert.match(plex, /album\.server_id && album\.library_id[\s\S]*?ratingKey: album\.rating_key/);
   assert.match(subsonic, /connectionId, accountId: connection\.account_id, albumId: album\.id/);
   for (const source of [local, plex, subsonic]) assert.match(source, /event\.stopPropagation\(\); collectionSelection\.toggle\(collectionAlbum\)/);
@@ -35,8 +38,12 @@ test("mixed collection management resolves on demand and keeps pending snapshots
   assert.match(collections, /disabled=\{!canOpen\}/);
   assert.match(collections, /member\.title[\s\S]*?member\.artist/);
   assert.match(collections, /collections\.sources\.\$\{member\.source\}/);
-  assert.match(collections, /status === "unresolved"[\s\S]*?collections\.status\.unresolvedHint/);
+  assert.match(collections, /status === "unresolved"/);
+  assert.match(collections, /warningMember === member\.id[\s\S]*?role="note"/);
+  assert.doesNotMatch(collections, /status === "unresolved" && <p/);
   assert.match(collections, /personalCollectionRemove\(selected\.id, member\.id\)/);
+  assert.match(collections, /window\.confirm\(t\("collections\.removeConfirm"/);
+  assert.match(collections, /aria-label=\{warningText\}[\s\S]*?AlertTriangle/);
   assert.match(app, /if \(resolved\.source === "local"\)[\s\S]*?getLocalAlbumTracks\(album\.id\)/);
   assert.match(app, /kind: "plex", view: "album"/);
   assert.match(app, /kind: "navidrome", view: "album"/);
@@ -44,8 +51,30 @@ test("mixed collection management resolves on demand and keeps pending snapshots
   assert.match(collections, /onContextChange\?\.\(\)/);
   assert.match(collections, /previousSourceContext\.current === sourceContext/);
   assert.match(collections, /if \(selected\) void openCollection\(selected\)/);
-  assert.match(app, /collectionSourceContext = useMemo\(\(\) => \(\{\}\), \[plexConnectionIdentity, navidromeConfiguration\.revision, localCatalog\.albums\]\)/);
+  assert.match(app, /collectionSourceContext = useMemo\(\(\) => \(\{[\s\S]*?cacheRevision: JSON\.stringify\(\[sqliteSources\.map\(source => \[source\.id, source\.generation\]\)/);
   assert.doesNotMatch(collections, /personalCollectionRemove[\s\S]{0,150}(?:unavailable|unresolved)/);
+});
+
+test("personal collection overview uses a bounded, visible-only artwork mosaic", () => {
+  assert.match(collections, /chooseCollectionMosaicMembers\(members\)/);
+  assert.match(collections, /data-collection-preview=\{collection\.id\}/);
+  assert.match(collections, /createVisibleResolutionQueue<PersonalCollectionMember>[\s\S]*?sqliteLibrary\.personalCollectionResolve\(member\.collection_id, member\.id\)/);
+  assert.match(collections, /!mosaicEntries\[collectionId\]\?\.cache\?\.fresh/);
+  assert.match(collections, /PersonalCollectionMosaic collection=\{collection\}/);
+  assert.match(mosaic, /composeCollectionMosaicThumbnail\(images\)/);
+  assert.match(mosaic, /cached\?\.image/);
+  assert.match(mosaic, /setBuilt\(\{ baseKey: cacheIdentity\.baseKey, image \}\)/);
+  assert.match(mosaicCache, /MAX_COLLECTION_MOSAICS = 80/);
+  assert.match(mosaicCache, /MAX_COLLECTION_MOSAICS_STORAGE_BYTES = 768 \* 1024/);
+  assert.match(mosaicCache, /COLLECTION_MOSAIC_REVALIDATE_MS/);
+  assert.match(mosaicCache, /collectionMosaicCacheIdentity\([\s\S]*?sourceContextRevision/);
+  assert.match(mosaicCache, /collectionMosaicArtworkKey\([\s\S]*?artwork_revision/);
+  assert.match(mosaicCache, /artwork\.image\.server_id, artwork\.image\.path/);
+  assert.doesNotMatch(mosaicCache, /artwork\?\.session/);
+  assert.match(mosaicCache, /safeMosaicImage[\s\S]*?source\.startsWith\("blob:"\)/);
+  assert.match(collections, /if \(selected\) void openCollection\(selected\);\s*else void loadCollections\(\)/);
+  assert.match(mosaic, /!image && !showArtwork[\s\S]*?Layers3/);
+  assert.match(service, /personalCollectionArtworkCacheNamespace/);
 });
 
 test("collection list and detail expose CRUD while removal remains an explicit user action", () => {
@@ -55,6 +84,7 @@ test("collection list and detail expose CRUD while removal remains an explicit u
   assert.match(collections, /window\.confirm\(t\("collections\.deleteConfirm"/);
   assert.match(collections, /personalCollectionDelete\(id\)/);
   assert.match(collections, /personalCollectionRemove\(selected\.id, member\.id\)/);
+  assert.match(collections, /aria-label=\{t\("collections\.removeAlbum", \{ title: member\.title \}\)\}[\s\S]*?<X size=\{14\}/);
   assert.match(collections, /personalCollectionMembers\(collection\.id\)/);
   assert.match(collections, /collections\.albumCount/);
 });
@@ -64,6 +94,7 @@ test("collection states and selection feedback are translated in English and Bra
     const dictionary = JSON.parse(readFileSync(new URL(`../src/locales/${locale}.json`, import.meta.url), "utf8")).collections;
     for (const key of ["navTitle", "title", "description", "selectedCount_one", "selectedCount_other", "addToCollection", "selectAlbum", "deselectAlbum", "clearSelection", "close", "empty", "emptyMembers", "resultSummary", "sources", "status", "errors"]) assert.ok(dictionary[key], `${locale}: ${key}`);
     for (const status of ["available", "unavailable", "unresolved", "checkFailed"]) assert.ok(dictionary.status[status], `${locale}: status.${status}`);
+    assert.ok(dictionary.removeConfirm, `${locale}: remove confirmation`);
   }
 });
 

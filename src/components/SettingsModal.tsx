@@ -30,6 +30,7 @@ import { UpnpSetting } from "./UpnpSetting";
 import { ScrobblingSetting } from "./ScrobblingSetting";
 import { LyricsOnlinePreference } from "./LyricsOnlinePreference";
 import { UsageModeSetting } from "./UsageModeSetting";
+import { UpdateCheckPreference } from "./UpdateCheckPreference";
 import { fullModeEnabled } from "../utils/usageMode";
 import { ExperimentalFeaturesSetting } from "./ExperimentalFeatures";
 import { AppearanceSetting } from "./AppearanceSetting";
@@ -586,6 +587,7 @@ export const SettingsModal: React.FC<Props> = ({
                 </div>
               </fieldset>
               <UsageModeSetting value={config.usage_mode} disabled={saving} onChange={usage_mode => setConfig({ ...config, usage_mode })} />
+              <UpdateCheckPreference disabled={readOnly || saving} />
             </div>
           </>}
           appearance={<AppearanceSetting />}

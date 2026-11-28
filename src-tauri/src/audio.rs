@@ -215,6 +215,24 @@ pub struct TrackMetadata {
     pub duration: Option<f64>,
 }
 
+/// An owner for temporary playback media that must remain available for any
+/// logical locator still present in the queue (including paused/stopped queues).
+pub(crate) trait QueueMediaResource: Send + Sync {
+    fn owns_transport(&self, locator: &str, uri: &str) -> bool;
+}
+
+pub(crate) fn is_sacd_dsf_transport_uri(uri: &str) -> bool {
+    let Some(rest) = uri.strip_prefix("http://127.0.0.1:") else { return false };
+    let Some((port, route)) = rest.split_once("/s/") else { return false };
+    if !port.parse::<u16>().is_ok_and(|port| port != 0) { return false; }
+    let Some((token, resource)) = route.split_once('/') else { return false };
+    let route_id = resource.strip_prefix('r').and_then(|value| value.strip_suffix(".dsf"));
+    token.len() == 64
+        && token.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        && route_id.is_some_and(|value| value.len() == 2 && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))
+        && !resource.contains(['?', '#', '\0', '\r', '\n'])
+}
+
 fn is_sqlite_mpd_path(path: &str) -> bool {
     Path::new(path).is_absolute() && !path.contains(['\0', '\r', '\n'])
 }
@@ -284,6 +302,8 @@ pub(crate) fn queue_entry_matches_track(entry: &MpdQueueEntry, track: &TrackMeta
     match &track.media_locator {
         Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri) =>
             queue_entry_matches_playback_uri(entry, &track.uri),
+        Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri) =>
+            is_sqlite_mpd_uri_for_locator(uri, &track.uri) && queue_entry_matches_playback_uri(entry, &track.uri),
         Some(MediaLocator::Local { uri }) => uri == &entry.uri && entry.range.is_none(),
         None => track.uri == entry.uri && entry.range.is_none(),
         _ => true,
@@ -322,7 +342,9 @@ fn same_queue_cursor(
 }
 
 fn is_sqlite_mpd_uri_for_locator(locator: &str, uri: &str) -> bool {
-    if crate::sqlite_library::SqliteLibraryState::is_sqlite_cue_locator(locator) {
+    if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(locator) {
+        is_sacd_dsf_transport_uri(uri)
+    } else if crate::sqlite_library::SqliteLibraryState::is_sqlite_cue_locator(locator) {
         parse_cue_range_uri(uri).is_some()
     } else {
         is_sqlite_mpd_path(uri)
@@ -928,6 +950,7 @@ pub struct AudioEngine {
     socket_path: String,
     music_dir: String,
     queue: Vec<TrackMetadata>,
+    queue_media_resources: Vec<Arc<dyn QueueMediaResource>>,
     restored_resume: Option<PlaybackResumeSnapshot>,
     startup_restore: StartupQueueRestore,
     queue_structure_reserved: Arc<AtomicU8>,
@@ -940,6 +963,7 @@ pub struct AudioEngine {
 
 const QUEUE_STRUCTURE_RESERVED: u8 = 1;
 const LOGICAL_RESUME_RESERVED: u8 = 2;
+const MAX_QUEUE_MEDIA_RESOURCES: usize = 16;
 
 /// Excludes structural commands without retaining AudioState during MPD jobs.
 /// An ordinary reservation releases on drop. Destructive owners must prove
@@ -2857,7 +2881,7 @@ impl AudioEngine {
             other => other.as_ref().map(Cow::Borrowed),
         };
         let remote = matches!(track.media_locator, Some(MediaLocator::Plex { .. } | MediaLocator::Navidrome { .. }));
-        let sqlite_local = matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri));
+        let sqlite_local = matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri) || crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri));
         Some(PersistedTrackRef {
             title: &track.title, artist: &track.artist, album: &track.album,
             plex_image: if matches!(track.media_locator, Some(MediaLocator::Navidrome { .. })) { None } else { track.plex_image.as_ref() },
@@ -2924,6 +2948,9 @@ impl AudioEngine {
                             && !Self::contains_plex_token(&track.uri) =>
                     {
                         if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri) {
+                            changed |= !track.uri.is_empty();
+                            track.uri.clear();
+                        } else if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri) {
                             changed |= !track.uri.is_empty();
                             track.uri.clear();
                         }
@@ -3200,6 +3227,7 @@ impl AudioEngine {
             socket_path: socket_path.to_string(),
             music_dir: music_dir.to_string(),
             queue,
+            queue_media_resources: Vec::new(),
             restored_resume,
             startup_restore,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
@@ -3215,6 +3243,39 @@ impl AudioEngine {
         self.ensure_queue_coherent()?;
         if self.cache_persistence_pending { return Err("PLAYBACK_PERSISTENCE_FAILED".into()); }
         Ok(())
+    }
+
+    pub(crate) fn adopt_queue_media_resource(&mut self, resource: Arc<dyn QueueMediaResource>) {
+        self.queue_media_resources.push(resource);
+        self.prune_queue_media_resources();
+    }
+
+    fn queue_owns_sacd_transport(&self, locator: &str, uri: &str) -> bool {
+        self.queue_media_resources.iter().any(|resource| resource.owns_transport(locator, uri))
+    }
+
+    pub(crate) fn retain_uncertain_queue_media_resource(&mut self, resource: Arc<dyn QueueMediaResource>) {
+        // A command-list ACK can leave MPD's actual queue unknown. Keep the
+        // just-issued capability until a later confirmed queue mutation or app shutdown.
+        self.queue_media_resources.push(resource);
+    }
+
+    pub(crate) fn ensure_queue_media_capacity(&self, replacing_queue: bool) -> Result<(), String> {
+        if replacing_queue || self.queue_media_resources.len() < MAX_QUEUE_MEDIA_RESOURCES {
+            Ok(())
+        } else {
+            Err("SACD_PLAYBACK_SESSION_LIMIT".into())
+        }
+    }
+
+    fn prune_queue_media_resources(&mut self) {
+        let transports = self.queue.iter().filter_map(|track| match &track.media_locator {
+            Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri) => Some((uri.as_str(), track.uri.as_str())),
+            _ => None,
+        }).collect::<Vec<_>>();
+        self.queue_media_resources.retain(|resource| {
+            transports.iter().any(|(locator, uri)| resource.owns_transport(locator, uri))
+        });
     }
 
     pub(crate) fn watch_eq_transition(&self) -> EqTransitionWatch {
@@ -3380,6 +3441,10 @@ impl AudioEngine {
         self.ensure_queue_structure_available()?;
         self.playback_intent = self.playback_intent.checked_add(1).ok_or("PLAYBACK_INTENT_EXHAUSTED")?;
         Ok(self.playback_intent.to_string())
+    }
+
+    pub(crate) fn current_playback_intent(&self) -> String {
+        self.playback_intent.to_string()
     }
 
     pub(crate) fn validate_playback_intent(&self, token: &str) -> Result<(), String> {
@@ -4019,6 +4084,11 @@ impl AudioEngine {
         &mut self,
     ) -> Result<DeviceSwitchQueueSnapshot, String> {
         self.ensure_queue_coherent()?;
+        if self.queue.iter().any(|track| matches!(&track.media_locator,
+            Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri)
+                && !self.queue_owns_sacd_transport(uri, &track.uri))) {
+            return Err("SACD_PLAYBACK_SESSION_UNAVAILABLE".into());
+        }
         self.invalidate_playback_intents();
         let owner = self
             .reserve_queue_structure()
@@ -4118,6 +4188,7 @@ impl AudioEngine {
             return Err("LOCAL_SOURCE_REMOVAL_QUEUE_OWNER_INVALID".into());
         }
         self.queue = verified.tracks;
+        self.prune_queue_media_resources();
         self.restored_resume = Some(verified.resume);
         self.startup_restore = StartupQueueRestore::Ready;
         Ok(verified.cache)
@@ -4164,6 +4235,7 @@ impl AudioEngine {
     ) -> Result<(), String> {
         self.require_queue_owner(owner)?;
         self.queue = tracks;
+        self.prune_queue_media_resources();
         self.restored_resume = None;
         self.startup_restore = StartupQueueRestore::Ready;
         Ok(())
@@ -4192,6 +4264,8 @@ impl AudioEngine {
                     .is_some_and(|saved| after.media_locator.as_ref().and_then(crate::navidrome::storage_locator) == Some(saved)),
                 Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri) =>
                     after.media_locator.as_ref() == before.media_locator.as_ref() && is_sqlite_mpd_uri_for_locator(uri, &after.uri),
+                Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri) =>
+                    after.media_locator.as_ref() == before.media_locator.as_ref() && is_sqlite_mpd_uri_for_locator(uri, &after.uri),
                 _ => before.media_locator == after.media_locator && before.uri == after.uri,
             });
         if !matches {
@@ -4201,6 +4275,7 @@ impl AudioEngine {
         self.restore_startup_queue(playback_uris)?;
         // Only publish the live session references after MPD accepts every add.
         self.queue = rebound;
+        self.prune_queue_media_resources();
         Ok(())
     }
 
@@ -4566,7 +4641,7 @@ impl AudioEngine {
             if crate::direct_playback::is_admission_refusal(&error) { return Err(error); }
             self.mark_queue_uncertain(); return Err("PLAYBACK_QUEUE_UNCERTAIN".into());
         }
-        self.queue = vec![track]; self.restored_resume = None;
+        self.queue = vec![track]; self.prune_queue_media_resources(); self.restored_resume = None;
         self.startup_restore = StartupQueueRestore::Ready; self.queue_coherent = true;
         self.cache_persistence_pending = true;
         persist(self).map_err(|_| "PLAYBACK_PERSISTENCE_FAILED".to_string())?;
@@ -4609,6 +4684,8 @@ impl AudioEngine {
             match &track.media_locator {
                 Some(locator @ MediaLocator::Navidrome { .. }) if crate::navidrome::storage_locator(locator).is_some() => {}
                 Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri)
+                    && (track.uri.is_empty() || is_sqlite_mpd_uri_for_locator(uri, &track.uri)) => {}
+                Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri)
                     && (track.uri.is_empty() || is_sqlite_mpd_uri_for_locator(uri, &track.uri)) => {}
                 Some(MediaLocator::Local { uri }) if local_media::is_safe_relative_mpd_uri(uri) && local_media::is_catalog_track_uri(uri) => {}
                 Some(MediaLocator::Plex { server_id, part_key, .. }) if !server_id.trim().is_empty()
@@ -4656,6 +4733,12 @@ impl AudioEngine {
                 Some(MediaLocator::Local { uri: expected }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(expected) => {
                     if track.uri != *uri || !is_sqlite_mpd_uri_for_locator(expected, uri) { return Err("QUEUE_INSERT_INVALID".into()); }
                 }
+                Some(MediaLocator::Local { uri: expected }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(expected) => {
+                    let stereo = sonante_sqlite_catalog::SacdTrackLocator::parse(expected)
+                        .is_ok_and(|locator| locator.area_slot == sonante_sqlite_catalog::SacdAreaSlot::Stereo);
+                    if !stereo { return Err("SACD_MULTICHANNEL_PLAYBACK_UNSUPPORTED".into()); }
+                    if track.uri != *uri || !is_sqlite_mpd_uri_for_locator(expected, uri) { return Err("QUEUE_INSERT_INVALID".into()); }
+                }
                 Some(MediaLocator::Local { uri: expected }) if expected != uri => return Err("QUEUE_INSERT_INVALID".into()),
                 Some(MediaLocator::Plex { .. }) => track.uri.clear(),
                 _ => {}
@@ -4666,6 +4749,7 @@ impl AudioEngine {
         let (before, entries) = Self::queue_insert_snapshot(&mut send).map_err(|_| "QUEUE_INSERT_UNAVAILABLE")?;
         if entries.len() != self.queue.len() || self.queue.iter().zip(&entries).any(|(track, entry)| match &track.media_locator {
             Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri) => !queue_entry_matches_playback_uri(entry, &track.uri),
+            Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri) => !queue_entry_matches_playback_uri(entry, &track.uri) || !is_sqlite_mpd_uri_for_locator(uri, &track.uri) || !self.queue_owns_sacd_transport(uri, &track.uri),
             Some(MediaLocator::Local { uri }) => uri != &entry.uri || entry.range.is_some(),
             None => track.uri != entry.uri || entry.range.is_some(),
             _ => false,
@@ -4760,6 +4844,7 @@ impl AudioEngine {
         // The complete staged structure and ranges are now proven. Update the
         // logical queue and durable cache before resuming a playback we paused.
         self.queue.splice(position..position, tracks);
+        self.prune_queue_media_resources();
         if let Some(saved) = &mut self.restored_resume { if saved.queue_index >= position { saved.queue_index += count; } }
         self.cache_persistence_pending = true;
         persist(self).map_err(|_| "PLAYBACK_PERSISTENCE_FAILED".to_string())?;
@@ -4797,6 +4882,7 @@ impl AudioEngine {
     fn queue_edit_alignment(&mut self, entries: &[MpdQueueEntry]) -> Result<(), String> {
         if entries.len() != self.queue.len() || self.queue.iter().zip(entries).any(|(track, entry)| match &track.media_locator {
             Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri) => !queue_entry_matches_playback_uri(entry, &track.uri),
+                Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri) => !queue_entry_matches_playback_uri(entry, &track.uri) || !is_sqlite_mpd_uri_for_locator(uri, &track.uri) || !self.queue_owns_sacd_transport(uri, &track.uri),
             Some(MediaLocator::Local { uri }) => uri != &entry.uri || entry.range.is_some(), None => track.uri != entry.uri || entry.range.is_some(), _ => false,
         }) { self.mark_queue_uncertain(); return Err("PLAYBACK_QUEUE_UNCERTAIN".into()); }
         Ok(())
@@ -4816,6 +4902,9 @@ impl AudioEngine {
 
     fn sqlite_source_id_from_track(track: &TrackMetadata) -> Result<Option<i64>, String> {
         let Some(MediaLocator::Local { uri }) = &track.media_locator else { return Ok(None) };
+        if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri) {
+            return Ok(sonante_sqlite_catalog::SacdTrackLocator::parse(uri).ok().map(|locator| locator.source_id));
+        }
         crate::sqlite_library::SqliteLibraryState::sqlite_locator_source_id(uri)
     }
 
@@ -4920,6 +5009,7 @@ impl AudioEngine {
             .filter(|(_, entry)| !removed_ids.contains(&entry.id))
             .map(|(track, _)| track.clone()).collect::<Vec<_>>();
         self.queue = retained_tracks;
+        self.prune_queue_media_resources();
         if current_removed { self.restored_resume = None; }
         else if let Some(resume) = &mut self.restored_resume {
             if let Some(index) = prior_resume_id.and_then(|id| expected.iter().position(|entry| entry.id == id)) {
@@ -5013,6 +5103,7 @@ impl AudioEngine {
         })();
         if proof.is_err() { self.mark_queue_uncertain(); return Err("PLAYBACK_QUEUE_UNCERTAIN".into()); }
         self.queue = queue;
+        self.prune_queue_media_resources();
         if let Some(saved) = &mut self.restored_resume {
             if let Some(pos) = resume_id.and_then(|id| expected.iter().position(|entry| entry.id == id)) { saved.queue_index = pos; }
             else { self.restored_resume = None; }
@@ -5067,8 +5158,21 @@ impl AudioEngine {
             if sqlite_locator.is_some_and(|uri| track.uri != *playback_uri || !is_sqlite_mpd_uri_for_locator(uri, playback_uri)) {
                 return Err("SQLITE_TRACK_RESOLUTION_UNCONFIRMED".into());
             }
+            if let Some(MediaLocator::Local { uri }) = &track.media_locator {
+                if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri)
+                    && (!sonante_sqlite_catalog::SacdTrackLocator::parse(uri)
+                        .is_ok_and(|locator| locator.area_slot == sonante_sqlite_catalog::SacdAreaSlot::Stereo)
+                        || track.uri != *playback_uri
+                        || !is_sqlite_mpd_uri_for_locator(uri, playback_uri))
+                {
+                    return Err("SACD_TRACK_RESOLUTION_UNCONFIRMED".into());
+                }
+            }
             Self::sanitize_track_artwork(track);
-            if track.thumb.is_none() && !matches!(track.media_locator, Some(MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. })) {
+            let sacd_transport = matches!(&track.media_locator, Some(MediaLocator::Local { uri })
+                if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri));
+            if track.thumb.is_none() && !sacd_transport
+                && !matches!(track.media_locator, Some(MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. })) {
                 track.thumb = self.resolve_cover(playback_uri);
             }
         }
@@ -5083,7 +5187,29 @@ impl AudioEngine {
         }
         batch.push_str(&format!("play {}\ncommand_list_end", start_index));
 
-        if let Err(error) = send(&batch) {
+        #[cfg(debug_assertions)]
+        let has_sacd_transport = tracks.iter().any(|track|
+            matches!(&track.media_locator, Some(MediaLocator::Local { uri })
+                if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri))
+        );
+        #[cfg(debug_assertions)]
+        if has_sacd_transport {
+            eprintln!("[Sonante] dev.sacd-playback stage=mpd_queue_command outcome=attempted");
+        }
+        let queue_result = send(&batch);
+        #[cfg(debug_assertions)]
+        if has_sacd_transport {
+            match &queue_result {
+                Ok(_) => eprintln!("[Sonante] dev.sacd-playback stage=mpd_queue_command outcome=accepted"),
+                Err(error) => {
+                    let failure_class = if error.starts_with("ACK [") { "mpd_ack" }
+                        else if error == "PLAYBACK_SUPERSEDED" { "superseded" }
+                        else { "transport_or_protocol_unknown" };
+                    eprintln!("[Sonante] dev.sacd-playback stage=mpd_queue_command outcome=not_confirmed failure_class={failure_class}");
+                }
+            }
+        }
+        if let Err(error) = queue_result {
             if crate::direct_playback::is_admission_refusal(&error){return Err(error);}
             // A command list is sequential, never transactional. ACK/lost reply
             // cannot establish which effects ran; retain the last durable cache.
@@ -5103,6 +5229,7 @@ impl AudioEngine {
             return Err("PLAYBACK_QUEUE_UNCERTAIN".into());
         }
         self.queue = tracks;
+        self.prune_queue_media_resources();
         self.restored_resume = None;
         self.startup_restore = StartupQueueRestore::Ready;
         self.queue_coherent = true;
@@ -5241,6 +5368,7 @@ impl AudioEngine {
         if !queue_entries_match(&final_entries, &expected) { self.mark_queue_uncertain(); return Err("PLAYBACK_QUEUE_UNCERTAIN".into()); }
         if send(&format!("play {start_index}")).is_err() { self.mark_queue_uncertain(); return Err("PLAYBACK_QUEUE_UNCERTAIN".into()); }
         self.queue = tracks;
+        self.prune_queue_media_resources();
         self.restored_resume = None;
         self.startup_restore = StartupQueueRestore::Ready;
         self.queue_coherent = true;
@@ -5908,6 +6036,30 @@ impl AudioEngine {
         self.play_index(index, is_shared)
     }
 
+    pub(crate) fn play_sacd_index(
+        &mut self,
+        index: usize,
+        expected_locator: &str,
+        expected_uri: &str,
+        is_shared: bool,
+    ) -> Result<(), String> {
+        self.ensure_queue_structure_available()?;
+        let track = self.queue.get(index).ok_or("QUEUE_INDEX_INVALID")?;
+        let valid_stereo = sonante_sqlite_catalog::SacdTrackLocator::parse(expected_locator)
+            .is_ok_and(|locator| locator.area_slot == sonante_sqlite_catalog::SacdAreaSlot::Stereo);
+        let matches_expected = matches!(
+            &track.media_locator,
+            Some(MediaLocator::Local { uri }) if uri == expected_locator
+        ) && track.uri == expected_uri
+            && valid_stereo
+            && is_sacd_dsf_transport_uri(expected_uri)
+            && self.queue_owns_sacd_transport(expected_locator, expected_uri);
+        if !matches_expected {
+            return Err("SACD_QUEUE_ITEM_CHANGED".into());
+        }
+        self.play_index(index, is_shared)
+    }
+
     pub fn clear_queue(&mut self) -> Result<(), String> {
         self.note_eq_intervention();
         self.ensure_queue_structure_available()?;
@@ -5916,6 +6068,7 @@ impl AudioEngine {
             return Err("PLAYBACK_QUEUE_UNCERTAIN".into());
         }
         self.queue.clear();
+        self.prune_queue_media_resources();
         self.restored_resume = None;
         self.startup_restore = StartupQueueRestore::Ready;
         self.queue_coherent = true;
@@ -6419,6 +6572,138 @@ mod tests {
     use std::thread;
 
     static ALBUM_TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TestSacdQueueResource(Vec<(String, String)>);
+    impl QueueMediaResource for TestSacdQueueResource {
+        fn owns_transport(&self, locator: &str, uri: &str) -> bool {
+            self.0.iter().any(|(owned_locator, owned_uri)| owned_locator == locator && owned_uri == uri)
+        }
+    }
+
+    fn test_sacd_locator(area_slot: sonante_sqlite_catalog::SacdAreaSlot) -> String {
+        sonante_sqlite_catalog::SacdTrackLocator {
+            source_id: 7,
+            relative_path: PathBuf::from("disc.iso"),
+            area_slot,
+            track_number: 1,
+            toc_fingerprint: 0x1234,
+        }.encode().unwrap()
+    }
+
+    fn test_sacd_url() -> String {
+        format!("http://127.0.0.1:43123/s/{}/r00.dsf", "a".repeat(64))
+    }
+
+    #[test]
+    fn sacd_transport_urls_are_loopback_only_and_have_no_extra_capability_data() {
+        let valid = test_sacd_url();
+        assert!(is_sacd_dsf_transport_uri(&valid));
+        for invalid in [
+            valid.replace("127.0.0.1", "localhost"),
+            valid.replace("127.0.0.1", "192.168.1.2"),
+            valid.replace("43123", "0"),
+            format!("{valid}?token=leak"),
+            valid.replace("/r00.dsf", "/../r00.dsf"),
+            valid.replace("/r00.dsf", "/r0A.dsf"),
+        ] {
+            assert!(!is_sacd_dsf_transport_uri(&invalid), "accepted {invalid}");
+        }
+    }
+
+    #[test]
+    fn sacd_queue_resource_survives_a_stopped_queue_and_releases_after_removal() {
+        let locator = test_sacd_locator(sonante_sqlite_catalog::SacdAreaSlot::Stereo);
+        let mut engine = engine_with_track(&test_sacd_url());
+        engine.queue[0].media_locator = Some(MediaLocator::Local { uri: locator.clone() });
+        let resource = Arc::new(TestSacdQueueResource(vec![(locator.clone(), engine.queue[0].uri.clone())]));
+        let weak = Arc::downgrade(&resource);
+        engine.adopt_queue_media_resource(resource);
+        let old_uri = engine.queue[0].uri.clone();
+        let new_uri = old_uri.replace("43123", "43124");
+        engine.queue[0].uri = new_uri.clone();
+        let replacement = Arc::new(TestSacdQueueResource(vec![(
+            match &engine.queue[0].media_locator { Some(MediaLocator::Local { uri }) => uri.clone(), _ => unreachable!() },
+            new_uri,
+        )]));
+        let replacement_weak = Arc::downgrade(&replacement);
+        engine.adopt_queue_media_resource(replacement);
+        assert!(weak.upgrade().is_none(), "superseded capability should be released after replacement");
+        let mut stopped = false;
+        engine.stop_for_sleep_with_io(|command| { assert_eq!(command, "stop"); stopped = true; Ok(vec![]) }).unwrap();
+        assert!(stopped);
+        // Stop changes transport state, not queue ownership; resume, replay
+        // and seek can still use the same capability.
+        assert!(replacement_weak.upgrade().is_some());
+        engine.queue.clear();
+        engine.prune_queue_media_resources();
+        assert!(replacement_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn replacing_sacd_queue_with_flac_releases_its_http_session() {
+        let locator = test_sacd_locator(sonante_sqlite_catalog::SacdAreaSlot::Stereo);
+        let url = test_sacd_url();
+        let mut engine = engine_with_track(&url);
+        engine.queue[0].media_locator = Some(MediaLocator::Local { uri: locator.clone() });
+        let resource = Arc::new(TestSacdQueueResource(vec![(locator, url)]));
+        let weak = Arc::downgrade(&resource);
+        engine.adopt_queue_media_resource(resource);
+
+        let flac = engine_with_track("album/track.flac").queue.remove(0);
+        let mut submitted = String::new();
+        engine.play_tracks_with_io(
+            vec![flac],
+            vec!["album/track.flac".into()],
+            0,
+            |command| {
+                submitted = command.to_owned();
+                Ok(Vec::new())
+            },
+            |_| Ok(()),
+        ).unwrap();
+
+        assert!(submitted.starts_with("command_list_begin\nclear\nadd "));
+        assert!(submitted.contains("play 0\ncommand_list_end"));
+        assert!(weak.upgrade().is_none(), "replacing the queue must stop the old loopback server");
+    }
+
+    #[test]
+    fn sacd_queue_replay_requires_a_stereo_locator_and_live_session_owner() {
+        let locator = test_sacd_locator(sonante_sqlite_catalog::SacdAreaSlot::Stereo);
+        let url = test_sacd_url();
+        let mut engine = engine_with_track(&url);
+        engine.queue[0].media_locator = Some(MediaLocator::Local { uri: locator.clone() });
+        assert_eq!(engine.play_sacd_index(0, &locator, &url, false).unwrap_err(), "SACD_QUEUE_ITEM_CHANGED");
+
+        let wrong_route = Arc::new(TestSacdQueueResource(vec![(locator.clone(), format!("{url}x"))]));
+        engine.adopt_queue_media_resource(wrong_route);
+        assert_eq!(engine.play_sacd_index(0, &locator, &url, false).unwrap_err(), "SACD_QUEUE_ITEM_CHANGED");
+
+        let owner = Arc::new(TestSacdQueueResource(vec![(locator.clone(), url.clone())]));
+        engine.adopt_queue_media_resource(owner);
+        let (socket, server) = fake_mpd_script(vec![("play 0".into(), Some("OK\n".into()))]);
+        engine.socket_path = socket;
+        engine.play_sacd_index(0, &locator, &url, false).unwrap();
+        server.join().unwrap();
+
+        let multichannel = test_sacd_locator(sonante_sqlite_catalog::SacdAreaSlot::Multichannel);
+        assert_eq!(engine.play_sacd_index(0, &multichannel, &url, false).unwrap_err(), "SACD_QUEUE_ITEM_CHANGED");
+    }
+
+    #[test]
+    fn sacd_queue_cache_persists_locator_but_never_the_temporary_http_capability() {
+        let locator = test_sacd_locator(sonante_sqlite_catalog::SacdAreaSlot::Stereo);
+        let mut track = engine_with_track(&test_sacd_url()).queue.remove(0);
+        track.media_locator = Some(MediaLocator::Local { uri: locator.clone() });
+        let bytes = AudioEngine::encode_queue_cache(&[track]).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["tracks"][0]["media_locator"]["uri"], locator);
+        assert!(value["tracks"][0].get("uri").is_none(), "empty temporary transport must be omitted from durable cache");
+        let (restored, changed) = AudioEngine::decode_queue_cache(bytes.as_slice()).unwrap();
+        assert!(!changed);
+        assert_eq!(restored[0].media_locator, Some(MediaLocator::Local { uri: locator }));
+        assert!(restored[0].uri.is_empty());
+    }
 
     #[test]
     fn mpd_volume_metadata_follows_existing_telemetry_without_extra_queries() {
@@ -9041,6 +9326,7 @@ mod tests {
             socket_path: String::new(),
             music_dir: String::new(),
             queue: Vec::new(),
+            queue_media_resources: Vec::new(),
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
@@ -9301,6 +9587,7 @@ mod tests {
                 socket_path: path,
                 music_dir: String::new(),
                 queue: Vec::new(),
+                queue_media_resources: Vec::new(),
                 restored_resume: None,
                 startup_restore: StartupQueueRestore::Ready,
                 queue_structure_reserved: Arc::new(AtomicU8::new(0)),
@@ -9319,6 +9606,7 @@ mod tests {
             socket_path: path,
             music_dir: String::new(),
             queue: Vec::new(),
+            queue_media_resources: Vec::new(),
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
@@ -10440,6 +10728,7 @@ mod tests {
                 uri: uri.to_string(),
                 duration: Some(120.0),
             }],
+            queue_media_resources: Vec::new(),
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
@@ -13916,6 +14205,7 @@ mod tests {
             socket_path: String::new(),
             music_dir: String::new(),
             queue: vec![track],
+            queue_media_resources: Vec::new(),
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
@@ -13966,6 +14256,7 @@ mod tests {
             socket_path: String::new(),
             music_dir: String::new(),
             queue: vec![track],
+            queue_media_resources: Vec::new(),
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
@@ -14007,6 +14298,7 @@ mod tests {
             socket_path: String::new(),
             music_dir: String::new(),
             queue: vec![track],
+            queue_media_resources: Vec::new(),
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
@@ -14647,6 +14939,7 @@ mod tests {
             socket_path: String::new(),
             music_dir: String::new(),
             queue: vec![plex_track()],
+            queue_media_resources: Vec::new(),
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
@@ -14943,6 +15236,7 @@ mod tests {
             socket_path: "/socket/que/não/existe".to_string(),
             music_dir: String::new(),
             queue: Vec::new(),
+            queue_media_resources: Vec::new(),
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),

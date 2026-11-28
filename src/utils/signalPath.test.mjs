@@ -41,6 +41,17 @@ test("configured route projection is minimal and never publishes arbitrary PCM n
   assert.equal(configuredSignalRoute({ ...config, first_run: true }), null);
   assert.deepEqual(Object.keys(configuredSignalRoute(config)), ["mode", "endpoint"]);
 });
+test("configured Signal Path accepts bounded physical ALSA IDs with hyphens", () => {
+  for (const endpoint of ["hw:CARD=USB-DAC,DEV=0", "hw:Audio-USB,255", "hw:0,255", "hw:CARD=A_B-C,DEV=001"]) {
+    assert.equal(configuredSignalRoute({ ...config, alsa_device: endpoint }).endpoint, endpoint);
+  }
+  for (const endpoint of [
+    `hw:CARD=${"A".repeat(33)},DEV=0`, "hw:1024,0", "hw:Card,256", "hw:Card,0000",
+    "hw:../Card,0", "hw:CARD=USB/DAC,DEV=0", "plughw:USB-DAC,0", "/dev/snd/pcmC0D0p",
+  ]) {
+    assert.equal(configuredSignalRoute({ ...config, alsa_device: endpoint }).endpoint, null, endpoint);
+  }
+});
 test("known decoded PCM structures are parsed, without codec or source quality inference", () => {
   for (const [value, rate, bits] of [["44100:16:2", 44.1,16], ["96000:24:2",96,24], ["192000:24:2",192,24]]) {
     assert.deepEqual(parseReportedMpdFormat(value), { kind: "pcm", rateKhz: rate, bits, channels: 2 });
@@ -156,6 +167,7 @@ test("Now Playing receives route changes through the existing snapshot event and
   let fullscreen = false;
   const dependencies = {
     "./TrackLyrics": { TrackLyrics: () => null },
+    "./DirectVolumeChoiceDialog": { DirectVolumeChoiceDialog: () => null },
     "./SleepTimerControl": { SleepTimerControl: () => null },
     "./NowPlayingImmersive": { NowPlayingImmersive: ({children}) => React.createElement("main",null,children) },
     "../utils/nowPlayingLayout": layoutHelpers, "./NowPlayingLayoutPicker": { NowPlayingLayoutPicker: () => null }, "./visualizer/PsychoVisualizer": { PsychoVisualizer: () => null },
@@ -316,6 +328,17 @@ test("effective ALSA observation rejects stale, inconsistent, shared and malform
     [route, { ...playback, output_observation: { ...output, card: -1 } }, health],
     [route, playback, { state: "unavailable" }],
   ]) assert.equal(observedAlsaOutput(selected, current, liveHealth), null);
+});
+
+test("hyphenated ALSA card identity still requires an exact bounded live observation", () => {
+  const endpoint = "hw:CARD=USB-DAC,DEV=1";
+  const route = configuredSignalRoute({ ...config, alsa_device: endpoint });
+  const output = { state: "observed", configured_endpoint: endpoint, card: 2, device: 1, subdevice: 0, format: "S32_LE", rate: 192000, channels: 2 };
+  assert.deepEqual(observedAlsaOutput(route, { ...status, output_observation: output }, health), output);
+  for (const invalidEndpoint of ["hw:CARD=USB-DAC-LONG-LONG-LONG-LONG-LONG-LONG,DEV=1", "hw:1024,1", "hw:Card,256"]) {
+    const staleRoute = { mode: "direct", endpoint: invalidEndpoint };
+    assert.equal(observedAlsaOutput(staleRoute, { ...status, output_observation: { ...output, configured_endpoint: invalidEndpoint } }, health), null);
+  }
 });
 
 test("DSD transport remains visible only when engine, MPD transport and observed ALSA agree", async () => {

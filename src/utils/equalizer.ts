@@ -62,7 +62,7 @@ function cascadeBound(p:EqPreset,rate:number,product:number):number {
 export function protection(p:EqPreset,rate=48000):import('../types/equalizer').Protection|null {
  if(!validDraft(p)||!Number.isFinite(rate)||rate<=0)return null;let product=1;
  for(const b of p.bands){const l=impulseBound(b,rate);if(l===null)return null;product*=l;}
- const db=20*Math.log10(cascadeBound(p,rate,product)),resampler=20*Math.log10(rate===48000?1:4),effective=Math.min(p.preamp_db,0)-1-db-resampler,attenuation=p.preamp_db-effective;
+ const db=20*Math.log10(cascadeBound(p,rate,product)),resampler=20*Math.log10(rate===48000?1:4),allowed=-1-db-resampler,effective=Math.min(p.preamp_db,allowed),attenuation=p.preamp_db-effective;
  if(!Number.isFinite(attenuation)||attenuation>48)return null;
  return{requested_preamp_db:p.preamp_db,effective_preamp_db:effective,attenuation_db:attenuation,filter_bound_db:db,resampler_bound_db:resampler,ceiling_db:-1};
 }

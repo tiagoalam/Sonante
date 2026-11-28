@@ -7,6 +7,15 @@ export type ArtworkPhase = "online_request" | "online_cache_positive" | "online_
 export type CurrentFlag = boolean | (() => boolean);
 const current = (flag: CurrentFlag): boolean => typeof flag === "function" ? flag() : flag;
 
+// Keep this JSON tuple in sync with OnlineAlbumCoverRequest::cache_key in Rust.
+// JSON provides unambiguous field boundaries and preserves older progress keys.
+export function onlineArtworkCacheKey(album: Pick<LocalAlbum, "id" | "title" | "artist" | "year">): string {
+  const yearText = album.year?.trim() ?? "";
+  const year = /^[0-9]{4}$/.test(yearText) && Number(yearText) >= 1850 && Number(yearText) <= 2100
+    ? yearText : null;
+  return JSON.stringify([album.id.trim(), album.title.trim(), album.artist.trim(), year]);
+}
+
 const onlineInFlight = new Map<string, Promise<string | null>>();
 
 export function artworkReadBlocked(updating: boolean, catalog: {
@@ -24,11 +33,12 @@ export class LocalArtworkResolver {
   private readonly maxCached: number;
   private readonly covers = new Map<string, string>();
   private readonly coverSources = new Map<string, "local" | "online">();
+  private readonly onlineSearchKeys = new Map<string, string>();
   // Persisted SQLite art is intentionally a small, presentation-only image.
   // Keep that distinction so playback can upgrade it to the validated source
   // artwork without changing the fast thumbnail path used by album cards.
   private readonly presentationOnly = new Set<string>();
-  private readonly inFlight = new Map<string, { generation: number; promise: Promise<string | null>; getPhase: () => ArtworkPhase | undefined; consumers: Set<() => boolean> }>();
+  private readonly inFlight = new Map<string, { generation: number; searchKey: string; promise: Promise<string | null>; getPhase: () => ArtworkPhase | undefined; consumers: Set<() => boolean> }>();
   private generation = 0;
   private blocked = false;
   private catalog: readonly LocalAlbum[] | null = null;
@@ -102,6 +112,15 @@ export class LocalArtworkResolver {
   }
 
   setContext(blocked: boolean, catalog: readonly LocalAlbum[]): void {
+    const currentById = new Map(catalog.map(album => [album.id, album]));
+    for (const [albumId, searchKey] of this.onlineSearchKeys) {
+      const currentAlbum = currentById.get(albumId);
+      if (currentAlbum && onlineArtworkCacheKey(currentAlbum) === searchKey) continue;
+      this.onlineSearchKeys.delete(albumId);
+      this.covers.delete(albumId);
+      this.coverSources.delete(albumId);
+      this.presentationOnly.delete(albumId);
+    }
     if (this.blocked === blocked && this.catalog === catalog) return;
     this.blocked = blocked;
     this.catalog = catalog;
@@ -143,21 +162,32 @@ export class LocalArtworkResolver {
       if (oldest) {
         this.covers.delete(oldest);
         this.coverSources.delete(oldest);
+        this.onlineSearchKeys.delete(oldest);
         this.presentationOnly.delete(oldest);
       }
     }
     this.covers.set(albumId, cover);
     this.coverSources.set(albumId, source);
+    if (source === "online") {
+      const album = this.catalog?.find(candidate => candidate.id === albumId);
+      if (album) this.onlineSearchKeys.set(albumId, onlineArtworkCacheKey(album));
+    } else this.onlineSearchKeys.delete(albumId);
     this.presentationOnly.delete(albumId);
     this.listeners.get(albumId)?.forEach((listener) => listener(cover));
   }
 
   resolve(album: LocalAlbum, onlineEnabled: CurrentFlag, libraryUpdating: CurrentFlag, onPhase?: (phase: ArtworkPhase) => void, consumerActive: CurrentFlag = true, background = false, preferOriginal = false): Promise<string | null> {
+    const searchKey = onlineArtworkCacheKey(album);
     const cached = this.get(album.id);
-    if (cached && !(preferOriginal && this.presentationOnly.has(album.id))) return Promise.resolve(cached);
+    if (cached && this.coverSources.get(album.id) === "online" && this.onlineSearchKeys.get(album.id) !== searchKey) {
+      this.covers.delete(album.id); this.coverSources.delete(album.id); this.onlineSearchKeys.delete(album.id);
+    }
+    const currentCached = this.get(album.id);
+    if (currentCached && !(preferOriginal && this.presentationOnly.has(album.id))) return Promise.resolve(currentCached);
     const generation = this.generation;
     const contextBlocked = () => this.blocked || generation !== this.generation || current(libraryUpdating)
-      || (this.catalog !== null && !this.catalog.includes(album));
+      || (this.catalog !== null && (!this.catalog.includes(album)
+        || !this.catalog.some(candidate => candidate.id === album.id && onlineArtworkCacheKey(candidate) === searchKey)));
     if (contextBlocked() || !current(consumerActive)) {
       onPhase?.("deferred");
       return Promise.resolve(null);
@@ -172,7 +202,8 @@ export class LocalArtworkResolver {
       }).finally(() => entry.consumers.delete(interested));
     };
     const inFlight = this.inFlight.get(album.id);
-    if (inFlight?.generation === generation && inFlight.getPhase() !== "deferred") return observe(inFlight);
+    if (inFlight?.generation === generation && inFlight.searchKey === searchKey
+      && inFlight.getPhase() !== "deferred") return observe(inFlight);
     const consumers = new Set([interested]);
     const blocked = () => contextBlocked() || !Array.from(consumers).some(consumer => consumer());
     let phase: ArtworkPhase | undefined;
@@ -180,7 +211,10 @@ export class LocalArtworkResolver {
       // A queued card may have disappeared, or its cover may have arrived through another path.
       if (!blocked()) {
         const cached = this.get(album.id);
-        if (cached && !(preferOriginal && this.presentationOnly.has(album.id))) return Promise.resolve(cached);
+        if (cached && !(preferOriginal && this.presentationOnly.has(album.id))
+          && (this.coverSources.get(album.id) !== "online" || this.onlineSearchKeys.get(album.id) === searchKey)) {
+          return Promise.resolve(cached);
+        }
       }
       return lookupAlbumArtwork(album, this.getLocalCover, this.getOnlineCover, onlineEnabled, blocked, this.getOnlineCacheStatus, (nextPhase) => {
         phase = nextPhase;
@@ -197,7 +231,7 @@ export class LocalArtworkResolver {
         phase = "deferred"; onPhase?.(phase); return this.get(album.id);
       })
       .finally(() => { if (this.inFlight.get(album.id)?.promise === pending) this.inFlight.delete(album.id); });
-    const entry = { generation, promise: pending, getPhase: () => phase, consumers };
+    const entry = { generation, searchKey, promise: pending, getPhase: () => phase, consumers };
     this.inFlight.set(album.id, entry);
     return observe(entry);
   }
@@ -205,7 +239,12 @@ export class LocalArtworkResolver {
   // Playback must never wait for an online request already in flight.
   async resolveLocalOnly(album: LocalAlbum, blocked: CurrentFlag = false): Promise<string | null> {
     const cached = this.get(album.id);
-    if (cached) return cached;
+    if (cached && this.coverSources.get(album.id) === "online"
+      && this.onlineSearchKeys.get(album.id) !== onlineArtworkCacheKey(album)) {
+      this.covers.delete(album.id); this.coverSources.delete(album.id); this.onlineSearchKeys.delete(album.id);
+    }
+    const currentCached = this.get(album.id);
+    if (currentCached) return currentCached;
     if (current(blocked)) return null;
     const cover = await lookupAlbumArtwork(album, this.getLocalCover, this.getOnlineCover, false, blocked);
     if (current(blocked)) return null;
@@ -248,10 +287,11 @@ export async function lookupAlbumArtwork(
     onPhase?.("online_request");
   }
 
-  let pending = onlineInFlight.get(album.id);
+  const cacheKey = onlineArtworkCacheKey(album);
+  let pending = onlineInFlight.get(cacheKey);
   if (!pending) {
-    pending = getOnlineCover(album).finally(() => onlineInFlight.delete(album.id));
-    onlineInFlight.set(album.id, pending);
+    pending = getOnlineCover(album).finally(() => onlineInFlight.delete(cacheKey));
+    onlineInFlight.set(cacheKey, pending);
   }
   const cover = await pending;
   return current(libraryUpdating) ? deferred() : cover;

@@ -18,9 +18,6 @@ export function DirectVolumeChoiceDialog() {
     if (state.open && !element.open) element.showModal();
     else if (!state.open && element.open) element.close();
   }, [state.open]);
-  useEffect(() => () => {
-    if (getDirectVolumeChoicePromptSnapshot().open) respondToDirectVolumeChoice(false);
-  }, []);
 
   return <dialog ref={dialog} aria-labelledby={`${id}-title`} aria-describedby={`${id}-description`}
     onCancel={event => { event.preventDefault(); respondToDirectVolumeChoice(false); }}

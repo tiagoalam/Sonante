@@ -92,6 +92,7 @@ export type PersonalCollectionResolution = {
   status: "available" | "unavailable" | "unresolved";
   target: PersonalCollectionTarget | null;
   artwork?: PersonalCollectionArtwork | null;
+  artwork_revision?: string | null;
 };
 
 export type IndexResult = {
@@ -145,17 +146,26 @@ export const sqliteLibrary = {
   tracksForAlbum: (sourceId: number, albumIdentity: string) =>
     invoke<Track[]>("sqlite_library_tracks_for_album", { sourceId, albumIdentity }),
   albumCover: (virtualAlbumPath: string) => {
+    const sacdPrefix = "sqlite-sacd-album://";
     const prefix = "sqlite-album://";
-    if (!virtualAlbumPath.startsWith(prefix)) return Promise.resolve(null);
-    const albumId = virtualAlbumPath.slice(prefix.length).replace(/\/disc\/\d+$/, "");
-    if (!/^(?:sqlite|sqlite-cue-album):\d+:[A-Za-z0-9_-]+$/.test(albumId)) return Promise.resolve(null);
+    const isSacd = virtualAlbumPath.startsWith(sacdPrefix);
+    const selectedPrefix = isSacd ? sacdPrefix : prefix;
+    if (!virtualAlbumPath.startsWith(selectedPrefix) || virtualAlbumPath.length > 65_536) return Promise.resolve(null);
+    const albumId = isSacd
+      ? virtualAlbumPath.slice(selectedPrefix.length)
+      : virtualAlbumPath.slice(selectedPrefix.length).replace(/\/disc\/\d+$/, "");
+    const validAlbumId = isSacd
+      ? /^sqlite-sacd-album:[1-9]\d*:(?:stereo|multichannel):[a-f0-9]{16}:[A-Za-z0-9_-]+$/.test(albumId)
+      : /^(?:sqlite|sqlite-cue-album):\d+:[A-Za-z0-9_-]+$/.test(albumId);
+    if (!validAlbumId) return Promise.resolve(null);
     return invoke<string | null>("sqlite_library_album_cover", { albumId });
   },
   albumForTrack: (trackLocator: string) => {
-    if ((!trackLocator.startsWith("sqlite-track://") && !trackLocator.startsWith("sqlite-cue://")) || trackLocator.length > 16_384) return Promise.resolve(null);
+    if ((!trackLocator.startsWith("sqlite-track://") && !trackLocator.startsWith("sqlite-cue://") && !trackLocator.startsWith("sqlite-sacd://")) || trackLocator.length > 16_384) return Promise.resolve(null);
     return invoke<string | null>("sqlite_library_album_for_track", { trackLocator });
   },
   personalCollections: () => invoke<PersonalCollection[]>("personal_collections_list"),
+  personalCollectionArtworkCacheNamespace: () => invoke<string>("sqlite_library_artwork_cache_namespace"),
   personalCollectionCreate: (name: string) => invoke<number>("personal_collection_create", { name }),
   personalCollectionRename: (id: number, name: string) => invoke<void>("personal_collection_rename", { id, name }),
   personalCollectionDelete: (id: number) => invoke<void>("personal_collection_delete", { id }),

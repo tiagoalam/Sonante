@@ -15,7 +15,7 @@ class DebianSystemNettleTests(unittest.TestCase):
     def setUp(self):
         self.inputs = json.loads(Path('packaging/complete-packages.json').read_text())
 
-    def test_manifest_delta_is_only_private_nettle_for_ubuntu(self):
+    def test_ubuntu_arch_manifest_deltas_are_only_the_reviewed_overlay(self):
         entries = self.inputs['packages']
         base_path = Path(entries['ubuntu']['baseline_descriptor'])
         target_path = Path(entries['ubuntu']['descriptor'])
@@ -26,14 +26,24 @@ class DebianSystemNettleTests(unittest.TestCase):
         self.assertEqual(base['binaries'], target['binaries'], 'MPD executables and hashes remain fixed')
         self.assertEqual(base['resources']['mpd-direct']['lib/libnettle.so.8'],
                          base['resources']['mpd-eq']['lib/libnettle.so.8'])
-        before, after = c.descriptor_files(base_bytes), c.descriptor_files(target_bytes)
-        self.assertEqual(set(before) - set(after), {'lib/libnettle.so.8'})
-        self.assertEqual(set(after) - set(before), set())
-        self.assertEqual({name for name in set(before) & set(after) if before[name] != after[name]}, {'manifest.json'})
+        expected_added = {entry['runtime_path']: entry['library_sha256']
+                          for entry in self.inputs['compatibility_libraries']}
         for runtime in ['mpd-direct', 'mpd-eq']:
+            before, after = set(base['resources'][runtime]), set(target['resources'][runtime])
             self.assertNotIn('lib/libnettle.so.8', target['resources'][runtime])
-            self.assertEqual({k: v for k, v in base['resources'][runtime].items() if k != 'lib/libnettle.so.8'},
-                             target['resources'][runtime])
+            self.assertEqual(before - after, {'lib/libnettle.so.8'})
+            self.assertEqual(after - before, set(expected_added))
+            for name, sha in expected_added.items():
+                self.assertEqual(target['resources'][runtime][name], sha)
+        arch = self.inputs['packages']['arch']
+        arch_base = json.loads(Path(arch['baseline_descriptor']).read_text())
+        arch_target = json.loads(Path(arch['descriptor']).read_text())
+        self.assertEqual(arch_base['binaries'], arch_target['binaries'])
+        for runtime in ['mpd-direct', 'mpd-eq']:
+            before, after = set(arch_base['resources'][runtime]), set(arch_target['resources'][runtime])
+            self.assertEqual(before - after, set())
+            self.assertEqual(after - before, set(expected_added))
+            self.assertIn('lib/libnettle.so.8', arch_target['resources'][runtime])
 
     def test_assembler_removes_only_nettle_and_preserves_mpd_hashes(self):
         mpd = b'fixture mpd'
@@ -77,17 +87,20 @@ class DebianSystemNettleTests(unittest.TestCase):
             self.assertEqual(set(c.descriptor_files(target)),
                              {p.relative_to(runtime).as_posix() for p in runtime.rglob('*') if p.is_file()})
 
-    def test_arch_and_fedora_descriptors_remain_byte_identical_to_baselines(self):
-        for variant in ['arch', 'fedora']:
+    def test_fedora_descriptor_and_historical_arch_profile_remain_unchanged(self):
+        for variant in ['fedora']:
             entry = self.inputs['packages'][variant]
             self.assertEqual(Path(entry['descriptor']).read_bytes(), Path(entry['baseline_descriptor']).read_bytes())
             self.assertEqual(entry['descriptor_sha256'], entry['baseline_descriptor_sha256'])
         pkgbuild = Path('sonante-arch/PKGBUILD').read_text()
-        self.assertIn('install -m644 packaging/qualified-0.5.4/ubuntu-arch.runtime.json packaging/private-runtimes.json', pkgbuild)
+        self.assertIn('install -m644 packaging/arch-private-runtimes.json packaging/private-runtimes.json', pkgbuild)
+        historical = Path('packaging/qualified-0.5.4/ubuntu-arch.runtime.json')
+        self.assertEqual(hashlib.sha256(historical.read_bytes()).hexdigest(),
+                         self.inputs['packages']['arch']['baseline_descriptor_sha256'])
         stage_spec = importlib.util.spec_from_file_location('stage_private_runtimes', 'scripts/stage-private-runtimes.py')
         stage = importlib.util.module_from_spec(stage_spec)
         stage_spec.loader.exec_module(stage)
-        arch_manifest = Path('packaging/qualified-0.5.4/ubuntu-arch.runtime.json')
+        arch_manifest = Path('packaging/arch-private-runtimes.json')
         self.assertEqual(stage.approved_manifest(arch_manifest), arch_manifest.resolve())
         self.assertIn('lib/libnettle.so.8', json.loads(arch_manifest.read_text())['resources']['mpd-direct'])
         verifier_spec = importlib.util.spec_from_file_location('verify_private_runtime_stage', 'scripts/verify-private-runtime-stage.py')

@@ -18,6 +18,15 @@ interface Request {
   reject: (error: unknown) => void;
 }
 
+export function findCanonicalPlexAlbum(
+  albums: readonly PlexAlbum[],
+  identity: { server_id: string; library_id: string; rating_key: string },
+): PlexAlbum | null {
+  const matches = albums.filter(album => album.server_id === identity.server_id
+    && album.library_id === identity.library_id && album.rating_key === identity.rating_key);
+  return matches.length === 1 ? matches[0] : null;
+}
+
 // Session memory only. The traditional Plex browser reuses confirmed per-library inventory.
 export class PlexCatalogCoordinator {
   private state: PlexCatalogSnapshot = { identity: null, serverId: "", libraries: [] };

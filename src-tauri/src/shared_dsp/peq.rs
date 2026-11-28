@@ -288,6 +288,43 @@ mod tests {
     }
 
     #[test]
+    fn every_builtin_converts_to_one_preamp_and_each_enabled_filter_once() {
+        for preset in crate::equalizer::built_in_presets() {
+            crate::equalizer::validate_v1(&preset).unwrap();
+            for rate in [44_100, 48_000, 96_000, 192_000] {
+                let config = convert_preset(&preset, pcm(rate))
+                    .unwrap_or_else(|error| panic!("{} rejected at {rate} Hz: {error:?}", preset.id));
+                let active = preset.bands.iter().filter(|band| band.enabled).count();
+                assert_eq!(config.pipeline.len(), active + 1, "{} at {rate} Hz", preset.id);
+                assert_eq!(config.filters.len(), active + 1, "{} at {rate} Hz", preset.id);
+                let names = names(&config);
+                assert_eq!(names[0], PREAMP_NAME);
+                assert_eq!(names.iter().filter(|name| name.as_str() == PREAMP_NAME).count(), 1);
+                assert_eq!(config.filters[PREAMP_NAME], CamillaFilter::Gain {
+                    parameters: CamillaGain {
+                        gain: super::super::safety::assess(&preset, rate).unwrap().effective_preamp_db,
+                        scale: CamillaGainScale::Db,
+                    },
+                });
+                let rendered = serde_json::to_value(&config).unwrap();
+                let enabled: Vec<_> = preset.bands.iter().filter(|band| band.enabled).collect();
+                for (name, band) in names.iter().skip(1).zip(enabled) {
+                    assert_eq!(rendered["pipeline"].as_array().unwrap().iter()
+                        .filter(|step| step["names"][0].as_str() == Some(name.as_str())).count(), 1, "{} {name}", preset.id);
+                    let kind = match band.filter_type {
+                        EqFilterType::Peak => "Peaking",
+                        EqFilterType::LowShelf => "Lowshelf",
+                        EqFilterType::HighShelf => "Highshelf",
+                    };
+                    assert_eq!(rendered["filters"][name]["parameters"], json!({
+                        "type": kind, "freq": band.frequency_hz, "gain": band.gain_db, "q": band.q,
+                    }), "{} {name}", preset.id);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn peak_shelves_preamp_and_pipeline_serialize_to_camilla_shape() {
         let mut preset = flat_preset();
         preset.bands.truncate(3);
@@ -320,6 +357,32 @@ mod tests {
             value["pipeline"][0],
             json!({"type":"Filter","channels":[0,1],"names":[PREAMP_NAME]})
         );
+    }
+
+    #[test]
+    fn corrected_negative_preamp_is_published_without_mutating_preset() {
+        let mut preset = flat_preset();
+        preset.preamp_db = -6.0;
+        let original = preset.clone();
+        let config = convert_preset(&preset, pcm(48_000)).unwrap();
+        let CamillaFilter::Gain { parameters } = config.filters.get(PREAMP_NAME).unwrap() else {
+            panic!("preamp filter")
+        };
+        assert!((parameters.gain - (-6.0)).abs() < 1e-10);
+        assert_eq!(preset, original);
+
+        preset.bands[0].enabled = true;
+        preset.bands[0].frequency_hz = 1_000.0;
+        preset.bands[0].q = 0.707;
+        preset.bands[0].gain_db = 12.0;
+        let budget = super::super::safety::assess(&preset, 48_000).unwrap();
+        assert!(budget.attenuation_db > 0.0);
+        let config = convert_preset(&preset, pcm(48_000)).unwrap();
+        let CamillaFilter::Gain { parameters } = config.filters.get(PREAMP_NAME).unwrap() else {
+            panic!("preamp filter")
+        };
+        assert!((parameters.gain - budget.effective_preamp_db).abs() < 1e-10);
+        assert!(parameters.gain < -6.0);
     }
 
     #[test]

@@ -258,6 +258,38 @@ test("IPC diagnostics pass safe identifiers only under opt-in and preserve value
   }
 });
 
+test("SACD playback failures expose only fixed stage codes", () => {
+  assert.deepEqual(summarizeDiagnostic("SACD_INDEX_FAILED: /home/private/disc.iso"), {
+    error_type: "string", code: "SACD_INDEX_FAILED",
+  });
+  assert.deepEqual(summarizeDiagnostic("SACD_HTTP_SESSION_FAILED"), {
+    error_type: "string", code: "SACD_HTTP_SESSION_FAILED",
+  });
+  assert.deepEqual(summarizeDiagnostic("SACD_UNKNOWN: /home/private/disc.iso"), {
+    error_type: "string",
+  });
+  assert.doesNotMatch(JSON.stringify(summarizeDiagnostic("SACD_INDEX_FAILED: /home/private/disc.iso")), /private|disc\.iso/);
+});
+
+test("SACD stage diagnostics are development-only, bounded and sanitized", async () => {
+  const source = readFileSync(new URL("./frontendDiagnostics.ts", import.meta.url), "utf8");
+  const env = { DEV: true };
+  const js = ts.transpileModule(source.replaceAll("import.meta.env", JSON.stringify(env)), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const { logSacdPlaybackStage: log } = await import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}`);
+  const previous = console.info, calls = [];
+  console.info = (...args) => calls.push(args);
+  try {
+    log("backend_command", "failed", 27, "SACD_INDEX_FAILED: /home/private/disc.iso");
+    log("unrecognized", "failed", 99, "SACD_HTTP_SESSION_FAILED");
+    assert.deepEqual(calls, [["[Sonante] dev.sacd-playback", {
+      stage: "backend_command", result: "failed", elapsed_ms: 27, code: "SACD_INDEX_FAILED",
+    }]]);
+    assert.doesNotMatch(JSON.stringify(calls), /private|disc\.iso/);
+  } finally { console.info = previous; }
+});
+
 test("Explore diagnostic bursts and retained aliases are bounded", async () => {
   const source = readFileSync(new URL("./frontendDiagnostics.ts", import.meta.url), "utf8");
   const js = ts.transpileModule(source.replaceAll("import.meta.env", '{"DEV":true,"VITE_SONANTE_EXPLORE_DIAGNOSTICS":"1"}'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 } }).outputText;

@@ -12,10 +12,23 @@ const revision = /^pkgrel=([1-9][0-9]*)$/m.exec(read("sonante-arch/PKGBUILD"))?.
 assert.ok(revision, "Arch package revision must be a positive integer");
 const sourceTag = `v${pkg.version}${revision === "1" ? "" : `-r${revision}`}`;
 if (process.env.RELEASE_TAG) assert.equal(process.env.RELEASE_TAG, sourceTag);
-assert.match(
-  read("src/components/AboutModal.tsx"),
-  new RegExp(`t\\("about\\.version", \\{ version: "${pkg.version.replaceAll(".", "\\.")}" \\}\\)`),
-);
+const about = read("src/components/AboutModal.tsx");
+assert.match(about, /updateCheckerService\.getAppVersion\(\)/,
+  "AboutModal must read the installed version through the Tauri command");
+assert.match(about, /\{t\("about\.version", \{ version: installedVersion \}\)\}/,
+  "AboutModal must display the version returned by Tauri");
+assert.doesNotMatch(about, /\b(?:v)?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/,
+  "AboutModal must not pin a release or development version in its source");
+
+const updateChecker = read("src-tauri/src/update_checker.rs");
+assert.match(updateChecker,
+  /fn get_app_version\(app: tauri::AppHandle\) -> String \{\s*app\.package_info\(\)\.version\.to_string\(\)\s*\}/,
+  "The displayed version must come from Tauri's installed package metadata");
+assert.match(updateChecker,
+  /checker\.check\(\s*&app\.package_info\(\)\.version\.to_string\(\)\s*,\s*manual\s*,\s*!cfg!\(debug_assertions\)\s*,/,
+  "Automatic release checks must remain disabled in development builds");
+assert.match(about, /updateCheckerService\.check\(true\)/,
+  "The manual update check in AboutModal must remain connected");
 // API/SONAME 4.1 alone does not guarantee the WebKit 2.40 APIs used by Tauri/Wry.
 for (const dep of ["alsa-utils", "xdg-utils", "xdg-desktop-portal", "libasound2", "libssl3"]) assert.ok(tauri.bundle.linux.deb.depends.includes(dep), dep);
 assert.ok(!tauri.bundle.linux.deb.depends.includes("mpd"), "The private MPD runtime must not pull in the system daemon");

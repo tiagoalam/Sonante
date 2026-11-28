@@ -10,7 +10,7 @@
       "bytes": 83413924,
       "payload_files": 171,
       "descriptor": "packaging/private-runtimes.json",
-      "descriptor_sha256": "13368d6e4e114964f9a80e481ae02e6a2fb1289747ded6232c7562bf675872a4",
+      "descriptor_sha256": "1929d2b73360e67cd8d5ada4f785acf8f6af1b0877f3bd3c8f71375b723ab6d4",
       "baseline_descriptor": "packaging/qualified-0.5.4/ubuntu-arch.runtime.json",
       "baseline_descriptor_sha256": "ad27855332a39f0433cd038813fd5c71ced64cf22fb293e22dd7f24281d94769"
     },
@@ -31,8 +31,8 @@
       "sha256": "c00bb1acc2a4a2f0d126501e1407773e90cbd48ae36d051519f1272c3a0aabc4",
       "bytes": 102845158,
       "payload_files": 171,
-      "descriptor": "packaging/qualified-0.5.4/ubuntu-arch.runtime.json",
-      "descriptor_sha256": "ad27855332a39f0433cd038813fd5c71ced64cf22fb293e22dd7f24281d94769",
+      "descriptor": "packaging/arch-private-runtimes.json",
+      "descriptor_sha256": "7339e38f334e1a4c798b687ec6a2727599fff63bc2be46210f3c81339bf0719c",
       "baseline_descriptor": "packaging/qualified-0.5.4/ubuntu-arch.runtime.json",
       "baseline_descriptor_sha256": "ad27855332a39f0433cd038813fd5c71ced64cf22fb293e22dd7f24281d94769"
     }
@@ -49,18 +49,192 @@
       "url": "https://github.com/tiagoalam/Sonante/releases/download/v0.5.5/fedora-compat-source-materials-20261020.3.tar.zst",
       "sha256": "b6ed25e1c11614ab5e07c3112710f9309a1ad211a321d05220dc18c187880533",
       "bytes": 1071301
+    },
+    {
+      "filename": "libshout3_2.4.5-1build3_amd64.deb",
+      "url": "https://us.archive.ubuntu.com/ubuntu/pool/main/libs/libshout/libshout3_2.4.5-1build3_amd64.deb",
+      "sha256": "f86e092281d9bb7083aeea388d0830a15fec24b29ec26f17cc63e879f1fce5c7",
+      "bytes": 54468
+    },
+    {
+      "filename": "libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
+      "url": "https://archive.ubuntu.com/ubuntu/pool/universe/libs/libssh2/libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
+      "sha256": "349febf164139d7b0433e16cfb91b763bc1a87c806b1fa9e584ac57e827f9d71",
+      "bytes": 109942
+    },
+    {
+      "filename": "libsndio7.0_1.8.1-1.1_amd64.deb",
+      "url": "https://us-east-1.clouds.archive.ubuntu.com/ubuntu/ubuntu/pool/universe/s/sndio/libsndio7.0_1.8.1-1.1_amd64.deb",
+      "sha256": "80cde4ad8d384bf34022b0b40071081c8a211fdca2edd81ca310eb99b46ef742",
+      "bytes": 29346
+    },
+    {
+      "filename": "libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb",
+      "url": "https://archive.ubuntu.com/ubuntu/pool/main/libt/libtheora/libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb",
+      "sha256": "549485bfe7ad431b387aa084fd0e088b025feb3dcdb77a5a1d130b29a62875dd",
+      "bytes": 209030
     }
   ],
   "sources_by_variant": {
     "ubuntu": [
-      "runtime-source-materials-consumer-clock.tar.zst"
+      "runtime-source-materials-consumer-clock.tar.zst",
+      "libshout3_2.4.5-1build3_amd64.deb",
+      "libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
+      "libsndio7.0_1.8.1-1.1_amd64.deb",
+      "libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb"
     ],
     "fedora": [
       "runtime-source-materials-consumer-clock.tar.zst",
       "fedora-compat-source-materials-20261020.3.tar.zst"
     ],
     "arch": [
-      "runtime-source-materials-consumer-clock.tar.zst"
+      "runtime-source-materials-consumer-clock.tar.zst",
+      "libshout3_2.4.5-1build3_amd64.deb",
+      "libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
+      "libsndio7.0_1.8.1-1.1_amd64.deb",
+      "libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb"
     ]
-  }
+  },
+  "compatibility_libraries": [
+    {
+      "soname": "libshout.so.3",
+      "runtime_path": "lib/libshout.so.3",
+      "package": "libshout3",
+      "version": "2.4.5-1build3",
+      "source_package": "libshout",
+      "source_version": "2.4.5-1build3",
+      "filename": "libshout3_2.4.5-1build3_amd64.deb",
+      "sha256": "f86e092281d9bb7083aeea388d0830a15fec24b29ec26f17cc63e879f1fce5c7",
+      "bytes": 54468,
+      "url": "https://us.archive.ubuntu.com/ubuntu/pool/main/libs/libshout/libshout3_2.4.5-1build3_amd64.deb",
+      "archive_library": "usr/lib/x86_64-linux-gnu/libshout.so.3.2.0",
+      "license_source": "usr/share/doc/libshout3/copyright",
+      "license_destination": "usr/share/licenses/sonante/runtimes/compatibility/libshout3/copyright",
+      "library_sha256": "296541203df8f6fcb5191b85c2f10e48caa4196f82f3b8fa60e45cb64da4c1e3",
+      "license_sha256": "434401804d15d40e0001f512d828924304ebd7235bb036c5e40fb2c7f069bcea",
+      "variants": [
+        "ubuntu",
+        "arch"
+      ],
+      "system_libraries": [
+        "libcrypto.so.3",
+        "libogg.so.0",
+        "libspeex.so.1",
+        "libssl.so.3",
+        "libtheora.so.0",
+        "libvorbis.so.0"
+      ],
+      "arch_packages": [
+        "libogg",
+        "libvorbis",
+        "openssl-3",
+        "speex"
+      ],
+      "ubuntu_packages": [
+        "libogg0",
+        "libspeex1",
+        "libssl3",
+        "libvorbis0a"
+      ]
+    },
+    {
+      "soname": "libssh2.so.1",
+      "runtime_path": "lib/libssh2.so.1",
+      "package": "libssh2-1",
+      "version": "1.10.0-3ubuntu0.1",
+      "source_package": "libssh2",
+      "source_version": "1.10.0-3ubuntu0.1",
+      "filename": "libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
+      "sha256": "349febf164139d7b0433e16cfb91b763bc1a87c806b1fa9e584ac57e827f9d71",
+      "bytes": 109942,
+      "url": "https://archive.ubuntu.com/ubuntu/pool/universe/libs/libssh2/libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
+      "archive_library": "usr/lib/x86_64-linux-gnu/libssh2.so.1.0.1",
+      "license_source": "usr/share/doc/libssh2-1/copyright",
+      "license_destination": "usr/share/licenses/sonante/runtimes/compatibility/libssh2-1/copyright",
+      "library_sha256": "74d7376daf62ce400a0c672ec79d245d5dc48e4a3c27c9ec975fd9f3a2f29bde",
+      "license_sha256": "98978241c573785aa7c8504e399bb66cfb3c40c1f20507a0d3c7580bfbf9d8d4",
+      "variants": [
+        "ubuntu",
+        "arch"
+      ],
+      "system_libraries": [
+        "libcrypto.so.3",
+        "libz.so.1"
+      ],
+      "arch_packages": [
+        "openssl-3",
+        "zlib"
+      ],
+      "ubuntu_packages": [
+        "libssl3",
+        "zlib1g"
+      ]
+    },
+    {
+      "soname": "libsndio.so.7",
+      "runtime_path": "lib/libsndio.so.7",
+      "package": "libsndio7.0",
+      "version": "1.8.1-1.1",
+      "source_package": "sndio",
+      "source_version": "1.8.1-1.1",
+      "filename": "libsndio7.0_1.8.1-1.1_amd64.deb",
+      "sha256": "80cde4ad8d384bf34022b0b40071081c8a211fdca2edd81ca310eb99b46ef742",
+      "bytes": 29346,
+      "url": "https://us-east-1.clouds.archive.ubuntu.com/ubuntu/ubuntu/pool/universe/s/sndio/libsndio7.0_1.8.1-1.1_amd64.deb",
+      "archive_library": "usr/lib/x86_64-linux-gnu/libsndio.so.7.1",
+      "license_source": "usr/share/doc/libsndio7.0/copyright",
+      "license_destination": "usr/share/licenses/sonante/runtimes/compatibility/libsndio7.0/copyright",
+      "library_sha256": "fb30b6b8267c715d20c42dc51e6494decf55f4ae8796a1b88797b38de88b0475",
+      "license_sha256": "6946b7a6c5bd96345a525e400412f1aa829423d03528f4ffeefb6dc0f621a61b",
+      "variants": [
+        "ubuntu",
+        "arch"
+      ],
+      "system_libraries": [
+        "libasound.so.2",
+        "libbsd.so.0"
+      ],
+      "arch_packages": [
+        "alsa-lib",
+        "libbsd"
+      ],
+      "ubuntu_packages": [
+        "libasound2",
+        "libbsd0"
+      ]
+    },
+    {
+      "soname": "libtheora.so.0",
+      "runtime_path": "lib/libtheora.so.0",
+      "package": "libtheora0",
+      "version": "1.1.1+dfsg.1-15ubuntu4",
+      "source_package": "libtheora",
+      "source_version": "1.1.1+dfsg.1-15ubuntu4",
+      "filename": "libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb",
+      "sha256": "549485bfe7ad431b387aa084fd0e088b025feb3dcdb77a5a1d130b29a62875dd",
+      "bytes": 209030,
+      "url": "https://archive.ubuntu.com/ubuntu/pool/main/libt/libtheora/libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb",
+      "archive_library": "usr/lib/x86_64-linux-gnu/libtheora.so.0.3.10",
+      "license_source": "usr/share/doc/libtheora0/copyright",
+      "license_destination": "usr/share/licenses/sonante/runtimes/compatibility/libtheora0/copyright",
+      "library_sha256": "d9548890f0fd3a8039843d18f9859113eac85fea53c523bc4711c7bb9df2ae54",
+      "license_sha256": "588d3573ea86aa752a8b64ba8d5a8006dc56a60a7d78b5339101bebad28933d6",
+      "variants": [
+        "ubuntu",
+        "arch"
+      ],
+      "system_libraries": [
+        "libcairo.so.2",
+        "libogg.so.0"
+      ],
+      "arch_packages": [
+        "cairo",
+        "libogg"
+      ],
+      "ubuntu_packages": [
+        "libcairo2",
+        "libogg0"
+      ]
+    }
+  ]
 }

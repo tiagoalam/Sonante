@@ -11,6 +11,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useTranslation } from "react-i18next";
 
 import { audioService } from "../services/audio";
+import { isPlaybackSuperseded } from "../utils/playbackIntent";
 import {
   ANALYZER_STATUS_EVENT,
   AUDIO_LEVEL_EVENT,
@@ -47,6 +48,7 @@ export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, bus
   const [isSeeking, setIsSeeking] = useState(false);
   const [seekValue, setSeekValue] = useState(0);
   const [controlFailed, setControlFailed] = useState(false);
+  const controlSequenceRef = useRef(0);
   const [levels, setLevels] = useState<AudioLevelFrame>(zeroLevels);
   const [analyzerAvailable, setAnalyzerAvailable] = useState(false);
   const [analyzerReason, setAnalyzerReason] = useState<string | null>(null);
@@ -195,10 +197,12 @@ export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, bus
 
   const runControl = async (control: () => Promise<void>) => {
     if (!isAvailable) return;
+    const sequence = ++controlSequenceRef.current;
     try {
       await control();
-      setControlFailed(false);
+      if (sequence === controlSequenceRef.current) setControlFailed(false);
     } catch (err) {
+      if (sequence !== controlSequenceRef.current || isPlaybackSuperseded(err)) return;
       setControlFailed(true);
       logError("now-playing.control", err);
     }

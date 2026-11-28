@@ -11,6 +11,7 @@ use std::sync::Arc;
 pub(crate) struct Catalog {
     built_ins: Vec<EqPreset>,
     builtin_groups: Vec<crate::equalizer::BuiltinGroup>,
+    builtin_aliases: std::collections::BTreeMap<String, String>,
     config: EqualizerConfig,
     revision: String,
     runtime: shared_dsp::Snapshot,
@@ -213,6 +214,7 @@ pub(crate) async fn get_equalizer(app: AppHandle) -> Result<Catalog, String> {
     Ok(Catalog {
         built_ins: crate::equalizer::catalog_built_ins(&config),
         builtin_groups: crate::equalizer::builtin_groups(&config),
+        builtin_aliases: crate::equalizer::builtin_aliases(),
         config,
         revision,
         runtime: runtime_snapshot(&app),
@@ -392,17 +394,59 @@ fn persist_enabled_preference(store: &EqualizerStore, enabled: bool) -> Result<(
         .map_err(|_| "EQ_STORE_WRITE_UNCONFIRMED".to_string())
 }
 
-fn failure_callback(app: &AppHandle) -> Arc<dyn Fn() + Send + Sync> {
+#[derive(Clone, Copy)]
+struct DspFailureEvent {
+    session_generation: u64,
+    error: shared_dsp::Error,
+}
+
+fn dispatch_failure_if_current(
+    event: DspFailureEvent,
+    current_session: bool,
+    runtime: &shared_dsp::Snapshot,
+    shutdown_requested: bool,
+    config: &AppConfig,
+    transition: Option<&config_save_operation::AudioTransitionSnapshot>,
+    observation: &supervisor::AudioRouteObservation,
+    action: impl FnOnce(shared_dsp::Error),
+) -> bool {
+    if !current_session
+        || shutdown_requested
+        || runtime.phase != shared_dsp::Phase::Error
+        || runtime.error != Some(event.error)
+        || config.first_run
+        || !crate::is_shared_output(config)
+        || observation.null_output_test
+        || observation.operation != crate::audio_route::RouteOperationState::Stable
+        || !observation.eq_pipe_configured
+    {
+        return false;
+    }
+    let (Some(transition), Ok(requested), Ok(applied)) = (
+        transition,
+        crate::configured_audio_route(config, crate::audio_route::AudioProcessing::Equalizer),
+        crate::configured_audio_route(config, crate::audio_route::AudioProcessing::Off),
+    ) else {
+        return false;
+    };
+    if transition.state != crate::audio_route::RouteOperationState::Stable
+        || transition.kind != config_save_operation::AudioTransitionKind::Equalizer
+        || transition.requested != requested
+        || observation.applied.as_ref() != Some(&applied)
+    {
+        return false;
+    }
+    action(event.error);
+    true
+}
+
+fn failure_callback(app: &AppHandle) -> shared_dsp::FailureCallback {
     let app = app.clone();
-    Arc::new(move || {
+    Arc::new(move |session_generation, error| {
+        let event = DspFailureEvent { session_generation, error };
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            let error = app
-                .state::<shared_dsp::State>()
-                .snapshot()
-                .error
-                .unwrap_or(shared_dsp::Error::ControlFailed);
-            shared_dsp::diagnostics::event("dsp.failure_callback", "started", Some(0), serde_json::json!({"error": error}));
+            shared_dsp::diagnostics::event("dsp.failure_callback", "started", Some(0), serde_json::json!({"error": event.error, "session_generation": event.session_generation}));
             let tx = app.state::<ConfigTransactionState>();
             loop {
                 if tx.shutdown_requested() {
@@ -417,46 +461,84 @@ fn failure_callback(app: &AppHandle) -> Arc<dyn Fn() + Send + Sync> {
                         .await;
                     }
                     Err(config_save_operation::BackgroundAdmission::Blocked) => {
+                        if tx.operations.pending_dsp().is_some_and(|p|p.identity().session==Some(event.session_generation)){
+                            let worker=app.clone();
+                            let _=tauri::async_runtime::spawn_blocking(move||recover_pending_dsp_inner(&worker,None,Some(event))).await;
+                        }
                         shared_dsp::diagnostics::event("dsp.failure_callback", "blocked", None, serde_json::json!({"reason": "background_admission_blocked"}));
                         return;
                     }
                     Ok(mut guard) => {
-                        if let Ok(config) = shared_config(&app) {
-                            let requested = match crate::configured_audio_route(
-                                &config,
-                                crate::audio_route::AudioProcessing::Off,
-                            ) {
-                                Ok(route) => route,
-                                Err(_) => {
-                                    shared_dsp::diagnostics::event("dsp.failure_bypass", "error", None, serde_json::json!({"code": "route_invalid"}));
-                                    app.state::<shared_dsp::State>().record_failure(error);
-                                    return;
-                                }
-                            };
-                            let generation = match guard.begin_audio_transition(
-                                requested,
-                                config_save_operation::AudioTransitionKind::Equalizer,
-                            ) {
-                                Ok(generation) => generation,
-                                Err(_) => {
-                                    shared_dsp::diagnostics::event("dsp.failure_bypass", "error", None, serde_json::json!({"code": "route_admission_failed"}));
-                                    app.state::<shared_dsp::State>().record_failure(error);
-                                    return;
-                                }
-                            };
-                            let route = tx.operations.audio_transition_handle(generation);
-                            let result = set_route_admitted(&app, None, false, route.clone()).await;
-                            if result.is_ok() { route.confirm(); } else { route.fail(); }
-                            if result.is_err() {
-                                shared_dsp::diagnostics::event("dsp.failure_bypass", "error", None, serde_json::json!({"code": result.as_ref().err().map(|error| shared_dsp::diagnostics::safe_error_code(error))}));
-                                eprintln!("[Equalizer] fallback=unconfirmed");
-                            } else {
-                                shared_dsp::diagnostics::event("dsp.failure_bypass", "ok", None, serde_json::json!({}));
-                            }
-                        } else {
-                            shared_dsp::diagnostics::event("dsp.failure_bypass", "error", None, serde_json::json!({"code": "profile_config_unavailable"}));
+                        // Admission serializes route changes. Revalidate the
+                        // originating DSP generation and applied Shared+EQ
+                        // route only after that admission is held.
+                        if tx.shutdown_requested() {
+                            return;
                         }
-                        app.state::<shared_dsp::State>().record_failure(error);
+                        let dsp = app.state::<shared_dsp::State>();
+                        let runtime = dsp.snapshot();
+                        let current_session = dsp.is_current_session(event.session_generation);
+                        let config = match shared_config(&app) {
+                            Ok(config) => config,
+                            Err(_) => {
+                                shared_dsp::diagnostics::event("dsp.failure_callback", "stale", None, serde_json::json!({"reason": "profile_config_unavailable"}));
+                                return;
+                            }
+                        };
+                        let transition = tx.audio_transition_snapshot();
+                        let observation = match app.state::<SupervisorState>().0.lock() {
+                            Ok(supervisor) => supervisor.audio_route_observation(),
+                            Err(_) => {
+                                shared_dsp::diagnostics::event("dsp.failure_callback", "stale", None, serde_json::json!({"reason": "route_observation_unavailable"}));
+                                return;
+                            }
+                        };
+                        let mut accepted_error = None;
+                        if !dispatch_failure_if_current(
+                            event,
+                            current_session,
+                            &runtime,
+                            tx.shutdown_requested(),
+                            &config,
+                            transition.as_ref(),
+                            &observation,
+                            |failure| accepted_error = Some(failure),
+                        ) {
+                            shared_dsp::diagnostics::event("dsp.failure_callback", "stale", None, serde_json::json!({"reason": "session_or_route_changed", "session_generation": event.session_generation}));
+                            return;
+                        }
+                        let Some(error) = accepted_error else { return; };
+                        let requested = match crate::configured_audio_route(
+                            &config,
+                            crate::audio_route::AudioProcessing::Off,
+                        ) {
+                            Ok(route) => route,
+                            Err(_) => return,
+                        };
+                        let generation = match guard.begin_audio_transition(
+                            requested,
+                            config_save_operation::AudioTransitionKind::Equalizer,
+                        ) {
+                            Ok(generation) => generation,
+                            Err(_) => {
+                                shared_dsp::diagnostics::event("dsp.failure_bypass", "error", None, serde_json::json!({"code": "route_admission_failed"}));
+                                return;
+                            }
+                        };
+                        let route = tx.operations.audio_transition_handle(generation);
+                        let result = set_route_admitted(&app, None, false, route.clone()).await;
+                        if result.is_ok() { route.confirm(); } else { route.fail(); }
+                        if result.is_err() {
+                            shared_dsp::diagnostics::event("dsp.failure_bypass", "error", None, serde_json::json!({"code": result.as_ref().err().map(|error| shared_dsp::diagnostics::safe_error_code(error))}));
+                            eprintln!("[Equalizer] fallback=unconfirmed");
+                        } else {
+                            shared_dsp::diagnostics::event("dsp.failure_bypass", "ok", None, serde_json::json!({}));
+                        }
+                        // Do not let shutdown work resurrect a stale failure
+                        // after the route fallback has completed.
+                        if !tx.shutdown_requested() {
+                            dsp.record_failure(error);
+                        }
                         return;
                     }
                 }
@@ -539,6 +621,11 @@ async fn apply_equalizer_inner(
     preference: PreferenceUpdate,
     app: AppHandle,
 ) -> Result<ApplyResult, String> {
+    if !enabled && app.state::<ConfigTransactionState>().operations.pending_dsp().is_some(){
+        let worker=app.clone();
+        tauri::async_runtime::spawn_blocking(move||recover_pending_dsp(&worker,None)).await.map_err(|_|"EQ_RECOVERY_UNCONFIRMED")??;
+        return Err("EQ_PENDING_RECOVERED_PAUSED".into());
+    }
     if enabled {
         // Recheck the live server; a catalog observation is not authorization
         // to activate after the system audio server changes. Bypass stays usable.
@@ -601,7 +688,7 @@ async fn apply_equalizer_inner(
                 shared_config(&worker)?;
                 worker
                     .state::<shared_dsp::State>()
-                    .apply(preset)
+                    .for_transaction(&_guard).apply(preset)
                     .map_err(|e| e.to_string())
             })
             .await
@@ -758,17 +845,17 @@ pub(crate) async fn restore_desired_on_startup(app: AppHandle) {
 pub(crate) async fn compare_equalizer(action:shared_dsp::comparison::Action,token:Option<String>,expected:Option<EqPreset>,app:AppHandle)->Result<shared_dsp::Snapshot,String>{
     let worker=app.clone();
     tauri::async_runtime::spawn_blocking(move||{
-        // Finish is a token/watch/generation-guarded cleanup in the DSP actor. It
-        // can queue behind an apply; it never defeats a newer intent or lifecycle.
-        if action==shared_dsp::comparison::Action::Finish {
-            return worker.state::<shared_dsp::State>().compare(action,token,expected,None).map_err(|e|e.to_string());
+        let tx=worker.state::<ConfigTransactionState>();
+        if action==shared_dsp::comparison::Action::Finish && tx.operations.pending_dsp().is_some(){
+            recover_pending_dsp(&worker,Some(token.as_deref().ok_or("EQ_COMPARISON_STALE")?))?;
+            return Err("EQ_PENDING_RECOVERED_PAUSED".into());
         }
-        shared_dsp::availability::require_supported()?;
-        let tx=worker.state::<ConfigTransactionState>();let _guard=tx.begin()?;
+        if action!=shared_dsp::comparison::Action::Finish{shared_dsp::availability::require_supported()?;}
+        let _guard=if action==shared_dsp::comparison::Action::Finish{tx.operations.begin_dsp_finish()?}else{tx.begin()?};
         shared_config(&worker)?;
         if worker.state::<SupervisorState>().0.lock().map_err(|_|"EQ_SUPERVISOR_UNAVAILABLE")?.shared_eq_pipe().is_none(){return Err("EQ_COMPARISON_UNAVAILABLE".into())}
         let watch=worker.state::<AudioState>().0.lock().map_err(|_|"EQ_AUDIO_UNAVAILABLE")?.watch_eq_transition();
-        worker.state::<shared_dsp::State>().compare(action,token,expected,Some(watch)).map_err(|e|e.to_string())
+        worker.state::<shared_dsp::State>().for_transaction(&_guard).compare(action,token,expected,Some(watch)).map_err(|e|e.to_string())
     }).await.map_err(|_|"EQ_COMPARISON_UNCONFIRMED")??;
     Ok(runtime_snapshot(&app))
 }
@@ -991,18 +1078,23 @@ async fn set_route_admitted(
         }),
     );
     managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
-    let current_pipe = app
-        .state::<SupervisorState>()
-        .0
-        .lock()
-        .map_err(|_| "EQ_SUPERVISOR_UNAVAILABLE")?
-        .shared_eq_pipe();
-    if preset.is_none() && current_pipe.is_none() {
+    let supervisor_state = app.state::<SupervisorState>();
+    let (current_pipe, mpd_may_use_eq_pipe) = {
+        let supervisor = supervisor_state
+            .0
+            .lock()
+            .map_err(|_| "EQ_SUPERVISOR_UNAVAILABLE")?;
+        (
+            supervisor.shared_eq_pipe(),
+            supervisor.process_may_use_shared_eq_pipe(),
+        )
+    };
+    if preset.is_none() && current_pipe.is_none() && !mpd_may_use_eq_pipe {
         let worker = app.clone();
         return tauri::async_runtime::spawn_blocking(move || {
             worker
                 .state::<shared_dsp::State>()
-                .stop()
+                .for_route(&route).stop()
                 .map_err(|e| e.to_string())
         })
         .await
@@ -1012,7 +1104,7 @@ async fn set_route_admitted(
         "route.preflight",
         "ok",
         Some(preflight_started.elapsed().as_millis()),
-        serde_json::json!({"enabling": preset.is_some(), "existing_eq_pipe": current_pipe.is_some()}),
+        serde_json::json!({"enabling": preset.is_some(), "existing_eq_pipe": current_pipe.is_some() || mpd_may_use_eq_pipe}),
     );
     let plex = app
         .state::<PlexState>()
@@ -1087,6 +1179,7 @@ fn switch_output(
 ) -> Result<(), String> {
     let switch_started = std::time::Instant::now();
     let tx = app.state::<ConfigTransactionState>();
+    let supervisor = app.state::<SupervisorState>();
     let dsp = app.state::<shared_dsp::State>();
     let is_enabling = preset.is_some();
     let failure_stage = Cell::new("transition_admission");
@@ -1205,7 +1298,7 @@ fn switch_output(
                 || {
                     worker
                         .state::<shared_dsp::State>()
-                        .prepare(preset, callback)
+                        .for_route(route).prepare(preset, callback)
                         .map_err(|error| error.to_string())
                 },
                 &restore_failed_transition_paused,
@@ -1236,6 +1329,7 @@ fn switch_output(
             None
         };
         let pipe = prepared.as_ref().map(|p| p.pipe.clone());
+        let mut reservation = None;
         let changed = Cell::new(false);
         let applied = (|| {
             failure_stage.set("transition_cancellation_check");
@@ -1260,26 +1354,32 @@ fn switch_output(
                     serde_json::json!({"generation_bound": true}),
                 );
             }
+            // Reservation refusal follows the existing paused queue rollback path.
+            if let Some(prepared)=prepared.as_ref(){
+                failure_stage.set("dsp_fifo_reserve");
+                reservation=Some(dsp.for_route(route).reserve(prepared,route.generation()).map_err(|e|e.to_string())?);
+            }
             // Mark before the first process/output mutation (including DSP
             // stop); successful rollback can later refine this to Failed.
             route.mark_uncertain();
-            if pipe.is_none() {
-                failure_stage.set("dsp_stop");
-                dsp.stop().map_err(|e| e.to_string())?;
-            }
             changed.set(true); // start may stop the old process before failing.
             failure_stage.set("mpd_eq_output_start");
             let mpd_started = std::time::Instant::now();
-            let output_result = supervisor
-                .0
-                .lock()
-                .map_err(|_| "EQ_SUPERVISOR_UNAVAILABLE")?
-                .start_shared_eq_output(config, pipe);
+            let output_result = {
+                let mut supervisor=supervisor.0.lock().map_err(|_| "EQ_SUPERVISOR_UNAVAILABLE")?;
+                if let Some(reservation)=reservation.take(){supervisor.start_reserved_eq_output(config,reservation)}
+                else {supervisor.start_shared_eq_output(config,None)}
+            };
             if let Err(error) = output_result {
                 shared_dsp::diagnostics::event("mpd.eq_output_start", "error", Some(mpd_started.elapsed().as_millis()), serde_json::json!({"code": shared_dsp::diagnostics::safe_error_code(&error), "enabling": is_enabling}));
                 return Err(error);
             }
             shared_dsp::diagnostics::event("mpd.eq_output_start", "ok", Some(mpd_started.elapsed().as_millis()), serde_json::json!({"enabling": is_enabling}));
+            if pipe.is_none() {
+                failure_stage.set("dsp_stop_after_mpd_release");
+                {supervisor.0.lock().map_err(|_|"EQ_SUPERVISOR_UNAVAILABLE")?.confirm_eq_fifo_release()?;}
+                dsp.for_route(route).stop().map_err(|e|e.to_string())?;
+            }
             if tx.shutdown_requested() {
                 return Err("EQ_CANCELLED".into());
             }
@@ -1289,7 +1389,7 @@ fn switch_output(
             shared_dsp::diagnostics::event("playback.position_restored", "ok", Some(restore_started.elapsed().as_millis()), serde_json::json!({}));
             if is_enabling {
                 failure_stage.set("dsp_commit");
-                dsp.commit().map_err(|e| e.to_string())?;
+                dsp.for_route(route).commit().map_err(|e| e.to_string())?;
                 shared_dsp::diagnostics::event("dsp.route_committed", "ok", Some(switch_started.elapsed().as_millis()), serde_json::json!({}));
             }
             if let Some(watch) = &watch {
@@ -1330,12 +1430,19 @@ fn switch_output(
             let rollback = (|| {
                 shared_dsp::diagnostics::event("route.rollback", "started", Some(switch_started.elapsed().as_millis()), serde_json::json!({"changed_output": changed.get()}));
                 if changed.get() {
-                    dsp.stop().map_err(|e| e.to_string())?;
-                    supervisor
+                    let output_rollback = supervisor
                         .0
                         .lock()
                         .map_err(|_| "EQ_SUPERVISOR_UNAVAILABLE")?
-                        .start_shared_eq_output(config, None)?;
+                        .start_shared_eq_output(config, None);
+                    let cleanup = stop_dsp_after_mpd_release(&dsp, &supervisor.0);
+                    if let Err(cleanup_error) = cleanup {
+                        return Err(match output_rollback {
+                            Ok(_) => cleanup_error,
+                            Err(output_error) => format!("{output_error};{cleanup_error}"),
+                        });
+                    }
+                    output_rollback?;
                 }
                 restore_failed_transition_paused(snapshot)
             })();
@@ -1373,39 +1480,140 @@ fn switch_output(
     // A dependency prepared before a refused queue/suspension cannot stay
     // published as applied. Do not stop an existing DSP on a preflight refusal.
     if result.is_err() && is_enabling {
-        let stop_result = dsp.stop();
+        let stop_result = stop_dsp_after_mpd_release(&dsp, &supervisor.0);
         shared_dsp::diagnostics::event("dsp.cleanup_after_error", if stop_result.is_ok() { "ok" } else { "error" }, Some(switch_started.elapsed().as_millis()), serde_json::json!({"code": if stop_result.is_ok() { "stopped" } else { "stop_failed" }}));
     }
     shared_dsp::diagnostics::event("audio.switch_result", if result.is_ok() { "ok" } else { "error" }, Some(switch_started.elapsed().as_millis()), serde_json::json!({"code": result.as_ref().err().map(|error| shared_dsp::diagnostics::safe_error_code(error))}));
     result
 }
 
-/// Called only AFTER the existing output-switch playback snapshot/suspension,
-/// BEFORE opening another device. The coordinator already owns admission.
+fn recover_pending_dsp(app:&AppHandle,comparison_token:Option<&str>)->Result<(),String>{recover_pending_dsp_inner(app,comparison_token,None)}
+fn recover_pending_dsp_inner(app:&AppHandle,comparison_token:Option<&str>,failure:Option<DspFailureEvent>)->Result<(),String>{
+    let tx=app.state::<ConfigTransactionState>();
+    let pending=tx.operations.pending_dsp().ok_or("DSP_PENDING_STALE")?;
+    let recovery=tx.operations.recover_dsp_pending(pending.id())?;
+    if let Some(event)=failure{
+        let dsp=app.state::<shared_dsp::State>();let runtime=dsp.snapshot();let config=shared_config(app)?;
+        let observation=app.state::<SupervisorState>().0.lock().map_err(|_|"EQ_SUPERVISOR_UNAVAILABLE")?.audio_route_observation();
+        if pending.identity().session!=Some(event.session_generation)||!dispatch_failure_if_current(event,dsp.is_current_session(event.session_generation),&runtime,tx.shutdown_requested(),&config,tx.audio_transition_snapshot().as_ref(),&observation,|_|{}){
+            return Err("DSP_PENDING_STALE".into())
+        }
+    }
+    if let Some(token)=comparison_token{
+        let dsp=app.state::<shared_dsp::State>();
+        let identity=pending.identity();
+        if identity.kind!=shared_dsp::request::Kind::Compare || !identity.session.is_some_and(|id|dsp.is_current_session(id))
+            || dsp.snapshot().comparison.as_ref().map(|c|c.token.as_str())!=Some(token){return Err("EQ_COMPARISON_STALE".into())}
+    }
+    {
+        let state=app.state::<SupervisorState>();
+        let mut supervisor=state.0.lock().map_err(|_|"EQ_SUPERVISOR_UNAVAILABLE")?;
+        supervisor.stop()?;
+        supervisor.confirm_eq_fifo_release()?;
+    }
+    let dsp=app.state::<shared_dsp::State>();
+    // Serialized behind any still-running request; timeout retains pending admission.
+    dsp.stop().map_err(|e|e.to_string())?;
+    let cleanup=dsp.cleanup_observation().ok_or("EQ_RECOVERY_UNCONFIRMED")?;
+    let evidence=crate::shutdown_attempt::Evidence{mpd_stopped:true,fifo_released:true,
+        dsp_stopped:cleanup.process_stopped,artifacts_removed:cleanup.artifacts_removed,
+        residual:cleanup.error.is_some(),other_confirmed:true};
+    if !recovery.cleaned(evidence){return Err("EQ_RECOVERY_UNCONFIRMED".into())}
+    if let Some(event)=failure{if !tx.shutdown_requested(){dsp.record_failure(event.error);}}
+    Ok(())
+}
+
+fn stop_dsp_after_mpd_release(
+    dsp: &shared_dsp::State,
+    supervisor: &std::sync::Mutex<crate::supervisor::MpdSupervisor>,
+) -> Result<(), String> {
+    let mpd_may_use_pipe = {
+        let mut supervisor=supervisor.lock().map_err(|_| "EQ_SUPERVISOR_UNAVAILABLE")?;
+        supervisor.confirm_eq_fifo_release()?;
+        supervisor.process_may_use_shared_eq_pipe()
+    };
+    stop_dsp_if_mpd_released(mpd_may_use_pipe, || {
+        dsp.stop().map_err(|error| error.to_string())
+    })
+}
+
+fn stop_dsp_if_mpd_released<T>(
+    mpd_may_use_pipe: bool,
+    stop: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    if mpd_may_use_pipe {
+        return Err("EQ_FIFO_USE_UNCONFIRMED".into());
+    }
+    stop()
+}
+
+/// Called only AFTER playback has been snapshotted and suspended. Stop the
+/// owned MPD first so its FIFO cannot outlive the DSP session that owns it.
 pub(crate) fn stop_for_output_switch(app: &AppHandle) -> Result<(), String> {
     let supervisor = app.state::<SupervisorState>();
-    let needs_stop = supervisor
-        .0
-        .lock()
-        .map_err(|_| "EQ_SUPERVISOR_UNAVAILABLE")?
-        .shared_eq_pipe()
-        .is_some();
-    if needs_stop {
-        app.state::<shared_dsp::State>()
-            .stop()
-            .map_err(|e| e.to_string())?;
-        supervisor
+    let should_stop = {
+        let mut supervisor = supervisor
             .0
             .lock()
-            .map_err(|_| "EQ_SUPERVISOR_UNAVAILABLE")?
-            .clear_shared_eq_pipe();
+            .map_err(|_| "EQ_SUPERVISOR_UNAVAILABLE")?;
+        let needs_stop = supervisor.shared_eq_pipe().is_some()
+            || supervisor.process_may_use_shared_eq_pipe() || supervisor.has_eq_reservation();
+        if !needs_stop {
+            return Ok(());
+        }
+        let stop_result = supervisor.stop();
+        if supervisor.process_may_use_shared_eq_pipe() {
+            return Err(stop_result.err().unwrap_or_else(|| "EQ_FIFO_USE_UNCONFIRMED".into()));
+        }
+        supervisor.confirm_eq_fifo_release()?;
+        stop_result
+    };
+    let tx=app.state::<ConfigTransactionState>();
+    let transition=tx.audio_transition_snapshot().ok_or("EQ_ROUTE_UNAVAILABLE")?;
+    let route=tx.operations.audio_transition_handle(transition.generation);
+    let dsp_result = app.state::<shared_dsp::State>().for_route(&route).stop().map_err(|error|error.to_string());
+    match (should_stop, dsp_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(supervisor_error), Ok(())) => Err(supervisor_error),
+        (Ok(()), Err(dsp_error)) => Err(dsp_error),
+        (Err(supervisor_error), Err(dsp_error)) => {
+            Err(format!("{supervisor_error};{dsp_error}"))
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dsp_cleanup_is_deferred_while_an_owned_mpd_may_use_the_fifo() {
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let result = stop_dsp_if_mpd_released(true, || {
+            stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err(), "EQ_FIFO_USE_UNCONFIRMED");
+        assert!(!stopped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn dsp_cleanup_runs_after_mpd_fifo_release_is_confirmed() {
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        stop_dsp_if_mpd_released(false, || {
+            stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn dsp_cleanup_error_after_mpd_fifo_release_is_propagated() {
+        let result = stop_dsp_if_mpd_released(false, || Err::<(), _>("DSP_STOP_FAILED".into()));
+        assert_eq!(result.err().as_deref(), Some("DSP_STOP_FAILED"));
+    }
+
     #[test]
     fn my_headphones_edits_persist_offline_without_changing_active_preset_or_eq_state() {
         let dir = std::env::temp_dir().join(format!("sonante-my-headphones-{}", std::process::id()));
@@ -1444,7 +1652,7 @@ mod tests {
         assert_eq!(current.active_preset, active);
         std::fs::remove_dir_all(dir).unwrap();
     }
-    use std::sync::{Arc, Mutex};
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex};
 
     fn route_confirmation_fixture(processing: crate::audio_route::AudioProcessing) -> ConfirmedRouteTransition {
         ConfirmedRouteTransition {
@@ -1470,6 +1678,176 @@ mod tests {
             null_output_test: false,
             eq_pipe_configured,
         }
+    }
+
+    fn failure_route_fixture() -> (
+        AppConfig,
+        shared_dsp::Snapshot,
+        config_save_operation::AudioTransitionSnapshot,
+        crate::supervisor::AudioRouteObservation,
+    ) {
+        let mut config = AppConfig::default();
+        config.first_run = false;
+        config.audio_output_type = "pipewire".into();
+        config.alsa_device = "default".into();
+        let requested = crate::configured_audio_route(
+            &config,
+            crate::audio_route::AudioProcessing::Equalizer,
+        ).unwrap();
+        let applied = crate::configured_audio_route(
+            &config,
+            crate::audio_route::AudioProcessing::Off,
+        ).unwrap();
+        let runtime = shared_dsp::Snapshot {
+            phase: shared_dsp::Phase::Error,
+            error: Some(shared_dsp::Error::GraphInvalid),
+            verified: false,
+            ..Default::default()
+        };
+        let transition = config_save_operation::AudioTransitionSnapshot {
+            generation: 17,
+            requested,
+            kind: config_save_operation::AudioTransitionKind::Equalizer,
+            state: crate::audio_route::RouteOperationState::Stable,
+        };
+        let observation = crate::supervisor::AudioRouteObservation {
+            generation: 9,
+            operation: crate::audio_route::RouteOperationState::Stable,
+            applied: Some(applied),
+            null_output_test: false,
+            eq_pipe_configured: true,
+        };
+        (config, runtime, transition, observation)
+    }
+
+    fn dispatch_failure_fixture(
+        event: DspFailureEvent,
+        current_session: bool,
+        shutdown_requested: bool,
+        config: &AppConfig,
+        runtime: &shared_dsp::Snapshot,
+        transition: Option<&config_save_operation::AudioTransitionSnapshot>,
+        observation: &crate::supervisor::AudioRouteObservation,
+        effects: &AtomicUsize,
+    ) -> bool {
+        dispatch_failure_if_current(
+            event,
+            current_session,
+            runtime,
+            shutdown_requested,
+            config,
+            transition,
+            observation,
+            |_| { effects.fetch_add(1, Ordering::SeqCst); },
+        )
+    }
+
+    #[test]
+    fn current_session_failure_still_dispatches_fail_closed_action() {
+        let (config, runtime, transition, observation) = failure_route_fixture();
+        let effects = AtomicUsize::new(0);
+        assert!(dispatch_failure_fixture(
+            DspFailureEvent { session_generation: 41, error: shared_dsp::Error::GraphInvalid },
+            true, false, &config, &runtime, Some(&transition), &observation, &effects,
+        ));
+        assert_eq!(effects.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn old_session_failure_cannot_touch_replacement_eq_session() {
+        let (config, runtime, mut transition, observation) = failure_route_fixture();
+        transition.generation = 18;
+        let effects = AtomicUsize::new(0);
+        assert!(!dispatch_failure_fixture(
+            DspFailureEvent { session_generation: 41, error: shared_dsp::Error::GraphInvalid },
+            false, false, &config, &runtime, Some(&transition), &observation, &effects,
+        ));
+        assert_eq!(effects.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn old_session_failure_is_ignored_after_shared_eq_is_removed() {
+        let (config, runtime, mut transition, mut observation) = failure_route_fixture();
+        transition.requested = crate::configured_audio_route(
+            &config,
+            crate::audio_route::AudioProcessing::Off,
+        ).unwrap();
+        observation.eq_pipe_configured = false;
+        let effects = AtomicUsize::new(0);
+        assert!(!dispatch_failure_fixture(
+            DspFailureEvent { session_generation: 41, error: shared_dsp::Error::GraphInvalid },
+            false, false, &config, &runtime, Some(&transition), &observation, &effects,
+        ));
+        assert_eq!(effects.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn old_session_failure_is_ignored_after_direct_route_is_applied() {
+        let (mut config, runtime, mut transition, mut observation) = failure_route_fixture();
+        config.audio_output_type = "alsa".into();
+        config.alsa_device = "hw:0,0".into();
+        transition.requested = crate::configured_audio_route(
+            &config,
+            crate::audio_route::AudioProcessing::Off,
+        ).unwrap();
+        observation.applied = Some(transition.requested.clone());
+        observation.eq_pipe_configured = false;
+        let effects = AtomicUsize::new(0);
+        assert!(!dispatch_failure_fixture(
+            DspFailureEvent { session_generation: 41, error: shared_dsp::Error::GraphInvalid },
+            false, false, &config, &runtime, Some(&transition), &observation, &effects,
+        ));
+        assert_eq!(effects.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn failure_event_is_revalidated_after_waiting_for_route_admission() {
+        let tx = ConfigTransactionState::new();
+        let (config, runtime, _, observation) = failure_route_fixture();
+        let mut setup = tx.operations.begin().unwrap();
+        let route_a = crate::configured_audio_route(
+            &config,
+            crate::audio_route::AudioProcessing::Equalizer,
+        ).unwrap();
+        setup.begin_audio_transition(route_a, config_save_operation::AudioTransitionKind::Equalizer).unwrap();
+        setup.confirm_audio_transition();
+        drop(setup);
+        let transition_a = tx.audio_transition_snapshot().unwrap();
+        let event = DspFailureEvent { session_generation: 41, error: shared_dsp::Error::GraphInvalid };
+        let effects = AtomicUsize::new(0);
+        assert!(dispatch_failure_fixture(
+            event, true, false, &config, &runtime, Some(&transition_a), &observation, &effects,
+        ));
+        assert_eq!(effects.load(Ordering::SeqCst), 1);
+
+        let mut holder = tx.operations.begin().unwrap();
+        assert!(matches!(tx.operations.try_begin_background(), Err(config_save_operation::BackgroundAdmission::Busy)));
+        let route_b = crate::configured_audio_route(
+            &config,
+            crate::audio_route::AudioProcessing::Equalizer,
+        ).unwrap();
+        holder.begin_audio_transition(route_b, config_save_operation::AudioTransitionKind::Equalizer).unwrap();
+        holder.confirm_audio_transition();
+        drop(holder);
+
+        let _admission = tx.operations.try_begin_background().unwrap();
+        let transition_b = tx.audio_transition_snapshot().unwrap();
+        let effects_before = effects.load(Ordering::SeqCst);
+        assert!(!dispatch_failure_fixture(
+            event, false, false, &config, &runtime, Some(&transition_b), &observation, &effects,
+        ));
+        assert_eq!(effects.load(Ordering::SeqCst), effects_before);
+    }
+
+    #[test]
+    fn shutdown_failure_event_never_dispatches_route_reactivation() {
+        let (config, runtime, transition, observation) = failure_route_fixture();
+        let effects = AtomicUsize::new(0);
+        assert!(!dispatch_failure_fixture(
+            DspFailureEvent { session_generation: 41, error: shared_dsp::Error::GraphInvalid },
+            false, true, &config, &runtime, Some(&transition), &observation, &effects,
+        ));
+        assert_eq!(effects.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1838,6 +2216,9 @@ mod tests {
         let saved = store.load().unwrap();
         assert!(!saved.enabled);
         assert_eq!(saved.active().unwrap().preamp_db, -4.);
+        let protection = shared_dsp::safety::assess(&saved.active().unwrap(), 48_000).unwrap();
+        assert!((protection.effective_preamp_db - (-4.)).abs() < 1e-10);
+        assert!(protection.attenuation_db.abs() < 1e-10);
         let id = saved.active().unwrap().id;
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(

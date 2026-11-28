@@ -13,6 +13,7 @@ SOURCE = Path(__file__).resolve().parent.parent
 MANIFEST = SOURCE / 'packaging/private-runtimes.json'
 APPROVED_MANIFESTS = {
     MANIFEST.resolve(),
+    (SOURCE / 'packaging/arch-private-runtimes.json').resolve(),
     (SOURCE / 'packaging/qualified-0.5.4/ubuntu-arch.runtime.json').resolve(),
     (SOURCE / 'packaging/qualified-0.5.4/fedora.runtime.json').resolve(),
 }

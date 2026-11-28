@@ -4,6 +4,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { X, Sparkles, Cpu, HardDrive, Server, ShieldCheck, Heart, ExternalLink } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { KeyboardShortcutsHelp } from "./KeyboardShortcutsHelp";
+import { updateCheckerService, type UpdateCheckResult, type UpdateStatus, officialReleaseUrl } from "../services/updateChecker";
 
 type AboutTab = "about" | "shortcuts";
 interface Props {
@@ -16,6 +17,10 @@ export const AboutModal: React.FC<Props> = ({ onClose, initialTab = "about" }) =
   const [channelError, setChannelError] = useState(false);
   const [sponsorError, setSponsorError] = useState(false);
   const [activeTab, setActiveTab] = useState<AboutTab>(initialTab);
+  const [installedVersion, setInstalledVersion] = useState("—");
+  const [updateStatus, setUpdateStatus] = useState<"idle" | "checking" | UpdateStatus>("idle");
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateOpenError, setUpdateOpenError] = useState(false);
   const id = useId();
   const aboutTabId = id + "-about-tab";
   const shortcutsTabId = id + "-shortcuts-tab";
@@ -33,6 +38,14 @@ export const AboutModal: React.FC<Props> = ({ onClose, initialTab = "about" }) =
       const target = returnFocusRef.current;
       if (target?.isConnected) target.focus({ preventScroll: true });
     };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void updateCheckerService.getAppVersion().then(version => {
+      if (active) setInstalledVersion(version);
+    }).catch(() => { if (active) setInstalledVersion("—"); });
+    return () => { active = false; };
   }, []);
 
   const handleTabKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -87,6 +100,24 @@ export const AboutModal: React.FC<Props> = ({ onClose, initialTab = "about" }) =
     setSponsorError(false);
     try { await openUrl("https://github.com/sponsors/tiagoalam"); } catch { setSponsorError(true); }
   };
+  const checkForUpdates = async () => {
+    setUpdateStatus("checking");
+    setUpdateOpenError(false);
+    try {
+      const result = await updateCheckerService.check(true);
+      setUpdateResult(result);
+      setUpdateStatus(result.status);
+    } catch {
+      setUpdateResult(null);
+      setUpdateStatus("unavailable");
+    }
+  };
+  const openUpdateRelease = async () => {
+    const url = officialReleaseUrl(updateResult?.release_tag);
+    if (!url) { setUpdateOpenError(true); return; }
+    setUpdateOpenError(false);
+    try { await openUrl(url); } catch { setUpdateOpenError(true); }
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs select-none p-4">
@@ -102,7 +133,7 @@ export const AboutModal: React.FC<Props> = ({ onClose, initialTab = "about" }) =
               <div className="flex items-center space-x-2">
                 <h2 className="text-lg font-black tracking-wider text-[color:var(--theme-fg-accent,#E5A00D)]">SONANTE</h2>
                 <span className="text-[10px] font-mono font-bold bg-[#E5A00D] text-black px-1.5 py-0.5 rounded-sm">
-                  {t("about.version", { version: "0.7.2" })}
+                  {t("about.version", { version: installedVersion })}
                 </span>
               </div>
               <p className="text-[11px] text-[color:var(--theme-fg-muted,#888888)]">{t("about.tagline")}</p>
@@ -189,6 +220,33 @@ export const AboutModal: React.FC<Props> = ({ onClose, initialTab = "about" }) =
               </div>
             </div>
           </div>
+          <section aria-labelledby={id + "-updates-title"} className="rounded-xl border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-base,#131313)] p-4">
+            <h3 id={id + "-updates-title"} className="text-[11px] font-bold uppercase tracking-wider text-[color:var(--theme-fg-secondary,#CCCCCC)]">
+              {t("updates.title")}
+            </h3>
+            <p className="mt-2 text-[11px] text-[color:var(--theme-fg-muted,#888888)]">
+              {t("updates.installedVersion", { version: installedVersion })}
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <button type="button" onClick={() => void checkForUpdates()} disabled={updateStatus === "checking"}
+                className="min-h-9 rounded-lg border border-[color:var(--theme-border-soft,#333333)] px-3 py-2 text-xs font-semibold text-[color:var(--theme-fg-primary,#ffffff)] hover:bg-[var(--theme-surface-raised,#252525)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--theme-fg-accent,#E5A00D)] disabled:opacity-60">
+                {t(updateStatus === "checking" ? "updates.checking" : "updates.check")}
+              </button>
+              {updateStatus === "update_available" && updateResult?.latest_version && (
+                <button type="button" onClick={() => void openUpdateRelease()}
+                  className="min-h-9 rounded-lg px-3 py-2 text-xs font-semibold text-[color:var(--theme-fg-accent,#E5A00D)] underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--theme-fg-accent,#E5A00D)]">
+                  {t("updates.viewReleaseFor", { version: updateResult.latest_version })}
+                </button>
+              )}
+            </div>
+            {updateStatus !== "idle" && <p role="status" aria-live="polite" className="mt-2 text-xs text-[color:var(--theme-fg-secondary,#BBBBBB)]">
+              {updateStatus === "checking" ? t("updates.checking")
+                : updateStatus === "up_to_date" ? t("updates.upToDate")
+                  : updateStatus === "update_available" ? t("updates.available", { version: updateResult?.latest_version ?? "" })
+                    : t("updates.unavailable")}
+            </p>}
+            {updateOpenError && <p role="alert" className="mt-2 text-xs text-[color:var(--theme-fg-error,#f87171)]">{t("updates.releaseOpenError")}</p>}
+          </section>
           <section className="p-4 rounded-xl bg-[var(--theme-surface-base,#131313)] border border-[color:var(--theme-border-soft,#222222)] space-y-3" aria-labelledby="about-testers-title">
             <h3 id="about-testers-title" className="flex items-center gap-2 text-[11px] font-bold text-[color:var(--theme-fg-secondary,#CCCCCC)] uppercase tracking-wider">
               <Heart size={15} className="text-[color:var(--theme-fg-accent,#E5A00D)] shrink-0" />

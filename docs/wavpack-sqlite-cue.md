@@ -34,7 +34,8 @@ considered a CUE limitation.
 
 ## Playback qualification boundary
 
-The 0.7.2 package receipts confirm that the two Linux MPD runtime pins were carried forward unchanged from the 0.7.1 binaries. Those binaries were checked against the pinned runtime manifests: `mpd-direct` SHA-256
+The two installed Linux 0.7.1 MPD binaries were checked against the pinned
+runtime manifests: `mpd-direct` SHA-256
 `7bf2a6c96fad672ee6a056335c1b8054a71107975c637b76f549751b43d0d4b1` and
 `mpd-eq` SHA-256
 `6b9cb9820c1704175af312377fae6f20ad80486f69ee17cd190bc6390bc1d5ff`.
@@ -48,8 +49,9 @@ next range, and advanced between two WavPack files (including a path with
 spaces and Unicode). Private Unix sockets, temporary databases and synthetic
 media were used; no ALSA device, installed service, or user library was
 accessed. This establishes software decoding and the exercised MPD controls
-for those unchanged runtime binaries, not sound quality or hardware playback.
+for those 0.7.1 binaries, not sound quality or hardware playback.
 
-The 0.7.2 package receipts confirm these runtime hashes are unchanged. The CI also checked package installation and loaders; those checks do not measure sound quality or hardware playback. Hybrid correction
+The 0.7.2 package must preserve these runtime hashes or repeat the decoder
+and isolated playback checks against its actual binaries. Hybrid correction
 through `.wvc` and DSD-in-WavPack are not qualified; no lossless or DSD claim
 is made for those cases.

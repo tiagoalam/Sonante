@@ -113,6 +113,7 @@ async function modal(overrides = {}) {
     "./AppearanceSetting": { AppearanceSetting: function AppearanceSetting() {} },
     "../utils/usageMode": usageMode,
     "./UsageModeSetting": { UsageModeSetting: function UsageModeSetting() {} },
+    "./UpdateCheckPreference": { UpdateCheckPreference: function UpdateCheckPreference() {} },
     "./ExperimentalFeatures": { ExperimentalFeaturesSetting: function ExperimentalFeaturesSetting() {} },
     "./UpnpSetting": { UpnpSetting: function UpnpSetting() {} },
     "./RemoteControlSetting": { RemoteControlSetting: function RemoteControlSetting() {} },
@@ -928,7 +929,7 @@ test("interface language and usage mode are the Interface settings; appearance h
   assert.equal(primarySettings.props["data-settings-interface-primary"], true);
   assert.match(primarySettings.props.className, /settings-section-list/);
   const sections = React.Children.toArray(primarySettings.props.children);
-  assert.deepEqual(sections.map(section => section.type === "fieldset" ? "language" : section.type.name), ["language", "UsageModeSetting"]);
+  assert.deepEqual(sections.map(section => section.type === "fieldset" ? "language" : section.type.name), ["language", "UsageModeSetting", "UpdateCheckPreference"]);
   assert.equal(pages.appearance.type.name, "AppearanceSetting");
   assert.match(sections[0].props.className, /settings-section/);
   const languageBlock = sections[0];

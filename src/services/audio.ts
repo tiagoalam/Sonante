@@ -10,7 +10,7 @@ import type { LocalSourceAvailabilityObservation, LocalSourceAvailabilityRow } f
 import type { OnlineCacheStatus } from "../utils/localArtwork";
 import type { LyricsQuery, LegacyLyricsCacheEntry, PersistedLyricsChoice } from "../utils/trackLyrics";
 
-import { diagnosticInvoke } from "../utils/frontendDiagnostics";
+import { diagnosticInvoke, logSacdPlaybackStage } from "../utils/frontendDiagnostics";
 import { isSqliteCatalogEnabled } from "../utils/sqliteExperimentalMode";
 const invoke = <T>(command: string, args?: Record<string, unknown>): Promise<T> =>
   diagnosticInvoke<T>(nativeInvoke<T>, command, args);
@@ -26,7 +26,7 @@ export type OnlineLyricsLookup =
   | { kind: "records"; records: import("../utils/trackLyrics").LyricsRecord[]; persisted?: boolean }
   | { kind: "not_found" | "offline" | "timeout" | "rate_limited" | "service_unavailable" | "invalid_response" };
 const rejectUnresolvedSqliteLocators = (uris: readonly string[]): void => {
-  if (uris.some(uri => typeof uri === "string" && (uri.startsWith("sqlite-track://") || uri.startsWith("sqlite-cue://")))) {
+  if (uris.some(uri => typeof uri === "string" && (uri.startsWith("sqlite-track://") || uri.startsWith("sqlite-cue://") || uri.startsWith("sqlite-sacd://")))) {
     throw new Error("SQLITE_LOCAL_PLAYBACK_NOT_CONNECTED");
   }
 };
@@ -43,14 +43,25 @@ const onlineArtworkRequest = (album: LocalAlbum) => ({
 
 configurePlaybackIntents(() => invoke<string>("admit_playback_intent"), token => invoke("cancel_playback_intent", { token }), token => invoke<boolean>("playback_intent_current", { token }));
 
-async function requestedPlayback<T>(command:string,args:Record<string,unknown>,intent:PlaybackIntent):Promise<T>{
- const token=await playbackIntentToken(intent);
- return runLocalSourceRead.control(async()=>{
-  if(!intent.current())throw 'PLAYBACK_SUPERSEDED';
-  await ensureDirectOutputChoice(intent);if(!intent.current())throw 'PLAYBACK_SUPERSEDED';
-  return invoke<T>(command,{...args,intent:token});
- });
+async function requestedPlayback<T>(command:string,args:Record<string,unknown>,intent:PlaybackIntent,diagnoseSacd=false):Promise<T>{
+ let stage="playback_intent";let stageStarted=Date.now();
+ const report=(result:"ok"|"failed"|"completed",error?:unknown)=>{
+  if(!diagnoseSacd)return;
+  logSacdPlaybackStage(stage,result,Math.max(0,Date.now()-stageStarted),error);
+ };
+ try{
+  const token=await playbackIntentToken(intent);report("ok");
+  stage="local_read_gate";stageStarted=Date.now();
+  return await runLocalSourceRead.control(async()=>{
+   if(!intent.current())throw 'PLAYBACK_SUPERSEDED';
+   report("ok");stage="output_preflight";stageStarted=Date.now();
+   await ensureDirectOutputChoice(intent);if(!intent.current())throw 'PLAYBACK_SUPERSEDED';
+   report("ok");stage="backend_command";stageStarted=Date.now();
+   const result=await invoke<T>(command,{...args,intent:token});report("completed");return result;
+  });
+ }catch(error){report("failed",error);throw error;}
 }
+
 async function ordinaryToggle():Promise<void>{
  const intent=beginPlaybackIntent(),token=await playbackIntentToken(intent);
  return runLocalSourceRead.control(async()=>{
@@ -121,7 +132,8 @@ export const audioService = {
   },
   playTracks: async (tracks: TrackMetadata[], startIndex: number, intent: PlaybackIntent = beginPlaybackIntent()): Promise<void> => {
     rejectUnresolvedSqliteLocators(tracks.map(track => track.uri ?? ""));
-    return requestedPlayback<void>("play_tracks", { tracks, startIndex },intent);
+    const sacd=tracks.some(track=>track.media_locator?.kind==="local"&&track.media_locator.uri.startsWith("sqlite-sacd://"));
+    return requestedPlayback<void>("play_tracks", { tracks, startIndex },intent,sacd);
   },
   setDirectMute: async (request: { muted: boolean; token: string }): Promise<void> => {
     if(!request.muted){const intent=beginPlaybackIntent();await playbackIntentToken(intent);await ensureDirectOutputChoice(intent);if(!intent.current())throw 'PLAYBACK_SUPERSEDED';}

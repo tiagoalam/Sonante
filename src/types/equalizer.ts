@@ -12,7 +12,7 @@ export interface Protection { requested_preamp_db:number; effective_preamp_db:nu
 export interface EqComparison {token:string;side:"reference"|"equalized";source:EqPreset;effective_gain_db:number;interrupted:boolean}
 export interface DspSnapshot { comparison?:EqComparison|null; protection?:Protection|null; transition?:string|null; in_path: boolean | null; revision: number; phase: DspPhase; applied: EqPreset | null; error: string | null; pcm_rate: number; pcm_channels: number; verified: boolean }
 export interface EqualizerApplyResult { runtime: DspSnapshot; audioRoute: AudioRouteProjection | null }
-export interface EqCatalog { builtin_groups?:{id:string;preset_ids:string[]}[]; built_ins:EqPreset[]; config: EqualizerConfig; revision: string; runtime: DspSnapshot; shared: boolean; runtime_available: boolean; runtime_diagnostic?: string | null; pulse_audio: boolean }
+export interface EqCatalog { builtin_groups?:{id:string;preset_ids:string[]}[]; builtin_aliases?:Record<string,string>; built_ins:EqPreset[]; config: EqualizerConfig; revision: string; runtime: DspSnapshot; shared: boolean; runtime_available: boolean; runtime_diagnostic?: string | null; pulse_audio: boolean }
 export type EqEdit = EqDailyEdit | { action: "import_autoeq"; document: string; name: string } | { action: "create"; name: string; source: PresetRef; preset: EqPreset } | { action: "rename"; id: string; name: string } | { action: "update"; id: string; preset: EqPreset } | { action: "delete"; reference: PresetRef } | { action: "select"; reference: PresetRef };
 
 export interface AutoEqImportPreview { document: string; preset: EqPreset; source_filter_count: number; source_name: string }

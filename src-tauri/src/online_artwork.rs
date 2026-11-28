@@ -29,6 +29,18 @@ pub struct OnlineAlbumCoverRequest {
 }
 
 impl OnlineAlbumCoverRequest {
+    // A stable query identity. Album IDs alone survive tag corrections, while
+    // MusicBrainz selection also depends on title, artist, and sometimes year.
+    fn cache_key(&self) -> String {
+        serde_json::to_string(&(
+            self.album_id.as_str(),
+            self.title.as_str(),
+            self.artist.as_str(),
+            self.year.as_deref(),
+        ))
+        .expect("serializing validated artwork search fields cannot fail")
+    }
+
     pub(crate) fn validated(mut self) -> Result<Option<Self>, String> {
         if self.album_id.len() > 2048
             || self.title.chars().count() > 512
@@ -239,11 +251,11 @@ pub async fn cached_cover_status(request: OnlineAlbumCoverRequest) -> Result<Str
     let Some(request) = request.validated()? else {
         return Ok("ineligible".into());
     };
-    let album_id = request.album_id;
+    let cache_key = request.cache_key();
     let dir = cache_dir()?;
     let now = now_secs()?;
     tauri::async_runtime::spawn_blocking(move || {
-        Ok(match read_cache(&dir, &album_id, now)? {
+        Ok(match read_cache(&dir, &cache_key, now)? {
             CacheHit::Image(_) => "positive",
             CacheHit::Negative => "negative",
             CacheHit::Miss => "miss",
@@ -459,7 +471,8 @@ pub async fn cached_cover(
     };
     let dir = cache_dir()?;
     let now = now_secs()?;
-    tauri::async_runtime::spawn_blocking(move || cached_cover_at(&dir, &request.album_id, now))
+    let cache_key = request.cache_key();
+    tauri::async_runtime::spawn_blocking(move || cached_cover_at(&dir, &cache_key, now))
         .await
         .map_err(|error| format!("Falha na tarefa de cache: {error}"))?
 }
@@ -497,7 +510,7 @@ async fn lookup(
         return Ok(None);
     };
     let now = now_secs()?;
-    let id = request.album_id.clone();
+    let id = request.cache_key();
     match tauri::async_runtime::spawn_blocking({
         let dir = dir.clone();
         let id = id.clone();
@@ -622,6 +635,9 @@ mod tests {
             year: None,
         }
     }
+    fn request_key() -> String {
+        request().validated().unwrap().unwrap().cache_key()
+    }
     fn group(score: u8, title: &str, artist: &str) -> ReleaseGroup {
         ReleaseGroup {
             id: ID.into(),
@@ -722,6 +738,46 @@ mod tests {
     fn cache_key_and_rate_schedule_are_deterministic() {
         assert_eq!(cache_filename("a"), cache_filename("a"));
         assert_ne!(cache_filename("a"), cache_filename("b"));
+        let baseline = request().validated().unwrap().unwrap().cache_key();
+        assert_eq!(baseline, request_key(), "unchanged search metadata reuses its key");
+        assert_eq!(
+            baseline,
+            r#"["root|album","Album","Artist",null]"#,
+            "the frontend and Rust use the same serialized search profile",
+        );
+        for changed in [
+            OnlineAlbumCoverRequest {
+                title: "Corrected title".into(),
+                ..request()
+            },
+            OnlineAlbumCoverRequest {
+                artist: "Corrected artist".into(),
+                ..request()
+            },
+            OnlineAlbumCoverRequest {
+                year: Some("2000".into()),
+                ..request()
+            },
+            OnlineAlbumCoverRequest {
+                album_id: "other album identity".into(),
+                ..request()
+            },
+        ] {
+            assert_ne!(baseline, changed.validated().unwrap().unwrap().cache_key());
+        }
+        assert_eq!(
+            baseline,
+            OnlineAlbumCoverRequest {
+                title: "Album".into(),
+                artist: "Artist".into(),
+                ..request()
+            }
+            .validated()
+            .unwrap()
+            .unwrap()
+            .cache_key(),
+            "outer whitespace is normalized before constructing the key",
+        );
         let now = Instant::now();
         assert_eq!(next_request_at(None, now), now);
         assert_eq!(next_request_at(Some(now), now), now + MIN_REQUEST_INTERVAL);
@@ -758,6 +814,50 @@ mod tests {
             .unwrap();
         fs::remove_file(cached_file).unwrap();
         assert_eq!(cached_cover_at(&dir, "album-a", 102).unwrap(), None);
+    }
+
+    #[test]
+    fn positive_and_negative_results_are_scoped_to_search_metadata() {
+        let original_key = request_key();
+        let changed_key = OnlineAlbumCoverRequest {
+            title: "Corrected title".into(),
+            ..request()
+        }
+        .validated()
+        .unwrap()
+        .unwrap()
+        .cache_key();
+        let positive_dir = test_dir();
+        save_positive(
+            &positive_dir,
+            &original_key,
+            ID,
+            "image/jpeg",
+            &[0xff, 0xd8, 0xff],
+            100,
+        )
+        .unwrap();
+        assert!(matches!(
+            read_cache(&positive_dir, &original_key, 101).unwrap(),
+            CacheHit::Image(_)
+        ));
+        assert!(matches!(
+            read_cache(&positive_dir, &changed_key, 101).unwrap(),
+            CacheHit::Miss
+        ));
+        fs::remove_dir_all(&positive_dir).unwrap();
+
+        let negative_dir = test_dir();
+        save_negative(&negative_dir, &original_key, 100).unwrap();
+        assert!(matches!(
+            read_cache(&negative_dir, &original_key, 101).unwrap(),
+            CacheHit::Negative
+        ));
+        assert!(matches!(
+            read_cache(&negative_dir, &changed_key, 101).unwrap(),
+            CacheHit::Miss
+        ));
+        fs::remove_dir_all(&negative_dir).unwrap();
     }
 
     #[test]
@@ -836,7 +936,7 @@ mod tests {
         let dir = test_dir();
         save_positive(
             &dir,
-            "root|album",
+            &request_key(),
             ID,
             "image/jpeg",
             &[0xff, 0xd8, 0xff],
@@ -890,7 +990,7 @@ mod tests {
             }
             assert_eq!(
                 matches!(
-                    read_cache(&dir, "root|album", now_secs().unwrap()).unwrap(),
+                    read_cache(&dir, &request_key(), now_secs().unwrap()).unwrap(),
                     CacheHit::Negative
                 ),
                 negative
@@ -920,7 +1020,7 @@ mod tests {
             caa_handle.join().unwrap();
             assert!(result.is_err());
             assert!(matches!(
-                read_cache(&dir, "root|album", now_secs().unwrap()).unwrap(),
+                read_cache(&dir, &request_key(), now_secs().unwrap()).unwrap(),
                 CacheHit::Miss
             ));
             fs::remove_dir_all(dir).unwrap();
@@ -981,7 +1081,7 @@ mod tests {
         mb_handle.join().unwrap();
         assert!(result.is_none());
         assert!(matches!(
-            read_cache(&dir, "root|album", now_secs().unwrap()).unwrap(),
+            read_cache(&dir, &request_key(), now_secs().unwrap()).unwrap(),
             CacheHit::Negative
         ));
         fs::remove_dir_all(dir).unwrap();

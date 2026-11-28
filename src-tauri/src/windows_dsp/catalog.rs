@@ -1,6 +1,6 @@
 //! Original preset edit/CAS/schema policy. Windows supplies the operation
 //! lock and native selected-file I/O; edits never activate audio.
-use crate::equalizer::{self,EqPreset,EqualizerConfig,EqualizerStore,PresetRef};
+use crate::equalizer::{self,EquipmentCategory,EqPreset,EqualizerConfig,EqualizerStore,PresetRef};
 use serde::Deserialize;
 use sha2::{Digest,Sha256};
 pub(crate) fn revision(config: &EqualizerConfig) -> Result<String, String> {
@@ -12,6 +12,10 @@ pub(crate) fn revision(config: &EqualizerConfig) -> Result<String, String> {
 pub(crate) enum Edit {
     Import { document: String, name: String },
     LinkEquipment { id: Option<String>, name: String, reference: PresetRef },
+    AddEquipment { id: Option<String>, name: String, category: EquipmentCategory, manufacturer: Option<String>, opra_vendor_id: Option<String>, opra_product_id: Option<String> },
+    AddEquipmentPreset { id: String, reference: PresetRef, preferred: bool },
+    RemoveEquipmentPreset { id: String, reference: PresetRef },
+    SetPreferredEquipmentPreset { id: String, reference: Option<PresetRef> },
     UnlinkEquipment { id: String },
     Create {
         name: String,
@@ -39,6 +43,7 @@ pub(crate) fn edit_store(store: &EqualizerStore, expected_revision: &str, edit: 
     if current != expected_revision {
         return Err("EQ_STORE_CHANGED".into());
     }
+    let preserve_enabled = matches!(&edit, Edit::LinkEquipment { .. } | Edit::AddEquipment { .. } | Edit::AddEquipmentPreset { .. } | Edit::RemoveEquipmentPreset { .. } | Edit::SetPreferredEquipmentPreset { .. } | Edit::UnlinkEquipment { .. });
     let result = match edit {
         Edit::Import { document, name } => {
             let mut value = crate::equalizer_portable::inspect(&document)?;
@@ -48,6 +53,10 @@ pub(crate) fn edit_store(store: &EqualizerStore, expected_revision: &str, edit: 
             config.set_active_preset(PresetRef::User{id:created.id})
         }
         Edit::LinkEquipment { id, name, reference } => config.link_equipment(id,&name,reference),
+        Edit::AddEquipment { id, name, category, manufacturer, opra_vendor_id, opra_product_id } => config.add_equipment(id, &name, category, manufacturer, opra_vendor_id, opra_product_id).map(|_| ()),
+        Edit::AddEquipmentPreset { id, reference, preferred } => config.add_equipment_preset(&id, reference, preferred),
+        Edit::RemoveEquipmentPreset { id, reference } => config.remove_equipment_preset(&id, &reference),
+        Edit::SetPreferredEquipmentPreset { id, reference } => config.set_preferred_equipment_preset(&id, reference),
         Edit::UnlinkEquipment { id } => config.unlink_equipment(&id),
         Edit::Create {
             name,
@@ -75,7 +84,7 @@ pub(crate) fn edit_store(store: &EqualizerStore, expected_revision: &str, edit: 
         crate::equalizer::validate_v1(p).map_err(|_| "EQ_PRESET_INVALID")?;
     }
     result.map_err(|_| "EQ_PRESET_INVALID")?;
-    config.set_enabled(false).map_err(|_| "EQ_PRESET_INVALID")?;
+    if !preserve_enabled { config.set_enabled(false).map_err(|_| "EQ_PRESET_INVALID")?; }
     store
         .save(&config)
         .map_err(|_| "EQ_STORE_WRITE_UNCONFIRMED".to_string())
@@ -180,7 +189,7 @@ mod daily_tests {
   assert!(edit_store(&store,&revision(&c).unwrap(),Edit::Import{document,name:"Travel".into()}).is_err());assert_eq!(std::fs::read(root.join("eq.json")).unwrap(),bytes);
   edit_store(&store,&revision(&c).unwrap(),Edit::LinkEquipment{id:None,name:"DAC and headphones".into(),reference:selected.clone()}).unwrap();let c=store.load().unwrap();assert!(!c.enabled);let equipment=c.equipment_profiles[0].clone();
   assert!(edit_store(&store,&revision(&c).unwrap(),Edit::Delete{reference:selected.clone()}).is_err());assert_eq!(store.load().unwrap(),c);
-  edit_store(&store,&revision(&c).unwrap(),Edit::Rename{id:c.user_presets[0].id.clone(),name:"Renamed".into()}).unwrap();let c=store.load().unwrap();assert_eq!(c.equipment_profiles[0].preset,selected);
+  edit_store(&store,&revision(&c).unwrap(),Edit::Rename{id:c.user_presets[0].id.clone(),name:"Renamed".into()}).unwrap();let c=store.load().unwrap();assert_eq!(c.equipment_profiles[0].preferred_preset,Some(selected.clone()));
   edit_store(&store,&revision(&c).unwrap(),Edit::UnlinkEquipment{id:equipment.id}).unwrap();let c=store.load().unwrap();assert_eq!(c.user_presets.len(),1);
   edit_store(&store,&revision(&c).unwrap(),Edit::Delete{reference:selected}).unwrap();assert!(store.load().unwrap().user_presets.is_empty());std::fs::remove_file(root.join("eq.json")).unwrap();std::fs::remove_dir(root).unwrap();
  }

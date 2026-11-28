@@ -354,16 +354,33 @@ impl Backend for Adapter {
             .filter(|v| v.key == wanted)
             .cloned()
             .ok_or("REMOTE_CHANGED")?;
-        if let Some((_, kind, data)) = cache
-            .art
-            .lock()
-            .map_err(|_| "REMOTE_BUSY")?
-            .as_ref()
-            .filter(|v| v.0 == wanted)
-        {
-            return Ok(Some((kind.clone(), data.clone())));
+        let sacd_locator = match media.current.as_ref() {
+            Some(CurrentMedia::Local { uri, .. })
+                if SqliteLibraryState::is_sqlite_sacd_locator(uri) => Some(uri.clone()),
+            _ => None,
+        };
+        if sacd_locator.is_none() {
+            if let Some((_, kind, data)) = cache
+                .art
+                .lock()
+                .map_err(|_| "REMOTE_BUSY")?
+                .as_ref()
+                .filter(|v| v.0 == wanted)
+            {
+                return Ok(Some((kind.clone(), data.clone())));
+            }
         }
-        let result = if let Some(value) = media.thumb.as_deref().and_then(image) {
+        // SACD artwork is bound to the current catalog/ISO identity, so the
+        // media-key-only cache cannot safely outlive a source generation.
+        let result = if let Some(locator) = sacd_locator.as_ref() {
+            let locator = locator.clone();
+            let library = self.0.state::<SqliteLibraryState>().inner().clone();
+            let cover = tauri::async_runtime::block_on(tauri::async_runtime::spawn_blocking(
+                move || library.album_cover_for_track_locator(&locator),
+            ))
+            .map_err(|_| "REMOTE_UNAVAILABLE")??;
+            cover.as_deref().and_then(image).or_else(|| media.thumb.as_deref().and_then(image))
+        } else if let Some(value) = media.thumb.as_deref().and_then(image) {
             Some(value)
         } else if let Some(reference) = media.plex {
             if !music_sources::plex() {
@@ -417,9 +434,11 @@ impl Backend for Adapter {
         {
             return Err("REMOTE_CHANGED".into());
         }
-        if let Some((kind, data)) = &result {
-            *cache.art.lock().map_err(|_| "REMOTE_BUSY")? =
-                Some((wanted.into(), kind.clone(), data.clone()));
+        if sacd_locator.is_none() {
+            if let Some((kind, data)) = &result {
+                *cache.art.lock().map_err(|_| "REMOTE_BUSY")? =
+                    Some((wanted.into(), kind.clone(), data.clone()));
+            }
         }
         Ok(result)
     }
@@ -433,7 +452,19 @@ impl Backend for Adapter {
         if queue_track_identity(track) != entry.identity || queue_artwork_key(&queue_wire_revision(&fresh.revision), entry.index, track) != wanted {
             return Err("REMOTE_CHANGED".into());
         }
-        let result = if let Some(value) = track.thumb.as_deref().and_then(image) {
+        let sacd_locator = match track.media_locator.as_ref() {
+            Some(audio::MediaLocator::Local { uri })
+                if SqliteLibraryState::is_sqlite_sacd_locator(uri) => Some(uri.clone()),
+            _ => None,
+        };
+        let result = if let Some(locator) = sacd_locator {
+            let library = self.0.state::<SqliteLibraryState>().inner().clone();
+            let cover = tauri::async_runtime::block_on(tauri::async_runtime::spawn_blocking(
+                move || library.album_cover_for_track_locator(&locator),
+            ))
+            .map_err(|_| "REMOTE_UNAVAILABLE")??;
+            cover.as_deref().and_then(image).or_else(|| track.thumb.as_deref().and_then(image))
+        } else if let Some(value) = track.thumb.as_deref().and_then(image) {
             Some(value)
         } else if let Some(reference) = track.plex_image.as_ref() {
             if !music_sources::plex() { return Ok(None); }

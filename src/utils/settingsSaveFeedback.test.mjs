@@ -53,6 +53,49 @@ test("App keeps local Save pending and confirms success only after backend compl
   }
 });
 
+test("Escape keeps Settings mounted until a pending configuration save settles", async () => {
+  const tree = ts.createSourceFile("App.tsx", app, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let expression;
+  const visit = node => {
+    if (ts.isVariableDeclaration(node) && node.name.getText(tree) === "handleKeyDown") expression = node.initializer.getText(tree);
+    ts.forEachChild(node, visit);
+  };
+  visit(tree);
+  assert.ok(expression);
+  const compiled = ts.transpileModule(`const handler = ${expression};`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const calls = [], configSaveInProgressRef = { current: false };
+  const env = {
+    nowPlayingHosting: { getSnapshot: () => ({ mode: "closed" }) },
+    showSettings: true, showAbout: false, showQueue: false, playerTarget: null,
+    exploreDetail: null, discoverAlbum: null, discoverArtist: null,
+    centralSection: "local", plexArea: "library", searchQuery: "",
+    configSaveInProgressRef,
+    document: { activeElement: { tagName: "BUTTON" }, querySelector: () => null },
+    playerNavigationRequests: { invalidate: () => calls.push("invalidated") },
+    setShowSettings: value => calls.push(["settings", value]),
+    setLocalFoldersDraft: value => calls.push(["folder-draft", value]),
+  };
+  const handler = new Function(...Object.keys(env), `${compiled}; return handler;`)(...Object.values(env));
+  const escape = () => handler({ key: "Escape", ctrlKey: false, metaKey: false,
+    target: { closest: () => null }, preventDefault: () => calls.push("prevented") });
+
+  let settleSave;
+  const save = new Promise(resolve => { settleSave = resolve; });
+  const pendingSave = (async () => {
+    configSaveInProgressRef.current = true;
+    try { await save; } finally { configSaveInProgressRef.current = false; }
+  })();
+  escape();
+  assert.deepEqual(calls, ["prevented"], "Escape is consumed without closing or invalidating navigation");
+
+  settleSave();
+  await pendingSave;
+  escape();
+  assert.deepEqual(calls, ["prevented", "prevented", "invalidated", ["settings", false], ["folder-draft", null]]);
+});
+
 test("Save status messages exist in pt-BR and en", () => {
   const expected = {
     "pt-BR": ["Atualizando biblioteca...", "Salvando configurações...", "Biblioteca atualizada.", "Falha ao atualizar a biblioteca."],

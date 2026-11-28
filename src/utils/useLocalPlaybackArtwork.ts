@@ -23,9 +23,9 @@ export function useLocalPlaybackArtwork(status: PlaybackStatus, catalog: LocalAl
   const key = currentMediaKey(status.current_media);
   const directory = coverDirectory(status);
   const album = localAlbumForMedia(status.current_media, catalog.albums);
-  const sqliteTrackLocator = status.current_media?.kind === "local"
-    && (status.current_media.uri.startsWith("sqlite-track://") || status.current_media.uri.startsWith("sqlite-cue://")) ? status.current_media.uri : null;
-  const sqlitePlayback = sqliteTrackLocator !== null;
+  const sqliteLocator = status.current_media?.kind === "local"
+    && (status.current_media.uri.startsWith("sqlite-track://") || status.current_media.uri.startsWith("sqlite-cue://") || status.current_media.uri.startsWith("sqlite-sacd://")) ? status.current_media.uri : null;
+  const sqlitePlayback = sqliteLocator !== null;
   const version = catalog.albums;
   // A cold catalog load is not an index update and cannot hold the player
   // artwork hostage. The existing source-scoped IPC still validates ownership,
@@ -36,19 +36,28 @@ export function useLocalPlaybackArtwork(status: PlaybackStatus, catalog: LocalAl
   const [resolved, setResolved] = useState<{ key: string; version: readonly LocalAlbum[]; thumb: string } | null>(null);
   const [resolvedAlbum, setResolvedAlbum] = useState<{ key: string; version: readonly LocalAlbum[]; album: LocalAlbum } | null>(null);
   useLayoutEffect(() => {
-    if (blocked || (!directory && !sqliteTrackLocator) || (sqliteTrackLocator && !catalog.loaded) || (status.thumb && !sqlitePlayback) || status.plex_image) return;
+    if (blocked || (!directory && !sqliteLocator) || (sqliteLocator && !catalog.loaded) || (status.thumb && !sqlitePlayback) || status.plex_image) return;
     let current = true;
     let unsubscribe = () => {};
     const publish = (thumb: string) => { if (current) setResolved({ key, version, thumb }); };
     let targetAlbum = album;
     void (async () => {
-      if (!targetAlbum && sqliteTrackLocator) {
-        const albumId = await sqliteLibrary.albumForTrack(sqliteTrackLocator);
+      if (!targetAlbum && sqliteLocator) {
+        const albumId = await sqliteLibrary.albumForTrack(sqliteLocator);
         if (!current) return;
         targetAlbum = albumId ? catalog.albums.find(candidate => candidate.id === albumId) ?? null : null;
         if (targetAlbum) setResolvedAlbum({ key, version, album: targetAlbum });
       }
       if (targetAlbum && !catalog.albums.includes(targetAlbum)) return;
+      if (targetAlbum?.id.startsWith("sqlite-sacd-album:")) {
+        // SACD identity includes the TOC but the source generation and physical
+        // ISO identity must still be checked on every artwork resolution.
+        let cover = await sqliteLibrary.albumCover(targetAlbum.folder_path);
+        if (!current) return;
+        if (!cover && onlineEnabled) cover = await audioService.getCachedOnlineAlbumCover(targetAlbum);
+        if (cover && current) publish(cover);
+        return;
+      }
       // Use the same source-scoped album resolver/cache as Local cards. The
       // backend maps the opaque queue identity to an exact catalog membership;
       // it never infers by title, artist or path prefix.
@@ -61,7 +70,7 @@ export function useLocalPlaybackArtwork(status: PlaybackStatus, catalog: LocalAl
           const cached = await audioService.getCachedOnlineAlbumCover(targetAlbum);
           if (cached && current) publish(cached);
         }
-      } else if (directory && !sqliteTrackLocator) {
+      } else if (directory && !sqliteLocator) {
         // Existing Local behavior includes the physical folder and CUE folder
         // fallback when no unambiguous catalog album is available.
         let cover: string | null = null;
@@ -80,7 +89,7 @@ export function useLocalPlaybackArtwork(status: PlaybackStatus, catalog: LocalAl
       }
     })().catch(error => { if (current) logError("artwork.album-load", error); });
     return () => { current = false; unsubscribe(); };
-  }, [key, directory, album, sqliteTrackLocator, sqlitePlayback, version, blocked, onlineEnabled, status.thumb, status.plex_image, catalog.loaded, ensureCatalog]);
+  }, [key, directory, album, sqliteLocator, sqlitePlayback, version, blocked, onlineEnabled, status.thumb, status.plex_image, catalog.loaded, ensureCatalog]);
   // Blocking suspends new reads, not an image already resolved for this media/catalog.
   if (status.plex_image || (status.thumb && !sqlitePlayback)) return status;
   // Existing saved browser rows may supply a preview on the first run after

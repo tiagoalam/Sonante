@@ -13,6 +13,8 @@ import { logError } from "./frontendDiagnostics";
 
 const localMedia = (item: TrackMetadata) => item.media_locator?.kind === "navidrome" || item.media_locator?.kind === "plex" || item.media_locator?.kind === "radio" || item.media_locator?.kind === "upnp" ? null
   : { kind: "local" as const, uri: item.media_locator?.kind === "local" ? item.media_locator.uri : item.uri ?? "", queue_index: 0 };
+const sqliteArtworkLocator = (uri: string) => uri.startsWith("sqlite-track://") || uri.startsWith("sqlite-cue://") || uri.startsWith("sqlite-sacd://");
+const sqliteSacdLocator = (uri: string) => uri.startsWith("sqlite-sacd://");
 
 export function useLocalQueueArtwork(items: TrackMetadata[], start: number, end: number,
   open: boolean, available: boolean, status: PlaybackStatus | undefined,
@@ -22,7 +24,7 @@ export function useLocalQueueArtwork(items: TrackMetadata[], start: number, end:
   const visible = visibleIndices
     ? visibleIndices.map(index => queueItemArtwork(items[index], index, status))
     : items.slice(start, end).map((item, offset) => queueItemArtwork(item, start + offset, status));
-  const hasLocal = visible.some(item => !item.thumb && !item.plex_image && !!localMedia(item)?.uri);
+  const hasLocal = visible.some(item => (!item.thumb || sqliteSacdLocator(localMedia(item)?.uri ?? "")) && !item.plex_image && !!localMedia(item)?.uri);
   const revision = context?.generation;
   const detachedRevision = useRef<number | undefined>(undefined);
   const detachedBlocked = useRef(true);
@@ -58,7 +60,10 @@ export function useLocalQueueArtwork(items: TrackMetadata[], start: number, end:
       && localAlbumCatalog.getSnapshot().albums.includes(album);
     try {
       if (!active()) return null;
-      const cover = await localArtworkResolver.resolve(album, false, false, undefined, active);
+      const sacdAlbum = album.id.startsWith("sqlite-sacd-album:");
+      const cover = sacdAlbum
+        ? await sqliteLibrary.albumCover(album.folder_path)
+        : await localArtworkResolver.resolve(album, false, false, undefined, active);
       if (!active()) return null;
       if (cover || !online.current) return cover;
       const cached = await audioService.getCachedOnlineAlbumCover(album);
@@ -67,7 +72,9 @@ export function useLocalQueueArtwork(items: TrackMetadata[], start: number, end:
       if (active()) logError("artwork.album-load", error);
       return null;
     }
-  }, (album, publish) => localArtworkResolver.subscribe(album.id, publish), () => redraw(value => value + 1)), []);
+  }, (album, publish) => album.id.startsWith("sqlite-sacd-album:")
+    ? () => {}
+    : localArtworkResolver.subscribe(album.id, publish), () => redraw(value => value + 1)), []);
   const sqliteAlbums = useMemo(() => new VisibleSqliteQueueAlbums(locator => sqliteLibrary.albumForTrack(locator),
     () => redraw(value => value + 1)), []);
   useLayoutEffect(() => {
@@ -78,15 +85,15 @@ export function useLocalQueueArtwork(items: TrackMetadata[], start: number, end:
     sqliteAlbums.begin(session);
     return () => sqliteAlbums.begin(null);
   }, [sqliteAlbums, session]);
-  const visibleArtworkItems = visible.filter(item => !item.thumb && !item.plex_image && item.media_locator?.kind !== "plex");
+  const visibleArtworkItems = visible.filter(item => (!item.thumb || sqliteSacdLocator(localMedia(item)?.uri ?? "")) && !item.plex_image && item.media_locator?.kind !== "plex");
   const sqliteLocators = visibleArtworkItems.map(item => localMedia(item)?.uri ?? "")
-    .filter(uri => uri.startsWith("sqlite-track://") || uri.startsWith("sqlite-cue://"));
+    .filter(sqliteArtworkLocator);
   const sqliteVisibleKey = JSON.stringify(sqliteLocators);
   useEffect(() => { sqliteAlbums.show(sqliteLocators); }, [sqliteAlbums, session, sqliteVisibleKey]);
   const albumForItem = (item: TrackMetadata) => {
     const media = localMedia(item);
     const pathAlbum = localAlbumForMedia(media, catalog.albums);
-    if (pathAlbum || !media || (!media.uri.startsWith("sqlite-track://") && !media.uri.startsWith("sqlite-cue://"))) return pathAlbum;
+    if (pathAlbum || !media || !sqliteArtworkLocator(media.uri)) return pathAlbum;
     const id = sqliteAlbums.get(session, media.uri);
     return id ? catalog.albums.find(album => album.id === id) ?? null : null;
   };
@@ -94,7 +101,8 @@ export function useLocalQueueArtwork(items: TrackMetadata[], start: number, end:
   const visibleKey = JSON.stringify(albums.map(album => album.id));
   useEffect(() => { controller.show(albums); }, [controller, session, visibleKey]);
   return (item: TrackMetadata): TrackMetadata => {
-    if (readBlocked || item.thumb || item.plex_image || item.media_locator?.kind === "plex") return item;
+    const uri = localMedia(item)?.uri ?? "";
+    if (readBlocked || (item.thumb && !sqliteSacdLocator(uri)) || item.plex_image || item.media_locator?.kind === "plex") return item;
     const cover = controller.get(session, albumForItem(item));
     return cover ? { ...item, thumb: cover } : item;
   };

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { LocalArtworkResolver } from "./localArtwork.ts";
+import { LocalArtworkResolver, onlineArtworkCacheKey } from "./localArtwork.ts";
 import { LocalArtworkEnrichment } from "./localArtworkEnrichment.ts";
 
 const album = (id) => ({ id, title: `Album ${id}`, artist: "Artist", folder_path: id, discs: [{ folder_path: id }] });
@@ -330,16 +330,19 @@ test("onlineFound counts only covers with observed online provenance", async () 
 });
 
 test("persisted local, embedded, online and valid negative skip the global queue on restart", async () => {
-  const entries = Object.fromEntries(["local", "embedded", "online", "negative"].map((id) => [id, {
-    result: id === "negative" ? "none" : id,
-    online_complete: id === "online" || id === "negative",
-    checked_at: 100,
-  }]));
+  const items = ["local", "embedded", "online", "negative", "new"].map(album);
+  const entries = Object.fromEntries([
+    ...["local", "embedded"].map(id => [id, { result: id, online_complete: false, checked_at: 100 }]),
+    ...["online", "negative"].map(id => {
+      const item = items.find(value => value.id === id);
+      return [onlineArtworkCacheKey(item), { result: id === "negative" ? "none" : id, online_complete: true, checked_at: 100 }];
+    }),
+  ]);
   const calls = [];
   const store = { load: async () => entries, save: async () => {} };
   const queue = new LocalArtworkEnrichment({ get: () => null, resolve: async (item) => { calls.push(item.id); return null; } }, immediate, console.error, store);
   queue.setOnlineEnabled(true);
-  queue.setCatalog(["local", "embedded", "online", "negative", "new"].map(album));
+  queue.setCatalog(items);
   await until(() => queue.getSnapshot().processed === 5 && !queue.getSnapshot().active);
   assert.deepEqual(calls, ["new"]);
 });
@@ -352,7 +355,30 @@ test("a cover found first by a lazy card keeps its online cache origin", async (
   const queue = new LocalArtworkEnrichment(resolver, immediate, console.error, store);
   queue.setCatalog([album("A")]);
   await until(() => writes.length === 1);
-  assert.deepEqual(writes[0], { album_id: "A", result: "online", online_complete: true });
+  assert.deepEqual(writes[0], { album_id: onlineArtworkCacheKey(album("A")), result: "online", online_complete: true });
+});
+
+test("saved online progress is not reused after search metadata changes under the same album ID", async () => {
+  const previous = { ...album("stable-id"), title: "Old title", artist: "Old artist", year: "1999" };
+  const current = { ...previous, title: "Corrected title", artist: "Corrected artist", year: "2000" };
+  const calls = [], writes = [];
+  const queue = new LocalArtworkEnrichment({
+    get: () => null,
+    resolve: async item => { calls.push(item); return null; },
+  }, immediate, assert.fail, {
+    load: async () => ({
+      [onlineArtworkCacheKey(previous)]: { result: "ineligible", online_complete: true, checked_at: 100 },
+      [previous.id]: { result: "online", online_complete: true, checked_at: 100 }, // pre-profile legacy progress
+    }),
+    save: async changes => writes.push(...changes),
+  });
+  queue.setOnlineEnabled(true);
+  queue.setCatalog([current]);
+  await until(() => queue.getSnapshot().processed === 1 && !queue.getSnapshot().active);
+  await until(() => writes.length === 1);
+  assert.deepEqual(calls, [current], "the changed search is resolved again");
+  assert.equal(writes[0].album_id, onlineArtworkCacheKey(current));
+  assert.notEqual(writes[0].album_id, previous.id);
 });
 
 test("offline progress remains eligible when preference is enabled later", async () => {
@@ -488,7 +514,7 @@ test("local artwork progress preserves the browser activity snapshot and all pro
   unsubscribe();
   assert.ok(fullChanges >= 20);
   assert.equal(activityChanges, 0);
-  assert.deepEqual(writes.map(row => row.album_id).sort(), Array.from({length: 20}, (_, id) => String(id)).sort());
+  assert.deepEqual(writes.map(row => row.album_id).sort(), Array.from({length: 20}, (_, id) => onlineArtworkCacheKey(album(String(id)))).sort());
 });
 
 test("the selected browser activity snapshot retains online search, success and clearing", async () => {
@@ -539,7 +565,7 @@ test("an explicit SQLite search uses canonical ids and never replaces an existin
   await until(() => job.getSnapshot().processed === 3 && !job.getSnapshot().active);
   assert.deepEqual(calls, [albums[1].id, albums[2].id]);
   assert.equal(job.getSnapshot().onlineFound, 1);
-  assert.ok(saved.some(change => change.album_id === albums[1].id && change.result === "online"));
+  assert.ok(saved.some(change => change.album_id === onlineArtworkCacheKey(albums[1]) && change.result === "online"));
   assert.equal(covers.get(albums[0].id), "local-cover");
   assert.ok(albums.every(value => value.id.startsWith("sqlite")));
 });
@@ -551,7 +577,7 @@ test("manual search retries negative cache results but catalog loading alone sta
     get: () => null,
     resolve: async (_album, _enabled, _updating, phase) => { requests++; phase("online_request"); return null; },
   }, immediate, assert.fail, {
-    load: async () => ({ [item.id]: { result: "none", online_complete: true, checked_at: 1 } }), save: async () => {},
+    load: async () => ({ [onlineArtworkCacheKey(item)]: { result: "none", online_complete: true, checked_at: 1 } }), save: async () => {},
   });
   job.setOnlineEnabled(true);
   job.setUpdating(true);

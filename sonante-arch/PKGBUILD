@@ -1,6 +1,9 @@
+# Intermediate build recipe for the complete-package assembly pipeline.
+# Its makepkg output omits the pinned MPD/CamillaDSP runtimes and is not a
+# standalone user installer. scripts/complete-packages.py assembles the final package.
 # Maintainer: Tiago Alam <tiagoalam@protonmail.com>
 pkgname=sonante
-pkgver=0.7.2
+pkgver=0.7.4
 pkgrel=1
 pkgdesc="Linux audio player for Local, Plex, and Subsonic libraries"
 arch=('x86_64')
@@ -9,6 +12,7 @@ license=('GPL-3.0-only')
 depends=(
     'alsa-lib'
     'alsa-utils'
+    'libbsd'
     'gtk3'
     'libcrypto.so=3-64'
     'libssl.so=3-64'
@@ -16,7 +20,7 @@ depends=(
     'xdg-utils'
     'xdg-desktop-portal'
 )
-makedepends=('git' 'npm' 'openssl' 'rust')
+makedepends=('git' 'npm' 'libcrypto.so=3-64' 'libssl.so=3-64' 'rust')
 optdepends=(
     'libappindicator: optional system tray indicator'
     'webp-pixbuf-loader: display WebP sidecar album covers'
@@ -39,13 +43,66 @@ sha256sums=(
     'cce035916bf8c0ed3adf41095d0f4f77b9043fdbd8cbbdd96c58a44b3fb997bb'
 )
 
+select_openssl3_build_environment() {
+    local root="${1:-}"
+    [[ "$root" == '/' ]] && root=''
+    root="${root%/}"
+
+    local layout lib_dir include_dir header header_major ssl_soname crypto_soname
+    for layout in split snapshot; do
+        case "$layout" in
+            split)
+                lib_dir="${root}/usr/lib/openssl-3"
+                include_dir="${root}/usr/include/openssl-3"
+                ;;
+            snapshot)
+                lib_dir="${root}/usr/lib"
+                include_dir="${root}/usr/include"
+                ;;
+        esac
+        header="${include_dir}/openssl/opensslv.h"
+
+        if [[ ! -e "${lib_dir}/libssl.so" && ! -e "${lib_dir}/libcrypto.so" && ! -f "$header" ]]; then
+            continue
+        fi
+        if [[ ! -e "${lib_dir}/libssl.so" || ! -e "${lib_dir}/libcrypto.so" || ! -f "$header" ]]; then
+            printf 'Incomplete OpenSSL 3 development layout: %s\n' "$layout" >&2
+            return 1
+        fi
+
+        header_major="$(sed -nE 's/^[[:space:]]*#[[:space:]]*define[[:space:]]+OPENSSL_VERSION_MAJOR[[:space:]]+([0-9]+).*/\1/p' "$header" | head -n 1)"
+        if [[ "$header_major" != '3' ]]; then
+            printf 'OpenSSL headers must be major version 3: %s\n' "$header" >&2
+            return 1
+        fi
+        ssl_soname="$(LC_ALL=C readelf -d "${lib_dir}/libssl.so" | sed -nE 's/.*SONAME.*\[([^]]+)\].*/\1/p' | head -n 1)"
+        crypto_soname="$(LC_ALL=C readelf -d "${lib_dir}/libcrypto.so" | sed -nE 's/.*SONAME.*\[([^]]+)\].*/\1/p' | head -n 1)"
+        if [[ "$ssl_soname" != 'libssl.so.3' || "$crypto_soname" != 'libcrypto.so.3' ]]; then
+            printf 'OpenSSL libraries must have SONAMEs libssl.so.3 and libcrypto.so.3: %s / %s\n' \
+                "$ssl_soname" "$crypto_soname" >&2
+            return 1
+        fi
+
+        OPENSSL_LIB_DIR="$lib_dir"
+        OPENSSL_INCLUDE_DIR="$include_dir"
+        printf 'Using OpenSSL major %s headers and libraries from %s.\n' "$header_major" "$layout" >&2
+        return 0
+    done
+
+    echo 'No OpenSSL 3 development headers and libraries were found.' >&2
+    return 1
+}
+
 build() {
     cd "${srcdir}/sonante"
     # The default embedded profile is Debian/Ubuntu. Arch keeps its pinned
     # private Nettle runtime and must compile against the Arch descriptor.
-    install -m644 packaging/qualified-0.5.4/ubuntu-arch.runtime.json packaging/private-runtimes.json
+    install -m644 packaging/arch-private-runtimes.json packaging/private-runtimes.json
+    select_openssl3_build_environment || return 1
     npm ci
-    npm run tauri -- build --no-bundle -- --locked
+    OPENSSL_LIB_DIR="$OPENSSL_LIB_DIR" \
+    OPENSSL_INCLUDE_DIR="$OPENSSL_INCLUDE_DIR" \
+        npm run tauri -- build --no-bundle -- --locked
 }
 
 package() {

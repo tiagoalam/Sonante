@@ -55,7 +55,7 @@ function mount({items=[track("Source/Album/1.flac"),track("Source/Album/2.flac")
  };
  const {audioService}=compile("services/audio.ts",{"@tauri-apps/api/core":{invoke:async(cmd,args)=>{calls.push([cmd,args]);if(cmd==="get_queue")return f.items.map(t=>({...t}));if(cmd==="get_local_albums")return f.inventory;if(cmd==="get_local_covers")return Promise.all(args.paths.map(async path=>{try{return {Ok:await cover(path)}}catch(error){return {Err:String(error)}}}));if(cmd==="get_online_album_cover"){assert.equal(args.cacheOnly,true);return cache(args.request);}assert.fail(`unexpected transport/HTTP ${cmd}`);}},"../utils/frontendDiagnostics":{diagnosticInvoke:(invoke,cmd,args)=>invoke(cmd,args)}});
  const catalog=new LocalAlbumCatalog(audioService.getLocalAlbums),resolver=new LocalArtworkResolver(audioService.getLocalCover,async()=>assert.fail("no HTTP"));
- const hook=compile("utils/useLocalQueueArtwork.ts",{react,"./localAlbumCatalogSession":{localAlbumCatalog:catalog},"./localArtworkSession":{localArtworkResolver:resolver},"./localArtwork":{artworkReadBlocked},"./playerNavigation":{localAlbumForMedia},"./nowPlayingPresentation":presentation,"./visibleQueueArtwork":{VisibleQueueArtwork},"./visibleSqliteQueueAlbums":{VisibleSqliteQueueAlbums},"../services/sqliteLibrary":{sqliteLibrary:{albumForTrack:async locator=>{calls.push(["sqlite_album_for_track",locator]);return typeof sqliteAlbumsByLocator==="function"?sqliteAlbumsByLocator(locator):sqliteAlbumsByLocator[locator]??null;}}},"../services/audio":{audioService},"./frontendDiagnostics":{logError}}).useLocalQueueArtwork;
+ const hook=compile("utils/useLocalQueueArtwork.ts",{react,"./localAlbumCatalogSession":{localAlbumCatalog:catalog},"./localArtworkSession":{localArtworkResolver:resolver},"./localArtwork":{artworkReadBlocked},"./playerNavigation":{localAlbumForMedia},"./nowPlayingPresentation":presentation,"./visibleQueueArtwork":{VisibleQueueArtwork},"./visibleSqliteQueueAlbums":{VisibleSqliteQueueAlbums},"../services/sqliteLibrary":{sqliteLibrary:{albumForTrack:async locator=>{calls.push(["sqlite_album_for_track",locator]);return typeof sqliteAlbumsByLocator==="function"?sqliteAlbumsByLocator(locator):sqliteAlbumsByLocator[locator]??null;},albumCover:async path=>{calls.push(["sqlite_album_cover",path]);return cover(path);}}},"../services/audio":{audioService},"./frontendDiagnostics":{logError}}).useLocalQueueArtwork;
  class Reader extends presentation.QueuePreviewReader{constructor(load,publish){super(load,publish,100000);reader=this;}}
  const navHook=compile("utils/useNavidromeQueueArtwork.ts",{react,"./nowPlayingPresentation":presentation,"./visibleNavidromeQueueArtwork":{VisibleNavidromeQueueArtwork,navidromeQueueArtworkKey},"./navidromeArtwork":{navidromeSongCover:async(...args)=>{calls.push(["nav_cover",...args.slice(0,2)]);return navCover(...args);}},"./frontendDiagnostics":{logError}}).useNavidromeQueueArtwork;
  const Queue=compile("components/NowPlayingQueue.tsx",{...common,react,"../utils/useNavidromeQueueArtwork":{useNavidromeQueueArtwork:navHook},"../utils/useLocalQueueArtwork":{useLocalQueueArtwork:hook},"../services/audio":{audioService},"../utils/nowPlayingPresentation":{...presentation,QueuePreviewReader:Reader},"./TrackArtwork":{TrackArtwork}}).NowPlayingQueue;
@@ -90,6 +90,26 @@ test("opaque SQLite queue rows resolve artwork by exact locator with visible-onl
  await f.replace(reversed);
  assert.equal(f.thumbs()[11],"current-cover");
  for(let i=0;i<11;i++)assert.equal(f.thumbs()[i],`cover:sqlite-album://${ids[(11-i)%3]}`,`reordered queue row ${i}`);
+ f.dispose();
+});
+
+test("SQLite/SACD queue rows resolve the original source-scoped cover, including restored small thumbnails",async()=>{
+ const albumId="sqlite-sacd-album:7:stereo:0123456789abcdef:QWxidW0uaXNv";
+ const folder=`sqlite-sacd-album://${albumId}`;
+ const locatorA="sqlite-sacd://7/stereo/1/0123456789abcdef/416c62756d2e69736f";
+ const locatorB="sqlite-sacd://7/stereo/2/0123456789abcdef/416c62756d2e69736f";
+ const inventory=[{...album(albumId,folder),source_id:"sqlite-7",media_kind:"sacd_iso",area_slot:"stereo",channel_count:2}];
+ const items=[{...track(locatorA),thumb:"saved-small-thumbnail"},track(locatorB)];
+ const before=structuredClone(items);
+ const mapping={[locatorA]:albumId,[locatorB]:albumId};
+ const f=mount({items,inventory,sqliteAlbumsByLocator:mapping,cover:async path=>`original-art:${path}`});
+ f.props.status={...f.props.status,current_media:null,thumb:null};
+ await f.ready();
+ assert.deepEqual(f.thumbs(),[`original-art:${folder}`,`original-art:${folder}`]);
+ assert.deepEqual(items,before,"queue presentation does not persist or mutate thumbnails");
+ assert.deepEqual(f.calls.filter(call=>call[0]==="sqlite_album_for_track").map(call=>call[1]),[locatorA,locatorB]);
+ assert.deepEqual(f.calls.filter(call=>call[0]==="sqlite_album_cover").map(call=>call[1]),[folder]);
+ assert.deepEqual(coverPaths(f.calls),[]);
  f.dispose();
 });
 

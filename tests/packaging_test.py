@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tarfile
@@ -39,7 +40,8 @@ class PackagingTests(unittest.TestCase):
         self.assertNotIn('mpd', required)
         self.assertIn('libcrypto.so=3-64', required)
         self.assertIn('libssl.so=3-64', required)
-        self.assertIn('openssl', required)
+        self.assertNotIn('openssl', required)
+        self.assertNotIn('openssl-3', required)
         self.assertNotIn('libappindicator', required)
         self.assertEqual(optional.count('libappindicator'), 1)
 
@@ -54,7 +56,11 @@ class PackagingTests(unittest.TestCase):
             block = checkout.split('      - name:', 1)[0]
             self.assertIn('ref: ${{ inputs.candidate_sha || github.sha }}', block)
             self.assertIn('fetch-depth: 0', block)
-        self.assertIn('sonante-0.7.2-candidate-${{ inputs.candidate_sha || github.sha }}', ci)
+        self.assertIn('sonante-${{ needs.linux.outputs.version }}-candidate-${{ inputs.candidate_sha || github.sha }}', ci)
+        self.assertIn('sonante-${{ needs.complete.outputs.version }}-candidate-${{ inputs.candidate_sha || github.sha }}', ci)
+        self.assertIn('sonante_${SONANTE_VERSION}-${SONANTE_REVISION}_amd64.deb', ci)
+        self.assertIn('sonante-${SONANTE_VERSION}-${SONANTE_REVISION}.x86_64.rpm', ci)
+        self.assertIn('sonante-${SONANTE_VERSION}-${SONANTE_REVISION}-x86_64.pkg.tar.zst', ci)
         self.assertNotIn('actions/create-release', release + ci)
 
     def test_arch_container_trust_is_scoped_to_workspace_before_source_gate(self):
@@ -74,6 +80,56 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('runuser -u builder -- git -C .. rev-parse HEAD', arch)
         self.assertLess(arch.index('chown -R builder:builder'), arch.index('runuser -u builder -- makepkg'))
         self.assertNotIn('pacman -Sy --noconfirm git', arch)
+
+    def test_arch_pkgbuild_is_marked_as_an_intermediate_input(self):
+        recipe = Path('sonante-arch/PKGBUILD').read_text()
+        docs = Path('packaging/COMPLETE_PACKAGES.md').read_text()
+        self.assertIn('Intermediate build recipe for the complete-package assembly pipeline.', recipe)
+        self.assertIn('standalone user installer', recipe)
+        self.assertIn('scripts/complete-packages.py assembles the final package', recipe)
+        self.assertIn('Running `makepkg` directly produces the compiled application package input', docs)
+        self.assertIn('Distribute only the assembled package.', docs)
+
+    def test_arch_bootstrap_safely_transitions_a_preinstalled_openssl3_package(self):
+        helper = Path('scripts/prepare-arch-abi-build.sh').read_text()
+        package_check = helper.index('if pacman -Q openssl-3')
+        owner_check = helper.index('owner="$(pacman -Qqo "$library" 2>/dev/null)"')
+        remove_package = helper.index('pacman -Rdd --noconfirm openssl-3')
+        pacman_probe = helper.index('pacman --version >/dev/null', remove_package)
+        curl_probe = helper.index('curl --version >/dev/null', remove_package)
+        snapshot_install = helper.index('pacman --config "$config" -Syyuu')
+
+        self.assertLess(package_check, owner_check)
+        self.assertLess(owner_check, remove_package)
+        self.assertLess(remove_package, pacman_probe)
+        self.assertLess(remove_package, curl_probe)
+        self.assertLess(curl_probe, snapshot_install)
+        self.assertIn('for library in /usr/lib/libssl.so.3 /usr/lib/libcrypto.so.3', helper)
+        self.assertIn('[[ "$owner" != \'openssl-3\' ]]', helper)
+        self.assertIn('[[ -e "$library" || -L "$library" ]]', helper)
+        self.assertNotIn('--overwrite', helper)
+        self.assertIn("snapshot='2026/07/24'", helper)
+        self.assertIn('[[ "$libc" == \'glibc 2.43\' ]]', helper)
+        self.assertIn(r'OpenSSL\ 3\.6\.', helper)
+
+    def test_arch_snapshot_bootstrap_uses_signed_abi_snapshot(self):
+        helper = Path('scripts/prepare-arch-abi-build.sh').read_text()
+        package_check = helper.index('if pacman -Q openssl-3')
+        owner_check = helper.index('owner="$(pacman -Qqo "$library" 2>/dev/null)"')
+        remove_package = helper.index('pacman -Rdd --noconfirm openssl-3')
+        snapshot_install = helper.index('pacman --config "$config" -Syyuu')
+
+        self.assertLess(package_check, owner_check)
+        self.assertLess(owner_check, remove_package)
+        self.assertLess(remove_package, snapshot_install)
+        self.assertNotIn('pacman -Sy --noconfirm', helper)
+        self.assertIn('for library in /usr/lib/libssl.so.3 /usr/lib/libcrypto.so.3', helper)
+        self.assertIn("[[ \"$owner\" != 'openssl-3' ]]", helper)
+        self.assertIn('[[ -e "$library" || -L "$library" ]]', helper)
+        self.assertNotIn('--overwrite', helper)
+        self.assertIn("snapshot='2026/07/24'", helper)
+        self.assertIn("[[ \"$libc\" == 'glibc 2.43' ]]", helper)
+        self.assertIn(r'OpenSSL\ 3\.6\.', helper)
 
     def test_arch_ci_pins_glibc_floor_and_tests_openssl3_installability(self):
         ci = Path('.github/workflows/ci.yml').read_text()
@@ -106,8 +162,8 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('write_source_materials_manifest(output, list(selected_sources.values()), directory)', assembler)
         self.assertIn("'sources_by_variant'", assembler)
         self.assertIn("'source_materials':", assembler)
-        self.assertIn('SOURCE-MATERIALS-*.json', docs)
-        self.assertIn('byte length and SHA-256', docs)
+        self.assertIn('SOURCE-MATERIALS.json', docs)
+        self.assertIn('byte lengths and SHA-256 values', docs)
 
     def test_candidate_source_gate_accepts_only_exact_safe_directory_in_container(self):
         script = Path('scripts/verify-candidate-source.py').resolve()
@@ -118,7 +174,7 @@ class PackagingTests(unittest.TestCase):
             subprocess.run(['git', 'init', '-q', str(root)], check=True)
             subprocess.run(['git', '-C', str(root), 'config', 'user.name', 'Sonante test'], check=True)
             subprocess.run(['git', '-C', str(root), 'config', 'user.email', 'test@example.invalid'], check=True)
-            (root / 'package.json').write_text('{"version":"0.7.2"}\n')
+            (root / 'package.json').write_text('{"version":"0.7.3"}\n')
             (root / 'payload.txt').write_text('candidate\n')
             subprocess.run(['git', '-C', str(root), 'add', '.'], check=True)
             subprocess.run(['git', '-C', str(root), 'commit', '-qm', 'candidate'], check=True)
@@ -150,7 +206,7 @@ class PackagingTests(unittest.TestCase):
             subprocess.run(['git', 'init', '-q', str(root)], check=True)
             subprocess.run(['git', '-C', str(root), 'config', 'user.name', 'Sonante test'], check=True)
             subprocess.run(['git', '-C', str(root), 'config', 'user.email', 'test@example.invalid'], check=True)
-            (root / 'package.json').write_text('{"version":"0.7.2"}\n')
+            (root / 'package.json').write_text('{"version":"0.7.3"}\n')
             (root / 'payload.txt').write_text('first\n')
             subprocess.run(['git', '-C', str(root), 'add', '.'], check=True)
             subprocess.run(['git', '-C', str(root), 'commit', '-qm', 'first'], check=True)
@@ -187,6 +243,16 @@ class PackagingTests(unittest.TestCase):
             subprocess.run(['git', '-C', str(root), 'checkout', '-q', '--detach', second], check=True)
             (root / 'untracked.txt').write_text('dirty\n')
             self.assertNotEqual(verify(second, second).returncode, 0)
+            (root / 'untracked.txt').unlink()
+
+            subprocess.run(['git', '-C', str(root), 'checkout', '-q', '--detach', second], check=True)
+            (root / 'package.json').write_text('{"version":"0.7.3-dev"}\n')
+            subprocess.run(['git', '-C', str(root), 'add', 'package.json'], check=True)
+            subprocess.run(['git', '-C', str(root), 'commit', '-qm', 'stale candidate version'], check=True)
+            stale = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
+            rejected_version = verify(stale, stale)
+            self.assertNotEqual(rejected_version.returncode, 0)
+            self.assertIn(b'unsupported stable product version: 0.7.3-dev', rejected_version.stderr)
 
     def test_versions_and_runtime_contract(self):
         subprocess.run(['node', 'scripts/verify-packaging.mjs'], check=True)
@@ -196,6 +262,37 @@ class PackagingTests(unittest.TestCase):
             self.assertIn('xdg-desktop-portal-gtk', cfg['bundle']['linux'][fmt]['recommends'])
         self.assertIn('libwebkit2gtk-4.1-0 (>= 2.40)', cfg['bundle']['linux']['deb']['depends'])
         self.assertIn('(webkit2gtk4.1 >= 2.40)', cfg['bundle']['linux']['rpm']['depends'])
+
+    def test_compatibility_jobs_check_private_runtime_loaders(self):
+        ci = Path('.github/workflows/ci.yml').read_text()
+        jobs = ['compatibility-ubuntu-2204', 'compatibility-ubuntu-2404',
+                'compatibility-fedora', 'compatibility-arch-current']
+        for name in jobs:
+            with self.subTest(job=name):
+                block = re.search(r'(?ms)^  ' + re.escape(name) + r':\n(.*?)(?=^  [a-z][a-z0-9-]*:|\Z)', ci)
+                self.assertIsNotNone(block)
+                body = block.group(1)
+                for runtime in ['mpd-direct', 'mpd-eq', 'camilladsp']:
+                    self.assertIn('check_private_runtime ' + runtime, body)
+                self.assertIn('ldd -r "$binary"', body)
+                self.assertIn('timeout 15s "$binary" --version', body)
+                self.assertIn('LD_LIBRARY_PATH="$runtime_root/lib/camilla"', body)
+                self.assertIn('libpipewire-0.3.so.0 => $runtime_root/lib/camilla/libpipewire-0.3.so.0', body)
+                self.assertIn("grep -E 'not found|undefined symbol", body)
+        ubuntu_2404 = re.search(
+            r'(?ms)^  compatibility-ubuntu-2404:\n(.*?)(?=^  [a-z][a-z0-9-]*:|\Z)', ci)
+        self.assertIn('runs-on: ubuntu-24.04', ubuntu_2404.group(1))
+        self.assertIn('dpkg-deb -f "$deb" Version', ubuntu_2404.group(1))
+
+    def test_about_and_update_checker_use_the_installed_version_contract(self):
+        about = Path('src/components/AboutModal.tsx').read_text()
+        update_checker = Path('src-tauri/src/update_checker.rs').read_text()
+        self.assertIn('updateCheckerService.getAppVersion()', about)
+        self.assertIn('{t("about.version", { version: installedVersion })}', about)
+        self.assertNotRegex(about, r'\b(?:v)?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b')
+        self.assertIn('app.package_info().version.to_string()', update_checker)
+        self.assertIn('!cfg!(debug_assertions)', update_checker)
+        self.assertIn('updateCheckerService.check(true)', about)
 
     def test_rpm_webkit_header_structure(self):
         rpm_inspect.validate('(webkit2gtk4.1 >= 2.40)\t0\t\nmpd\t0\t\n')

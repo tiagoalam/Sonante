@@ -38,10 +38,9 @@ creates a separate local favorite scope.
 Automated fixtures cover the existing Navidrome-style response, a legacy
 Subsonic version negotiation, OpenSubsonic capability discovery, API-key
 authentication, malformed data, permissions, opaque IDs, and local proxy
-handling. Manual scenarios were also checked with Navidrome, Gonic 0.22.0 and
-Ampache 8.4. This does not certify every endpoint or feature in those products,
-and Airsonic, Airsonic-Advanced and other compatible servers have not been
-homologated against real servers.
+handling. They do not certify any particular server product or version. Real
+Navidrome, Airsonic, Airsonic-Advanced, Gonic, Ampache, and other compatible
+servers still require manual connection and playback checks.
 
 Server-specific APIs are not inferred from a product name. Optional OpenSubsonic
 extensions are used only when advertised. Favorites are not written to the

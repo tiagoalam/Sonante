@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { lookupAlbumArtwork, LocalArtworkResolver, artworkReadBlocked } from "./localArtwork.ts";
+import { lookupAlbumArtwork, LocalArtworkResolver, artworkReadBlocked, onlineArtworkCacheKey } from "./localArtwork.ts";
 
 const album = {
   id: "root|album", title: "Album", artist: "Artist", year: "2000",
@@ -11,6 +11,65 @@ const album = {
     { folder_path: "root/CD3" },
   ],
 };
+
+test("online artwork identity follows trimmed album, artist, and year search metadata", () => {
+  const key = onlineArtworkCacheKey(album);
+  assert.equal(onlineArtworkCacheKey({ id: "root|album", title: "Album", artist: "Artist", year: null }),
+    '["root|album","Album","Artist",null]', "serialized profile matches the Rust cache key");
+  assert.equal(key, onlineArtworkCacheKey({ ...album, id: " root|album ", title: " Album ", artist: " Artist ", year: " 2000 " }));
+  for (const changed of [
+    { ...album, title: "Corrected album" },
+    { ...album, artist: "Corrected artist" },
+    { ...album, year: "2001" },
+    { ...album, id: "other-album" },
+  ]) assert.notEqual(onlineArtworkCacheKey(changed), key);
+  assert.equal(onlineArtworkCacheKey({ ...album, year: "not-a-year" }),
+    onlineArtworkCacheKey({ ...album, year: null }), "invalid years are excluded just as they are in the request validator");
+});
+
+test("online cover memory and concurrent requests are separated when search metadata changes", async () => {
+  const original = { ...album, id: "same-album" }, changed = { ...original, artist: "Corrected artist" };
+  const calls = [];
+  const resolver = new LocalArtworkResolver(async () => null, async item => { calls.push(item.artist); return `cover:${item.artist}`; }, 10, async () => "miss");
+  resolver.setContext(false, [original]);
+  assert.equal(await resolver.resolve(original, true, false), `cover:${original.artist}`);
+  resolver.setContext(false, [changed]);
+  assert.equal(resolver.get(changed.id), null, "same AlbumId cannot reuse the old online image");
+  assert.equal(await resolver.resolve(changed, true, false), `cover:${changed.artist}`);
+  assert.deepEqual(calls, [original.artist, changed.artist]);
+
+  const gates = [pending(), pending()], concurrentCalls = [];
+  const first = lookupAlbumArtwork(original, async () => null, async item => { concurrentCalls.push(item.artist); return gates[0].promise; }, true, false);
+  await new Promise(resolve => setImmediate(resolve));
+  const second = lookupAlbumArtwork(changed, async () => null, async item => { concurrentCalls.push(item.artist); return gates[1].promise; }, true, false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(concurrentCalls, [original.artist, changed.artist], "different searches do not share an in-flight response");
+  gates[1].resolve("new cover"); gates[0].resolve("old cover");
+  assert.deepEqual(await Promise.all([first, second]), ["old cover", "new cover"]);
+});
+
+test("mutating metadata in place cannot join or publish an old resolver request", async () => {
+  const item = { ...album, id: "mutable" }, catalog = [item];
+  const gates = [pending(), pending()], calls = [];
+  const resolver = new LocalArtworkResolver(async () => null, async currentAlbum => {
+    const index = calls.push(currentAlbum.artist) - 1;
+    return gates[index].promise;
+  }, 10, async () => "miss");
+  resolver.setContext(false, catalog);
+  const old = resolver.resolve(item, true, false);
+  for (let attempt = 0; attempt < 20 && calls.length < 1; attempt++) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["Artist"]);
+  item.artist = "Changed artist";
+  resolver.setContext(false, catalog);
+  const fresh = resolver.resolve(item, true, false);
+  for (let attempt = 0; attempt < 20 && calls.length < 2; attempt++) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["Artist", "Changed artist"]);
+  gates[1].resolve("new profile");
+  assert.equal(await fresh, "new profile");
+  gates[0].resolve("old profile");
+  assert.equal(await old, "new profile");
+  assert.equal(resolver.get(item.id), "new profile");
+});
 
 test("local artwork wins and online is not called", async () => {
   let online = 0;

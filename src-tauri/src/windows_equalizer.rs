@@ -7,6 +7,7 @@ use tauri::Manager;
 #[derive(Serialize)]
 pub(crate) struct Catalog {
     built_ins:Vec<EqPreset>,builtin_groups:Vec<crate::equalizer::BuiltinGroup>,
+    builtin_aliases:std::collections::BTreeMap<String,String>,
     config:EqualizerConfig,revision:String,runtime:windows_dsp::Snapshot,
     shared:bool,runtime_available:bool,pulse_audio:bool,
 }
@@ -28,7 +29,7 @@ pub(crate) async fn get_equalizer(app:tauri::AppHandle,state:tauri::State<'_,Con
         config.enabled=false; // Saved desire is never evidence of activation.
         let runtime=controller.equalizer_snapshot().map_err(str::to_owned)?;
         let (_,_,_,settings,_)=controller.preferences().map_err(str::to_owned)?;
-        Ok(Catalog{built_ins:crate::equalizer::catalog_built_ins(&config),builtin_groups:crate::equalizer::builtin_groups(&config),config,revision,runtime,shared:!settings.direct(),runtime_available:available(&app),pulse_audio:false})
+        Ok(Catalog{built_ins:crate::equalizer::catalog_built_ins(&config),builtin_groups:crate::equalizer::builtin_groups(&config),builtin_aliases:crate::equalizer::builtin_aliases(),config,revision,runtime,shared:!settings.direct(),runtime_available:available(&app),pulse_audio:false})
     }).await.map_err(|_|"EQ_STORE_UNAVAILABLE".to_owned())?
 }
 #[tauri::command]

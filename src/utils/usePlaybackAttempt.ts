@@ -15,6 +15,10 @@ export function usePlaybackAttempt(context: unknown, operation: "player.request"
   }, [visit]);
   return {
     failure: failure?.visit === visit ? failure.value : null,
+    cancel() {
+      const owned = owner.current;
+      if (owned?.visit === visit) { owner.current = null; owned.intent.cancel(); }
+    },
     async run(action: (intent: PlaybackIntent) => Promise<unknown>) {
       const intent = beginPlaybackIntent(); owner.current = { visit, intent }; setFailure(null);
       try { await action(intent); }

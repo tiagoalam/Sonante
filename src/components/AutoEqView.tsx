@@ -3,6 +3,7 @@ import {useTranslation} from 'react-i18next';
 import {Box,Headphones,Plus,Speaker,Sparkles,Trash2} from 'lucide-react';
 import {equalizerService} from '../services/equalizer';
 import type {EquipmentCategory,EquipmentProfile,EqCatalog,EqEdit,OpraProductHit,PresetRef} from '../types/equalizer';
+import {canonicalBuiltinId} from '../utils/equalizerBuiltinLabel';
 import {OpraCatalogBrowser} from './OpraCatalogBrowser';
 
 const refKey=(ref:PresetRef)=>`${ref.kind}:${ref.id}`;
@@ -21,7 +22,7 @@ export function AutoEqView({onOpenPreset}:{onOpenPreset?:()=>void}) {
  const openPreset=async(reference:PresetRef)=>{if(await edit({action:'select',reference})){window.dispatchEvent(new Event('sonante:eq-preset-opened'));onOpenPreset?.()}};
  const equipment=catalog?.config.equipment_profiles??[];
  const addOpen=showAdd??equipment.length===0;
- const presets=[...(catalog?.built_ins??[]).map(preset=>({reference:{kind:'built_in' as const,id:preset.id},name:t(`equalizer.builtin.${preset.id}`)})),...(catalog?.config.user_presets??[]).map(preset=>({reference:{kind:'user' as const,id:preset.id},name:preset.name}))];
+ const presets=[...(catalog?.built_ins??[]).map(preset=>({reference:{kind:'built_in' as const,id:preset.id},name:t(`equalizer.builtin.${canonicalBuiltinId(catalog,preset.id)}`)})),...(catalog?.config.user_presets??[]).map(preset=>({reference:{kind:'user' as const,id:preset.id},name:preset.name}))];
  return <main data-autoeq aria-labelledby="autoeq-title" className="min-w-0 min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
   <div className="mx-auto w-full max-w-6xl space-y-5">
    <header className="flex flex-wrap items-start gap-3"><h1 id="autoeq-title" className="flex items-center gap-2 text-xl font-semibold"><Sparkles className="text-[color:var(--theme-fg-accent,#E5A00D)]" aria-hidden="true"/>{t('autoeq.title')}</h1><p className="ml-auto max-w-xl text-xs text-[color:var(--theme-fg-muted,#999)]">{t('autoeq.readOnlyShort')}</p></header>

@@ -278,11 +278,12 @@ fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(12))
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(10)
             .build()
-            .unwrap_or_default()
+            .expect("Plex HTTP client must disable automatic redirects")
     })
 }
 
@@ -291,6 +292,42 @@ pub struct PlexPin {
     pub id: u64,
     pub code: String,
     pub auth_url: String,
+}
+
+pub(crate) fn is_valid_auth_url(value: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(value) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || url.host_str() != Some("app.plex.tv")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/auth"
+        || url.query().is_some()
+    {
+        return false;
+    }
+
+    let Some(fragment) = url.fragment() else {
+        return false;
+    };
+    let fragment_prefix = format!("?clientID={PLEX_CLIENT_ID}&code=");
+    let Some(code_and_context) = fragment.strip_prefix(&fragment_prefix) else {
+        return false;
+    };
+    let Some((code, context)) = code_and_context
+        .split_once("&context%5Bdevice%5D%5Bproduct%5D=")
+    else {
+        return false;
+    };
+    let expected_context = format!(
+        "{PLEX_PRODUCT_NAME}&context%5Bdevice%5D%5Bplatform%5D=Linux&context%5Bdevice%5D%5Bdevice%5D=PC"
+    );
+    !code.is_empty()
+        && code.len() <= 64
+        && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && context == expected_context
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -467,6 +504,7 @@ struct PlexConnectionManager {
 impl PlexConnectionManager {
     fn from_config(config: &AppConfig) -> Self {
         let probe_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(PLEX_PROBE_TIMEOUT)
             .build()
             .unwrap_or_else(|_| http_client().clone());
@@ -1072,6 +1110,32 @@ mod tests {
     const MIXED_ORDER_LOCAL_FIRST: &str =
         include_str!("../tests/fixtures/plex_resources_local_first.json");
 
+    #[test]
+    fn plex_auth_url_validator_accepts_only_the_generated_pin_fragment() {
+        let generated = format!(
+            "https://app.plex.tv/auth#?clientID={PLEX_CLIENT_ID}&code=A1B2&context%5Bdevice%5D%5Bproduct%5D={PLEX_PRODUCT_NAME}&context%5Bdevice%5D%5Bplatform%5D=Linux&context%5Bdevice%5D%5Bdevice%5D=PC"
+        );
+        assert!(is_valid_auth_url(&generated));
+
+        let invalid = [
+            generated.replace("https:", "http:"),
+            generated.replace("app.plex.tv", "plex.tv"),
+            generated.replace("app.plex.tv", "app.plex.tv.attacker.invalid"),
+            generated.replace("app.plex.tv", "app.plex.tv:444"),
+            generated.replace("https://", "https://user:password@"),
+            generated.replace("/auth#", "/other#"),
+            generated.replace("#?clientID=", "?next=https://attacker.invalid/#?clientID="),
+            generated.replace("clientID=sonante-audio-player", "clientID=other"),
+            generated.replace("code=A1B2", "code=A1%2F2"),
+            generated.replace("product%5D=Sonante", "product%5D=Other"),
+            format!("file:///auth{}", generated.split_once('#').unwrap().1),
+            format!("{generated}&next=https://attacker.invalid"),
+        ];
+        for candidate in invalid {
+            assert!(!is_valid_auth_url(&candidate), "accepted {candidate}");
+        }
+    }
+
     fn parse_fixture(payload: &str) -> Vec<DiscoveredPlexServer> {
         let resources: Vec<RawResource> = serde_json::from_str(payload).unwrap();
         parse_discovered_servers(resources)
@@ -1122,6 +1186,7 @@ mod tests {
         content_type: &'static str,
         body: String,
         delay: Duration,
+        location: Option<String>,
     }
 
     impl MockResponse {
@@ -1131,6 +1196,17 @@ mod tests {
                 content_type: "application/json",
                 body: body.to_string(),
                 delay: Duration::ZERO,
+                location: None,
+            }
+        }
+
+        fn redirect(location: String) -> Self {
+            Self {
+                status_line: "302 Found",
+                content_type: "text/plain",
+                body: String::new(),
+                delay: Duration::ZERO,
+                location: Some(location),
             }
         }
     }
@@ -1167,11 +1243,17 @@ mod tests {
                                 .unwrap_or("/");
                             let response = handler(path);
                             thread::sleep(response.delay);
+                            let location = response
+                                .location
+                                .as_deref()
+                                .map(|value| format!("Location: {value}\r\n"))
+                                .unwrap_or_default();
                             let payload = format!(
-                                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{}",
                                 response.status_line,
                                 response.content_type,
                                 response.body.len(),
+                                location,
                                 response.body
                             );
                             let _ = stream.write_all(payload.as_bytes());
@@ -1290,10 +1372,12 @@ mod tests {
 
     fn test_manager(config: &AppConfig, resources_url: String) -> PlexConnectionManager {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(250))
             .build()
             .unwrap();
         let probe_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(80))
             .build()
             .unwrap();
@@ -1668,6 +1752,7 @@ mod tests {
                     content_type: "application/json",
                     body: "not json".to_string(),
                     delay: Duration::ZERO,
+                    location: None,
                 });
                 let (result, _) = fixture_album_catalog(responses, None);
                 let error = result.unwrap_err();
@@ -2851,6 +2936,7 @@ mod tests {
                     })
                     .to_string(),
                     delay: Duration::from_millis(80),
+                    location: None,
                 }
             } else {
                 MockResponse::json("200 OK", serde_json::json!({"MediaContainer": {}}))
@@ -2935,6 +3021,7 @@ mod tests {
             content_type,
             body: body.clone(),
             delay: Duration::ZERO,
+            location: None,
         })
     }
 
@@ -3002,6 +3089,7 @@ mod tests {
                 content_type: "image/jpeg",
                 body: "jpeg-bytes".to_string(),
                 delay: Duration::ZERO,
+                location: None,
             }
         });
         let bytes = tauri::async_runtime::block_on(
@@ -3010,6 +3098,72 @@ mod tests {
         .unwrap();
         assert_eq!(bytes, b"jpeg-bytes");
         assert_eq!(transcode_requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn authenticated_image_redirect_is_not_followed_to_another_origin() {
+        let destination_requests = Arc::new(AtomicUsize::new(0));
+        let observed_destination = destination_requests.clone();
+        let destination = MockServer::start(move |_| {
+            observed_destination.fetch_add(1, Ordering::SeqCst);
+            MockResponse::json("200 OK", serde_json::json!({"unexpected": true}))
+        });
+        let redirect_location = format!("{}/stolen", destination.base_url);
+        let source = MockServer::start(move |path| {
+            if path.starts_with("/identity") {
+                MockResponse::json(
+                    "200 OK",
+                    serde_json::json!({
+                        "MediaContainer": { "machineIdentifier": "fixture-machine-id" }
+                    }),
+                )
+            } else if path == "/library/sections" {
+                MockResponse::json("200 OK", serde_json::json!({"MediaContainer": {}}))
+            } else {
+                MockResponse::redirect(redirect_location.clone())
+            }
+        });
+        let config = manager_config(&source.base_url, Some("fixture-machine-id"));
+        let client = PlexClient::from_config(&config);
+
+        let result = tauri::async_runtime::block_on(
+            client.get_image(&image_ref("/library/metadata/42/thumb/1")),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(destination_requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn authenticated_identity_probe_redirect_is_not_followed_to_another_origin() {
+        let destination_requests = Arc::new(AtomicUsize::new(0));
+        let observed_destination = destination_requests.clone();
+        let destination = MockServer::start(move |_| {
+            observed_destination.fetch_add(1, Ordering::SeqCst);
+            MockResponse::json(
+                "200 OK",
+                serde_json::json!({
+                    "MediaContainer": { "machineIdentifier": "fixture-machine-id" }
+                }),
+            )
+        });
+        let redirect_location = format!("{}/identity", destination.base_url);
+        let source = MockServer::start(move |path| {
+            if path.starts_with("/identity") {
+                MockResponse::redirect(redirect_location.clone())
+            } else {
+                MockResponse::json("200 OK", serde_json::json!({"MediaContainer": {}}))
+            }
+        });
+        let config = manager_config(&source.base_url, Some("fixture-machine-id"));
+        let client = PlexClient::from_config(&config);
+
+        let result = tauri::async_runtime::block_on(
+            client.get_image(&image_ref("/library/metadata/42/thumb/1")),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(destination_requests.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -3025,6 +3179,7 @@ mod tests {
                     content_type: "image/jpeg",
                     body: "transcoded-image".to_string(),
                     delay: Duration::ZERO,
+                    location: None,
                 }
             } else {
                 MockResponse {
@@ -3032,6 +3187,7 @@ mod tests {
                     content_type: "image/jpeg",
                     body: oversized.clone(),
                     delay: Duration::ZERO,
+                    location: None,
                 }
             }
         });
@@ -3075,6 +3231,7 @@ mod tests {
                     content_type: "text/html",
                     body: "SECRET TRANSCODE BODY".to_string(),
                     delay: Duration::ZERO,
+                    location: None,
                 }
             } else {
                 MockResponse {
@@ -3082,6 +3239,7 @@ mod tests {
                     content_type: "image/jpeg",
                     body: oversized.clone(),
                     delay: Duration::ZERO,
+                    location: None,
                 }
             }
         });
@@ -3130,6 +3288,7 @@ mod tests {
                     content_type: "text/plain",
                     body: "SECRET RESPONSE BODY".to_string(),
                     delay: Duration::ZERO,
+                    location: None,
                 }
             });
             let error = tauri::async_runtime::block_on(

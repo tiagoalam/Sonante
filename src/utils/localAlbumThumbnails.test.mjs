@@ -10,11 +10,12 @@ import { LocalAlbumThumbnails, thumbnailFromLoadedImage, LOCAL_ALBUM_THUMBNAILS_
 import { localAlbumPresentationContext } from "./localAlbumPresentationCache.ts";
 import { sortLocalAlbums } from "./localAlbumNavigation.ts";
 import { artworkReadBlocked } from "./localArtwork.ts";
+import { canPlayLocalAlbum } from "./sacdPlaybackAvailability.ts";
 
 const album = id => ({ id, title: id, artist: "Artist", folder_path: `source/${id}`, source_id: "source", track_count: 1,
   discs: [{ number: 1, folder_path: `source/${id}`, label: "Disc", track_count: 1 }] });
 // Finite JPEG SOF/EOI parser vectors, not a claim of browser image decoding.
-const jpeg = (width = 160, height = 160, padding = 0) => {
+const jpeg = (width = 512, height = 512, padding = 0) => {
   const header = [255,216,255,192,0,11,8,height >> 8,height & 255,width >> 8,width & 255,1,1,17,0];
   return "data:image/jpeg;base64," + Buffer.from([...header, ...new Uint8Array(padding), 255,217]).toString("base64");
 };
@@ -32,19 +33,30 @@ function fixture(reduce = () => jpeg(), emit) {
   return { cache, storage, tasks, schedule, get value() { return value; }, get writes() { return writes; }, get removes() { return removes; } };
 }
 
-test("reduce only an already loaded data image, preserve aspect ratio and encode a small JPEG", () => {
+test("reduce only an already loaded data image, preserve aspect ratio and encode a high-quality JPEG", () => {
   let drawn = 0;
   const canvas = { width: 0, height: 0,
-    getContext: () => ({ fillRect() {}, drawImage(...args) { drawn++; assert.equal(args[0], image); assert.deepEqual(args.slice(1), [0,0,160,80]); } }),
-    toDataURL: (mime, quality) => { assert.equal(mime, "image/jpeg"); assert.equal(quality, 0.7); return jpeg(160,80); } };
-  assert.equal(thumbnailFromLoadedImage(image, () => canvas), jpeg(160,80));
-  assert.equal(canvas.width, THUMBNAIL_EDGE); assert.equal(canvas.height, 80); assert.equal(drawn, 1);
+    getContext: () => ({ fillRect() {}, drawImage(...args) { drawn++; assert.equal(args[0], image); assert.deepEqual(args.slice(1), [0,0,512,256]); } }),
+    toDataURL: (mime, quality) => { assert.equal(mime, "image/jpeg"); assert.equal(quality, 0.88); return jpeg(512,256); } };
+  assert.equal(thumbnailFromLoadedImage(image, () => canvas), jpeg(512,256));
+  assert.equal(canvas.width, THUMBNAIL_EDGE); assert.equal(canvas.height, 256); assert.equal(drawn, 1);
   for (const src of ["https://server/cover?token=secret", "file:///cover", "asset:///cover", "data:image/svg+xml;base64,AAAA", "data:text/html;base64,AAAA"]) {
     assert.equal(thumbnailFromLoadedImage({ ...image, src }, () => { throw Error("must not draw"); }), null);
   }
   assert.equal(thumbnailFromLoadedImage({ ...image, complete: false }, () => canvas), null);
   assert.equal(thumbnailFromLoadedImage({ ...image, naturalWidth: 0 }, () => canvas), null);
   assert.equal(thumbnailFromLoadedImage(image, () => { throw Error("canvas"); }), null);
+});
+
+test("smaller original artwork is never enlarged", () => {
+  const small = { ...image, naturalWidth: 320, naturalHeight: 200 };
+  const canvas = { width: 0, height: 0,
+    getContext: () => ({ fillRect() {}, drawImage(_source, _x, _y, width, height) {
+      assert.equal(width, 320); assert.equal(height, 200);
+    } }),
+    toDataURL: (_mime, quality) => { assert.equal(quality, 0.88); return jpeg(320,200); } };
+  assert.equal(thumbnailFromLoadedImage(small, () => canvas), jpeg(320,200));
+  assert.equal(canvas.width, 320); assert.equal(canvas.height, 200);
 });
 
 test("paint restored thumbnails without new reduction, lookups, writes or timers", () => {
@@ -59,6 +71,23 @@ test("paint restored thumbnails without new reduction, lookups, writes or timers
   assert.equal(f.writes, 1); assert.equal(f.tasks.length, 1);
   reopened.capture(album("a"), image, () => false);
   assert.equal(f.writes, 1);
+});
+
+test("legacy low-resolution cache is ignored and replaced by a new full-size thumbnail", () => {
+  const f = fixture(); f.cache.setContext(["/music"]); f.cache.capture(album("a"), image, () => true); f.cache.flush();
+  const oldRecord = JSON.parse(f.value);
+  oldRecord.version = 1;
+  oldRecord.images = [[oldRecord.images[0][0], jpeg(160,160)]];
+  f.storage.setItem(LOCAL_ALBUM_THUMBNAILS_KEY, JSON.stringify(oldRecord));
+
+  const reopened = new LocalAlbumThumbnails(() => f.storage, () => jpeg(), f.schedule);
+  reopened.setContext(["/music"]);
+  assert.equal(reopened.get(album("a")), null);
+  assert.equal(reopened.getDiagnostics().restore, "invalid_record");
+  reopened.capture(album("a"), image, () => true); reopened.flush();
+  const currentRecord = JSON.parse(f.value);
+  assert.equal(currentRecord.version, 2);
+  assert.equal(reopened.get(album("a")), jpeg());
 });
 
 test("SQLite cover cache scopes are stable across restart and change with source generation", () => {
@@ -89,7 +118,9 @@ test("corruption/version/URLs/large JPEG dimensions and oversized records become
   const f = fixture(); f.cache.setContext(["/music"]); f.cache.capture(album("a"), image, () => true); f.cache.flush();
   const good = JSON.parse(f.value);
   const invalid = ["{", "null", "{}", "x".repeat(MAX_THUMBNAILS_BYTES + 1),
-    JSON.stringify({ ...good, version: 9 }), JSON.stringify({ ...good, images: [...good.images, ...good.images] })];
+    JSON.stringify({ ...good, version: 1 }), JSON.stringify({ ...good, version: 9 }),
+    JSON.stringify({ ...good, images: [...good.images, ...good.images] })];
+  assert.equal(good.version, 2);
   for (const value of ["https://server/token", "data:image/svg+xml;base64,AAAA", "data:image/jpeg;base64,AAAA", jpeg(4096,4096), jpeg(0,1), jpeg(1,1,MAX_THUMBNAIL_BYTES)]) {
     invalid.push(JSON.stringify({ ...good, images: [[good.images[0][0], value]] }));
   }
@@ -113,7 +144,7 @@ test("opening order keeps the first available cards after exceeding the count or
     for (const item of albums.slice(0, 24)) assert.equal(reopened.get(item), jpeg());
     assert.equal(reopened.get(albums[MAX_THUMBNAILS]), null);
   }
-  const large = fixture(() => jpeg(160,160,16_000)); large.cache.setContext(["/music"]); large.cache.setOpeningOrder(albums);
+  const large = fixture(() => jpeg(512,512,16_000)); large.cache.setContext(["/music"]); large.cache.setOpeningOrder(albums);
   for (const item of [...albums].reverse()) large.cache.capture(item, image, () => true);
   large.cache.flush();
   const record = JSON.parse(large.value), kept = record.images.map(([key]) => JSON.parse(key)[0]);
@@ -165,8 +196,8 @@ function renderCard({ confirmed, resolved, thumbnail, layout = "grid", sqliteBac
   const a = album(albumId), effects = [], stateUpdates = [], collectionAdds = []; let currentResolved = resolved, reductions = 0, lookups = 0, reads = 0, captures = 0, forgotten = 0; const triggers = [], coverRequests = [];
   const state = { albums: confirmed ? [a] : [], loaded: confirmed, loading: false, error: null, mpdBusy: false, saveBlocked: false };
   let stateIndex = 0;
-  const component = new Function("useMemo", "useQueueInsertion", "loadLocalAlbumQueue", "React", "useTranslation", "useState", "useRef", "useEffect", "usePersonalCollectionSelection", "localArtworkResolver", "localAlbumThumbnails", "localAlbumCatalog", "artworkReadBlocked", "getLocalAlbumCover", "logError", "AlbumArtworkPlaceholder", "Heart", "Play", "CheckCircle2", "ListPlus", "AlbumCatalogRow", cardBody + "return LocalAlbumCard;")(
-    fn => fn(), () => ({ open() {}, trigger: () => null, menu: null, notice: null }), async () => { throw new Error("unexpected album load"); }, React, () => ({ t: key => key }), initial => { const index = stateIndex++; return [index === 2 ? true : typeof initial === "function" ? initial() : initial, next => stateUpdates.push({ index, next })]; }, () => ({ current: null }), task => effects.push(task),
+  const component = new Function("canPlayLocalAlbum", "useMemo", "useQueueInsertion", "loadLocalAlbumQueue", "React", "useTranslation", "useState", "useRef", "useEffect", "usePersonalCollectionSelection", "localArtworkResolver", "localAlbumThumbnails", "localAlbumCatalog", "artworkReadBlocked", "getLocalAlbumCover", "logError", "AlbumArtworkPlaceholder", "Heart", "Play", "CheckCircle2", "ListPlus", "AlbumCatalogRow", cardBody + "return LocalAlbumCard;")(
+    canPlayLocalAlbum, fn => fn(), () => ({ open() {}, trigger: () => null, menu: null, notice: null }), async () => { throw new Error("unexpected album load"); }, React, () => ({ t: key => key }), initial => { const index = stateIndex++; return [index === 2 ? true : typeof initial === "function" ? initial() : initial, next => stateUpdates.push({ index, next })]; }, () => ({ current: null }), task => effects.push(task),
     () => ({ enabled: collectionSelectionEnabled, isSelected: () => false, toggle: item => collectionAdds.push(item) }),
     { get: () => { lookups++; return currentResolved; }, seedPersistedLocal: (_id, cover) => { currentResolved = cover; }, subscribe: () => () => {} },
     { get: () => thumbnail, capture: (_album, _image, current, trigger) => { captures++; triggers.push(trigger); if (current()) reductions++; }, observeInitialCard() {}, forget: (_album, current) => { if (current()) forgotten++; } },
@@ -300,6 +331,8 @@ test("DEV summaries distinguish restored/paint/capture/rejection/write failure w
   }
   const session = readFileSync(new URL("./localArtworkSession.ts", import.meta.url), "utf8");
   assert.match(session, /import \{ logLocalThumbnailDiagnostic \} from "\.\/frontendDiagnostics"/);
+  assert.match(session, /path\.startsWith\("sqlite-sacd-album:\/\/"\)\) return sqliteLibrary\.albumCover\(path\)/,
+    "SACD artwork is resolved through the catalog's source-validated local cover lookup");
   assert.match(session, /import.meta.env\?\.DEV \? logLocalThumbnailDiagnostic : undefined/);
 });
 

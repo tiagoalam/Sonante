@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sonante_sqlite_catalog::{
     disc_number_from_path, Album, AlbumId, AlbumTrack, Artist, Catalog, IndexPhase, IndexProgress,
-    Metrics, Source, SourceLibraryView, TrackMetadata, TrackMetadataValues, VerifiedTrackFile,
+    Metrics, SacdAlbumRecord, SacdAreaSlot, SacdTrackLocator, Source, SourceLibraryView, TrackMetadata,
+    TrackMetadataValues, VerifiedTrackFile,
 };
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStringExt;
@@ -55,6 +56,7 @@ pub struct SqliteLibraryState {
 struct Inner {
     catalog: Mutex<Catalog>,
     database_path: PathBuf,
+    view_lifecycle: Mutex<()>,
     active_view: Mutex<Option<Arc<SourceLibraryView>>>,
     source_views: Mutex<HashMap<i64, Arc<SourceLibraryView>>>,
     selected_roots: Mutex<HashMap<String, PathBuf>>,
@@ -103,6 +105,7 @@ impl SqliteLibraryState {
             inner: Arc::new(Inner {
                 catalog: Mutex::new(catalog),
                 database_path,
+                view_lifecycle: Mutex::new(()),
                 active_view: Mutex::new(None),
                 source_views: Mutex::new(HashMap::new()),
                 selected_roots: Mutex::new(HashMap::new()),
@@ -267,6 +270,10 @@ impl SqliteLibraryState {
                 }
                 source_ids.insert(Self::sqlite_locator_source_id(uri)?
                     .ok_or_else(|| "SQLITE_TRACK_LOCATOR_INVALID".to_owned())?);
+            } else if uri.starts_with("sqlite-sacd://") {
+                let locator = SacdTrackLocator::parse(uri)
+                    .map_err(|_| "SACD_TRACK_LOCATOR_INVALID".to_owned())?;
+                source_ids.insert(locator.source_id);
             }
         }
         let catalog = self.catalog()?;
@@ -603,6 +610,51 @@ impl SqliteLibraryState {
         { let _ = uri; false }
     }
 
+    pub(crate) fn is_sqlite_sacd_locator(uri: &str) -> bool {
+        SacdTrackLocator::parse(uri).is_ok()
+    }
+
+    pub(crate) fn sacd_index_paths(&self) -> Result<(PathBuf, PathBuf), String> {
+        let parent = self
+            .inner
+            .database_path
+            .parent()
+            .ok_or_else(|| "SACD_CACHE_PARENT_UNAVAILABLE".to_owned())?;
+        Ok((self.inner.database_path.clone(), parent.join("sacd-index")))
+    }
+
+    /// Revalidate a playback locator against its current SQLite source record,
+    /// secure file identity, and current source view. The catalog source is
+    /// authoritative; legacy AppConfig.local_folders is not the SQLite source registry.
+    pub(crate) fn verify_sacd_playback_locator(
+        &self,
+        encoded_locator: &str,
+    ) -> Result<(i64, i64), String> {
+        let locator = SacdTrackLocator::parse(encoded_locator)
+            .map_err(|_| "SACD_TRACK_LOCATOR_INVALID".to_owned())?;
+        #[cfg(not(target_os = "linux"))]
+        return Err("SACD_PLAYBACK_REQUIRES_LINUX_SECURE_SCANNER".into());
+        #[cfg(target_os = "linux")]
+        {
+            let catalog = self.catalog()?;
+            let (_resolved, _verified_file) = catalog
+                .open_verified_sacd_image(&locator)
+                .map_err(|_| "SACD_IMAGE_UNAVAILABLE_OR_CHANGED".to_owned())?;
+            let source = catalog.sources()?.into_iter()
+                .find(|source| source.id == locator.source_id)
+                .ok_or_else(|| "SQLITE_SOURCE_REMOVED".to_owned())?;
+            let generation = source.generation;
+            drop(catalog);
+
+            let view = self.ensure_source_view(locator.source_id)?;
+            let catalog = self.catalog()?;
+            if !catalog.is_source_library_view_current(&view)? {
+                return Err("SACD_CATALOG_STALE".into());
+            }
+            Ok((locator.source_id, generation))
+        }
+    }
+
     pub(crate) fn parse_sqlite_cue_range_uri(uri: &str) -> Result<SqliteCueRangePlayback, String> {
         let value = uri.strip_prefix("sonante-cue-range://")
             .ok_or("SQLITE_CUE_RANGE_URI_INVALID")?;
@@ -653,14 +705,15 @@ impl SqliteLibraryState {
     }
 
     fn ensure_source_view(&self, source_id: i64) -> Result<Arc<SourceLibraryView>, String> {
-        if let Some(view) = self
-            .inner
-            .source_views
-            .lock()
-            .map_err(|_| "SQLite library view is unavailable".to_owned())?
-            .get(&source_id)
-            .cloned()
-        {
+        let cached = {
+            let views = self
+                .inner
+                .source_views
+                .lock()
+                .map_err(|_| "SQLite library view is unavailable".to_owned())?;
+            views.get(&source_id).cloned()
+        };
+        if let Some(view) = cached {
             let catalog = self.catalog()?;
             if !catalog.source_tag_edit_pending(source_id)?
                 && catalog.is_source_library_view_current(&view)?
@@ -774,6 +827,17 @@ impl SqliteLibraryState {
                     }
                 }
             }
+            // The catalog retains every parsed area for validation and future
+            // format work, but the visible music library is stereo-only. This
+            // also suppresses multichannel-only images instead of projecting
+            // an empty or unavailable album.
+            let sacd_albums = self.catalog()?.sacd_albums_for_source(source.id)?;
+            albums.extend(
+                sacd_albums
+                    .iter()
+                    .filter(|album| album.area_slot == SacdAreaSlot::Stereo)
+                    .map(|album| sacd_browser_album_dto(&source, album)),
+            );
         }
         Ok(albums)
     }
@@ -787,6 +851,7 @@ impl SqliteLibraryState {
         self.local_browser_albums().map(|albums| {
             albums
                 .into_iter()
+                .filter(|album| album.playback_available)
                 .map(|album| crate::smart_playlists::Album {
                     id: album.id,
                     title: album.title,
@@ -847,6 +912,9 @@ impl SqliteLibraryState {
         &self,
         encoded_album_id: &str,
     ) -> Result<Vec<audio::LocalAlbumDiscTracks>, String> {
+        if encoded_album_id.starts_with("sqlite-sacd-album:") {
+            return self.local_browser_sacd_album_tracks(encoded_album_id);
+        }
         if encoded_album_id.starts_with("sqlite-cue-album:") {
             let (source_id, _) = parse_sqlite_cue_album_id(encoded_album_id)?;
             let view = self.current_view(source_id)?;
@@ -956,6 +1024,66 @@ impl SqliteLibraryState {
                 tracks,
             })
             .collect())
+    }
+
+    fn local_browser_sacd_album_tracks(
+        &self,
+        encoded_album_id: &str,
+    ) -> Result<Vec<audio::LocalAlbumDiscTracks>, String> {
+        let (source_id, relative_path, area_slot, toc_fingerprint) =
+            parse_sacd_album_id(encoded_album_id)?;
+        if area_slot != SacdAreaSlot::Stereo {
+            return Err("SACD_MULTICHANNEL_HIDDEN".into());
+        }
+        let view = self.ensure_source_view(source_id)?;
+        let catalog = self.catalog()?;
+        if !catalog.is_source_library_view_current(&view)? {
+            return Err("SACD_CATALOG_STALE: reopen the library view".into());
+        }
+        let album = catalog
+            .sacd_albums_for_source(source_id)?
+            .into_iter()
+            .find(|album| {
+                album.relative_path == relative_path
+                    && album.area_slot == area_slot
+                    && album.toc_fingerprint == toc_fingerprint
+                    && sacd_album_id(album) == encoded_album_id
+            })
+            .ok_or_else(|| "SACD_ALBUM_NOT_FOUND: reopen the library view".to_owned())?;
+        let source = catalog
+            .sources()?
+            .into_iter()
+            .find(|source| source.id == source_id)
+            .ok_or_else(|| "SACD_SOURCE_NOT_FOUND".to_owned())?;
+        if album.source_generation != source.generation {
+            return Err("SACD_CATALOG_STALE: reopen the library view".into());
+        }
+        let tracks = album
+            .tracks
+            .iter()
+            .map(|track| {
+                catalog.verify_sacd_locator(&track.locator)?;
+                Ok(audio::LocalItem {
+                    item_type: "file".into(),
+                    path: track.locator.encode()?,
+                    name: format!("Track {:02}", track.track_number),
+                    title: track.title.clone(),
+                    artist: track.performer.clone(),
+                    album: album.album_title.clone().or_else(|| album.disc_title.clone()),
+                    duration: Some(track.duration_ms as f64 / 1000.0),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let area_label = sacd_area_label(&album);
+        Ok(vec![audio::LocalAlbumDiscTracks {
+            disc: audio::LocalAlbumDisc {
+                number: 1,
+                label: area_label,
+                folder_path: format!("sqlite-sacd-album://{encoded_album_id}/area"),
+                track_count: tracks.len(),
+            },
+            tracks,
+        }])
     }
 
     pub(crate) fn album_ab_tracks(&self, album_id: &str) -> Result<Vec<audio::LocalItem>, String> {
@@ -1305,6 +1433,49 @@ impl SqliteLibraryState {
 
     fn album_cover(&self, encoded_album_id: &str) -> Result<Option<String>, String> {
         let _permit = crate::bounded_artwork_io::COVER_READS.acquire()?;
+        if encoded_album_id.starts_with("sqlite-sacd-album:") {
+            let (source_id, relative_path, area_slot, toc_fingerprint) =
+                parse_sacd_album_id(encoded_album_id)?;
+            if area_slot != SacdAreaSlot::Stereo {
+                return Err("SACD_MULTICHANNEL_HIDDEN".into());
+            }
+            let view = self.ensure_source_view(source_id)?;
+            let catalog = self.catalog()?;
+            if !catalog.is_source_library_view_current(&view)? {
+                return Err("SACD_CATALOG_STALE: reopen the library view".into());
+            }
+            let album = catalog
+                .sacd_albums_for_source(source_id)?
+                .into_iter()
+                .find(|album| {
+                    album.relative_path == relative_path
+                        && album.area_slot == area_slot
+                        && album.toc_fingerprint == toc_fingerprint
+                        && sacd_album_id(album) == encoded_album_id
+                })
+                .ok_or_else(|| "SACD_ALBUM_NOT_FOUND: reopen the library view".to_owned())?;
+            let first_track = album
+                .tracks
+                .first()
+                .ok_or_else(|| "SACD_ALBUM_EMPTY".to_owned())?;
+            catalog.verify_sacd_locator(&first_track.locator)?;
+            let directory = relative_path.parent().unwrap_or_else(|| Path::new(""));
+            let artwork = view.read_source_artwork_in_directory(
+                directory,
+                audio::LOCAL_FOLDER_COVER_NAMES,
+                MAX_SQLITE_COVER_BYTES,
+            )?;
+            if !catalog.is_source_library_view_current(&view)? {
+                return Err("VIEW_STALE: reopen this source before loading artwork".into());
+            }
+            return Ok(artwork.map(|artwork| {
+                format!(
+                    "data:{};base64,{}",
+                    artwork.mime_type,
+                    STANDARD.encode(artwork.bytes)
+                )
+            }));
+        }
         if encoded_album_id.starts_with("sqlite-cue-album:") {
             let (source_id, _) = parse_sqlite_cue_album_id(encoded_album_id)?;
             let view = self.current_view(source_id)?;
@@ -1379,10 +1550,38 @@ impl SqliteLibraryState {
     }
 
     /// Resolve the exact album associated with an opaque SQLite playback
-    /// locator. The source snapshot must still be current and the track must
-    /// still pass the scanner's identity/size/mtime validation before the
-    /// existing Local artwork resolver can load its cover.
+    /// locator. The source snapshot must still be current; regular tracks pass
+    /// scanner identity checks and SACD tracks pass ISO/TOC identity checks.
     fn album_for_track(&self, uri: &str) -> Result<Option<String>, String> {
+        if uri.starts_with("sqlite-sacd://") {
+            let locator = SacdTrackLocator::parse(uri)
+                .map_err(|_| "SACD_TRACK_LOCATOR_INVALID".to_owned())?;
+            if locator.area_slot != SacdAreaSlot::Stereo {
+                return Err("SACD_MULTICHANNEL_HIDDEN".into());
+            }
+            let view = self.ensure_source_view(locator.source_id)?;
+            let catalog = self.catalog()?;
+            catalog.verify_sacd_locator(&locator)
+                .map_err(|_| "SACD_IMAGE_UNAVAILABLE_OR_CHANGED".to_owned())?;
+            let album = catalog.sacd_albums_for_source(locator.source_id)?
+                .into_iter()
+                .find(|album| {
+                    album.relative_path == locator.relative_path
+                        && album.area_slot == locator.area_slot
+                        && album.toc_fingerprint == locator.toc_fingerprint
+                        && album.tracks.iter().any(|track| track.track_number == locator.track_number)
+                })
+                .ok_or_else(|| "SACD_ALBUM_NOT_FOUND: reopen this source before loading artwork".to_owned())?;
+            let source_generation = catalog.sources()?.into_iter()
+                .find(|source| source.id == locator.source_id)
+                .ok_or_else(|| "SQLITE_SOURCE_REMOVED".to_owned())?.generation;
+            if album.source_generation != source_generation
+                || !catalog.is_source_library_view_current(&view)?
+            {
+                return Err("VIEW_STALE: reopen this source before loading artwork".into());
+            }
+            return Ok(Some(sacd_album_id(&album)));
+        }
         if !Self::is_sqlite_track_locator(uri) {
             return Err("SQLITE_TRACK_LOCATOR_INVALID".into());
         }
@@ -1456,7 +1655,7 @@ impl SqliteLibraryState {
     /// normal locator validation and source-generation checks remain in force;
     /// callers never receive or submit an arbitrary filesystem path.
     pub(crate) fn album_cover_for_track_locator(&self, uri: &str) -> Result<Option<String>, String> {
-        if !Self::is_sqlite_track_locator(uri) {
+        if !Self::is_sqlite_track_locator(uri) && !Self::is_sqlite_sacd_locator(uri) {
             return Err("SQLITE_TRACK_LOCATOR_INVALID".into());
         }
         let Some(album_id) = self.album_for_track(uri)? else { return Ok(None) };
@@ -1689,8 +1888,17 @@ impl SqliteLibraryState {
     }
 
     fn remove_source(&self, source_id: i64) -> Result<RemoveSourceDto, String> {
+        // Serialize removal with publication so a view built before removal
+        // cannot be installed after its cache entry has been cleared.
+        let _view_lifecycle = self
+            .inner
+            .view_lifecycle
+            .lock()
+            .map_err(|_| "SQLite library view is unavailable".to_owned())?;
         let mut catalog = Catalog::open(&self.inner.database_path)?;
-        let source = catalog.sources()?.into_iter()
+        let source = catalog
+            .sources()?
+            .into_iter()
             .find(|source| source.id == source_id)
             .ok_or_else(|| "source not found".to_owned())?;
         let removed_track_count = catalog.remove_source(source_id)?;
@@ -1714,11 +1922,35 @@ impl SqliteLibraryState {
     }
 
     fn install_view(&self, view: Arc<SourceLibraryView>) -> Result<(), String> {
-        self.inner
+        // Scans build views outside this lock. Recheck their generation while
+        // serializing only publication/removal, so an older result cannot
+        // replace a newer cached snapshot or resurrect a removed source.
+        let _view_lifecycle = self
+            .inner
+            .view_lifecycle
+            .lock()
+            .map_err(|_| "SQLite library view is unavailable".to_owned())?;
+        // Use an independent connection here: source indexing intentionally
+        // runs without acquiring the UI/navigation catalog mutex, and view
+        // publication must preserve that property.
+        let catalog = Catalog::open(&self.inner.database_path)?;
+        if !catalog.is_source_library_view_current(&view)? {
+            return Err("VIEW_STALE: source changed before its library view was published".into());
+        }
+        drop(catalog);
+        let mut source_views = self
+            .inner
             .source_views
             .lock()
-            .map_err(|_| "SQLite library view is unavailable".to_owned())?
-            .insert(view.source_id(), view.clone());
+            .map_err(|_| "SQLite library view is unavailable".to_owned())?;
+        if source_views
+            .get(&view.source_id())
+            .is_some_and(|installed| installed.generation() > view.generation())
+        {
+            return Err("VIEW_STALE: a newer library view is already installed".into());
+        }
+        source_views.insert(view.source_id(), view.clone());
+        drop(source_views);
         *self
             .inner
             .active_view
@@ -1751,6 +1983,10 @@ pub struct LocalBrowserAlbumDto {
     discs: Vec<audio::LocalAlbumDisc>,
     tag_presence: Option<audio::LocalAlbumTagPresence>,
     grouping_notes: Vec<String>,
+    media_kind: Option<String>,
+    area_slot: Option<String>,
+    channel_count: Option<u8>,
+    playback_available: bool,
 }
 
 #[derive(Clone)]
@@ -1795,6 +2031,142 @@ fn cue_album_id(source_id: i64, group: &CueAlbumGroup) -> String {
     identity.extend_from_slice(&(title.len() as u64).to_be_bytes());
     identity.extend_from_slice(title);
     format!("sqlite-cue-album:{source_id}:{}", URL_SAFE_NO_PAD.encode(identity))
+}
+
+fn sacd_album_id(album: &SacdAlbumRecord) -> String {
+    let area = match album.area_slot {
+        SacdAreaSlot::Stereo => "stereo",
+        SacdAreaSlot::Multichannel => "multichannel",
+    };
+    format!(
+        "sqlite-sacd-album:{}:{area}:{:016x}:{}",
+        album.source_id,
+        album.toc_fingerprint,
+        URL_SAFE_NO_PAD.encode(album.relative_path.as_os_str().as_encoded_bytes())
+    )
+}
+
+fn parse_sacd_album_id(value: &str) -> Result<(i64, PathBuf, SacdAreaSlot, u64), String> {
+    let mut parts = value.split(':');
+    if value.len() > 65_536 || parts.next() != Some("sqlite-sacd-album") {
+        return Err("SACD_ALBUM_ID_INVALID".into());
+    }
+    let source_id = parts
+        .next()
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|value| *value > 0)
+        .ok_or_else(|| "SACD_ALBUM_ID_INVALID".to_owned())?;
+    let area_slot = match parts.next() {
+        Some("stereo") => SacdAreaSlot::Stereo,
+        Some("multichannel") => SacdAreaSlot::Multichannel,
+        _ => return Err("SACD_ALBUM_ID_INVALID".into()),
+    };
+    let fingerprint_text = parts.next().ok_or_else(|| "SACD_ALBUM_ID_INVALID".to_owned())?;
+    if fingerprint_text.len() != 16
+        || !fingerprint_text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err("SACD_ALBUM_ID_INVALID".into());
+    }
+    let fingerprint = u64::from_str_radix(fingerprint_text, 16)
+        .map_err(|_| "SACD_ALBUM_ID_INVALID".to_owned())?;
+    let encoded_path = parts.next().ok_or_else(|| "SACD_ALBUM_ID_INVALID".to_owned())?;
+    if parts.next().is_some() || encoded_path.is_empty() {
+        return Err("SACD_ALBUM_ID_INVALID".into());
+    }
+    let path_bytes = URL_SAFE_NO_PAD
+        .decode(encoded_path)
+        .map_err(|_| "SACD_ALBUM_ID_INVALID".to_owned())?;
+    if path_bytes.is_empty()
+        || path_bytes.contains(&0)
+        || URL_SAFE_NO_PAD.encode(&path_bytes) != encoded_path
+    {
+        return Err("SACD_ALBUM_ID_INVALID".into());
+    }
+    #[cfg(target_os = "linux")]
+    let relative_path = PathBuf::from(std::ffi::OsString::from_vec(path_bytes));
+    #[cfg(not(target_os = "linux"))]
+    return Err("SACD_ALBUM_ID_UNSUPPORTED_PLATFORM".into());
+    #[cfg(target_os = "linux")]
+    {
+        if relative_path.is_absolute()
+            || !relative_path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err("SACD_ALBUM_ID_INVALID".into());
+        }
+        Ok((source_id, relative_path, area_slot, fingerprint))
+    }
+}
+
+fn sacd_area_label(album: &SacdAlbumRecord) -> String {
+    let area = match album.area_slot {
+        SacdAreaSlot::Stereo => "stereo",
+        SacdAreaSlot::Multichannel => "multichannel",
+    };
+    format!("{area}:{}", album.channel_count)
+}
+
+fn sacd_browser_album_dto(source: &Source, album: &SacdAlbumRecord) -> LocalBrowserAlbumDto {
+    let title = album
+        .album_title
+        .as_deref()
+        .or(album.disc_title.as_deref())
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            album
+                .relative_path
+                .file_stem()
+                .map(|name| name.to_string_lossy().trim().to_owned())
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or_else(|| "SACD ISO".to_owned());
+    let artist_names = [album.album_artist.as_deref(), album.disc_artist.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|artist| !artist.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let artist = artist_names
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    let id = sacd_album_id(album);
+    let folder_path = format!("sqlite-sacd-album://{id}");
+    let area_label = sacd_area_label(album);
+    LocalBrowserAlbumDto {
+        id,
+        title,
+        artist,
+        artist_names,
+        year: None,
+        added_at: None,
+        genres: Vec::new(),
+        folder_path: folder_path.clone(),
+        source_id: Some(source_key(source.id)),
+        source_label: Some(source.display_name.clone()),
+        track_count: album.tracks.len(),
+        discs: vec![audio::LocalAlbumDisc {
+            number: 1,
+            label: area_label,
+            folder_path,
+            track_count: album.tracks.len(),
+        }],
+        tag_presence: None,
+        grouping_notes: Vec::new(),
+        media_kind: Some("sacd_iso".into()),
+        area_slot: Some(match album.area_slot {
+            SacdAreaSlot::Stereo => "stereo".into(),
+            SacdAreaSlot::Multichannel => "multichannel".into(),
+        }),
+        channel_count: Some(album.channel_count),
+        playback_available: false,
+    }
 }
 
 fn parse_sqlite_cue_album_id(value: &str) -> Result<(i64, Vec<u8>), String> {
@@ -1913,6 +2285,10 @@ fn cue_album_dto(source: &Source, group: &CueAlbumGroup) -> LocalBrowserAlbumDto
         discs,
         tag_presence: None,
         grouping_notes: Vec::new(),
+        media_kind: None,
+        area_slot: None,
+        channel_count: None,
+        playback_available: true,
     }
 }
 
@@ -2094,6 +2470,10 @@ fn local_browser_album_dto(
             .collect(),
         tag_presence: None,
         grouping_notes: album.grouping_notes.clone(),
+        media_kind: None,
+        area_slot: None,
+        channel_count: None,
+        playback_available: true,
     }
 }
 
@@ -2356,11 +2736,27 @@ fn lock_error<T>(result: std::sync::LockResult<T>, name: &str) -> Result<T, Stri
 }
 
 fn source_dto(catalog: &Catalog, source: &Source) -> Result<SourceDto, String> {
+    // The visible logical track count follows the stereo-only library
+    // projection. Multichannel areas remain in the catalog but are not shown
+    // or counted as selectable music.
+    let sacd_track_count = catalog
+        .sacd_albums_for_source(source.id)?
+        .iter()
+        .filter(|area| area.area_slot == SacdAreaSlot::Stereo)
+        .try_fold(0usize, |total, area| {
+            total
+                .checked_add(area.tracks.len())
+                .ok_or_else(|| "SACD source track count overflow".to_owned())
+        })?;
+    let track_count = catalog
+        .track_count_for(source.id)?
+        .checked_add(sacd_track_count)
+        .ok_or_else(|| "source track count overflow".to_owned())?;
     Ok(SourceDto {
         id: source.id,
         display_name: source.display_name.clone(),
         generation: source.generation,
-        track_count: catalog.track_count_for(source.id)?,
+        track_count,
     })
 }
 
@@ -2888,7 +3284,7 @@ mod tests {
     use super::*;
     use crate::config::{AppConfig, EnabledSources};
     use lofty::file::TaggedFileExt;
-    use sonante_sqlite_catalog::MetadataStatus;
+    use sonante_sqlite_catalog::{MetadataStatus, SacdTrackLocator};
     use std::{fs, sync::mpsc, thread, time::Duration};
     use tempfile::tempdir;
 
@@ -2916,19 +3312,19 @@ mod tests {
             assert!(saved.reference.starts_with("local2:"));
             assert!(saved.reference.len() < 100);
             assert_eq!(catalog.collection_local_evidence(collection, member).unwrap().files.len(), count);
-            assert_eq!(collection_local_resolve_member(&mut catalog, collection, member, &saved.scope, &saved.reference), Ok(album));
+            assert_eq!(collection_local_resolve_member(&mut catalog, collection, member, &saved.scope, &saved.reference, &saved.title, saved.artist.as_deref()), Ok(album));
             let path = root.join("000 faixa com nome longo e unicode 漢字.wav");
             let modified = fs::metadata(&path).unwrap().modified().unwrap();
             let mut bytes = fs::read(&path).unwrap();
             let last = bytes.len()-1; bytes[last] ^= 1;
             fs::write(&path, bytes).unwrap();
             fs::OpenOptions::new().write(true).open(&path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
-            assert_eq!(collection_local_resolve_member(&mut catalog, collection, member, &saved.scope, &saved.reference), Err("unresolved"));
+            assert_eq!(collection_local_resolve_member(&mut catalog, collection, member, &saved.scope, &saved.reference, &saved.title, saved.artist.as_deref()), Err("unresolved"));
             assert_eq!(catalog.collection_member(collection, member).unwrap(), saved);
             fs::remove_file(&path).unwrap();
-            assert_eq!(collection_local_resolve_member(&mut catalog, collection, member, &saved.scope, &saved.reference), Err("unresolved"));
+            assert_eq!(collection_local_resolve_member(&mut catalog, collection, member, &saved.scope, &saved.reference, &saved.title, saved.artist.as_deref()), Err("unresolved"));
             fs::rename(&root, temp.path().join("offline")).unwrap();
-            assert_eq!(collection_local_resolve_member(&mut catalog, collection, member, &saved.scope, &saved.reference), Err("unavailable"));
+            assert_eq!(collection_local_resolve_member(&mut catalog, collection, member, &saved.scope, &saved.reference, &saved.title, saved.artist.as_deref()), Err("unavailable"));
             assert_eq!(catalog.collection_member(collection, member).unwrap(), saved);
         }
     }
@@ -3000,6 +3396,75 @@ mod tests {
     }
 
     #[test]
+    fn local_collection_rejects_cross_source_locators_and_removed_sources() {
+        let temp = tempdir().unwrap();
+        let first_root = temp.path().join("first");
+        let second_root = temp.path().join("second");
+        for root in [&first_root, &second_root] {
+            fs::create_dir_all(root).unwrap();
+            fs::write(root.join("track.wav"), synthetic_wav("Track", "Same Album", "Same Artist")).unwrap();
+        }
+        let mut catalog = Catalog::open(temp.path().join("catalog.sqlite")).unwrap();
+        let first_source = catalog.add_source(&first_root, "First").unwrap().source_id;
+        let second_source = catalog.add_source(&second_root, "Second").unwrap().source_id;
+        assert_ne!(first_source, second_source);
+        let first_view = catalog.source_library_view(first_source).unwrap();
+        let second_view = catalog.source_library_view(second_source).unwrap();
+        let first_locator = album_id_for_view(&first_view.albums()[0]);
+        let second_locator = album_id_for_view(&second_view.albums()[0]);
+        let (mut saved, title, artist) = collection_local_snapshot(&catalog, &first_locator).unwrap();
+        saved.album_locator = second_locator;
+        assert_eq!(collection_local_resolve_snapshot(&catalog, first_source, &saved, &title, artist.as_deref()), Err("unresolved"));
+
+        let (saved, title, artist) = collection_local_snapshot(&catalog, &first_locator).unwrap();
+        catalog.remove_source(first_source).unwrap();
+        assert_eq!(collection_local_resolve_snapshot(&catalog, first_source, &saved, &title, artist.as_deref()), Err("unresolved"));
+    }
+
+    #[test]
+    fn local_collection_reconciles_old_derived_identity_only_to_unique_exact_catalog_group() {
+        use sonante_sqlite_catalog::collections::NewMember;
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("music");
+        for directory in ["one", "two"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+            fs::write(root.join(directory).join("track.wav"), synthetic_wav("Track", "Album", "Artist")).unwrap();
+        }
+        let mut catalog = Catalog::open(temp.path().join("catalog.sqlite")).unwrap();
+        let source = catalog.add_source(&root, "Music").unwrap().source_id;
+        let view = catalog.source_library_view(source).unwrap();
+        assert_eq!(view.albums().len(), 2);
+        let first_album = view.albums().iter().find(|album| album.directory_hint == Path::new("one")).unwrap();
+        let current_locator = album_id_for_view(first_album);
+        let (mut saved, title, artist) = collection_local_snapshot(&catalog, &current_locator).unwrap();
+        // A catalog grouping policy upgrade can change this derived locator
+        // without changing the source or any captured file evidence.
+        saved.album_locator = format!("sqlite:{source}:{}", URL_SAFE_NO_PAD.encode(b"previous-derived-album-v1"));
+        let scope = format!("local1:{source}");
+        let reference = collection_snapshot_reference(&scope, &saved).unwrap();
+        let evidence = collection_evidence_from_snapshot(&saved).unwrap();
+        let collection = catalog.collection_create("Fixture").unwrap();
+        let member = catalog.collection_add_local_evidence(collection, NewMember {
+            source: "local".into(), scope: scope.clone(), reference: reference.clone(), title, artist,
+        }, &evidence, None).unwrap();
+        let stored = catalog.collection_member(collection, member).unwrap();
+        assert_eq!(stored.scope, scope);
+        assert_eq!(stored.reference, reference);
+        catalog.rebuild_source(source).unwrap();
+        assert_eq!(collection_local_resolve_member(&mut catalog, collection, member, &stored.scope, &stored.reference, &stored.title, stored.artist.as_deref()), Ok(current_locator.clone()));
+        assert!(collection_local_snapshot(&catalog, &current_locator).unwrap().0.files == saved.files);
+        assert_eq!(catalog.collection_member(collection, member).unwrap(), stored, "resolution does not rewrite the persisted member");
+
+        let changed_name_collection = catalog.collection_create("Changed label").unwrap();
+        let changed_name_member = catalog.collection_add_local_evidence(changed_name_collection, NewMember {
+            source: "local".into(), scope: scope.clone(), reference: reference.clone(), title: "Different album".into(), artist: Some("Different artist".into()),
+        }, &evidence, None).unwrap();
+        let changed_name = catalog.collection_member(changed_name_collection, changed_name_member).unwrap();
+        assert_eq!(collection_local_resolve_member(&mut catalog, changed_name_collection, changed_name_member, &changed_name.scope, &changed_name.reference, &changed_name.title, changed_name.artist.as_deref()), Err("unresolved"),
+            "matching file evidence without the saved display identity is not enough to refresh a missing locator");
+    }
+
+    #[test]
     fn local_collection_single_image_cue_detects_sheet_changes() {
         let temp = tempdir().unwrap();
         let root = temp.path().join("music");
@@ -3021,11 +3486,11 @@ mod tests {
         let evidence = catalog.collection_local_evidence(collection, member).unwrap();
         assert_eq!(evidence.files.len(), 1);
         assert_eq!(evidence.segments.len(), 2);
-        assert_eq!(collection_local_resolve_member(&mut catalog, collection, member, &saved.scope, &saved.reference), Ok(locator.clone()));
+        assert_eq!(collection_local_resolve_member(&mut catalog, collection, member, &saved.scope, &saved.reference, &saved.title, saved.artist.as_deref()), Ok(locator.clone()));
         fs::write(root.join("other.cue"), b"TITLE \"Other\"\nFILE \"image.wv\" WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n").unwrap();
         catalog.verify_source(source).unwrap();
         assert_eq!(collection_local_resolve(&catalog, &item.scope, &item.reference), "unresolved");
-        assert_eq!(collection_local_resolve_member(&mut catalog, collection, member, &saved.scope, &saved.reference), Err("unresolved"));
+        assert_eq!(collection_local_resolve_member(&mut catalog, collection, member, &saved.scope, &saved.reference, &saved.title, saved.artist.as_deref()), Err("unresolved"));
         fs::write(root.join("album.cue"), b"invalid").unwrap();
         assert_eq!(collection_local_resolve(&catalog, &item.scope, &item.reference), "unresolved");
     }
@@ -3298,6 +3763,178 @@ mod tests {
     }
 
     #[test]
+    fn local_browser_projects_sacd_areas_and_tracks_without_enabling_playback() {
+        const HYBRID: &[u8] = include_bytes!("../../experiments/sacd-iso/tests/fixtures/dst-features-2ch-6ch.iso");
+        const MULTICHANNEL_ONLY: &[u8] = include_bytes!("../../experiments/sacd-iso/tests/fixtures/dsd-5ch-only.iso");
+        const NO_TEXT: &[u8] = include_bytes!("../../experiments/sacd-iso/tests/fixtures/no-text.iso");
+
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("sacd-local-view");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(root.join("hybrid")).unwrap();
+        fs::create_dir_all(root.join("multichannel")).unwrap();
+        fs::create_dir_all(root.join("metadata-free")).unwrap();
+        fs::write(root.join("hybrid/hybrid.iso"), HYBRID).unwrap();
+        fs::write(root.join("hybrid/cover.jpg"), [0xff, 0xd8, 0xff, 0x00]).unwrap();
+        fs::write(root.join("multichannel/multichannel.iso"), MULTICHANNEL_ONLY).unwrap();
+        fs::write(root.join("metadata-free/metadata-free.iso"), NO_TEXT).unwrap();
+        fs::write(root.join("ordinary.iso"), [0u8; 4096]).unwrap();
+        let state = SqliteLibraryState::open(temp.path().join("catalog/catalog.sqlite3")).unwrap();
+        let indexed = state.add_and_index(&root).unwrap();
+
+        let albums = state.local_browser_albums().unwrap();
+        assert_eq!(
+            albums.len(),
+            2,
+            "only stereo SACD areas are visible; multichannel-only and ordinary ISO files are not albums"
+        );
+        assert!(albums.iter().all(|album| album.media_kind.as_deref() == Some("sacd_iso")));
+        assert!(albums.iter().all(|album| !album.playback_available));
+        assert_eq!(albums.iter().filter(|album| album.area_slot.as_deref() == Some("stereo")).count(), 2);
+        let catalog = Catalog::open(&state.inner.database_path).unwrap();
+        let internal_areas = catalog.sacd_albums_for_source(indexed.source.id).unwrap();
+        assert_eq!(internal_areas.len(), 4, "the parser retains stereo and multichannel areas internally");
+        assert_eq!(
+            internal_areas.iter().filter(|area| area.area_slot == SacdAreaSlot::Multichannel).count(),
+            2
+        );
+        let stereo_track_count = internal_areas
+            .iter()
+            .filter(|area| area.area_slot == SacdAreaSlot::Stereo)
+            .map(|area| area.tracks.len())
+            .sum::<usize>();
+        assert_eq!(
+            indexed.source.track_count,
+            stereo_track_count,
+            "source counts include only visible stereo SACD tracks");
+        assert_eq!(
+            indexed.source.track_count,
+            albums.iter().map(|album| album.track_count).sum::<usize>(),
+            "the visible album and source counters use the same stereo-only scope"
+        );
+        let ids = albums.iter().map(|album| album.id.as_str()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids.len(), albums.len(), "area identities must not collide");
+
+        let stereo = albums.iter().find(|album| album.area_slot.as_deref() == Some("stereo")).unwrap();
+        assert_eq!(stereo.title, "DST features 2ch and 6ch");
+        assert_eq!(stereo.channel_count, Some(2));
+        let stereo_tracks = state.local_browser_album_tracks(&stereo.id).unwrap();
+        assert_eq!(stereo_tracks.len(), 1);
+        assert!(!stereo_tracks[0].tracks.is_empty());
+        assert!(stereo_tracks[0].tracks.iter().all(|track| track.path.starts_with("sqlite-sacd://")));
+        assert_eq!(
+            state.album_for_track(&stereo_tracks[0].tracks[0].path).unwrap().as_deref(),
+            Some(stereo.id.as_str()),
+            "the exact stereo playback locator resolves back to its catalog SACD album"
+        );
+        assert_eq!(
+            state.album_cover_for_track_locator(&stereo_tracks[0].tracks[0].path).unwrap(),
+            state.album_cover(&stereo.id).unwrap(),
+            "track artwork uses the same source-validated original cover as album browsing"
+        );
+        let stereo_locator = SacdTrackLocator::parse(&stereo_tracks[0].tracks[0].path).unwrap();
+        assert!(catalog.resolve_sacd_locator(&stereo_locator).is_ok());
+        let mut foreign_locator = stereo_locator.clone();
+        foreign_locator.source_id += 1;
+        assert!(catalog.verify_sacd_locator(&foreign_locator).is_err());
+        let mut out_of_range = stereo_locator.clone();
+        out_of_range.track_number = 255;
+        assert!(catalog.verify_sacd_locator(&out_of_range).is_err());
+
+        let multichannel = internal_areas.iter().find(|area| area.channel_count == 6).unwrap();
+        let multichannel_id = sacd_album_id(multichannel);
+        assert!(
+            state.local_browser_album_tracks(&multichannel_id).is_err(),
+            "hidden multichannel album IDs are unavailable to detail projection"
+        );
+        assert!(
+            state.album_cover(&multichannel_id).is_err(),
+            "hidden multichannel album IDs do not resolve artwork"
+        );
+        let multichannel_locator = multichannel.tracks[0].locator.clone();
+        assert!(catalog.resolve_sacd_locator(&multichannel_locator).is_err());
+        assert!(catalog.verify_sacd_locator(&multichannel_locator).is_ok());
+        assert_eq!(
+            state.album_for_track(&multichannel_locator.encode().unwrap()).unwrap_err(),
+            "SACD_MULTICHANNEL_HIDDEN",
+            "multichannel artwork remains unavailable through playback locators"
+        );
+
+        let metadata_free = albums.iter().find(|album| album.title == "metadata-free").unwrap();
+        assert_eq!(metadata_free.year, None);
+        assert!(metadata_free.artist.is_empty());
+        let metadata_free_tracks = state.local_browser_album_tracks(&metadata_free.id).unwrap();
+        assert!(metadata_free_tracks[0].tracks.iter().all(|track| track.title.is_none() && track.artist.is_none()));
+        assert!(state.album_cover(&metadata_free.id).unwrap().is_none());
+        assert!(state.album_cover(&stereo.id).unwrap().unwrap().starts_with("data:image/jpeg;base64,"));
+        assert!(state.smart_playlist_albums().unwrap().iter().all(|album| !album.id.starts_with("sqlite-sacd-album:")));
+        assert!(state.local_browser_album_tracks("sqlite-sacd-album:1:stereo:invalid:../escape").is_err());
+        assert!(state.local_browser_album_tracks(&format!("{}:extra", stereo.id)).is_err());
+        fs::remove_file(root.join("hybrid/hybrid.iso")).unwrap();
+        assert!(state.local_browser_album_tracks(&stereo.id).is_err());
+        assert_eq!(state.catalog().unwrap().sources().unwrap()[0].id, indexed.source.id);
+    }
+
+    #[test]
+    fn sacd_playback_authorizes_cataloged_source_without_legacy_root_config() {
+        const HYBRID: &[u8] = include_bytes!("../../experiments/sacd-iso/tests/fixtures/dst-features-2ch-6ch.iso");
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("música com espaços").join("disc");
+        fs::create_dir_all(&root).unwrap();
+        let image = root.join("disc.iso");
+        fs::write(&image, HYBRID).unwrap();
+        let outside_image = temp.path().join("outside.iso");
+        fs::write(&outside_image, HYBRID).unwrap();
+
+        let state = SqliteLibraryState::open(temp.path().join("catalog/catalog.sqlite3")).unwrap();
+        let indexed = state.add_and_index(&root).unwrap();
+        let album = state.local_browser_albums().unwrap().into_iter()
+            .find(|album| album.area_slot.as_deref() == Some("stereo"))
+            .expect("SQLite catalog projects the indexed stereo area");
+        let tracks = state.local_browser_album_tracks(&album.id).unwrap();
+        let locator = tracks.into_iter().flat_map(|disc| disc.tracks)
+            .next().expect("SQLite catalog projects a SACD track locator").path;
+        let parsed = SacdTrackLocator::parse(&locator).unwrap();
+        assert_eq!(parsed.source_id, indexed.source.id);
+        assert_eq!(state.catalog().unwrap().sources().unwrap()[0].canonical_path, root.canonicalize().unwrap());
+        let (_, index_cache) = state.sacd_index_paths().unwrap();
+        assert!(!index_cache.exists(), "catalog authorization must not require a seek index");
+        assert_eq!(state.verify_sacd_playback_locator(&locator).unwrap().0, indexed.source.id);
+        assert!(state.album_cover_for_track_locator(&locator).is_ok(), "artwork lookup uses the admitted locator even when this ISO has no cover file");
+
+        let mut foreign_source = parsed.clone();
+        foreign_source.source_id += 1;
+        assert!(state.verify_sacd_playback_locator(&foreign_source.encode().unwrap()).is_err());
+        let mut missing_image = parsed.clone();
+        missing_image.relative_path = PathBuf::from("not-indexed.iso");
+        assert!(state.verify_sacd_playback_locator(&missing_image.encode().unwrap()).is_err());
+        let mut outside_path = parsed.clone();
+        outside_path.relative_path = PathBuf::from("../outside.iso");
+        assert!(outside_path.encode().is_err(), "relative traversal is not encodable");
+        let mut invalid_track = parsed.clone();
+        invalid_track.track_number = 255;
+        assert!(state.verify_sacd_playback_locator(&invalid_track.encode().unwrap()).is_err());
+        let mut multichannel = parsed.clone();
+        multichannel.area_slot = SacdAreaSlot::Multichannel;
+        assert!(state.verify_sacd_playback_locator(&multichannel.encode().unwrap()).is_err());
+
+        fs::remove_file(&image).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_image, &image).unwrap();
+        assert!(state.verify_sacd_playback_locator(&locator).is_err(), "a symlink replacement must not inherit the authorized image identity");
+        assert!(state.album_cover_for_track_locator(&locator).is_err(), "artwork lookup revalidates the physical ISO identity");
+
+        #[cfg(unix)]
+        fs::remove_file(&image).unwrap();
+        fs::remove_dir(&root).unwrap();
+        assert!(state.verify_sacd_playback_locator(&locator).is_err(), "an unavailable registered source root must fail closed");
+
+        state.remove_source(indexed.source.id).unwrap();
+        assert!(state.verify_sacd_playback_locator(&locator).is_err(), "a removed SQLite source must no longer authorize its locator");
+        assert!(state.album_cover_for_track_locator(&locator).is_err(), "removed sources cannot authorize retained playback locators for artwork");
+    }
+
+    #[test]
     fn local_browser_uses_complete_multifile_wavpack_cue_without_duplicate_tracks() {
         let temp = tempdir().unwrap();
         let root = temp.path().join("WavPack CUE Café");
@@ -3387,7 +4024,7 @@ mod tests {
             let saved = catalog.collection_member(collection, member).unwrap();
             let evidence = catalog.collection_local_evidence(collection, member).unwrap();
             assert_eq!((evidence.files.len(), evidence.segments.len()), (2, 12));
-            assert_eq!(collection_local_resolve_member(&mut catalog, collection, member, &saved.scope, &saved.reference), Ok(album.id.clone()));
+            assert_eq!(collection_local_resolve_member(&mut catalog, collection, member, &saved.scope, &saved.reference, &saved.title, saved.artist.as_deref()), Ok(album.id.clone()));
         }
         assert_eq!(state.catalog().unwrap().track_count_for(indexed.source.id).unwrap(), 2);
 
@@ -4155,6 +4792,55 @@ mod tests {
     }
 
     #[test]
+    fn older_view_cannot_replace_a_newer_committed_generation() {
+        let temp = tempdir().unwrap();
+        let root = fixture_root(temp.path());
+        let state = SqliteLibraryState::open(temp.path().join("db/catalog.sqlite3")).unwrap();
+        let indexed = state.add_and_index(&root).unwrap();
+        let older = state.current_view(indexed.source.id).unwrap();
+
+        fs::write(
+            root.join("01-first.wav"),
+            synthetic_wav("First updated", "Fixture Album", "Fixture Artist"),
+        ).unwrap();
+        let refreshed = state.verify(indexed.source.id).unwrap();
+        assert!(refreshed.source.generation > older.generation());
+        assert!(matches!(
+            state.install_view(older),
+            Err(error) if error.starts_with("VIEW_STALE:")
+        ));
+        assert_eq!(
+            state
+                .current_view(indexed.source.id)
+                .unwrap()
+                .generation(),
+            refreshed.source.generation
+        );
+    }
+
+    #[test]
+    fn a_view_built_before_removal_cannot_resurrect_the_removed_source() {
+        let temp = tempdir().unwrap();
+        let root = fixture_root(temp.path());
+        let state = SqliteLibraryState::open(temp.path().join("db/catalog.sqlite3")).unwrap();
+        let indexed = state.add_and_index(&root).unwrap();
+        let stale = state.current_view(indexed.source.id).unwrap();
+
+        state.remove_source(indexed.source.id).unwrap();
+        assert!(matches!(
+            state.install_view(stale),
+            Err(error) if error.starts_with("VIEW_STALE:")
+        ));
+        assert!(!state
+            .inner
+            .source_views
+            .lock()
+            .unwrap()
+            .contains_key(&indexed.source.id));
+        assert!(state.current_view(indexed.source.id).is_err());
+    }
+
+    #[test]
     fn adding_an_already_registered_folder_reuses_its_source_without_rescanning() {
         let temp = tempdir().unwrap();
         let root = fixture_root(temp.path());
@@ -4869,17 +5555,31 @@ pub struct PersonalCollectionResolutionDto {
     status: String,
     target: Option<PersonalCollectionTargetDto>,
     artwork: Option<PersonalCollectionArtworkDto>,
+    artwork_revision: Option<String>,
 }
 
 #[cfg(test)]
 mod personal_collection_resolution_tests {
     use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn artwork_cache_profile_namespace_is_stable_opaque_and_path_scoped() {
+        let temp = tempdir().unwrap();
+        let first = temp.path().join("profile-one/catalog.sqlite");
+        let second = temp.path().join("profile-two/catalog.sqlite");
+        assert_eq!(sqlite_artwork_cache_namespace(&first), sqlite_artwork_cache_namespace(&first));
+        assert_ne!(sqlite_artwork_cache_namespace(&first), sqlite_artwork_cache_namespace(&second));
+        assert_eq!(sqlite_artwork_cache_namespace(&first).len(), 64);
+        assert!(!sqlite_artwork_cache_namespace(&first).contains("profile-one"));
+    }
 
     #[test]
     fn resolution_exposes_only_verified_source_navigation_ids() {
         let value = serde_json::to_value(PersonalCollectionResolutionDto {
             status: "available".into(),
             artwork: None,
+            artwork_revision: None,
             target: Some(PersonalCollectionTargetDto::Plex {
                 server_id: "server-fixture".into(),
                 library_id: "7".into(),
@@ -4890,9 +5590,26 @@ mod personal_collection_resolution_tests {
         assert_eq!(value["status"], "available");
         assert_eq!(value["target"]["source"], "plex");
         assert_eq!(value["target"]["server_id"], "server-fixture");
+        assert!(value.get("artwork_revision").is_some());
         assert!(value.get("scope").is_none());
         assert!(value.get("reference").is_none());
     }
+}
+
+fn sqlite_artwork_cache_namespace(database_path: &Path) -> String {
+    let path = std::fs::canonicalize(database_path).unwrap_or_else(|_| database_path.to_path_buf());
+    let mut hash = Sha256::new();
+    hash.update(b"sonante-collection-artwork-profile-v1\0");
+    hash.update(path.to_string_lossy().as_bytes());
+    format!("{:x}", hash.finalize())
+}
+
+#[tauri::command]
+pub async fn sqlite_library_artwork_cache_namespace(
+    state: State<'_, SqliteLibraryState>,
+) -> Result<String, String> {
+    let path = state.inner.database_path.clone();
+    blocking(move || Ok(sqlite_artwork_cache_namespace(&path))).await
 }
 
 #[tauri::command]
@@ -4908,16 +5625,27 @@ pub async fn personal_collection_resolve(
     if member.source == "local" {
         return blocking(move || {
             let mut catalog = Catalog::open(path)?;
-            let resolved = collection_local_resolve_member(&mut catalog, id, member_id, &member.scope, &member.reference);
+            let resolved = collection_local_resolve_member(&mut catalog, id, member_id, &member.scope, &member.reference, &member.title, member.artist.as_deref());
+            let revision = resolved.as_ref().ok().and_then(|album_id| {
+                let source_id = if album_id.starts_with("sqlite-cue-album:") {
+                    parse_sqlite_cue_album_id(album_id).ok().map(|value| value.0)
+                } else {
+                    parse_sqlite_album_id(album_id).ok().map(|value| value.0)
+                }?;
+                catalog.sources().ok()?.into_iter().find(|source| source.id == source_id)
+                    .map(|source| format!("local-source:{}:generation:{}", source.id, source.generation))
+            });
             let result = match resolved {
                 Ok(album_id) => PersonalCollectionResolutionDto {
                     status: "available".into(),
                     artwork: None,
+                    artwork_revision: revision,
                     target: Some(PersonalCollectionTargetDto::Local { album_id }),
                 },
                 Err(status) => PersonalCollectionResolutionDto {
                     status: status.into(),
                     artwork: None,
+                    artwork_revision: None,
                     target: None,
                 },
             };
@@ -4969,7 +5697,7 @@ pub async fn personal_collection_resolve(
         }
         _ => ("unresolved", None, None),
     };
-    Ok(PersonalCollectionResolutionDto { status: status.into(), target, artwork })
+    Ok(PersonalCollectionResolutionDto { status: status.into(), target, artwork, artwork_revision: None })
 }
 
 #[tauri::command]
@@ -5237,19 +5965,103 @@ fn collection_local_add(catalog: &mut Catalog, id: i64, album_locator: &str) -> 
     catalog.collection_add_local_evidence(id, member, &evidence, legacy)
 }
 
-fn collection_local_resolve_member(catalog: &mut Catalog, collection: i64, member: i64, scope: &str, reference: &str) -> Result<String, &'static str> {
-    if !reference.starts_with("local2:") { return collection_local_resolve_target(catalog, scope, reference); }
+fn collection_local_evidence_matches(left: &CollectionLocalSnapshot, right: &CollectionLocalSnapshot) -> bool {
+    left.version == right.version && left.files == right.files && left.segments == right.segments
+}
+
+fn collection_local_reconcile_locator(
+    catalog: &Catalog,
+    source_id: i64,
+    saved: &CollectionLocalSnapshot,
+    expected_title: &str,
+    expected_artist: Option<&str>,
+) -> Result<String, &'static str> {
+    let view = catalog.source_library_view(source_id).map_err(|_| "unresolved")?;
+    let saved_paths = saved.files.iter().map(|file| file.path.as_str()).collect::<BTreeSet<_>>();
+    if saved_paths.len() != saved.files.len() || saved_paths.is_empty() {
+        return Err("unresolved");
+    }
+    let mut candidates = BTreeSet::<String>::new();
+    for album in view.albums() {
+        let paths = view.tracks_for_album(&album.id)
+            .ok_or("unresolved")?
+            .map(|item| collection_local_path(&item.track.relative_path))
+            .collect::<BTreeSet<_>>();
+        if paths.len() == saved_paths.len() && paths.iter().map(String::as_str).collect::<BTreeSet<_>>() == saved_paths {
+            candidates.insert(album_id_for_view(album));
+        }
+    }
+    for group in cue_album_groups(view.cue_tracks()) {
+        let paths = group.tracks.iter().map(|track| collection_local_path(&track.audio_path)).collect::<BTreeSet<_>>();
+        if paths.len() == saved_paths.len() && paths.iter().map(String::as_str).collect::<BTreeSet<_>>() == saved_paths {
+            candidates.insert(cue_album_id(source_id, &group));
+        }
+    }
+    // Ambiguous or pathological catalog groupings fail closed rather than
+    // spending unbounded work hashing many competing candidates.
+    if candidates.is_empty() || candidates.len() > 8 {
+        return Err("unresolved");
+    }
+    let mut matches = Vec::new();
+    for candidate in candidates {
+        if let Ok((current, title, artist)) = collection_local_snapshot(catalog, &candidate) {
+            // Display metadata only narrows a file-evidence match; it never
+            // chooses an album or permits matching by name on its own.
+            if title == expected_title && artist.as_deref() == expected_artist
+                && collection_local_evidence_matches(&current, saved) {
+                matches.push(candidate);
+                if matches.len() > 1 { return Err("unresolved"); }
+            }
+        }
+    }
+    if matches.len() == 1 { Ok(matches.remove(0)) } else { Err("unresolved") }
+}
+
+fn collection_local_resolve_snapshot(
+    catalog: &Catalog,
+    source_id: i64,
+    saved: &CollectionLocalSnapshot,
+    expected_title: &str,
+    expected_artist: Option<&str>,
+) -> Result<String, &'static str> {
+    let parsed = if saved.album_locator.starts_with("sqlite-cue-album:") {
+        parse_sqlite_cue_album_id(&saved.album_locator)
+    } else {
+        parse_sqlite_album_id(&saved.album_locator)
+    };
+    if !parsed.is_ok_and(|(source, _)| source == source_id) {
+        return Err("unresolved");
+    }
+    match collection_local_snapshot(catalog, &saved.album_locator) {
+        Ok((actual, _, _)) if &actual == saved => Ok(saved.album_locator.clone()),
+        Ok(_) => Err("unresolved"),
+        Err(error) if error == "COLLECTION_LOCAL_UNAVAILABLE" => Err("unavailable"),
+        Err(error) if error == "COLLECTION_LOCAL_ALBUM_MISSING" => collection_local_reconcile_locator(
+            catalog, source_id, saved, expected_title, expected_artist,
+        ),
+        // Keep source removal, stale catalog, file changes and CUE ambiguity
+        // distinguishable from a safe derived-ID refresh.
+        Err(_) => Err("unresolved"),
+    }
+}
+
+fn collection_local_resolve_member(
+    catalog: &mut Catalog,
+    collection: i64,
+    member: i64,
+    scope: &str,
+    reference: &str,
+    title: &str,
+    artist: Option<&str>,
+) -> Result<String, &'static str> {
+    if !reference.starts_with("local2:") {
+        return collection_local_resolve_target(catalog, scope, reference, Some((title, artist)));
+    }
     if !crate::music_sources::local() { return Err("unavailable"); }
     let saved = collection_snapshot_from_evidence(catalog.collection_local_evidence(collection, member).map_err(|_| "unresolved")?);
     if collection_snapshot_reference(scope, &saved).ok().as_deref() != Some(reference) { return Err("unresolved"); }
     let source_id = scope.strip_prefix("local1:").and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0).ok_or("unresolved")?;
-    let parsed = if saved.album_locator.starts_with("sqlite-cue-album:") { parse_sqlite_cue_album_id(&saved.album_locator) } else { parse_sqlite_album_id(&saved.album_locator) };
-    if !parsed.is_ok_and(|(source, _)| source == source_id) { return Err("unresolved"); }
-    match collection_local_snapshot(catalog, &saved.album_locator) {
-        Ok((actual, _, _)) if actual == saved => Ok(saved.album_locator),
-        Err(error) if error == "COLLECTION_LOCAL_UNAVAILABLE" => Err("unavailable"),
-        _ => Err("unresolved"),
-    }
+    collection_local_resolve_snapshot(catalog, source_id, &saved, title, artist)
 }
 
 #[cfg(test)]
@@ -5284,6 +6096,7 @@ fn collection_local_resolve_target(
     catalog: &Catalog,
     scope: &str,
     reference: &str,
+    expected: Option<(&str, Option<&str>)>,
 ) -> Result<String, &'static str> {
     if !crate::music_sources::local() {
         return Err("unavailable");
@@ -5316,16 +6129,13 @@ fn collection_local_resolve_target(
     {
         return Err("unresolved");
     }
-    match collection_local_snapshot(catalog, &saved.album_locator) {
-        Ok((actual, _, _)) if actual == saved => Ok(saved.album_locator),
-        Err(error) if error == "COLLECTION_LOCAL_UNAVAILABLE" => Err("unavailable"),
-        _ => Err("unresolved"),
-    }
+    let (title, artist) = expected.unwrap_or(("", None));
+    collection_local_resolve_snapshot(catalog, id, &saved, title, artist)
 }
 
 #[cfg(test)]
 fn collection_local_resolve(catalog: &Catalog, scope: &str, reference: &str) -> &'static str {
-    match collection_local_resolve_target(catalog, scope, reference) {
+    match collection_local_resolve_target(catalog, scope, reference, None) {
         Ok(_) => "available",
         Err(status) => status,
     }

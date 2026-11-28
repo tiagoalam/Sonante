@@ -13,7 +13,7 @@ await i18n.init({lng:'en',resources:Object.fromEntries(['en','pt-BR'].map(langua
 const source=readFileSync(new URL('../src/components/AutoEqView.tsx',import.meta.url),'utf8');
 const code=ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
 const exports={};
-new Function('require','exports',code)(name=>name==='react'?React:name==='react/jsx-runtime'?jsx:name==='react-i18next'?{useTranslation:()=>({t:i18n.t.bind(i18n)})}:name==='lucide-react'?icons:name==='../services/equalizer'?{equalizerService:{get:async()=>null,edit:async()=>null}}:name==='./OpraCatalogBrowser'?{OpraCatalogBrowser:()=>React.createElement('div',{'data-opra-browser':true})}:assert.fail(name),exports);
+new Function('require','exports',code)(name=>name==='react'?React:name==='react/jsx-runtime'?jsx:name==='react-i18next'?{useTranslation:()=>({t:i18n.t.bind(i18n)})}:name==='lucide-react'?icons:name==='../services/equalizer'?{equalizerService:{get:async()=>null,edit:async()=>null}}:name==='../utils/equalizerBuiltinLabel'?{isLegacyBuiltin:()=>false}:name==='./OpraCatalogBrowser'?{OpraCatalogBrowser:()=>React.createElement('div',{'data-opra-browser':true})}:assert.fail(name),exports);
 
 const preset=(id,name)=>({reference:{kind:'user',id},name});
 const noop=async()=>true;

@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "delivery": "Pinned public release download; SHA256 and byte length verified during assembly.",
+  "sources": [
+    {
+      "filename": "runtime-source-materials-consumer-clock.tar.zst",
+      "url": "https://github.com/tiagoalam/Sonante/releases/download/v0.5.5/runtime-source-materials-consumer-clock.tar.zst",
+      "sha256": "0b0f8a91f965711398a36b912b7ae8d193c1230622fd14d67f8c3a8c5e503af6",
+      "bytes": 272635700
+    },
+    {
+      "filename": "fedora-compat-source-materials-20261020.3.tar.zst",
+      "url": "https://github.com/tiagoalam/Sonante/releases/download/v0.5.5/fedora-compat-source-materials-20261020.3.tar.zst",
+      "sha256": "b6ed25e1c11614ab5e07c3112710f9309a1ad211a321d05220dc18c187880533",
+      "bytes": 1071301
+    },
+    {
+      "filename": "libshout3_2.4.5-1build3_amd64.deb",
+      "url": "https://us.archive.ubuntu.com/ubuntu/pool/main/libs/libshout/libshout3_2.4.5-1build3_amd64.deb",
+      "sha256": "f86e092281d9bb7083aeea388d0830a15fec24b29ec26f17cc63e879f1fce5c7",
+      "bytes": 54468
+    },
+    {
+      "filename": "libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
+      "url": "https://archive.ubuntu.com/ubuntu/pool/universe/libs/libssh2/libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
+      "sha256": "349febf164139d7b0433e16cfb91b763bc1a87c806b1fa9e584ac57e827f9d71",
+      "bytes": 109942
+    },
+    {
+      "filename": "libsndio7.0_1.8.1-1.1_amd64.deb",
+      "url": "https://us-east-1.clouds.archive.ubuntu.com/ubuntu/ubuntu/pool/universe/s/sndio/libsndio7.0_1.8.1-1.1_amd64.deb",
+      "sha256": "80cde4ad8d384bf34022b0b40071081c8a211fdca2edd81ca310eb99b46ef742",
+      "bytes": 29346
+    },
+    {
+      "filename": "libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb",
+      "url": "https://archive.ubuntu.com/ubuntu/pool/main/libt/libtheora/libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb",
+      "sha256": "549485bfe7ad431b387aa084fd0e088b025feb3dcdb77a5a1d130b29a62875dd",
+      "bytes": 209030
+    }
+  ]
+}

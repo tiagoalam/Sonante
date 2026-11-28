@@ -25,6 +25,31 @@ RUNTIME = 'usr/lib/sonante/runtimes/v1/'
 MAX_FILE = 128 * 1024 * 1024
 MAX_PAYLOAD = 400 * 1024 * 1024
 VARIANTS = ('ubuntu', 'fedora', 'arch')
+# Exact Ubuntu Jammy package inputs used only for the Ubuntu/Arch compatibility
+# overlay. These fixed origins and hashes prevent a profile edit from silently
+# changing the copied ABI payload.
+COMPATIBILITY_INPUT_PINS = {
+    'libshout3_2.4.5-1build3_amd64.deb': {
+        'url': 'https://us.archive.ubuntu.com/ubuntu/pool/main/libs/libshout/libshout3_2.4.5-1build3_amd64.deb',
+        'sha256': 'f86e092281d9bb7083aeea388d0830a15fec24b29ec26f17cc63e879f1fce5c7',
+        'bytes': 54468,
+    },
+    'libssh2-1_1.10.0-3ubuntu0.1_amd64.deb': {
+        'url': 'https://archive.ubuntu.com/ubuntu/pool/universe/libs/libssh2/libssh2-1_1.10.0-3ubuntu0.1_amd64.deb',
+        'sha256': '349febf164139d7b0433e16cfb91b763bc1a87c806b1fa9e584ac57e827f9d71',
+        'bytes': 109942,
+    },
+    'libsndio7.0_1.8.1-1.1_amd64.deb': {
+        'url': 'https://us-east-1.clouds.archive.ubuntu.com/ubuntu/ubuntu/pool/universe/s/sndio/libsndio7.0_1.8.1-1.1_amd64.deb',
+        'sha256': '80cde4ad8d384bf34022b0b40071081c8a211fdca2edd81ca310eb99b46ef742',
+        'bytes': 29346,
+    },
+    'libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb': {
+        'url': 'https://archive.ubuntu.com/ubuntu/pool/main/libt/libtheora/libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb',
+        'sha256': '549485bfe7ad431b387aa084fd0e088b025feb3dcdb77a5a1d130b29a62875dd',
+        'bytes': 209030,
+    },
+}
 # No new application SONAME is implicitly approved for any distribution.
 REVIEWED_NEW_NEEDED = {
     'ubuntu': frozenset(),
@@ -91,6 +116,15 @@ def checked_file(path, expected=None):
         require(info.st_size == expected['bytes'] and digest(path) == expected['sha256'],
                 'Pinned input size/SHA256 mismatch: ' + path.name)
     return path
+
+
+def approved_input(entry):
+    name = safe_name(entry.get('filename'))
+    pin = COMPATIBILITY_INPUT_PINS.get(name)
+    if pin:
+        return all(entry.get(key) == value for key, value in pin.items())
+    expected_release = 'https://github.com/tiagoalam/Sonante/releases/download/v0.5.5/' + name
+    return entry.get('url') == expected_release
 
 
 @contextmanager
@@ -175,11 +209,10 @@ def inspect_package(path, variant, stage=None):
 def fetch_input(entry, directory):
     name = safe_name(entry['filename'])
     require(PurePosixPath(name).name == name, 'Input filename must be a basename')
+    require(approved_input(entry), 'Unapproved runtime input origin or pin')
     target = directory / name
     if target.exists() or target.is_symlink():
         return checked_file(target, entry)
-    require(entry['url'] == 'https://github.com/tiagoalam/Sonante/releases/download/v0.5.5/' + name,
-            'Unapproved runtime input origin')
     temporary = directory / (name + '.part')
     require(not temporary.exists() and not temporary.is_symlink(), 'Interrupted download retained; use a fresh inputs directory')
     request = urllib.request.Request(entry['url'], headers={'User-Agent': 'Sonante-complete-packages/1'})
@@ -218,7 +251,13 @@ def source_material_records(sources):
         name = safe_name(entry.get('filename'))
         require(PurePosixPath(name).name == name, 'Source material filename must be a basename')
         expected_url = 'https://github.com/tiagoalam/Sonante/releases/download/v0.5.5/' + name
-        require(entry.get('url') == expected_url, 'Unapproved corresponding source origin')
+        pin = COMPATIBILITY_INPUT_PINS.get(name)
+        if pin is not None:
+            require(all(entry.get(key) == value for key, value in pin.items()),
+                    'Unapproved corresponding source origin or pin')
+            expected_url = pin['url']
+        else:
+            require(entry.get('url') == expected_url, 'Unapproved corresponding source origin')
         require(re.fullmatch('[a-f0-9]{64}', str(entry.get('sha256', ''))) is not None,
                 'Malformed corresponding source checksum')
         require(type(entry.get('bytes')) is int and 0 < entry['bytes'] <= MAX_FILE * 8,
@@ -226,6 +265,47 @@ def source_material_records(sources):
         rows.append({'filename': name, 'url': expected_url, 'sha256': entry['sha256'],
                      'bytes': entry['bytes']})
     return rows
+
+
+def compatibility_specs(inputs, variant):
+    """Return only reviewed libraries for this output profile and verify their source pins."""
+    rows = inputs.get('compatibility_libraries', [])
+    require(isinstance(rows, list), 'Invalid compatibility library records')
+    sources = {row.get('filename'): row for row in inputs.get('sources', []) if isinstance(row, dict)}
+    selected = []
+    seen_runtime, seen_sources = set(), set()
+    for entry in rows:
+        require(isinstance(entry, dict), 'Invalid compatibility library record')
+        name = safe_name(entry.get('filename'))
+        require(name in COMPATIBILITY_INPUT_PINS and approved_input(entry),
+                'Compatibility library source is not a pinned Ubuntu package')
+        require(set(entry.get('variants', [])) == {'ubuntu', 'arch'},
+                'Compatibility libraries are restricted to Ubuntu and Arch')
+        source = sources.get(name)
+        require(source is not None and all(source.get(key) == entry.get(key)
+                                           for key in ('filename', 'url', 'sha256', 'bytes')),
+                'Compatibility input differs from corresponding source materials')
+        for field in ('runtime_path', 'license_destination', 'archive_library', 'license_source'):
+            value = safe_name(entry.get(field))
+            require(not value.startswith('/') and '..' not in PurePosixPath(value).parts,
+                    'Unsafe compatibility library path')
+        require(re.fullmatch(r'lib[a-zA-Z0-9_.+-]+\.so(?:\.\d+)+', entry.get('soname', '')),
+                'Invalid compatibility library SONAME')
+        require(re.fullmatch('[a-f0-9]{64}', entry.get('library_sha256', ''))
+                and re.fullmatch('[a-f0-9]{64}', entry.get('license_sha256', '')),
+                'Invalid compatibility library/license hash')
+        require(entry['runtime_path'] not in seen_runtime and name not in seen_sources,
+                'Duplicate compatibility library identity')
+        seen_runtime.add(entry['runtime_path']); seen_sources.add(name)
+        if variant in entry['variants']:
+            selected.append(entry)
+    require(variant == 'fedora' or len(selected) == len(COMPATIBILITY_INPUT_PINS),
+            'Incomplete Ubuntu/Arch compatibility library set')
+    require(variant != 'fedora' or not selected, 'Fedora compatibility profile must remain unchanged')
+    required_names = {entry['filename'] for entry in selected}
+    declared = set(inputs.get('sources_by_variant', {}).get(variant, []))
+    require(required_names <= declared, 'Compatibility packages are absent from variant source materials')
+    return selected
 
 
 def write_source_materials_manifest(output, sources, verified_inputs):
@@ -313,21 +393,98 @@ def descriptor_files(descriptor):
     return files
 
 
-def reconcile_runtime_profile(stage, files, variant, baseline_descriptor, target_descriptor):
-    """Apply only the reviewed DEB Nettle removal to the pinned baseline runtime."""
+def compatibility_package_members(package, entry):
+    """Read two pinned regular files from a .deb without extracting links or special files."""
+    checked_file(package, entry)
+    fields = run('dpkg-deb', '-f', package)
+    def field(name):
+        match = re.search(r'(?m)^' + re.escape(name) + r':\s*(.+)$', fields)
+        require(match is not None, 'Compatibility package lacks ' + name)
+        return match.group(1).strip()
+    require(field('Package') == entry['package'] and field('Version') == entry['version'],
+            'Compatibility package identity mismatch')
+    require(field('Architecture') == 'amd64', 'Compatibility package architecture mismatch')
+    source = field('Source')
+    source_match = re.fullmatch(r'([a-z0-9+.-]+)(?:\s+\(([^()]+)\))?', source)
+    require(source_match is not None and source_match.group(1) == entry['source_package'],
+            'Compatibility source package mismatch')
+    require(source_match.group(2) in (None, entry['source_version']),
+            'Compatibility source version mismatch')
+    wanted = {entry['archive_library'], entry['license_source']}
+    found, seen = {}, set()
+    with archive_stream(['dpkg-deb', '--fsys-tarfile', package]) as stream:
+        with tarfile.open(fileobj=stream, mode='r|') as archive:
+            for item in archive:
+                name = safe_name(item.name)
+                require(name not in seen, 'Duplicate compatibility package member')
+                seen.add(name)
+                require(item.uid == item.gid == 0, 'Unsafe compatibility package ownership')
+                if item.isdir():
+                    require(not item.mode & 0o7022, 'Unsafe compatibility package directory mode')
+                    continue
+                if item.issym():
+                    target = PurePosixPath(item.linkname)
+                    require(not target.is_absolute() and '..' not in target.parts,
+                            'Unsafe compatibility package symlink')
+                    continue
+                require(item.isfile() and not item.mode & 0o7022,
+                        'Unsupported compatibility package member type or mode')
+                if name in wanted:
+                    require(0 < item.size <= MAX_FILE and name not in found,
+                            'Invalid compatibility package member')
+                    value = archive.extractfile(item).read(item.size + 1)
+                    require(len(value) == item.size, 'Truncated compatibility package member')
+                    found[name] = value
+    require(set(found) == wanted, 'Pinned compatibility library/license missing from package')
+    require(hashlib.sha256(found[entry['archive_library']]).hexdigest() == entry['library_sha256'],
+            'Compatibility library hash mismatch')
+    require(hashlib.sha256(found[entry['license_source']]).hexdigest() == entry['license_sha256'],
+            'Compatibility license hash mismatch')
+    return found
+
+
+def verify_compatibility_elf(path, entry):
+    dynamic = run('readelf', '-d', path)
+    sonames = re.findall(r'\(SONAME\).*?\[([^\]]+)\]', dynamic)
+    require(sonames == [entry['soname']], 'Compatibility library SONAME mismatch')
+    require(not re.search(r'\((?:RPATH|RUNPATH)\)', dynamic),
+            'Compatibility library contains an unreviewed runtime search path')
+    _, needed = elf_info(path)
+    require(not ({'libssl.so.4', 'libcrypto.so.4'} & needed),
+            'Compatibility library requires prohibited OpenSSL 4')
+    openssl_needed = {name for name in needed if name in {'libssl.so.3', 'libcrypto.so.3'}}
+    versions = set(re.findall(r'\bOPENSSL_[A-Za-z0-9_.]+', run('readelf', '--version-info', path)))
+    for version in versions:
+        match = re.fullmatch(r'OPENSSL_(\d+(?:\.\d+)+)', version)
+        require(match is not None and tuple(map(int, match.group(1).split('.'))) <= (3, 5, 9),
+                'Compatibility library exceeds the OpenSSL 3 ABI contract')
+    if versions:
+        require(bool(openssl_needed), 'OpenSSL symbols are used without OpenSSL 3 SONAMEs')
+
+
+def reconcile_runtime_profile(stage, files, variant, baseline_descriptor, target_descriptor,
+                              compatibility_libraries=(), compatibility_inputs=None):
+    """Apply only the reviewed Nettle and pinned compatibility-library profile deltas."""
     verify_runtime(stage, baseline_descriptor)
     baseline = descriptor_files(baseline_descriptor)
     target = descriptor_files(target_descriptor)
     removed = set(baseline) - set(target)
     added = set(target) - set(baseline)
     changed = {name for name in set(baseline) & set(target) if baseline[name] != target[name]}
+    compatibility_files = {entry['runtime_path']: entry['library_sha256']
+                           for entry in compatibility_libraries}
+    compatibility_inputs = compatibility_inputs or {}
     if variant == 'ubuntu':
-        require(removed == {'lib/libnettle.so.8'} and not added
+        require(removed == {'lib/libnettle.so.8'} and added == set(compatibility_files)
                 and changed == {'manifest.json'},
-                'DEB runtime profile differs beyond the reviewed system-Nettle change')
+                'Ubuntu runtime profile differs beyond the reviewed compatibility overlay')
+    elif variant == 'arch':
+        require(not removed and added == set(compatibility_files)
+                and changed == ({'manifest.json'} if compatibility_files else set()),
+                'Arch runtime profile differs beyond the reviewed compatibility overlay')
     else:
-        require(not removed and not added and not changed,
-                variant + ' runtime profile must remain byte-identical to its baseline')
+        require(not compatibility_libraries and not removed and not added and not changed,
+                'Fedora runtime profile must remain byte-identical to its baseline')
     runtime = stage / RUNTIME
     for name in removed:
         checked_file(runtime / safe_name(name)).unlink()
@@ -340,17 +497,56 @@ def reconcile_runtime_profile(stage, files, variant, baseline_descriptor, target
             'sha256': hashlib.sha256(target_descriptor).hexdigest(),
             'bytes': len(target_descriptor), 'mode': 0o644,
         }
+    for entry in compatibility_libraries:
+        source = compatibility_inputs.get(entry['filename'])
+        require(source is not None, 'Compatibility package input missing: ' + entry['filename'])
+        members = compatibility_package_members(source, entry)
+        runtime_path = runtime / safe_name(entry['runtime_path'])
+        license_path = stage / safe_name(entry['license_destination'])
+        require(not runtime_path.exists() and not runtime_path.is_symlink()
+                and not license_path.exists() and not license_path.is_symlink(),
+                'Compatibility payload would overwrite a pinned package file')
+        runtime_path.parent.mkdir(parents=True, exist_ok=True)
+        runtime_path.write_bytes(members[entry['archive_library']])
+        runtime_path.chmod(0o644)
+        verify_compatibility_elf(runtime_path, entry)
+        license_path.parent.mkdir(parents=True, exist_ok=True)
+        license_path.write_bytes(members[entry['license_source']])
+        license_path.chmod(0o644)
+        for path, value in [(RUNTIME + entry['runtime_path'], runtime_path),
+                            (entry['license_destination'], license_path)]:
+            files[path] = {'sha256': digest(value), 'bytes': value.stat().st_size, 'mode': 0o644}
     verify_runtime(stage, target_descriptor)
 
 
-def update_ubuntu_runtime_inventory(stage, files):
+def update_runtime_inventory(stage, files, variant, compatibility_libraries):
     path = stage / 'usr/share/doc/sonante/runtime-inventory.json'
     inventory = json.loads(path.read_text())
     require(isinstance(inventory.get('system_libraries'), list)
             and isinstance(inventory.get('arch_packages'), list),
             'Runtime inventory lacks system dependency fields')
-    inventory['system_libraries'] = sorted(set(inventory['system_libraries']) | {'libnettle.so.8'})
-    inventory['arch_packages'] = sorted(set(inventory['arch_packages']) | {'nettle'})
+    system_libraries = {library for entry in compatibility_libraries
+                        for library in entry.get('system_libraries', [])}
+    inventory['system_libraries'] = sorted(set(inventory['system_libraries']) | system_libraries)
+    if variant == 'ubuntu':
+        inventory['system_libraries'] = sorted(set(inventory['system_libraries']) | {'libnettle.so.8'})
+        inventory['arch_packages'] = sorted(set(inventory['arch_packages']) | {'nettle'})
+    elif variant == 'arch':
+        packages = {package for entry in compatibility_libraries
+                    for package in entry.get('arch_packages', [])}
+        inventory['arch_packages'] = sorted(set(inventory['arch_packages']) | packages)
+    inventory['private_compatibility_libraries'] = [
+        {key: entry[key] for key in ('package', 'version', 'source_package', 'source_version',
+                                     'filename', 'url', 'sha256', 'bytes', 'soname',
+                                     'runtime_path', 'library_sha256', 'license_destination',
+                                     'license_sha256', 'system_libraries', 'arch_packages',
+                                     'ubuntu_packages')}
+        for entry in compatibility_libraries
+    ]
+    inventory.setdefault('package_dependencies_by_variant', {})[variant] = sorted({
+        package for entry in compatibility_libraries
+        for package in entry.get('arch_packages' if variant == 'arch' else 'ubuntu_packages', [])
+    })
     data = (json.dumps(inventory, indent=2) + '\n').encode()
     path.write_bytes(data)
     path.chmod(0o644)
@@ -364,7 +560,11 @@ def deb_control(base, version, revision, stage):
     require(re.search(r'^Package: sonante$', text, re.M) and re.search(r'^Architecture: amd64$', text, re.M), 'DEB identity')
     require('libc6 (>= 2.35)' in text and 'libwebkit2gtk-4.1-0 (>= 2.40)' in text, 'DEB ABI requirements')
     text = remove_control_dependency(text, 'Depends', 'mpd')
-    text = ensure_control_dependency(text, 'Depends', 'libnettle8 | libnettle8t64')
+    for bundled in ('libshout3', 'libssh2-1', 'libsndio7.0'):
+        text = remove_control_dependency(text, 'Depends', bundled)
+    for dependency in ('libnettle8 | libnettle8t64', 'libasound2', 'libbsd0', 'libcairo2',
+                       'libogg0', 'libspeex1', 'libssl3', 'libvorbis0a', 'zlib1g'):
+        text = ensure_control_dependency(text, 'Depends', dependency)
     require(not re.search(r'(?m)^(?:Depends|Recommends):.*\bwireplumber\b', text), 'Required WirePlumber is not supported')
     require(not re.search(r'(?m)^Depends:.*(?:^|[,| ])mpd(?::[a-z0-9-]+)?(?:\s|,|$)', text),
             'System MPD must not be required; Sonante owns a pinned private runtime')
@@ -373,6 +573,32 @@ def deb_control(base, version, revision, stage):
     text = re.sub(r'^Installed-Size: .*\n?', '', text, flags=re.M)
     size = sum(p.stat().st_size for p in stage.rglob('*') if p.is_file())
     return text.rstrip() + '\nInstalled-Size: ' + str((size + 1023) // 1024) + '\n'
+
+
+def rpm_dependency_is(requirement, package):
+    return requirement == package or requirement.startswith(package + ' ')
+
+
+def rpm_dependency_fields(requires, recommends):
+    return (''.join('Requires: ' + value + '\n' for value in sorted(requires))
+            + ''.join('Recommends: ' + value + '\n' for value in sorted(recommends)))
+
+
+def rpm_dependencies(base_requires, elf_requires):
+    requires = {line for line in base_requires if not line.startswith('rpmlib(')}
+    requires = {line for line in requires
+                if not rpm_dependency_is(line, 'mpd')
+                and not rpm_dependency_is(line, 'wireplumber')}
+    requires.update(elf_requires)
+    recommends = {'xdg-desktop-portal-gtk', 'wireplumber'}
+    return requires, recommends
+
+
+def verify_rpm_optional_wireplumber(requires, recommends):
+    require(not any(rpm_dependency_is(line, 'wireplumber') for line in requires),
+            'WirePlumber must not be required')
+    require(any(rpm_dependency_is(line, 'wireplumber') for line in recommends),
+            'WirePlumber must be recommended for PipeWire volume integration')
 
 
 def remove_control_dependency(control, field, package):
@@ -482,14 +708,15 @@ def write_tar(path, stage, names, epoch, include_dirs=False):
 
 def build_rpm(base, stage, output, work, version, revision, epoch):
     require(not run('rpm', '-qp', '--scripts', base).strip(), 'Base RPM scriptlets forbidden')
-    requires = {line for line in run('rpm', '-qp', '--requires', base).splitlines() if not line.startswith('rpmlib(')}
-    requires.discard('mpd')  # The application owns a hash-pinned MPD runtime; never install a global daemon.
-    require({'nettle >= 3.10', '(webkit2gtk4.1 >= 2.40)', 'pipewire-utils'} <= requires, 'Fedora requirements missing')
+    base_requires = set(run('rpm', '-qp', '--requires', base).splitlines())
     spec = importlib.util.spec_from_file_location('rpm_elf_deps', ROOT / 'scripts/rpm-elf-deps.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     app = stage / 'usr/bin/sonante'
-    requires.update(module.requirements(run('readelf', '-d', app), run('readelf', '--version-info', app)))
+    elf_requires = module.requirements(run('readelf', '-d', app), run('readelf', '--version-info', app))
+    requires, recommends = rpm_dependencies(base_requires, elf_requires)
+    require({'nettle >= 3.10', '(webkit2gtk4.1 >= 2.40)', 'pipewire-utils'} <= requires,
+            'Fedora requirements missing')
     files = sorted(str(p.relative_to(stage)) for p in stage.rglob('*') if p.is_file())
     payload = work / 'payload.tar'
     write_tar(payload, stage, files, epoch)
@@ -497,8 +724,8 @@ def build_rpm(base, stage, output, work, version, revision, epoch):
             'Summary: Sonante music player for Local, Plex and Subsonic libraries\n'
             'License: GPL-3.0-only AND GPL-2.0-or-later AND (GPL-3.0-only OR MPL-2.0)\n'
             'URL: https://github.com/tiagoalam/Sonante\nBuildArch: x86_64\nAutoReqProv: no\n'
-            'Conflicts: sonante-bin, sonante-private\nObsoletes: sonante-bin < ' + version + ', sonante-private < ' + version + '\nRecommends: xdg-desktop-portal-gtk\n'
-            + ''.join('Requires: ' + value + '\n' for value in sorted(requires))
+            'Conflicts: sonante-bin, sonante-private\nObsoletes: sonante-bin < ' + version + ', sonante-private < ' + version + '\n'
+            + rpm_dependency_fields(requires, recommends)
             + '%global debug_package %{nil}\n%global __os_install_post %{nil}\nSource0: payload.tar\n'
             '%description\nMusic player for Local libraries, Plex, and compatible Subsonic/OpenSubsonic servers with pinned Fedora audio runtimes.\n'
             '%prep\n%build\n%install\nmkdir -p %{buildroot}\ntar -xf %{SOURCE0} -C %{buildroot}\n'
@@ -520,7 +747,10 @@ def build_rpm(base, stage, output, work, version, revision, epoch):
             == 'sonante\n' + version + '-' + revision + '\nx86_64\n', 'Encoded RPM identity')
     require(not run('rpm', '-qp', '--scripts', output).strip(), 'RPM scriptlets forbidden')
     require(not any('.so' in line.split()[0] for line in run('rpm', '-qp', '--provides', output).splitlines() if line), 'Private RPM SONAME Provides forbidden')
-    require(requires <= set(run('rpm', '-qp', '--requires', output).splitlines()), 'RPM requirements changed')
+    final_requires = set(run('rpm', '-qp', '--requires', output).splitlines())
+    final_recommends = set(run('rpm', '-qp', '--recommends', output).splitlines())
+    verify_rpm_optional_wireplumber(final_requires, final_recommends)
+    require(requires <= final_requires, 'RPM requirements changed')
 
 
 def verify_rpm_header(package, expected):
@@ -544,14 +774,21 @@ def arch_info(previous, version, revision, glibc, size, epoch):
         if sep and key in allowed:
             if key == 'depend' and value.split(':', 1)[0] == 'mpd':
                 continue
+            if key == 'depend' and value in {'libshout', 'libssh2', 'sndio'}:
+                continue
             if key == 'depend' and value.startswith('glibc>='):
                 value = 'glibc>=' + glibc
             if key == 'depend' and value == 'openssl':
                 lines.extend(['depend = libcrypto.so=3-64', 'depend = libssl.so=3-64'])
                 continue
             lines.append(key + ' = ' + value)
+    required_system = {'alsa-lib', 'libbsd', 'cairo', 'libogg', 'libvorbis', 'speex', 'zlib'}
+    lines.extend('depend = ' + package for package in sorted(required_system - {
+        line.partition(' = ')[2] for line in lines if line.startswith('depend = ')
+    }))
     require({'pkgname = sonante', 'arch = x86_64', 'depend = glibc>=' + glibc,
-             'depend = webkit2gtk-4.1>=2.40', 'depend = pipewire'} <= set(lines), 'Arch required metadata')
+             'depend = webkit2gtk-4.1>=2.40', 'depend = pipewire',
+             *('depend = ' + package for package in required_system)} <= set(lines), 'Arch required metadata')
     require('depend = mpd' not in lines, 'System MPD must not be required; Sonante owns a pinned private runtime')
     require('depend = wireplumber' not in lines, 'Required WirePlumber is not supported')
     require({'depend = libcrypto.so=3-64', 'depend = libssl.so=3-64'} <= set(lines),
@@ -596,6 +833,7 @@ def source_identity(candidate_commit=None):
         # copied into the installer must still be byte-identical to that binary's source.
         unchanged = ['package.json', 'src-tauri/Cargo.toml', 'src-tauri/tauri.conf.json',
                      'sonante-arch/PKGBUILD', 'packaging/private-runtimes.json',
+                     'packaging/arch-private-runtimes.json',
                      'packaging/qualified-0.5.4/ubuntu-arch.runtime.json',
                      'packaging/qualified-0.5.4/fedora.runtime.json', 'LICENSE', 'AUTHORS',
                      'THIRD_PARTY_NOTICES', 'sonante-arch/sonante.desktop',
@@ -668,9 +906,13 @@ def assemble(variant, inputs, candidates, work, output, identity, revision):
     baseline_descriptor = checked_file(ROOT / baseline_path).read_bytes()
     require(hashlib.sha256(baseline_descriptor).hexdigest() == entry['baseline_descriptor_sha256'],
             'Baseline runtime descriptor pin changed')
-    reconcile_runtime_profile(stage, files, variant, baseline_descriptor, descriptor)
-    if variant == 'ubuntu':
-        update_ubuntu_runtime_inventory(stage, files)
+    compatibility_libraries = inputs.get('compatibility_libraries', [])
+    compatibility_inputs = {entry['filename']: work.parent / 'inputs' / entry['filename']
+                            for entry in compatibility_libraries}
+    reconcile_runtime_profile(stage, files, variant, baseline_descriptor, descriptor,
+                              compatibility_libraries, compatibility_inputs)
+    if variant in {'ubuntu', 'arch'}:
+        update_runtime_inventory(stage, files, variant, compatibility_libraries)
     inventory = json.loads((stage / 'usr/share/doc/sonante/runtime-inventory.json').read_text())
     require(inventory['distribution_ready'] and not inventory['source_trees_installed'], 'Runtime distribution record is incomplete')
     sidecars = [inventory['source_sidecar'], *inventory.get('additional_source_sidecars', [])]
@@ -734,7 +976,7 @@ def assemble(variant, inputs, candidates, work, output, identity, revision):
     (stage / 'usr/share/doc/sonante/RELEASE-BUILD.json').chmod(0o644)
     # Every immutable runtime/license must survive byte-for-byte, with no extras.
     mutable = set(updates) | {'usr/bin/sonante', 'usr/share/doc/sonante/RELEASE-BUILD.json'}
-    if variant == 'ubuntu':
+    if variant in {'ubuntu', 'arch'}:
         mutable.add('usr/share/doc/sonante/runtime-inventory.json')
     expected = {}
     require({str(p.relative_to(stage)) for p in stage.rglob('*') if p.is_file()} == files.keys(), 'Unexpected staged payload')
@@ -811,6 +1053,7 @@ def main():
     output.mkdir(parents=True, mode=0o755)
     inputs = json.loads((ROOT / 'packaging/complete-packages.json').read_text())
     selected_packages, selected_source_rows = inputs_for_variants(inputs, variants)
+    compatibility_by_variant = {variant: compatibility_specs(inputs, variant) for variant in variants}
     directory = work / 'inputs'
     directory.mkdir(mode=0o755)
     selected_sources = {entry['filename']: entry for entry in selected_source_rows}
@@ -820,8 +1063,9 @@ def main():
     receipts = []
     tasks = work / 'build'
     tasks.mkdir(mode=0o755)
-    variant_inputs = {'packages': selected_packages, 'sources': list(selected_sources.values())}
     for variant in variants:
+        variant_inputs = {'packages': selected_packages, 'sources': list(selected_sources.values()),
+                          'compatibility_libraries': compatibility_by_variant[variant]}
         receipts.append(assemble(variant, variant_inputs, args.candidates.resolve(), tasks, output, identity, args.revision))
     if any(variant != 'fedora' for variant in variants):
         source_archive(output, identity, args.revision)

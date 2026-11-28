@@ -10,6 +10,7 @@ import sys
 SOURCE = Path(__file__).resolve().parent.parent
 APPROVED_MANIFESTS = [
     SOURCE/'packaging/private-runtimes.json',
+    SOURCE/'packaging/arch-private-runtimes.json',
     SOURCE/'packaging/qualified-0.5.4/ubuntu-arch.runtime.json',
     SOURCE/'packaging/qualified-0.5.4/fedora.runtime.json',
 ]

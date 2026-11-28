@@ -28,6 +28,8 @@ import { usePlayerSourceInfo } from "./utils/usePlayerSourceInfo";
 import { localPlaybackThumbnail } from "./utils/localPlaybackThumbnail";
 import { useNavidromePlaybackArtwork } from "./utils/useNavidromePlaybackArtwork";
 import { useLocalPlaybackArtwork } from "./utils/useLocalPlaybackArtwork";
+import { UpdateAvailableNotice } from "./components/UpdateAvailableNotice";
+import { updateCheckerService, type UpdateCheckResult } from "./services/updateChecker";
 import { createLocalAlbumPlayback } from "./utils/localAlbumPlayback";
 import { localLibrarySourceOptions, validLocalLibrarySourceSelection, filterLocalAlbumsByScope } from "./utils/localLibraryScope";
 import { NowPlayingHost } from "./components/NowPlayingHost";
@@ -78,7 +80,7 @@ import { playlistsService, isDuplicatePlaylistNameError } from "./services/playl
 import { discoverLanguage } from "./utils/plexDiscoverPresentation";
 import type { ExploreContext, ExploreEntry } from "./utils/explore";
 import { exploreEntryIsCurrent } from "./utils/explore";
-import { PlexCatalogCoordinator } from "./utils/plexCatalogCoordinator";
+import { findCanonicalPlexAlbum, PlexCatalogCoordinator } from "./utils/plexCatalogCoordinator";
 import { LocalBrowserEntry, localAlbumCatalog, type LocalBrowserCatalogContext, type LocalSubview } from "./components/LocalBrowserView";
 import { localExplorePresentation } from "./utils/localExploreState";
 import { localArtworkEnrichment, localArtworkResolver, localAlbumThumbnails } from "./utils/localArtworkSession";
@@ -118,6 +120,7 @@ import { configSavePending, monitorConfigSave } from "./utils/configSaveMonitor"
 import type { ConfigSavePhase, QueueClearAuthorization } from "./types/config";
 import { createQueueClearConfirmationFlow, queueClearBinding, type QueueClearConfirmation } from "./utils/queueClearConfirmation";
 import { favoritesService } from "./services/favorites";
+import { createPlexFavoriteLoader } from "./utils/plexFavoriteIds";
 import {
   NOW_PLAYING_READY_EVENT,
   openNowPlayingWindow,
@@ -555,8 +558,13 @@ export function App() {
   const closeDiscoverArtist = useCallback(() => { plexDiscover.cancelArtist(); setDiscoverPages(pages => pages.slice(0, -1)); }, [plexDiscover]);
   // Opaque identities prevent credential values from reaching cards, errors or persisted navigation.
   const plexConnectionIdentity = useMemo(() => ({}), [config?.plex_server_id, config?.plex_url, config?.plex_token, config?.sources?.plex]);
+  const plexConnectionIdentityRef = useRef(plexConnectionIdentity);
+  plexConnectionIdentityRef.current = plexConnectionIdentity;
+  const plexFavoriteLoader = useMemo(() => createPlexFavoriteLoader(), []);
   const plexBrowserIdentity = useMemo(() => ({}), [plexConnectionIdentity, selectedLibrary?.key]);
-  const collectionSourceContext = useMemo(() => ({}), [plexConnectionIdentity, navidromeConfiguration.revision, localCatalog.albums]);
+  const collectionSourceContext = useMemo(() => ({
+    cacheRevision: JSON.stringify([sqliteSources.map(source => [source.id, source.generation]), config?.plex_server_id ?? null, navidromeConfiguration.revision]),
+  }), [plexConnectionIdentity, navidromeConfiguration.revision, localCatalog.albums, sqliteSources, config?.plex_server_id]);
   const plexBrowserIdentityRef = useRef(plexBrowserIdentity);
   plexBrowserIdentityRef.current = plexBrowserIdentity;
   const plexCatalogRetryRef = useRef<unknown>(null);
@@ -630,9 +638,32 @@ export function App() {
     return () => { active = false; window.clearTimeout(timer); };
   }, [configSaveNotice, configSavePhase]);
   const [showAbout, setShowAbout] = useState(false);
+  const [updateNotice, setUpdateNotice] = useState<UpdateCheckResult | null>(null);
 
-  // Favoritos Plex (IDs em cache)
-  const [plexFavIds, setPlexFavIds] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    if (!config || config.first_run) return;
+    let active = true;
+    void updateCheckerService.check(false).then(result => {
+      if (active && result.notification_available) setUpdateNotice(result);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [config?.first_run]);
+
+  const dismissUpdateNotice = () => {
+    const version = updateNotice?.latest_version;
+    setUpdateNotice(null);
+    if (version) void updateCheckerService.dismiss(version).catch(() => {});
+  };
+
+  // Favorite IDs are scoped to the opaque Plex connection identity so an old
+  // session cannot render them while its replacement is loading.
+  const [plexFavoriteSnapshot, setPlexFavoriteSnapshot] = useState<{
+    identity: unknown;
+    ids: Set<string>;
+  }>(() => ({ identity: plexConnectionIdentity, ids: new Set() }));
+  const plexFavIds = plexFavoriteSnapshot.identity === plexConnectionIdentity
+    ? plexFavoriteSnapshot.ids
+    : new Set<string>();
 
   // Fila e status global
   const [showQueue, setShowQueue] = useState(false);
@@ -874,7 +905,7 @@ export function App() {
     );
   };
 
-  const openCollectionAlbum = useCallback(async (member: PersonalCollectionMember, resolved: PersonalCollectionTarget) => {
+  const openCollectionAlbum = useCallback(async (_member: PersonalCollectionMember, resolved: PersonalCollectionTarget) => {
     const own = ++collectionNavigationGeneration.current;
     setPlayerNavigationError(false);
     try {
@@ -895,10 +926,26 @@ export function App() {
         target = { kind: "local", view: "album", albumId: album.id, verified: { groups, catalog: latest.albums } };
       } else if (resolved.source === "plex") {
         if (!sourceEnabled(config, "plex") || config?.plex_server_id !== resolved.server_id) throw new Error("unavailable");
+        const library = libraries.find(item => item.key === resolved.library_id);
+        const catalogScope = plexCatalog.getSnapshot();
+        if (!library || catalogScope.serverId !== resolved.server_id) throw new Error("unavailable");
+        const plexAlbums = await plexCatalog.loadLibrary(library);
+        if (own !== collectionNavigationGeneration.current) return;
+        const album = findCanonicalPlexAlbum(plexAlbums, {
+          server_id: resolved.server_id,
+          library_id: resolved.library_id,
+          rating_key: resolved.rating_key,
+        });
+        if (!album) throw new Error("unresolved");
         target = {
           kind: "plex", view: "album",
-          album: { rating_key: resolved.rating_key, title: member.title, artist: member.artist ?? "", server_id: resolved.server_id, library_id: resolved.library_id },
-          artist: { rating_key: "", name: member.artist ?? "", server_id: resolved.server_id, library_id: resolved.library_id },
+          album,
+          artist: {
+            rating_key: album.artist_rating_key ?? "",
+            name: album.artist,
+            server_id: album.server_id,
+            library_id: album.library_id,
+          },
         };
       } else {
         if (!sourceEnabled(config, "navidrome")) throw new Error("unavailable");
@@ -910,7 +957,7 @@ export function App() {
     } catch {
       if (own === collectionNavigationGeneration.current) setPlayerNavigationError(true);
     }
-  }, [sqliteMode, config, localCatalog.albums, localCatalog.loaded, localCatalog.loading, localCatalog.error,
+  }, [sqliteMode, config, libraries, plexCatalog, localCatalog.albums, localCatalog.loaded, localCatalog.loading, localCatalog.error,
     localCatalog.saveBlocked, localCatalog.mpdBusy, playbackStatus.is_updating, centralSection]);
 
   const navigateFromNowPlaying = async (view: "album" | "artist") => {
@@ -936,17 +983,33 @@ export function App() {
   }, [nowPlayingHosting]);
 
   const refreshPlexFavorites = useCallback(() => {
-    if (sqliteMode) return;
-    favoritesService
-      .getFavorites()
-      .then((favs) => {
-        const ids = favs
-          .filter((f) => f.source === "plex" && f.id && f.id.trim().length > 0)
-          .map((f) => String(f.id));
-        setPlexFavIds(new Set(ids));
+    const identity = plexConnectionIdentity;
+    plexFavoriteLoader.setIdentity(identity);
+    const enabled = !!config && !config.first_run && sourceEnabled(config, "plex");
+    if (!enabled) {
+      plexFavoriteLoader.invalidate();
+      setPlexFavoriteSnapshot({ identity, ids: new Set() });
+      return;
+    }
+    void plexFavoriteLoader
+      .load(true, () => favoritesService.getFavorites())
+      .then(ids => {
+        const currentConfig = configRef.current;
+        if (ids === null
+          || plexConnectionIdentityRef.current !== identity
+          || !currentConfig
+          || currentConfig.first_run
+          || !sourceEnabled(currentConfig, "plex")) return;
+        setPlexFavoriteSnapshot({ identity, ids });
       })
-      .catch(error => logError("favorites.load", error));
-  }, [sqliteMode]);
+      .catch(error => {
+        const currentConfig = configRef.current;
+        if (plexConnectionIdentityRef.current === identity
+          && currentConfig
+          && !currentConfig.first_run
+          && sourceEnabled(currentConfig, "plex")) logError("favorites.load", error);
+      });
+  }, [config, plexConnectionIdentity, plexFavoriteLoader]);
 
   useEffect(() => {
     if (!sqliteMode || !config || config.first_run || !sourceEnabled(config, "local")) return;
@@ -1451,7 +1514,7 @@ export function App() {
 
   // Atualiza favoritos Plex ao alternar a fonte de mídia
   useEffect(() => {
-    if (!sqliteMode) refreshPlexFavorites();
+    refreshPlexFavorites();
   }, [mediaSource, refreshPlexFavorites]);
 
   // Fonte única de saúde e telemetria do MPD (polling encadeado, sem sobreposição).
@@ -1543,6 +1606,8 @@ export function App() {
       if (e.key === "Escape") {
         // The Local dialog owns Escape, including draft/result confirmations and Apply guards.
         if (document.querySelector("[data-local-tag-dialog-open]")) return;
+        // Keep Settings mounted until its coordinated save reports a result.
+        if (showSettings && configSaveInProgressRef.current) return;
         playerNavigationRequests.invalidate();
         if (showAbout) {
           setShowAbout(false);
@@ -1845,16 +1910,19 @@ export function App() {
 
     try {
       const added = await favoritesService.toggleFavorite(favItem);
-      setPlexFavIds((prev) => {
-        const next = new Set(prev);
+      if (plexConnectionIdentityRef.current !== plexConnectionIdentity) return;
+      plexFavoriteLoader.setIdentity(plexConnectionIdentity);
+      plexFavoriteLoader.invalidate();
+      setPlexFavoriteSnapshot((previous) => {
+        const next = new Set(previous.identity === plexConnectionIdentity ? previous.ids : []);
         if (added) next.add(albumKey);
         else next.delete(albumKey);
-        return next;
+        return { identity: plexConnectionIdentity, ids: next };
       });
     } catch (err) {
       logError("plex.favorite-toggle", err);
     }
-  }, []);
+  }, [plexConnectionIdentity, plexFavoriteLoader]);
 
   const handleSelectArtist = useCallback((artistKey: string, artistName: string) => {
     const normalizedArtistKey = artistKey.trim();
@@ -3276,7 +3344,7 @@ export function App() {
             if (warning === "position_not_restored") setConfigSaveNotice({ kind: "warning", positionNotRestored: true });
             if (audioRestartExpected) invalidateStatusRequests();
             configService.getConfig().then(setConfig).catch(error => logError("settings.reload", error));
-            if (!sqliteMode) refreshPlexFavorites();
+            refreshPlexFavorites();
           }}
         />
       )}
@@ -3288,6 +3356,7 @@ export function App() {
         />
       )}
 
+      {updateNotice && <UpdateAvailableNotice update={updateNotice} onDismiss={dismissUpdateNotice} />}
       {showAbout && <AboutModal onClose={() => setShowAbout(false)} />}
       <DirectVolumeChoiceDialog />
     </div></ExperimentalFeaturesContext.Provider></PersonalCollectionSelectionProvider>

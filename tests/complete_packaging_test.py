@@ -30,6 +30,39 @@ def archive_bytes(entries):
 
 
 class CompletePackagingTests(unittest.TestCase):
+    def test_final_rpm_keeps_wireplumber_as_a_weak_dependency(self):
+        base_requires = {
+            'rpmlib(CompressedFileNames) <= 3.0.4-1',
+            'mpd',
+            'wireplumber',
+            'wireplumber >= 0.4',
+            'pipewire-utils',
+            '(webkit2gtk4.1 >= 2.40)',
+            'nettle >= 3.10',
+        }
+        elf_requires = {'libc.so.6()(64bit)'}
+        requires, recommends = c.rpm_dependencies(base_requires, elf_requires)
+
+        self.assertEqual(requires, {
+            'pipewire-utils', '(webkit2gtk4.1 >= 2.40)', 'nettle >= 3.10',
+            'libc.so.6()(64bit)',
+        })
+        self.assertEqual(recommends, {'wireplumber', 'xdg-desktop-portal-gtk'})
+        self.assertEqual(c.rpm_dependency_fields(requires, recommends),
+                         'Requires: (webkit2gtk4.1 >= 2.40)\n'
+                         'Requires: libc.so.6()(64bit)\n'
+                         'Requires: nettle >= 3.10\n'
+                         'Requires: pipewire-utils\n'
+                         'Recommends: wireplumber\n'
+                         'Recommends: xdg-desktop-portal-gtk\n')
+
+        # The final-header check consumes rpm -qp --requires/--recommends output.
+        c.verify_rpm_optional_wireplumber(requires, recommends)
+        with self.assertRaisesRegex(ValueError, 'must not be required'):
+            c.verify_rpm_optional_wireplumber(requires | {'wireplumber'}, recommends)
+        with self.assertRaisesRegex(ValueError, 'must be recommended'):
+            c.verify_rpm_optional_wireplumber(requires, {'xdg-desktop-portal-gtk'})
+
     def test_system_mpd_is_removed_from_final_installer_metadata(self):
         text = ('Package: sonante\nDepends: mpd (>= 0.22), alsa-utils,\n'
                 ' libasound2, mpd:any | fallback-mpd, libssl3\nRecommends: webp-loader\n')
@@ -60,15 +93,34 @@ class CompletePackagingTests(unittest.TestCase):
         self.assertEqual(baseline['binaries'], target['binaries'])
         self.assertEqual(set(baseline['resources']['mpd-direct']) - set(target['resources']['mpd-direct']), {'lib/libnettle.so.8'})
         self.assertEqual(set(baseline['resources']['mpd-eq']) - set(target['resources']['mpd-eq']), {'lib/libnettle.so.8'})
-        for variant in ['fedora', 'arch']:
+        expected_compatibility = {
+            entry['runtime_path']: entry['library_sha256']
+            for entry in inputs['compatibility_libraries']
+        }
+        for variant in ['ubuntu', 'arch']:
             entry = inputs['packages'][variant]
-            self.assertEqual(Path(entry['descriptor']).read_bytes(), Path(entry['baseline_descriptor']).read_bytes())
-        self.assertEqual(len(inputs['sources']), 2)
+            base = json.loads(Path(entry['baseline_descriptor']).read_text())
+            new = json.loads(Path(entry['descriptor']).read_text())
+            self.assertEqual(base['binaries'], new['binaries'])
+            for runtime in ['mpd-direct', 'mpd-eq']:
+                self.assertEqual({name: new['resources'][runtime][name] for name in expected_compatibility},
+                                 expected_compatibility)
+        fedora = inputs['packages']['fedora']
+        self.assertEqual(Path(fedora['descriptor']).read_bytes(), Path(fedora['baseline_descriptor']).read_bytes())
+        self.assertEqual(len(inputs['sources']), 6)
         self.assertEqual(inputs['sources_by_variant'], {
-            'ubuntu': ['runtime-source-materials-consumer-clock.tar.zst'],
+            'ubuntu': ['runtime-source-materials-consumer-clock.tar.zst',
+                       'libshout3_2.4.5-1build3_amd64.deb',
+                       'libssh2-1_1.10.0-3ubuntu0.1_amd64.deb',
+                       'libsndio7.0_1.8.1-1.1_amd64.deb',
+                       'libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb'],
             'fedora': ['runtime-source-materials-consumer-clock.tar.zst',
                        'fedora-compat-source-materials-20261020.3.tar.zst'],
-            'arch': ['runtime-source-materials-consumer-clock.tar.zst'],
+            'arch': ['runtime-source-materials-consumer-clock.tar.zst',
+                     'libshout3_2.4.5-1build3_amd64.deb',
+                     'libssh2-1_1.10.0-3ubuntu0.1_amd64.deb',
+                     'libsndio7.0_1.8.1-1.1_amd64.deb',
+                     'libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb'],
         })
 
     def test_variant_selection_defaults_to_all_and_rejects_duplicates_or_unknowns(self):
@@ -163,13 +215,67 @@ class CompletePackagingTests(unittest.TestCase):
             (root / 'input').write_bytes(b'wrong')
             entry = {'filename': 'input', 'bytes': 5, 'sha256': '0' * 64, 'url': 'https://invalid.example/input'}
             with patch.object(c.urllib.request, 'urlopen') as request:
-                with self.assertRaisesRegex(ValueError, 'SHA256'):
+                with self.assertRaisesRegex(ValueError, 'origin or pin'):
                     c.fetch_input(entry, root)
                 with self.assertRaises(ValueError):
                     c.fetch_input({**entry, 'filename': '../input'}, root)
                 with self.assertRaisesRegex(ValueError, 'origin'):
                     c.fetch_input({**entry, 'filename': 'other'}, root)
                 request.assert_not_called()
+
+    def test_compatibility_sources_are_exactly_pinned_and_scoped_to_ubuntu_arch(self):
+        inputs = json.loads(Path('packaging/complete-packages.json').read_text())
+        self.assertEqual({entry['filename'] for entry in c.compatibility_specs(inputs, 'ubuntu')},
+                         set(c.COMPATIBILITY_INPUT_PINS))
+        self.assertEqual({entry['filename'] for entry in c.compatibility_specs(inputs, 'arch')},
+                         set(c.COMPATIBILITY_INPUT_PINS))
+        self.assertEqual(c.compatibility_specs(inputs, 'fedora'), [])
+        changed = json.loads(json.dumps(inputs))
+        changed['compatibility_libraries'][0]['sha256'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'pinned Ubuntu package'):
+            c.compatibility_specs(changed, 'arch')
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ['dpkg-deb', 'readelf', 'cc']),
+                         'Compatibility package/ELF tools required')
+    def test_compatibility_deb_extraction_checks_package_identity_soname_and_copyright(self):
+        with tempfile.TemporaryDirectory(prefix='sonante-compat-deb-') as directory:
+            root = Path(directory)
+            stage = root / 'stage'
+            library = stage / 'usr/lib/x86_64-linux-gnu/libfixture.so.1.0'
+            copyright_file = stage / 'usr/share/doc/libfixture1/copyright'
+            library.parent.mkdir(parents=True)
+            copyright_file.parent.mkdir(parents=True)
+            source = root / 'fixture.c'
+            source.write_text('int fixture(void) { return 7; }\n')
+            subprocess.run(['cc', '-fPIC', '-shared', str(source), '-Wl,-soname,libfixture.so.1',
+                            '-o', str(library)], check=True, capture_output=True)
+            copyright_file.write_text('fixture copyright and license terms\n')
+            control = stage / 'DEBIAN'
+            control.mkdir()
+            (control / 'control').write_text(
+                'Package: libfixture1\nVersion: 1.0-1\nArchitecture: amd64\n'
+                'Maintainer: Fixture <fixture@example.invalid>\nSource: fixture-source\n'
+                'Description: synthetic compatibility test\n')
+            package = root / 'libfixture1.deb'
+            subprocess.run(['dpkg-deb', '--build', '--root-owner-group', str(stage), str(package)],
+                           check=True, capture_output=True)
+            entry = {
+                'filename': package.name, 'bytes': package.stat().st_size, 'sha256': c.digest(package),
+                'package': 'libfixture1', 'version': '1.0-1', 'source_package': 'fixture-source',
+                'source_version': '1.0-1', 'archive_library': 'usr/lib/x86_64-linux-gnu/libfixture.so.1.0',
+                'license_source': 'usr/share/doc/libfixture1/copyright',
+                'library_sha256': c.digest(library), 'license_sha256': c.digest(copyright_file),
+                'soname': 'libfixture.so.1',
+            }
+            members = c.compatibility_package_members(package, entry)
+            self.assertEqual(members[entry['archive_library']], library.read_bytes())
+            self.assertEqual(members[entry['license_source']], copyright_file.read_bytes())
+            installed = root / 'libfixture.so.1'
+            installed.write_bytes(members[entry['archive_library']])
+            self.assertEqual(c.verify_compatibility_elf(installed, entry), None)
+            changed = {**entry, 'package': 'other-package'}
+            with self.assertRaisesRegex(ValueError, 'identity mismatch'):
+                c.compatibility_package_members(package, changed)
 
     def test_candidate_checksums_reject_changed_data_and_path_escape(self):
         with tempfile.TemporaryDirectory(prefix='sn-complete-sha-') as directory:
@@ -186,7 +292,9 @@ class CompletePackagingTests(unittest.TestCase):
                 c.verify_checksums(root, 'checksums')
 
     def test_arch_declares_the_native_application_floor_and_keeps_runtime_dependencies(self):
-        original = 'pkgname = sonante\narch = x86_64\npkgver = 0.5.5-10\ndepend = glibc>=2.35\ndepend = pipewire\ndepend = webkit2gtk-4.1>=2.40\ndepend = openssl\noptdepend = wireplumber: Shared volume\n'
+        original = ('pkgname = sonante\narch = x86_64\npkgver = 0.5.5-10\ndepend = glibc>=2.35\n'
+                    'depend = pipewire\ndepend = webkit2gtk-4.1>=2.40\ndepend = openssl\n'
+                    'depend = libshout\ndepend = libssh2\ndepend = sndio\noptdepend = wireplumber: Shared volume\n')
         result = c.arch_info(original, '0.5.6', '1', '2.43', 123, 10)
         self.assertIn('pkgver = 0.5.6-1\n', result)
         self.assertIn('depend = glibc>=2.43\n', result)
@@ -196,6 +304,10 @@ class CompletePackagingTests(unittest.TestCase):
         self.assertIn('depend = libssl.so=3-64\n', result)
         self.assertNotIn('depend = openssl\n', result)
         self.assertNotIn('depend = openssl>=4.0.0\n', result)
+        self.assertNotIn('depend = libshout\n', result)
+        self.assertNotIn('depend = libssh2\n', result)
+        self.assertNotIn('depend = sndio\n', result)
+        self.assertIn('depend = libbsd\n', result)
         for missing in ['depend = pipewire\n', 'depend = webkit2gtk-4.1>=2.40\n', 'depend = openssl\n']:
             with self.subTest(missing=missing), self.assertRaises(ValueError):
                 c.arch_info(original.replace(missing, ''), '0.5.6', '1', '2.43', 123, 10)
@@ -221,9 +333,18 @@ class CompletePackagingTests(unittest.TestCase):
         recipe = Path('sonante-arch/PKGBUILD').read_text()
         self.assertIn("'libcrypto.so=3-64'", recipe)
         self.assertIn("'libssl.so=3-64'", recipe)
-        self.assertIn("makedepends=('git' 'npm' 'openssl' 'rust')", recipe)
+        self.assertIn("makedepends=('git' 'npm' 'libcrypto.so=3-64' 'libssl.so=3-64' 'rust')", recipe)
+        self.assertIn('OPENSSL_VERSION_MAJOR', recipe)
+        self.assertIn("lib_dir=\"${root}/usr/lib/openssl-3\"", recipe)
+        self.assertIn("include_dir=\"${root}/usr/include/openssl-3\"", recipe)
+        self.assertIn("lib_dir=\"${root}/usr/lib\"", recipe)
+        self.assertIn("include_dir=\"${root}/usr/include\"", recipe)
+        self.assertIn("OPENSSL_LIB_DIR=\"$lib_dir\"", recipe)
+        self.assertIn("OPENSSL_INCLUDE_DIR=\"$include_dir\"", recipe)
         self.assertIn("options=('!debug' '!lto')", recipe)
         self.assertNotIn('openssl>=4.0.0', recipe)
+        self.assertIn("'libbsd'", recipe)
+        self.assertIn('packaging/arch-private-runtimes.json packaging/private-runtimes.json', recipe)
         build = Path('scripts/prepare-arch-abi-build.sh').read_text()
         self.assertIn("snapshot='2026/07/24'", build)
         self.assertIn('--ignore=archlinux-keyring', build)

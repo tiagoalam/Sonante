@@ -1127,6 +1127,21 @@ impl Graph {
         Ok(missing)
     }
     pub fn connect(&self, env: &Environment, stream: &Node, sink: &Node) -> Result<(), Error> {
+        self.connect_with(
+            stream,
+            sink,
+            |out, input| env.run("pw-link", &[out, input]).map(|_| ()),
+            || env.graph(),
+        )
+    }
+
+    fn connect_with(
+        &self,
+        stream: &Node,
+        sink: &Node,
+        mut run_link: impl FnMut(&str, &str) -> Result<(), Error>,
+        observe_graph: impl FnOnce() -> Result<Graph, Error>,
+    ) -> Result<(), Error> {
         // PipeWire session managers may create the exact requested links before
         // this process runs pw-link. Treat those links as already applied, but
         // reject every conflicting or ambiguous route.
@@ -1152,14 +1167,76 @@ impl Graph {
                 Some(started.elapsed().as_millis()),
                 serde_json::json!({"channel": output.channel, "output_port_id": output.id, "input_port_id": input_port_id}),
             );
-            if let Err(error) = env.run("pw-link", &[&out, &input]) {
+            if let Err(original_error) = run_link(&out, &input) {
                 diagnostics::event(
                     "pipewire.link_apply",
                     "error",
                     Some(started.elapsed().as_millis()),
                     serde_json::json!({"channel": output.channel, "output_port_id": output.id, "input_port_id": input_port_id, "code": "pw_link_failed"}),
                 );
-                return Err(error);
+                let updated_graph = match observe_graph() {
+                    Ok(graph) => graph,
+                    Err(revalidation_error) => {
+                        diagnostics::event(
+                            "pipewire.link_revalidation",
+                            "error",
+                            Some(started.elapsed().as_millis()),
+                            serde_json::json!({
+                                "reason": "graph_refresh_failed",
+                                "original_error": format!("{original_error:?}"),
+                                "revalidation_error": format!("{revalidation_error:?}"),
+                                "stream_node_id": stream.id,
+                                "sink_node_id": sink.id,
+                            }),
+                        );
+                        return Err(original_error);
+                    }
+                };
+                match updated_graph.connection_plan(stream, sink) {
+                    Ok(remaining) if remaining.is_empty() => {
+                        diagnostics::event(
+                            "pipewire.link_revalidation",
+                            "ok",
+                            Some(started.elapsed().as_millis()),
+                            serde_json::json!({
+                                "reason": "exact_topology_already_present",
+                                "original_error": format!("{original_error:?}"),
+                                "stream_node_id": stream.id,
+                                "sink_node_id": sink.id,
+                                "expected_links": 2,
+                            }),
+                        );
+                        return Ok(());
+                    }
+                    Ok(remaining) => {
+                        diagnostics::event(
+                            "pipewire.link_revalidation",
+                            "error",
+                            Some(started.elapsed().as_millis()),
+                            serde_json::json!({
+                                "reason": "expected_topology_incomplete",
+                                "original_error": format!("{original_error:?}"),
+                                "missing_channels": remaining.iter().map(|(out, _)| out.channel.as_str()).collect::<Vec<_>>(),
+                                "graph": updated_graph.sanitized_summary(Some(stream), Some(sink)),
+                            }),
+                        );
+                        return Err(original_error);
+                    }
+                    Err(revalidation_error) => {
+                        diagnostics::event(
+                            "pipewire.link_revalidation",
+                            "error",
+                            Some(started.elapsed().as_millis()),
+                            serde_json::json!({
+                                "reason": "expected_topology_rejected",
+                                "original_error": format!("{original_error:?}"),
+                                "revalidation_error": format!("{revalidation_error:?}"),
+                                "graph": updated_graph.sanitized_summary(Some(stream), Some(sink)),
+                            }),
+                        );
+                        return Err(original_error);
+                    }
+                }
             }
             diagnostics::event(
                 "pipewire.link_created",
@@ -1417,6 +1494,236 @@ mod tests {
             .is_empty());
         assert_eq!(g.validate(&g.nodes[0], &g.nodes[1]), Ok(true));
     }
+
+    #[test]
+    fn connect_normal_link_creation_does_not_refresh_the_graph() {
+        let mut graph = fixture();
+        graph.links.clear();
+        let stream = graph.nodes[0].clone();
+        let sink = graph.nodes[1].clone();
+        let mut commands = Vec::new();
+        let mut graph_reads = 0;
+
+        graph
+            .connect_with(
+                &stream,
+                &sink,
+                |out, input| {
+                    commands.push((out.to_owned(), input.to_owned()));
+                    Ok(())
+                },
+                || {
+                    graph_reads += 1;
+                    Err(Error::PipeWireUnavailable)
+                },
+            )
+            .unwrap();
+
+        assert_eq!(commands, [("owned:FL".into(), "sink:FL".into()), ("owned:FR".into(), "sink:FR".into())]);
+        assert_eq!(graph_reads, 0);
+    }
+
+    #[test]
+    fn failed_pw_link_is_accepted_only_after_exact_topology_revalidation() {
+        let mut graph = fixture();
+        graph.links.clear();
+        let stream = graph.nodes[0].clone();
+        let sink = graph.nodes[1].clone();
+        let mut refreshed = Some(fixture());
+        let mut command_calls = 0;
+
+        let result = graph.connect_with(
+            &stream,
+            &sink,
+            |_, _| {
+                command_calls += 1;
+                Err(Error::PipeWireUnavailable)
+            },
+            || Ok(refreshed.take().unwrap()),
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(command_calls, 1);
+        assert!(refreshed.is_none());
+    }
+
+    #[test]
+    fn failed_pw_link_rejects_a_graph_with_only_one_expected_link() {
+        let mut graph = fixture();
+        graph.links.clear();
+        let stream = graph.nodes[0].clone();
+        let sink = graph.nodes[1].clone();
+        let mut refreshed = fixture();
+        refreshed.links.pop();
+        let mut graph_reads = 0;
+
+        let result = graph.connect_with(
+            &stream,
+            &sink,
+            |_, _| Err(Error::ControlFailed),
+            || {
+                graph_reads += 1;
+                Ok(refreshed)
+            },
+        );
+
+        assert_eq!(result, Err(Error::ControlFailed));
+        assert_eq!(graph_reads, 1);
+    }
+
+    #[test]
+    fn failed_pw_link_rejects_links_from_a_replaced_session_pid_or_serial() {
+        for replacement in ["session", "pid", "serial"] {
+            let mut graph = fixture();
+            graph.links.clear();
+            let stream = graph.nodes[0].clone();
+            let sink = graph.nodes[1].clone();
+            let mut refreshed = fixture();
+            match replacement {
+                "session" => refreshed.nodes[0].name = "replacement-session".into(),
+                "pid" => refreshed.nodes[0].pid = Some(101),
+                "serial" => refreshed.nodes[0].serial += 1,
+                _ => unreachable!(),
+            }
+
+            let result = graph.connect_with(
+                &stream,
+                &sink,
+                |_, _| Err(Error::ControlFailed),
+                || Ok(refreshed),
+            );
+
+            assert_eq!(result, Err(Error::ControlFailed), "replacement={replacement}");
+        }
+    }
+
+    #[test]
+    fn failed_pw_link_rejects_a_replaced_or_different_sink() {
+        for replacement in ["serial", "other_sink"] {
+            let mut graph = fixture();
+            graph.links.clear();
+            let stream = graph.nodes[0].clone();
+            let sink = graph.nodes[1].clone();
+            let mut refreshed = fixture();
+            if replacement == "serial" {
+                refreshed.nodes[1].serial += 1;
+            } else {
+                refreshed.nodes.push(Node {
+                    id: 10,
+                    serial: 110,
+                    name: "other-sink".into(),
+                    class: "Audio/Sink".into(),
+                    pid: None,
+                    audio_channels: Some(2),
+                    audio_positions: vec!["FL".into(), "FR".into()],
+                    usb_playback: None,
+                    usb_stereo_verified: false,
+                    usb_stereo_failure: None,
+                    usb_proof_observation: None,
+                });
+                refreshed.ports.extend([
+                    Port {
+                        id: 10,
+                        node: 10,
+                        name: "FL".into(),
+                        channel: "FL".into(),
+                        output: false,
+                        index: Some(0),
+                        physical_terminal: true,
+                    },
+                    Port {
+                        id: 11,
+                        node: 10,
+                        name: "FR".into(),
+                        channel: "FR".into(),
+                        output: false,
+                        index: Some(1),
+                        physical_terminal: true,
+                    },
+                ]);
+                refreshed.links[0].input = 10;
+            }
+
+            let result = graph.connect_with(
+                &stream,
+                &sink,
+                |_, _| Err(Error::ControlFailed),
+                || Ok(refreshed),
+            );
+
+            assert_eq!(result, Err(Error::ControlFailed), "replacement={replacement}");
+        }
+    }
+
+    #[test]
+    fn failed_pw_link_rejects_duplicate_or_inverted_stereo_links() {
+        for conflict in ["duplicate", "inverted"] {
+            let mut graph = fixture();
+            graph.links.clear();
+            let stream = graph.nodes[0].clone();
+            let sink = graph.nodes[1].clone();
+            let mut refreshed = fixture();
+            if conflict == "duplicate" {
+                refreshed.links.push(refreshed.links[0].clone());
+            } else {
+                refreshed.links[0].input = 6;
+                refreshed.links[1].input = 5;
+            }
+
+            let result = graph.connect_with(
+                &stream,
+                &sink,
+                |_, _| Err(Error::ControlFailed),
+                || Ok(refreshed),
+            );
+
+            assert_eq!(result, Err(Error::ControlFailed), "conflict={conflict}");
+        }
+    }
+
+    #[test]
+    fn failed_pw_link_preserves_original_error_when_graph_refresh_fails() {
+        let mut graph = fixture();
+        graph.links.clear();
+        let stream = graph.nodes[0].clone();
+        let sink = graph.nodes[1].clone();
+        let mut graph_reads = 0;
+
+        let result = graph.connect_with(
+            &stream,
+            &sink,
+            |_, _| Err(Error::ControlFailed),
+            || {
+                graph_reads += 1;
+                Err(Error::PipeWireUnavailable)
+            },
+        );
+
+        assert_eq!(result, Err(Error::ControlFailed));
+        assert_eq!(graph_reads, 1);
+    }
+
+    #[test]
+    fn race_revalidation_does_not_replace_later_active_link_health_check() {
+        let mut graph = fixture();
+        graph.links.clear();
+        let stream = graph.nodes[0].clone();
+        let sink = graph.nodes[1].clone();
+        let mut refreshed = fixture();
+        refreshed.links.iter_mut().for_each(|link| link.active = false);
+        let later_health = refreshed.validate(&stream, &sink);
+
+        let result = graph.connect_with(
+            &stream,
+            &sink,
+            |_, _| Err(Error::ControlFailed),
+            || Ok(refreshed),
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(later_health, Ok(false));
+    }
+
     #[test]
     fn connection_plan_rejects_changed_default_or_replaced_endpoints() {
         let mut g = fixture();

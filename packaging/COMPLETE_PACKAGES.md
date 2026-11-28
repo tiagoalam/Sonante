@@ -1,48 +1,32 @@
-# Complete Linux packages
+# Complete Linux package assembly
 
-Sonante 0.7.2 is distributed as complete DEB, RPM and Arch packages. Each
-installer contains the application and its pinned MPD runtime. The packages do
-not require or start a system MPD service.
+The Linux packaging pipeline builds application inputs for Ubuntu, Fedora and Arch, then `scripts/complete-packages.py` assembles complete DEB, Fedora-profile RPM and native Arch installers. A complete installer includes the pinned MPD and CamillaDSP runtime payload; the intermediate Arch package produced by `sonante-arch/PKGBUILD` is not a standalone user installer. Distribute only the assembled package.
 
-## Public release downloads
+The assembler checks input commit identity and checksums, compiled runtime descriptors, payload hashes, sizes, modes and metadata. It rejects missing or extra runtime resources, archive traversal, duplicate paths, links, special files, writable payloads, installer scripts and unreviewed application library dependencies. Ubuntu/Fedora objects retain GLIBC 2.35, GLIBCXX 3.4.30 and CXXABI 1.3.13 ceilings. Arch is checked against its GLIBC ceiling and the OpenSSL 3 SONAME and symbol-version contract. Compatibility libraries retain their original SONAMEs; no cross-ABI symlinks are used. Fedora uses its matching runtime descriptor and system Nettle dependency. These checks do not claim byte-reproducible binaries.
 
-The uploaded release assets are exactly:
+## Pinned runtime and ABI policy
 
-- sonante_0.7.2-1_amd64.deb
-- sonante-0.7.2-1.x86_64.rpm
-- sonante-0.7.2-1-x86_64.pkg.tar.zst
-- SHA256SUMS.txt
+`packaging/complete-packages.json` records the pinned runtime packages, hashes, descriptors and corresponding-source materials. The Linux profiles reuse the qualified MPD and CamillaDSP engines and their license inventory. Ubuntu and Arch include the checksum-pinned compatibility objects required by those engines, with their original package identity and copyright files. Runtime executables and compatibility libraries are checked against the descriptors during assembly.
 
-The checksum file covers those three package files only. Build receipts, source
-SOURCE-MATERIALS-*.json manifests, CI validation and source provenance are versioned under
-docs/releases/0.7.2. The public source tree is available from the v0.7.2 tag.
-The release source guide links to the corresponding source archives for the
-bundled runtimes.
+The Arch application is linked against OpenSSL 3.x and the package depends on the `libcrypto.so=3-64` and `libssl.so=3-64` SONAME capabilities rather than a package with a particular name. This supports Manjaro's OpenSSL 3.6.5 package and current Arch's `openssl-3` compatibility package while allowing a newer OpenSSL major version to be installed separately. CI checks the Arch package on current Arch and checks the OpenSSL 3.6.5 ABI used by Manjaro Stable; this is not a full Manjaro installation test. The signed Arch Linux Archive build snapshot is pinned to retain the qualified GLIBC baseline. Changing that snapshot or toolchain requires review against the supported ABI ceilings.
 
-## Corresponding runtime sources
+Distro-provided system libraries continue to receive distribution security updates; Sonante does not bundle OpenSSL. The MPD engines' sndio output support is retained, while Sonante-managed output routes use ALSA/FIFO. The package supplies the compatible sndio ABI required by the pinned engines.
 
-The installers reuse pinned MPD and support-library runtimes. Platform source
-material manifests identify their corresponding public source archives by
-filename, byte length and SHA-256. They remain available from the public
-Sonante 0.5.5 source release. The Fedora manifest also identifies its
-compatibility source archive. These archives are not installed by the package.
+## Release source and records
 
-Verify the downloaded packages before installation:
+For a release, publish the three complete Linux installers and `SHA256SUMS.txt` as release assets. The checksum file covers those three installers. The public Git tag provides the application source, package build inputs, `LICENSE`, third-party notices and locked dependency manifests. Versioned build receipts, source-material manifests, CI validation and provenance records belong under `docs/releases/<version>/`; they are not additional binary assets.
 
-    sha256sum -c SHA256SUMS.txt
+The source-material manifest records immutable public URLs, byte lengths and SHA-256 values for the runtime corresponding-source archives and compatibility-library package inputs used by assembly. The runtime source archives remain available from the earlier public source release; their original license files and notices are preserved there and in the package notice inventory. For a public release snapshot, corresponding source is obtained from that public version tag, not from internal CI source archives.
 
-The Ubuntu package uses the system-provided Nettle library. Arch and Fedora
-retain their qualified runtime profiles. See DEB-SYSTEM-NETTLE.md for the
-Debian/Ubuntu dependency details.
+## Local assembly
 
-## Package assembly
+Use a clean committed checkout and the matching checksum-verified platform inputs. Work and output directories must be fresh and outside the source checkout. Install the platform packaging tools required by the selected formats (`python3`, `binutils`, `dpkg-deb`, RPM tools, `bsdtar` and `zstd` as applicable).
 
-scripts/complete-packages.py assembles complete packages from checksum-verified
-platform build inputs and pinned runtime baselines. The build receipts identify
-the exact source commit and package hashes; they do not claim byte-reproducible
-engine builds.
+```bash
+python3 scripts/complete-packages.py \
+  --candidates /absolute/path/to/candidates \
+  --work-dir /absolute/path/to/new-work-directory \
+  --output /absolute/path/to/new-output-directory
+```
 
-The v0.7.2 packages passed the project package and installation/loader checks
-on Ubuntu 22.04, Fedora 44 and current Arch with OpenSSL 3 compatibility. A
-Manjaro installation was also manually exercised. These checks do not replace
-distribution-specific or physical audio validation.
+By default the assembler produces the complete Ubuntu, Fedora and Arch installers. Add exactly one `--variant ubuntu`, `--variant fedora` or `--variant arch` to assemble a single complete package and its corresponding source-material manifest. Assembly verifies the platform inputs against the selected source commit; it does not install or execute Sonante, MPD or CamillaDSP. Separate installation, loader and representative platform validation are required before release.

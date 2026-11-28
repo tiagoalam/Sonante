@@ -5,6 +5,9 @@ mod continuity;
 pub(crate) mod diagnostics;
 pub(crate) mod comparison;
 mod io;
+pub(crate) mod fifo;
+pub(crate) mod request;
+mod admitted;
 mod peq;
 mod runtime;
 pub(crate) mod safety;
@@ -112,19 +115,101 @@ pub(crate) struct Prepared {
     pub pipe: PathBuf,
     pub generation: u64,
 }
-type Reply<T> = Sender<Result<T, Error>>;
+struct Reply<T: Clone + Send + Sync + 'static> {
+    record: Arc<request::Record<T>>,
+    notify: Sender<()>,
+    completed: Arc<Mutex<Option<Arc<dyn request::Pending>>>>,
+}
+impl<T: Clone + Send + Sync + 'static> Reply<T> {
+    #[cfg(test)]
+    fn new(kind: request::Kind, session: Option<u64>, transition: Option<u64>, completed: Arc<Mutex<Option<Arc<dyn request::Pending>>>>)
+        -> (Self, mpsc::Receiver<()>) {
+        let record = request::Record::new(kind, session, transition);
+        let (notify, rx) = mpsc::channel();
+        (Self { record, notify, completed }, rx)
+    }
+    fn send(&self, result: Result<T, Error>) -> Result<(), mpsc::SendError<()>> {
+        if self.record.cancelled(){self.record.acknowledge_cancel();}
+        let no_effect=matches!(result,Err(Error::ComparisonStale|Error::ComparisonUnavailable|Error::Busy));
+        self.record.finish(result, no_effect);
+        *self.completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self.record.clone());
+        self.notify.send(())
+    }
+}
+impl<T: Clone + Send + Sync + 'static> Drop for Reply<T> {
+    fn drop(&mut self) {
+        if self.record.result().is_none() {
+            self.record.disconnected();
+            *self.completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self.record.clone());
+        }
+    }
+}
+pub(crate) type FailureCallback = Arc<dyn Fn(u64, Error) + Send + Sync>;
 enum Command {
-    Prepare(EqPreset, Reply<Prepared>),
+    Prepare(EqPreset, FailureCallback, Reply<Prepared>),
     Commit(Reply<()>),
     Apply(EqPreset, Reply<()>),
     Compare(comparison::Action,Option<String>,Option<EqPreset>,Option<crate::audio::EqTransitionWatch>,Reply<Snapshot>),
     Stop(Reply<()>),
+    Reserve(u64, u64, Reply<Arc<fifo::Lease>>),
     Shutdown,
+    #[cfg(test)]
+    OwnTestSetup(SetupFiles, Reply<()>),
+    #[cfg(test)] OwnTestSession(Box<Session>, Reply<()>),
+}
+impl Command {
+    fn refuse(self) {
+        macro_rules! refuse {($r:expr)=>{{let r=$r;r.record.acknowledge_cancel();r.record.finish(Err(Error::Cancelled),true);let _=r.send(Err(Error::Cancelled));}}}
+        match self {
+            Self::Prepare(_,_,r)=>{refuse!(r);},
+            Self::Commit(r)|Self::Apply(_,r)|Self::Stop(r)=>{refuse!(r);},
+            Self::Compare(_,_,_,_,r)=>{refuse!(r);},
+            Self::Reserve(_,_,r)=>{refuse!(r);},
+            Self::Shutdown=>{},
+            #[cfg(test)] Self::OwnTestSetup(_,r)=>{refuse!(r);},
+            #[cfg(test)] Self::OwnTestSession(_,r)=>{refuse!(r);},
+        }
+    }
+    fn expected_session(&self)->Option<u64>{
+        match self {
+            Self::Commit(r)|Self::Apply(_,r)|Self::Stop(r)=>r.record.identity.session,
+            Self::Compare(_,_,_,_,r)=>r.record.identity.session,
+            Self::Reserve(_,_,r)=>r.record.identity.session,
+            _=>None,
+        }
+    }
+    fn cancelled(&self)->bool {
+        match self {
+            Self::Prepare(_,_,r)=>r.record.cancelled(),
+            Self::Commit(r)|Self::Apply(_,r)=>r.record.cancelled(),
+            Self::Compare(_,_,_,_,r)=>r.record.cancelled(),
+            Self::Reserve(_,_,r)=>r.record.cancelled(),
+            _=>false, // Stop must finish even after its caller expires.
+        }
+    }
+    fn mark_running(&self) {
+        match self {
+            Self::Prepare(_, _, r) => r.record.running(),
+            Self::Commit(r) | Self::Stop(r) | Self::Apply(_, r) => r.record.running(),
+            Self::Compare(_, _, _, _, r) => r.record.running(),
+            Self::Reserve(_, _, r) => r.record.running(),
+            Self::Shutdown => {},
+            #[cfg(test)] Self::OwnTestSetup(_, r) | Self::OwnTestSession(_,r) => r.record.running(),
+        }
+    }
 }
 struct Actor {
     sender: SyncSender<Command>,
     worker: JoinHandle<()>,
 }
+// Join may temporarily own the handle outside State::actor. This witness
+// prevents an absent handle from being mistaken for a completed worker.
+struct WorkerRunning(Arc<AtomicBool>);
+impl Drop for WorkerRunning {
+    fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+}
+#[cfg(test)]
+type PreparationFixture=Arc<dyn Fn(u64)->Result<Session,PreparationFailure>+Send+Sync>;
 pub(crate) struct State {
     actor: Mutex<Option<Actor>>,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -132,6 +217,12 @@ pub(crate) struct State {
     transport: Arc<AtomicU8>,
     shutdown: Arc<AtomicBool>,
     start_gate: Arc<RwLock<()>>,
+    residual: Arc<Mutex<Option<PreparationResidual>>>,
+    completed_request: Arc<Mutex<Option<Arc<dyn request::Pending>>>>,
+    last_cleanup: Arc<Mutex<Option<CleanupOutcome>>>,
+    reservation: Arc<Mutex<Option<Arc<fifo::Lease>>>>,
+    worker_running: Arc<AtomicBool>,
+    #[cfg(test)] preparation_fixture: Arc<Mutex<Option<PreparationFixture>>>,
 }
 impl State {
     pub fn new() -> Self {
@@ -142,14 +233,24 @@ impl State {
             transport: Arc::new(AtomicU8::new(0)),
             shutdown: Arc::new(AtomicBool::new(false)),
             start_gate: Arc::new(RwLock::new(())),
+            residual: Arc::new(Mutex::new(None)),
+            completed_request: Arc::new(Mutex::new(None)),
+            last_cleanup: Arc::new(Mutex::new(None)),
+            reservation: Arc::new(Mutex::new(None)),
+            worker_running: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)] preparation_fixture: Arc::new(Mutex::new(None)),
         }
     }
     pub fn snapshot(&self) -> Snapshot {
-        self.snapshot.lock().map(|s| s.clone()).unwrap_or(Snapshot {
+        let mut snapshot=self.snapshot.lock().map(|s| s.clone()).unwrap_or(Snapshot {
             phase: Phase::Error,
             error: Some(Error::ControlFailed),
             ..Snapshot::default()
-        })
+        });
+        if self.shutdown.load(Ordering::Acquire) && !matches!(snapshot.phase,Phase::Off|Phase::Error){
+            snapshot.phase=Phase::Stopping;snapshot.verified=false;
+        }
+        snapshot
     }
     pub fn record_transition(&self, value: &str) {
         let mut s = self.snapshot();
@@ -189,7 +290,10 @@ impl State {
         let mut current = self.snapshot();
         current.error = Some(error);
         if current.applied.is_none() {
-            current.phase = Phase::Off;
+            // A diagnostic must not turn unresolved preparation/cleanup into Off.
+            if !matches!(current.phase, Phase::Error | Phase::Stopping) {
+                current.phase = Phase::Off;
+            }
             current.verified = false;
         }
         set(&self.snapshot, current);
@@ -201,33 +305,61 @@ impl State {
     pub fn observe_playing(&self, playing: bool) {
         self.transport.store(u8::from(playing), Ordering::Release);
     }
-    fn sender(&self, failure: Arc<dyn Fn() + Send + Sync>) -> Result<SyncSender<Command>, Error> {
+    pub fn is_current_session(&self, generation: u64) -> bool {
+        generation != 0
+            && !self.shutdown.load(Ordering::Acquire)
+            && self.generation.load(Ordering::Acquire) == generation
+    }
+    fn sender(&self) -> Result<SyncSender<Command>, Error> {
         let mut actor = self.actor.lock().map_err(|_| Error::ControlFailed)?;
         if self.shutdown.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
+        if self.residual.lock().map_err(|_| Error::CleanupFailed)?.is_some() {
+            return Err(Error::Busy);
+        }
         if let Some(a) = &*actor {
             return Ok(a.sender.clone());
         }
-        let (tx, rx) = mpsc::sync_channel(4);
+        if self.worker_running.load(Ordering::Acquire) { return Err(Error::Busy); }
+        let (tx, rx) = mpsc::sync_channel::<Command>(4);
         let status = self.snapshot.clone();
         let generation = self.generation.clone();
         let transport = self.transport.clone();
         let shutdown = self.shutdown.clone();
         let start_gate = self.start_gate.clone();
+        let residual = self.residual.clone();
+        let last_cleanup=self.last_cleanup.clone();
+        let reservation=self.reservation.clone();
+        #[cfg(test)] let preparation_fixture=self.preparation_fixture.clone();
+        let running = self.worker_running.clone();
+        running.store(true, Ordering::Release);
         let worker = thread::Builder::new()
             .name("sonante-shared-eq".into())
             .spawn(move || {
+                let _running = WorkerRunning(running);
                 let mut session: Option<Session> = None;
+                let mut setup_residual: Option<SetupFiles> = None;
+                let mut cleanup_pending = false;
+                let mut session_failure: Option<FailureCallback> = None;
                 let mut committed = false;
                 let mut next_health = Instant::now();
-                while !shutdown.load(Ordering::Acquire) {
-                    match rx.recv_timeout(Duration::from_millis(500)) {
-                        Ok(Command::Prepare(preset, reply)) => {
-                            if session.is_some() {
+                loop {
+                    let command = rx.recv_timeout(Duration::from_millis(500));
+                    let command=match command {
+                        Ok(command) if shutdown.load(Ordering::Acquire) && !matches!(command,Command::Stop(_)|Command::Shutdown)=>{command.refuse();continue;},
+                        value=>value,
+                    };
+                    let command=match command{
+                        Ok(c) if c.cancelled() || c.expected_session().is_some_and(|id|session.as_ref().is_some_and(|s|s.id!=id))=>{c.refuse();continue;},c=>c};
+                    if let Ok(command)=&command {command.mark_running();}
+                    match command {
+                        Ok(Command::Prepare(preset, failure, reply)) => {
+                            if session.is_some() || setup_residual.is_some() {
                                 let _ = reply.send(Err(Error::Busy));
                                 continue;
                             }
+                            session_failure = None;
                             set(
                                 &status,
                                 Snapshot {
@@ -237,33 +369,47 @@ impl State {
                             );
                             let preparation_started = Instant::now();
                             diagnostics::event("dsp.prepare", "started", Some(0), json!({}));
-                            match Session::start(
+                            let id=reply.record.identity.session.unwrap_or_else(||NEXT.fetch_add(1,Ordering::Relaxed));
+                            let start=||Session::start_identified(
+                                id,
+                                ||reply.record.cancelled(),
                                 preset.clone(),
                                 generation.clone(),
                                 shutdown.clone(),
                                 start_gate.clone(),
                                 Environment::default(),
-                            ) {
+                            );
+                            #[cfg(test)] let start=||{
+                                let fixture=preparation_fixture.lock().unwrap().clone();
+                                if let Some(fixture)=fixture{generation.store(id,Ordering::Release);fixture(id)}else{start()}
+                            };
+                            match start() {
                                 Ok(s) => {
+                                    if shutdown.load(Ordering::Acquire)||reply.record.cancelled(){
+                                        session=Some(s);cleanup_pending=true;
+                                        set(&status,Snapshot{phase:Phase::Stopping,..Snapshot::default()});
+                                        let _=reply.send(Err(Error::Cancelled));continue;
+                                    }
                                     let prepared = Prepared {
                                         pipe: s.pipe.clone(),
                                         generation: s.id,
                                     };
-                                    set(
-                                        &status,
-                                        Snapshot {
-                                            phase: Phase::Ready,
-                                            applied: None,
-                                            verified: false,
-                                            ..Snapshot::default()
-                                        },
-                                    );
+                                    reply.record.complete_publishing(Ok(prepared.clone()),||set(&status,Snapshot{phase:Phase::Ready,..Snapshot::default()}));
+                                    cleanup_pending=reply.record.cancelled();
                                     session = Some(s);
+                                    session_failure = Some(failure);
                                     committed = false;
                                     diagnostics::event("dsp.prepare", "ok", Some(preparation_started.elapsed().as_millis()), json!({"generation": prepared.generation}));
                                     let _ = reply.send(Ok(prepared));
                                 }
-                                Err(error) => {
+                                Err(failure) => {
+                                    let error = failure.error;
+                                    cleanup_pending = failure.residual.is_some();
+                                    match failure.residual {
+                                        Some(PreparationResidual::Session(s)) => session = Some(*s),
+                                        Some(PreparationResidual::Setup(files)) => setup_residual = Some(files),
+                                        None => {}
+                                    }
                                     diagnostics::event("dsp.prepare", "error", Some(preparation_started.elapsed().as_millis()), json!({"error": error}));
                                     set(
                                         &status,
@@ -277,15 +423,40 @@ impl State {
                                 }
                             }
                         }
+                        Ok(Command::Reserve(expected, transition, reply)) => {
+                            let _fence=start_gate.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let result = if transition==0 || shutdown.load(Ordering::Acquire) || cleanup_pending { Err(Error::Cancelled) }
+                            else if let Some(s)=session.as_mut() {
+                                if s.id!=expected || s.reservation.is_some() {Err(Error::Busy)} else {
+                                    match s.live() {
+                                        Err(error)=>Err(error),
+                                        Ok(())=>{
+                                            let lease=fifo::Lease::new(s.id,transition,s.pipe.clone(),s.pipe_identity,s.root_identity);
+                                            s.marker.protect(lease.protected.clone());
+                                            s.reservation=Some(lease.clone());
+                                            *reservation.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=Some(lease.clone());
+                                            Ok(lease)
+                                        }
+                                    }
+                                }
+                            } else {Err(Error::Cancelled)};
+                            reply.record.complete_publishing(result.clone(),||{});
+                            let _=reply.send(result);
+                        }
                         Ok(Command::Commit(reply)) => {
+                            if cleanup_pending {
+                                let _ = reply.send(Err(Error::CleanupFailed));
+                                continue;
+                            }
                             let commit_started = Instant::now();
-                            let result = session
+                            let mut result = session
                                 .as_mut()
                                 .ok_or(Error::ControlFailed)
                                 .and_then(|s| s.health().map(|_| ()));
+                            if shutdown.load(Ordering::Acquire)||reply.record.cancelled(){result=Err(Error::Cancelled);reply.record.acknowledge_cancel();}
                             committed = result.is_ok();
                             if committed {
-                                set(
+                                committed=reply.record.complete_publishing(result,||set(
                                     &status,
                                     Snapshot {
                                         phase: Phase::Ready,
@@ -296,12 +467,16 @@ impl State {
                                         verified: true,
                                         ..Snapshot::default()
                                     },
-                                );
+                                ));
                             }
                             diagnostics::event("dsp.commit", if result.is_ok() { "ok" } else { "error" }, Some(commit_started.elapsed().as_millis()), json!({"error": result.as_ref().err()}));
                             let _ = reply.send(result);
                         }
                         Ok(Command::Apply(preset, reply)) => {
+                            if cleanup_pending {
+                                let _ = reply.send(Err(Error::CleanupFailed));
+                                continue;
+                            }
                             let result = if let Some(s) = session.as_mut() {
                                 let old = snapshot_of(&status);
                                 set(
@@ -361,22 +536,43 @@ impl State {
                                 Err(Error::ControlFailed)
                             };
                             if result == Err(Error::RollbackFailed) {
+                                let failed_generation = session.as_ref().map(|s| s.id);
                                 stop_owned(&mut session);
+                                cleanup_pending = session.is_some();
                                 committed = false;
-                                failure();
+                                if let (Some(generation), Some(failure)) =
+                                    (failed_generation, session_failure.as_ref())
+                                {
+                                    failure(generation, Error::RollbackFailed);
+                                }
+                                if session.is_none() {
+                                    session_failure = None;
+                                }
                             }
-                            let _ = reply.send(result);
+                            let _ = reply.send(if shutdown.load(Ordering::Acquire){Err(Error::Cancelled)}else{result});
                         }
                         Ok(Command::Compare(action,token,expected,watch,reply)) => {
+                            if cleanup_pending {
+                                let _ = reply.send(Err(Error::CleanupFailed));
+                                continue;
+                            }
                             let old=snapshot_of(&status);
                             if session.is_some(){set(&status,Snapshot{phase:Phase::Updating,verified:false,..old.clone()});}
                             let result=if let Some(s)=session.as_mut(){s.compare(&old,action,token,expected,watch)}else{Err(Error::ComparisonUnavailable)};
                             match result {
-                                Ok(mut value)=>{value.phase=if transport.load(Ordering::Acquire)!=0{Phase::Active}else{Phase::Ready};set(&status,value);let _=reply.send(Ok(snapshot_of(&status)));}
+                                Ok(mut value)=>{value.phase=if transport.load(Ordering::Acquire)!=0{Phase::Active}else{Phase::Ready};set(&status,value);let _=reply.send(if shutdown.load(Ordering::Acquire){Err(Error::Cancelled)}else{Ok(snapshot_of(&status))});}
                                 Err(error)=>{
                                     if !matches!(error,Error::ComparisonStale|Error::ComparisonInterrupted|Error::ComparisonUnavailable|Error::ApplyFailed|Error::Cancelled|Error::Busy) {
+                                        let failed_generation = session.as_ref().map(|s| s.id);
                                         stop_owned(&mut session);committed=false;
-                                        set(&status,Snapshot{phase:Phase::Error,error:Some(error),..Snapshot::default()});failure();
+                                        cleanup_pending = session.is_some();
+                                        set(&status,Snapshot{phase:Phase::Error,error:Some(error),..Snapshot::default()});
+                                        if let (Some(generation), Some(failure)) =
+                                            (failed_generation, session_failure.as_ref())
+                                        {
+                                            failure(generation, error);
+                                        }
+                                        if session.is_none() { session_failure = None; }
                                     }else{
                                         let mut previous=old;
                                         if error==Error::Cancelled {previous.verified=false;previous.phase=Phase::Stopping;}
@@ -397,27 +593,24 @@ impl State {
                                     ..snapshot_of(&status)
                                 },
                             );
-                            let result = session.as_mut().map_or(Ok(()), |s| s.stop());
-                            let process_gone = session.as_ref().is_none_or(|s| s.child.is_none());
-                            if process_gone {
-                                session.take();
+                            let outcome = cleanup_actor_resources(&mut session, &mut setup_residual);
+                            *last_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=Some(outcome);
+                            cleanup_pending = !outcome.complete();
+                            if outcome.complete() { session_failure = None; }
+                            publish_cleanup(&status, &outcome);
+                            diagnostics::event("dsp.stop", if outcome.complete() { "ok" } else { "error" }, Some(stop_started.elapsed().as_millis()), json!({"process_stopped": outcome.process_stopped, "artifacts_removed": outcome.artifacts_removed, "cleanup_error": outcome.error}));
+                            let _ = reply.send(outcome.result());
+                        }
+                        #[cfg(test)]
+                        Ok(Command::OwnTestSession(value, reply)) => {session=Some(*value);let _=reply.send(Ok(()));},
+                        #[cfg(test)]
+                        Ok(Command::OwnTestSetup(files, reply)) => {
+                            if session.is_some() || setup_residual.is_some() {
+                                let _ = reply.send(Err(Error::Busy));
+                            } else {
+                                setup_residual = Some(files);
+                                let _ = reply.send(Ok(()));
                             }
-                            set(
-                                &status,
-                                Snapshot {
-                                    phase: if process_gone {
-                                        Phase::Off
-                                    } else {
-                                        Phase::Error
-                                    },
-                                    error: result.err(),
-                                    ..Snapshot::default()
-                                },
-                            );
-                            diagnostics::event("dsp.stop", if process_gone && result.is_ok() { "ok" } else { "error" }, Some(stop_started.elapsed().as_millis()), json!({"child_confirmed_stopped": process_gone, "cleanup_error": result.as_ref().err()}));
-                            // Artifact cleanup uncertainty is visible, but does not
-                            // pretend the confirmed-dead processor is still on.
-                            let _ = reply.send(if process_gone { Ok(()) } else { result });
                         }
                         Ok(Command::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -452,72 +645,153 @@ impl State {
                                         &mut committed,
                                         &status,
                                         error,
-                                        &failure,
+                                        session_failure.as_ref(),
                                     );
+                                    cleanup_pending = session.is_some();
+                                    if session.is_none() {
+                                        session_failure = None;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                stop_owned(&mut session);
-                set(&status, Snapshot::default());
+                let outcome = cleanup_actor_resources(&mut session, &mut setup_residual);
+                *last_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=Some(outcome);
+                publish_cleanup(&status, &outcome);
+                let remaining = session.map(|s| PreparationResidual::Session(Box::new(s)))
+                    .or_else(|| setup_residual.map(PreparationResidual::Setup));
+                *residual.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = remaining;
             })
-            .map_err(|_| Error::RuntimeStartFailed)?;
+            .map_err(|_| {
+                self.worker_running.store(false, Ordering::Release);
+                Error::RuntimeStartFailed
+            })?;
         *actor = Some(Actor {
             sender: tx.clone(),
             worker,
         });
         Ok(tx)
     }
-    fn request<T>(
-        &self,
-        build: impl FnOnce(Reply<T>) -> Command,
-        failure: Arc<dyn Fn() + Send + Sync>,
+    #[cfg(test)]
+    fn request<T: Clone + Send + Sync + 'static>(
+        &self, kind: request::Kind, build: impl FnOnce(Reply<T>) -> Command,
     ) -> Result<T, Error> {
-        let tx = self.sender(failure)?;
-        let (reply, rx) = mpsc::channel();
-        tx.try_send(build(reply)).map_err(|_| Error::Busy)?;
-        rx.recv_timeout(Duration::from_secs(12)).map_err(|_| {
-            self.generation.store(0, Ordering::Release);
-            let (discard, _) = mpsc::channel();
-            let _ = tx.try_send(Command::Stop(discard));
-            Error::ControlFailed
-        })?
+        let session = (kind != request::Kind::Prepare).then(|| self.generation.load(Ordering::Acquire)).filter(|v| *v != 0);
+        self.request_context(kind, session, None, build)
     }
+    #[cfg(test)]
+    fn request_context<T: Clone + Send + Sync + 'static>(
+        &self, kind: request::Kind, session: Option<u64>, transition: Option<u64>, build: impl FnOnce(Reply<T>) -> Command,
+    ) -> Result<T, Error> {
+        self.request_record(request::Record::new(kind, session, transition), build)
+    }
+    fn request_record<T: Clone + Send + Sync + 'static>(
+        &self, record: Arc<request::Record<T>>, build: impl FnOnce(Reply<T>) -> Command,
+    ) -> Result<T, Error> {
+        let (notify, rx) = mpsc::channel();
+        let reply = Reply { record: record.clone(), notify, completed: self.completed_request.clone() };
+        let sender = if self.shutdown.load(Ordering::Acquire) && record.identity.kind==request::Kind::Stop {
+            self.actor.lock().map_err(|_|Error::ControlFailed)?.as_ref().map(|a|a.sender.clone()).ok_or(Error::Cancelled)
+        } else {self.sender()};
+        let tx = match sender {
+            Ok(tx) => tx,
+            Err(error) => {
+                record.finish(Err(error), true);
+                *self.completed_request.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record);
+                return Err(error);
+            }
+        };
+        if tx.try_send(build(reply)).is_err() {
+            record.finish(Err(Error::Busy), true);
+            *self.completed_request.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record);
+            return Err(Error::Busy);
+        }
+        self.await_record(&record, rx, Duration::from_secs(12))
+    }
+    fn await_record<T:Clone+Send+Sync+'static>(&self,record:&Arc<request::Record<T>>,rx:mpsc::Receiver<()>,deadline:Duration)->Result<T,Error>{
+        match rx.recv_timeout(deadline){
+            Ok(()) if !record.cancelled()=>record.result().unwrap_or(Err(Error::ControlFailed)),
+            Ok(())=>Err(Error::Cancelled),
+            Err(mpsc::RecvTimeoutError::Timeout)=>record.expire().unwrap_or(Err(Error::ControlFailed)),
+            Err(mpsc::RecvTimeoutError::Disconnected)=>{record.disconnected();Err(Error::ControlFailed)}
+        }
+    }
+
+    #[cfg(test)]
     pub fn prepare(
         &self,
         preset: EqPreset,
-        failure: Arc<dyn Fn() + Send + Sync>,
+        failure: FailureCallback,
     ) -> Result<Prepared, Error> {
         validate_preset(&preset).map_err(|_| Error::ApplyFailed)?;
-        self.request(|r| Command::Prepare(preset, r), failure)
+        self.request(request::Kind::Prepare, |r| Command::Prepare(preset, failure, r))
     }
+    #[cfg(test)]
+    pub fn reserve(&self, prepared:&Prepared, transition:u64)->Result<fifo::Reservation,Error>{
+        let lease=self.request_context(request::Kind::Reserve,Some(prepared.generation),Some(transition),|r|Command::Reserve(prepared.generation,transition,r))?;
+        Ok(fifo::Reservation(lease))
+    }
+    #[cfg(test)]
     pub fn commit(&self) -> Result<(), Error> {
-        self.request(Command::Commit, Arc::new(|| {}))
+        self.request(request::Kind::Commit, Command::Commit)
     }
+    #[cfg(test)]
     pub fn apply(&self, preset: EqPreset) -> Result<(), Error> {
         validate_preset(&preset).map_err(|_| Error::ApplyFailed)?;
-        self.request(|r| Command::Apply(preset, r), Arc::new(|| {}))
+        self.request(request::Kind::Apply, |r| Command::Apply(preset, r))
     }
+    #[cfg(test)]
     pub fn compare(&self,action:comparison::Action,token:Option<String>,expected:Option<EqPreset>,watch:Option<crate::audio::EqTransitionWatch>)->Result<Snapshot,Error>{
         if self.shutdown.load(Ordering::Acquire){return Err(Error::Cancelled)}
         // Cleanup must not create an actor with an empty failure callback before
         // the first real Prepare installs its lifecycle callback.
         if self.actor.lock().map_err(|_|Error::ControlFailed)?.is_none(){return Err(Error::ComparisonUnavailable)}
-        self.request(|r|Command::Compare(action,token,expected,watch,r),Arc::new(||{}))
+        self.request(request::Kind::Compare, |r|Command::Compare(action,token,expected,watch,r))
     }
     pub fn stop(&self) -> Result<(), Error> {
+        let expected_session = self.generation.load(Ordering::Acquire);
+        let record = request::Record::new(request::Kind::Stop, (expected_session != 0).then_some(expected_session), None);
+        record.running();
+        let mut delegated = false;
+        let result = self.stop_record(record.clone(), &mut delegated);
+        if !delegated {
+            record.finish(result, false);
+            *self.completed_request.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record);
+        }
+        result
+    }
+    fn stop_record(&self, record: Arc<request::Record<()>>, delegated: &mut bool) -> Result<(), Error> {
         self.generation.store(0, Ordering::Release);
+        let worker_finished = self.actor.lock().map_err(|_| Error::ControlFailed)?
+            .as_ref().is_none_or(|actor| actor.worker.is_finished());
+        if worker_finished {
+            if self.worker_running.load(Ordering::Acquire) { return Err(Error::CleanupFailed); }
+            let mut residual = self.residual.lock().map_err(|_| Error::CleanupFailed)?;
+            if let Some(owner) = residual.as_mut() {
+                let outcome = match owner {
+                    PreparationResidual::Session(session) => session.cleanup(),
+                    PreparationResidual::Setup(setup) => CleanupOutcome::without_process(setup.cleanup()),
+                };
+                *self.last_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=Some(outcome);
+                if outcome.complete() { residual.take(); }
+                publish_cleanup(&self.snapshot, &outcome);
+                return outcome.result();
+            }
+        }
         if self
             .actor
             .lock()
             .map_err(|_| Error::ControlFailed)?
             .is_none()
         {
+            *self.last_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=Some(CleanupOutcome::without_process(true));
             return Ok(());
         }
-        self.request(Command::Stop, Arc::new(|| {}))
+        *delegated = true;
+        self.request_record(record, Command::Stop)
     }
+    pub(crate) fn cleanup_observation(&self)->Option<CleanupOutcome>{self.last_cleanup.lock().ok().and_then(|v|*v)}
     pub fn begin_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.generation.store(0, Ordering::Release);
@@ -525,15 +799,14 @@ impl State {
             .start_gate
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Ok(a) = self.actor.lock() {
-            if let Some(a) = &*a {
-                let _ = a.sender.try_send(Command::Shutdown);
-            }
+        if let Some(lease)=self.reservation.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref(){
+            lease.authorize_cleanup(); // Revoke only an unconsumed grant; never releases a consumed one.
         }
     }
     pub fn join(&self) {
         let actor = self.actor.lock().ok().and_then(|mut a| a.take());
         if let Some(a) = actor {
+            let _=a.sender.send(Command::Shutdown);
             let _ = a.worker.join();
         }
     }
@@ -546,10 +819,7 @@ impl Drop for State {
 }
 // Keep the owned handle if termination cannot be confirmed. A later Stop can retry.
 fn stop_owned(session: &mut Option<Session>) {
-    if let Some(s) = session.as_mut() {
-        let _ = s.stop();
-    }
-    if session.as_ref().is_some_and(|s| s.child.is_none()) {
+    if session.as_mut().is_some_and(|s| s.cleanup().complete()) {
         session.take();
     }
 }
@@ -559,9 +829,10 @@ fn fail_health_check(
     committed: &mut bool,
     status: &Mutex<Snapshot>,
     error: Error,
-    failure: &Arc<dyn Fn() + Send + Sync>,
+    failure: Option<&FailureCallback>,
 ) {
     diagnostics::event("dsp.health", "error", Some(0), json!({"error": error}));
+    let failed_generation = session.as_ref().map(|s| s.id);
     stop_owned(session);
     *committed = false;
     set(
@@ -572,7 +843,9 @@ fn fail_health_check(
             ..Snapshot::default()
         },
     );
-    failure();
+    if let (Some(generation), Some(failure)) = (failed_generation, failure) {
+        failure(generation, error);
+    }
 }
 
 fn set(status: &Mutex<Snapshot>, mut value: Snapshot) {
@@ -639,6 +912,9 @@ struct Session {
     anchor: Option<File>,
     root_identity: (u64, u64),
     pipe_identity: (u64, u64),
+    reservation: Option<Arc<fifo::Lease>>,
+    config_identity: Option<(u64, u64)>,
+    artifacts_cleaned: bool,
     stream: Node,
     sink: Node,
     env: Environment,
@@ -674,45 +950,129 @@ impl CamillaStderrSummary {
         })
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CleanupOutcome {
+    pub(crate) process_stopped: bool,
+    pub(crate) artifacts_removed: bool,
+    pub(crate) error: Option<Error>,
+}
+impl CleanupOutcome {
+    fn without_process(artifacts_removed: bool) -> Self {
+        Self { process_stopped: true, artifacts_removed, error: (!artifacts_removed).then_some(Error::CleanupFailed) }
+    }
+    fn complete(self) -> bool { self.process_stopped && self.artifacts_removed && self.error.is_none() }
+    fn result(self) -> Result<(), Error> {
+        if self.complete() { Ok(()) } else { Err(Error::CleanupFailed) }
+    }
+}
+struct PreparationFailure {
+    error: Error,
+    cleanup: CleanupOutcome,
+    residual: Option<PreparationResidual>,
+}
+impl std::fmt::Debug for PreparationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparationFailure").field("error", &self.error)
+            .field("cleanup", &self.cleanup).field("residual", &self.residual.is_some()).finish()
+    }
+}
+enum PreparationResidual {
+    Setup(SetupFiles),
+    Session(Box<Session>),
+}
 struct SetupFiles {
     root: PathBuf,
-    root_id: (u64, u64),
+    root_id: Option<(u64, u64)>,
     pipe: Option<(u64, u64)>,
     config: Option<(u64, u64)>,
+    marker: Option<continuity::Marker>,
     armed: bool,
 }
-impl Drop for SetupFiles {
-    fn drop(&mut self) {
-        if !self.armed
-            || !fs::symlink_metadata(&self.root).is_ok_and(|m| {
-                m.is_dir() && !m.file_type().is_symlink() && (m.dev(), m.ino()) == self.root_id
-            })
-        {
-            return;
-        }
-        for (name, expected) in [("pcm.s32le", self.pipe), ("camilla.json", self.config)] {
-            if let Some(identity) = expected {
-                let path = self.root.join(name);
-                if fs::symlink_metadata(&path).is_ok_and(|m| (m.dev(), m.ino()) == identity) {
-                    let _ = fs::remove_file(path);
-                }
+fn remove_identified(path: &std::path::Path, identity: (u64, u64)) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_symlink() && (m.dev(), m.ino()) == identity => fs::remove_file(path).is_ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        _ => false,
+    }
+}
+impl SetupFiles {
+    fn cleanup(&mut self) -> bool {
+        if !self.armed { return true; }
+        let metadata = match fs::symlink_metadata(&self.root) {
+            Ok(m) => m,
+            Err(_) => return false,
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink()
+            || Some((metadata.dev(), metadata.ino())) != self.root_id { return false; }
+        let mut complete = true;
+        for (name, identity) in [("pcm.s32le", &mut self.pipe), ("camilla.json", &mut self.config)] {
+            if let Some(id) = *identity {
+                if remove_identified(&self.root.join(name), id) { *identity = None; }
+                else { complete = false; }
             }
         }
-        let _ = fs::remove_dir(&self.root);
+        if let Some(marker) = self.marker.as_mut() {
+            if marker.remove().is_ok() { self.marker.take(); } else { complete = false; }
+        }
+        if complete && fs::remove_dir(&self.root).is_ok() { self.armed = false; true } else { false }
+    }
+}
+impl Drop for SetupFiles {
+    fn drop(&mut self) { let _ = self.cleanup(); }
+}
+fn cleanup_actor_resources(session: &mut Option<Session>, setup: &mut Option<SetupFiles>) -> CleanupOutcome {
+    let outcome = if let Some(s) = session.as_mut() {
+        s.cleanup()
+    } else {
+        CleanupOutcome::without_process(setup.as_mut().is_none_or(SetupFiles::cleanup))
+    };
+    if outcome.complete() { session.take(); setup.take(); }
+    outcome
+}
+fn publish_cleanup(status: &Mutex<Snapshot>, outcome: &CleanupOutcome) {
+    set(status, Snapshot {
+        phase: if outcome.complete() { Phase::Off } else { Phase::Error },
+        error: outcome.result().err(),
+        ..Snapshot::default()
+    });
+}
+fn finish_preparation(
+    result: Result<(), Error>, session: Option<Session>, setup: Option<SetupFiles>,
+) -> Result<Session, PreparationFailure> {
+    finish_preparation_with(result, session, setup, cleanup_actor_resources)
+}
+fn finish_preparation_with(
+    result: Result<(), Error>, mut session: Option<Session>, mut setup: Option<SetupFiles>,
+    cleanup: impl FnOnce(&mut Option<Session>, &mut Option<SetupFiles>) -> CleanupOutcome,
+) -> Result<Session, PreparationFailure> {
+    match result {
+        Ok(()) => Ok(session.take().expect("prepared session owns its resources")),
+        Err(error) => {
+            let cleanup = cleanup(&mut session, &mut setup);
+            let residual = session.map(|s| PreparationResidual::Session(Box::new(s)))
+                .or_else(|| setup.map(PreparationResidual::Setup));
+            Err(PreparationFailure { error, cleanup, residual })
+        }
     }
 }
 static NEXT: AtomicU64 = AtomicU64::new(1);
 impl Session {
+    #[cfg(test)]
     fn start(
         preset: EqPreset,
         generation: Arc<AtomicU64>,
         shutdown: Arc<AtomicBool>,
         gate: Arc<RwLock<()>>,
         env: Environment,
-    ) -> Result<Self, Error> {
-        if shutdown.load(Ordering::Acquire) {
-            return Err(Error::Cancelled);
-        }
+    ) -> Result<Self, PreparationFailure> {
+        Self::start_identified(NEXT.fetch_add(1,Ordering::Relaxed),||false,preset,generation,shutdown,gate,env)
+    }
+    fn start_identified(id:u64,cancelled:impl Fn()->bool,preset:EqPreset,generation:Arc<AtomicU64>,shutdown:Arc<AtomicBool>,gate:Arc<RwLock<()>>,env:Environment)->Result<Self,PreparationFailure>{
+        let mut setup_owner = None;
+        let mut session_owner = None;
+        let result = (|| -> Result<(), Error> {
+        if shutdown.load(Ordering::Acquire)||cancelled() {return Err(Error::Cancelled);}
+        generation.store(id,Ordering::Release);
         let start_started = Instant::now();
         diagnostics::event("dsp.session_start", "started", Some(0), json!({}));
         diagnostics::event(
@@ -735,12 +1095,12 @@ impl Session {
             }
         };
         diagnostics::event("camilla.runtime_validation", "ok", Some(runtime_started.elapsed().as_millis()), json!({"sha256_pinned": true, "private_runtime": true}));
+        if cancelled(){return Err(Error::Cancelled);}
         let graph_started = Instant::now();
         let initial_graph = env.graph()?;
         let sink = initial_graph.default_sink()?;
         diagnostics::event("pipewire.default_sink_selected", "ok", Some(graph_started.elapsed().as_millis()), json!({"node_id": sink.id, "serial": sink.serial, "class": sink.class}));
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        generation.store(id, Ordering::Release);
+        if cancelled(){return Err(Error::Cancelled);}
         let mut random = [0u8; 16];
         File::open("/dev/urandom")
             .and_then(|mut f| f.read_exact(&mut random))
@@ -753,18 +1113,16 @@ impl Session {
         let root = parent.join(format!("shared-eq-{token}"));
         fs::create_dir_all(&parent).map_err(|_| Error::RuntimeStartFailed)?;
         fs::create_dir(&root).map_err(|_| Error::RuntimeStartFailed)?;
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
-            .map_err(|_| Error::RuntimeStartFailed)?;
+        setup_owner = Some(SetupFiles {
+            root: root.clone(), root_id: None, pipe: None, config: None, marker: None, armed: true,
+        });
+        let setup = setup_owner.as_mut().unwrap();
         let meta = fs::symlink_metadata(&root).map_err(|_| Error::RuntimeStartFailed)?;
         let root_identity = (meta.dev(), meta.ino());
-        let mut setup = SetupFiles {
-            root: root.clone(),
-            root_id: root_identity,
-            pipe: None,
-            config: None,
-            armed: true,
-        };
-        let marker = continuity::Marker::create(&root)?;
+        setup.root_id = Some(root_identity);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+            .map_err(|_| Error::RuntimeStartFailed)?;
+        setup.marker = Some(continuity::Marker::create(&root)?);
         let pipe = root.join("pcm.s32le");
         let fifo_started = Instant::now();
         diagnostics::event("fifo.camilla_prepare", "started", Some(0), json!({}));
@@ -822,7 +1180,7 @@ impl Session {
             .map_err(|_| Error::RuntimeStartFailed)?;
         diagnostics::event("camilla.private_config_ready", "ok", Some(start_started.elapsed().as_millis()), json!({"sample_rate": 48000, "channels": 2, "capture": "private_fifo", "playback": "pipewire", "autoconnect": false}));
         let spawn_fence = gate.read().map_err(|_| Error::Cancelled)?;
-        if shutdown.load(Ordering::Acquire) || generation.load(Ordering::Acquire) != id {
+        if shutdown.load(Ordering::Acquire) || cancelled() || generation.load(Ordering::Acquire) != id {
             return Err(Error::Cancelled);
         }
         let mut command = env.command(binary.to_str().ok_or(Error::RuntimeUntrusted)?);
@@ -893,7 +1251,7 @@ impl Session {
             Arc::new(RuntimeShared::default()),
             LocalWebSocketTransport,
         );
-        // After spawn, Session Drop owns cleanup on every error path.
+        // Transfer resources to the retained session before any readiness checks.
         let dummy = Node {
             id: 0,
             serial: 0,
@@ -907,7 +1265,7 @@ impl Session {
             usb_stereo_failure: None,
             usb_proof_observation: None,
         };
-        let mut s = Self {
+        let s = Self {
             reference:false,comparison:None,
             id,
             current: generation,
@@ -916,20 +1274,27 @@ impl Session {
             stderr_reader,
             controller,
             root,
-            marker,
+            marker: setup.marker.take().unwrap(),
             pipe,
             anchor: Some(anchor),
             root_identity,
             pipe_identity,
+            reservation: None,
+            config_identity: setup.config,
+            artifacts_cleaned: false,
             stream: dummy,
             sink,
             env,
             preset,
         };
         setup.armed = false;
+        setup_owner.take();
+        session_owner = Some(s);
+        let s = session_owner.as_mut().unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut last_readiness: &'static str;
         loop {
+            if cancelled(){return Err(Error::Cancelled);}
             s.live()?;
             let control_reachable = s.controller.probe_owned().is_ok();
             let initial_config_verified = control_reachable && s.controller.confirm_initial(&s.preset, pcm()).is_ok();
@@ -1004,6 +1369,7 @@ impl Session {
         let mut last_graph_error = None;
         let mut last_graph_state: &'static str;
         loop {
+            if cancelled(){return Err(Error::Cancelled);}
             s.live()?;
             match s.health() {
                 Ok(true) => break,
@@ -1024,7 +1390,9 @@ impl Session {
             thread::sleep(Duration::from_millis(20));
         }
         diagnostics::event("dsp.session_start", "ok", Some(start_started.elapsed().as_millis()), json!({"graph_verified": true, "stream_node_id": s.stream.id, "sink_node_id": s.sink.id}));
-        Ok(s)
+        Ok(())
+        })();
+        finish_preparation(result, session_owner, setup_owner)
     }
     fn live(&mut self) -> Result<(), Error> {
         self.marker.verify()?;
@@ -1060,33 +1428,38 @@ impl Session {
             .graph_for_session_sink(&self.sink)?
             .validate(&self.stream, &self.sink)
     }
+    fn cleanup(&mut self) -> CleanupOutcome {
+        let result = self.stop();
+        CleanupOutcome { process_stopped: self.child.is_none(), artifacts_removed: self.artifacts_cleaned, error: result.err() }
+    }
     fn stop(&mut self) -> Result<(), Error> {
-        let stop_started = Instant::now();
-        let mut failed = false;
-        if let Some(child) = self.child.as_mut() {
-            if child
-                .try_wait()
-                .map_err(|_| Error::CleanupFailed)?
-                .is_none()
-            {
-                if child.kill().is_err()
-                    && child
-                        .try_wait()
-                        .map_err(|_| Error::CleanupFailed)?
-                        .is_none()
-                {
+        self.stop_with(Self::stop_child)
+    }
+    fn stop_child(child: &mut Child) -> Result<(), Error> {
+            if child.try_wait().map_err(|_| Error::CleanupFailed)?.is_none() {
+                if child.kill().is_err() && child.try_wait().map_err(|_| Error::CleanupFailed)?.is_none() {
                     return Err(Error::CleanupFailed);
                 }
             }
             child.wait().map_err(|_| Error::CleanupFailed)?;
+            Ok(())
+    }
+    fn stop_with(&mut self, stop_process: impl FnOnce(&mut Child) -> Result<(), Error>) -> Result<(), Error> {
+        let stop_started = Instant::now();
+        let mut failed = false;
+        let mut reader_failed = false;
+        if let Some(child) = self.child.as_mut() {
+            stop_process(child)?;
         }
         self.child.take();
         if let Some(reader) = self.stderr_reader.take() {
             if reader.join().is_err() {
-                failed = true;
+                reader_failed = true;
             }
         }
+        if self.reservation.as_ref().is_some_and(|r|!r.authorize_cleanup()) { return Err(Error::CleanupFailed); }
         self.anchor.take();
+        if self.artifacts_cleaned { return Ok(()); }
         let valid = fs::symlink_metadata(&self.root).is_ok_and(|m| {
             m.is_dir() && !m.file_type().is_symlink() && (m.dev(), m.ino()) == self.root_identity
         });
@@ -1099,15 +1472,17 @@ impl Session {
                 _ => failed = true,
             }
             let config = self.root.join("camilla.json");
-            if config.exists() {
-                failed |= fs::remove_file(config).is_err();
+            if let Some(identity) = self.config_identity {
+                if remove_identified(&config, identity) { self.config_identity = None; }
+                else { failed = true; }
             }
             failed |= self.marker.remove().is_err();
             failed |= fs::remove_dir(&self.root).is_err();
         } else {
             failed = true
         }
-        if failed {
+        self.artifacts_cleaned = !failed;
+        if failed || reader_failed {
             diagnostics::event("camilla.cleanup", "error", Some(stop_started.elapsed().as_millis()), json!({"child_reaped": self.child.is_none(), "private_artifact_cleanup_failed": true}));
             Err(Error::CleanupFailed)
         } else {
@@ -1144,6 +1519,23 @@ mod probe_tests;
 #[test]
 fn comparison_cleanup_cannot_initialize_an_actor_or_lose_future_failure_callback() {
  let state=State::new();assert_eq!(state.compare(comparison::Action::Finish,Some("stale".into()),None,None).unwrap_err(),Error::ComparisonUnavailable);assert!(state.actor.lock().unwrap().is_none());state.begin_shutdown();assert_eq!(state.compare(comparison::Action::Finish,Some("stale".into()),None,None).unwrap_err(),Error::Cancelled);assert!(state.actor.lock().unwrap().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn session_generation_guard_rejects_replaced_stopped_and_shutdown_sessions() {
+    let state = State::new();
+    state.generation.store(41, Ordering::Release);
+    assert!(state.is_current_session(41));
+    assert!(!state.is_current_session(42));
+
+    state.stop().unwrap();
+    assert!(!state.is_current_session(41));
+
+    state.generation.store(43, Ordering::Release);
+    assert!(state.is_current_session(43));
+    state.begin_shutdown();
+    assert!(!state.is_current_session(43));
 }
 
 #[cfg(test)]
@@ -1210,6 +1602,9 @@ fn graph_health_failure_uncommits_eq_and_reaps_only_the_owned_camilla_child() {
         anchor: None,
         root_identity,
         pipe_identity,
+        reservation: None,
+        config_identity: None,
+        artifacts_cleaned: false,
         stream: node.clone(),
         sink: Node {
             id: 2,
@@ -1235,8 +1630,11 @@ fn graph_health_failure_uncommits_eq_and_reaps_only_the_owned_camilla_child() {
     let mut committed = true;
     let callbacks = Arc::new(AtomicU64::new(0));
     let callback_count = callbacks.clone();
-    let failure: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+    let callback_event = Arc::new(Mutex::new(None));
+    let observed_event = callback_event.clone();
+    let failure: FailureCallback = Arc::new(move |generation, error| {
         callback_count.fetch_add(1, Ordering::SeqCst);
+        *observed_event.lock().unwrap() = Some((generation, error));
     });
 
     fail_health_check(
@@ -1244,7 +1642,7 @@ fn graph_health_failure_uncommits_eq_and_reaps_only_the_owned_camilla_child() {
         &mut committed,
         &status,
         Error::GraphInvalid,
-        &failure,
+        Some(&failure),
     );
 
     let snapshot = status.lock().unwrap().clone();
@@ -1253,7 +1651,14 @@ fn graph_health_failure_uncommits_eq_and_reaps_only_the_owned_camilla_child() {
     assert_eq!(snapshot.error, Some(Error::GraphInvalid));
     assert!(!snapshot.verified);
     assert_eq!(callbacks.load(Ordering::SeqCst), 1);
+    assert_eq!(*callback_event.lock().unwrap(), Some((1, Error::GraphInvalid)));
     assert!(session.is_none());
     assert!(!root.exists());
     assert!(!std::path::Path::new(&format!("/proc/{child_pid}")).exists());
 }
+
+#[cfg(test)]
+mod resource_tests;
+
+#[cfg(test)]
+mod fifo_tests;

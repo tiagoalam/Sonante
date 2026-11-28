@@ -40,6 +40,9 @@ interface Props {
   interactionDisabled?: boolean;
 }
 
+type SeekInteraction = { kind: "pointer"; pointerId: number } | { kind: "keyboard" };
+const SEEK_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]);
+
 export const PlayerBar: React.FC<Props> = ({
   onToggleQueue,
   isQueueOpen,
@@ -62,11 +65,14 @@ export const PlayerBar: React.FC<Props> = ({
   const volumePreviewTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const isSeekingRef = useRef(false);
-  useEffect(() => {
-    isSeekingRef.current = isSeeking;
-  }, [isSeeking]);
+  const seekInteractionRef = useRef<SeekInteraction | null>(null);
+  const seekValueRef = useRef(0);
+  const latestElapsedRef = useRef(0);
+  const finishSeekRef = useRef<(value?: number) => void>(() => {});
+  const cancelSeekRef = useRef<() => void>(() => {});
 
   const isAvailable = health.state === "available";
+  latestElapsedRef.current = isAvailable ? status.elapsed : 0;
   const isRadio = status.current_media?.kind === "radio";
   const canNavigate = !isRadio;
   const playbackDiagnostic = status.playback_error;
@@ -81,6 +87,7 @@ export const PlayerBar: React.FC<Props> = ({
 
   useEffect(() => {
     if (isAvailable && !isSeekingRef.current) {
+      seekValueRef.current = status.elapsed;
       setSeekValue(status.elapsed);
     }
   }, [isAvailable, status.elapsed]);
@@ -129,11 +136,82 @@ export const PlayerBar: React.FC<Props> = ({
     if (interactionDisabled || !isAvailable) return;
     try {
       await audioService.seek(val);
+      seekValueRef.current = val;
       setSeekValue(val);
     } catch (err) {
       logError("player.seek", err);
     }
   };
+
+  const finishSeek = (value = seekValueRef.current) => {
+    if (!seekInteractionRef.current) return;
+    seekInteractionRef.current = null;
+    isSeekingRef.current = false;
+    setIsSeeking(false);
+    if (!Number.isFinite(value)) return;
+    seekValueRef.current = value;
+    void handleSeekCommit(value);
+  };
+  const cancelSeek = () => {
+    if (!seekInteractionRef.current) return;
+    seekInteractionRef.current = null;
+    isSeekingRef.current = false;
+    seekValueRef.current = latestElapsedRef.current;
+    setIsSeeking(false);
+    setSeekValue(latestElapsedRef.current);
+  };
+  const updateSeek = (value: number) => {
+    if (!seekInteractionRef.current) {
+      seekInteractionRef.current = { kind: "keyboard" };
+      isSeekingRef.current = true;
+      setIsSeeking(true);
+    }
+    seekValueRef.current = value;
+    setSeekValue(value);
+  };
+  const beginPointerSeek = (pointerId: number, value: number) => {
+    seekInteractionRef.current = { kind: "pointer", pointerId };
+    isSeekingRef.current = true;
+    seekValueRef.current = value;
+    setIsSeeking(true);
+    setSeekValue(value);
+  };
+  const beginKeyboardSeek = (value: number) => {
+    if (seekInteractionRef.current) return;
+    seekInteractionRef.current = { kind: "keyboard" };
+    isSeekingRef.current = true;
+    seekValueRef.current = value;
+    setIsSeeking(true);
+    setSeekValue(value);
+  };
+  finishSeekRef.current = finishSeek;
+  cancelSeekRef.current = cancelSeek;
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const pointerUp = (event: PointerEvent) => {
+      const active = seekInteractionRef.current;
+      if (active?.kind !== "pointer" || active.pointerId !== event.pointerId) return;
+      const target = event.target as HTMLInputElement | null;
+      const value = target?.matches?.("[data-player-seek]") ? parseFloat(target.value) : undefined;
+      finishSeekRef.current(value);
+    };
+    const pointerCancel = (event: PointerEvent) => {
+      const active = seekInteractionRef.current;
+      if (active?.kind === "pointer" && active.pointerId === event.pointerId) cancelSeekRef.current();
+    };
+    const windowBlur = () => finishSeekRef.current();
+    window.addEventListener("pointerup", pointerUp);
+    window.addEventListener("pointercancel", pointerCancel);
+    window.addEventListener("blur", windowBlur);
+    return () => {
+      window.removeEventListener("pointerup", pointerUp);
+      window.removeEventListener("pointercancel", pointerCancel);
+      window.removeEventListener("blur", windowBlur);
+      seekInteractionRef.current = null;
+      isSeekingRef.current = false;
+    };
+  }, []);
 
   const handleVolumeChange = async (val: number) => {
     if (interactionDisabled || !isAvailable) return;
@@ -355,9 +433,19 @@ export const PlayerBar: React.FC<Props> = ({
             step={0.5}
             value={isAvailable ? (isSeeking ? seekValue : status.elapsed) : 0}
             disabled={interactionDisabled || !isAvailable || isRadio || status.duration <= 0}
-            onMouseDown={() => setIsSeeking(true)}
-            onChange={(e) => setSeekValue(parseFloat(e.target.value))}
-            onMouseUp={(e) => handleSeekCommit(parseFloat((e.target as HTMLInputElement).value))}
+            onPointerDown={event => beginPointerSeek(event.pointerId, parseFloat(event.currentTarget.value))}
+            onPointerUp={event => {
+              const active = seekInteractionRef.current;
+              if (active?.kind === "pointer" && active.pointerId === event.pointerId) finishSeek(parseFloat(event.currentTarget.value));
+            }}
+            onPointerCancel={event => {
+              const active = seekInteractionRef.current;
+              if (active?.kind === "pointer" && active.pointerId === event.pointerId) cancelSeek();
+            }}
+            onKeyDown={event => { if (SEEK_KEYS.has(event.key)) beginKeyboardSeek(parseFloat(event.currentTarget.value)); }}
+            onKeyUp={event => { if (SEEK_KEYS.has(event.key) && seekInteractionRef.current?.kind === "keyboard") finishSeek(parseFloat(event.currentTarget.value)); }}
+            onBlur={() => finishSeek()}
+            onChange={event => updateSeek(parseFloat(event.target.value))}
             className="min-w-0 flex-1 h-1 bg-[var(--theme-surface-hover,#262626)] rounded-lg appearance-none cursor-pointer accent-[var(--theme-control-accent,#E5A00D)] disabled:opacity-30 disabled:cursor-default"
           />
 

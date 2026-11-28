@@ -6,7 +6,7 @@
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::super::{is_audio, is_cue, DiskFile, Result, WalkResult};
+    use super::super::{is_audio, is_cue, is_sacd_candidate, DiskFile, Result, WalkResult};
     use std::{
         ffi::{CString, OsStr, OsString},
         fs::{self, File, OpenOptions},
@@ -742,6 +742,8 @@ mod platform {
                 out.files.push(file);
             } else if is_cue(&relative) {
                 out.cue_files.push(file);
+            } else if is_sacd_candidate(&relative) {
+                out.sacd_files.push(file);
             }
         }
         Ok(())
@@ -771,6 +773,7 @@ mod platform {
         progress(out.entries, out.files_examined, out.files.len());
         out.files.sort_by(|a, b| a.relative.cmp(&b.relative));
         out.cue_files.sort_by(|a, b| a.relative.cmp(&b.relative));
+        out.sacd_files.sort_by(|a, b| a.relative.cmp(&b.relative));
         Ok(out)
     }
 

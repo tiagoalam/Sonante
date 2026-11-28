@@ -4,11 +4,21 @@ import * as equalizerAvailability from '../src/utils/equalizerAvailability.ts';
 import * as audioExperience from '../src/utils/audioExperience.ts';
 import test from 'node:test';import assert from 'node:assert/strict';import {readFileSync,writeFileSync,readdirSync} from 'node:fs';import ts from 'typescript';import React from 'react';import * as jsx from 'react/jsx-runtime';import * as icons from 'lucide-react';import i18next from 'i18next';import {renderToStaticMarkup} from 'react-dom/server';import * as math from '../src/utils/equalizer.ts';import * as graphMath from '../src/utils/equalizerGraph.ts';
 const i18n=i18next.createInstance();await i18n.init({lng:'en',resources:Object.fromEntries(['en','pt-BR'].map(l=>[l,{translation:JSON.parse(readFileSync(new URL(`../src/locales/${l}.json`,import.meta.url)))}]))});
-const compile=(file,deps)=>{const code=ts.transpileModule(readFileSync(new URL(`../src/${file}`,import.meta.url),'utf8'),{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;const ex={};new Function('require','exports',code)(n=>{if(n==='./eqNumbers')return numbers;if(n==='../utils/equalizerGraph')return graphMath;if(n==='../utils/equalizerAvailability')return equalizerAvailability;if(n==='./EqHelp')return {EqHelp:({title})=>React.createElement('button',{'aria-label':title},'?')};if(n==='./OpraCatalogBrowser')return {OpraCatalogBrowser:()=>null};if(n==='./EqNumberInput')return compile('components/EqNumberInput.tsx',{'react':React,'react/jsx-runtime':jsx,'./eqNumbers':numbers});if(n==='./AudioModeSelector')return compile('components/AudioModeSelector.tsx',{'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'lucide-react':icons,'react/jsx-runtime':jsx});if(n==='../utils/audioExperience')return audioExperience;assert.ok(n in deps,n);return deps[n]},ex);return ex;};
+const compile=(file,deps)=>{const code=ts.transpileModule(readFileSync(new URL(`../src/${file}`,import.meta.url),'utf8'),{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;const ex={};new Function('require','exports',code)(n=>{if(n==='./eqNumbers')return numbers;if(n==='../utils/equalizerGraph')return graphMath;if(n==='../utils/equalizerAvailability')return equalizerAvailability;if(n==='../../utils/equalizerAvailability')return equalizerAvailability;if(n==='./EqHelp')return {EqHelp:({title})=>React.createElement('button',{'aria-label':title},'?')};if(n==='./OpraCatalogBrowser')return {OpraCatalogBrowser:()=>null};if(n==='./EqNumberInput')return compile('components/EqNumberInput.tsx',{'react':React,'react/jsx-runtime':jsx,'./eqNumbers':numbers});if(n==='../../components/AudioModeSelector'||n==='./AudioModeSelector')return compile('components/AudioModeSelector.tsx',{'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'lucide-react':icons,'react/jsx-runtime':jsx});if(n==='../../utils/audioExperience'||n==='../utils/audioExperience')return audioExperience;if(n==='../../utils/equalizerBuiltinLabel'||n==='../utils/equalizerBuiltinLabel')return compile('utils/equalizerBuiltinLabel.ts',{});assert.ok(n in deps,n);return deps[n]},ex);return ex;};
 const off={in_path:false,revision:0,phase:'off',applied:null,error:null,pcm_rate:48000,pcm_channels:2,verified:false};const catalog=()=>({config:{schema_version:1,enabled:false,active_preset:{kind:'built_in',id:'flat'},user_presets:[]},revision:'fixture',built_ins:[math.flatPreset()],runtime:off,shared:true,runtime_available:true});
 const nodes=(tree,p)=>Array.isArray(tree)?tree.flatMap(n=>nodes(n,p)):!tree||typeof tree!=='object'?[]:[...(p(tree)?[tree]:[]),...nodes(tree.props?.children,p)];
 function host(service,props={}){let states=[],refs=[],effects=[],si=0,ri=0;const cleanups=[];const hooks={...React,default:React,useState:v=>{const i=si++;if(!(i in states))states[i]=typeof v==='function'?v():v;return[states[i],n=>states[i]=typeof n==='function'?n(states[i]):n]},useRef:v=>refs[ri++]??={current:v},useMemo:f=>f(),useCallback:f=>f,useEffect:f=>effects.push(f)};const graph=compile('components/EqGraph.tsx',{'react':{...React,useMemo:f=>f(),useRef:v=>({current:v})},'react/jsx-runtime':jsx,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'../utils/equalizer':math});const {EqualizerView}=compile('components/EqualizerView.tsx',{'react':hooks,'react/jsx-runtime':jsx,'lucide-react':icons,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'../services/equalizer':{equalizerService:service},'../utils/equalizer':math,'../utils/equalizerError':equalizerError,'./equalizer.css':{},'./EqGraph':graph,'./EqComparison':compile('components/EqComparison.tsx',{'react':React,'react/jsx-runtime':jsx,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'../services/equalizer':{equalizerService:service}}),'./EqLibrary':compile('components/EqLibrary.tsx',{'react':React,'react/jsx-runtime':jsx,'lucide-react':icons,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'../services/equalizer':{equalizerService:service},'../utils/equalizer':math,'./EqGraph':graph})});let mounted=false;return{render(extra={}){si=ri=0;effects=[];const tree=EqualizerView({shared:true,available:true,runtime:off,onConfigure(){},...props,...extra});if(!mounted){mounted=true;for(const f of effects){const cleanup=f();if(typeof cleanup==='function')cleanups.push(cleanup)}}return tree},unmount(){for(const f of cleanups)f()},states};}
 const flush=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};const by=(tree,text)=>nodes(tree,n=>n.type==='button'&&n.props.children===text)[0];
+test('retired built-in IDs resolve to one canonical option in the editor',()=>{
+ const {canonicalBuiltinId,canonicalPresetRef,groupPresetRefsByCanonical}=compile('utils/equalizerBuiltinLabel.ts',{});
+ const catalog={builtin_aliases:{style_reggae_v2:'style_deep_bass_v1',tone_dance_v3:'style_bass_v1'}};
+ assert.equal(canonicalBuiltinId(catalog,'style_reggae_v2'),'style_deep_bass_v1');
+ assert.deepEqual(canonicalPresetRef(catalog,{kind:'built_in',id:'tone_dance_v3'}),{kind:'built_in',id:'style_bass_v1'});
+ assert.deepEqual(canonicalPresetRef(catalog,{kind:'user',id:'personal'}),{kind:'user',id:'personal'});
+ assert.equal(canonicalBuiltinId(catalog,'style_rock_v2'),'style_rock_v2');
+ const groups=groupPresetRefsByCanonical(catalog,[{kind:'built_in',id:'style_reggae_v2'},{kind:'built_in',id:'style_deep_bass_v1'},{kind:'user',id:'personal'}]);
+ assert.deepEqual(groups.map(group=>[group.key,group.references.length]),[['built_in:style_deep_bass_v1',2],['user:personal',1]]);
+});
 test('graph uses an adaptive dB scale, shares pointer and point coordinates, and honestly expands protected gain',()=>{
  const ref={current:null},changes=[],added=[];const {EqGraph}=compile('components/EqGraph.tsx',{'react':{useRef:()=>ref,useMemo:f=>f(),useState:v=>[v,()=>{}],useEffect:()=>{}},'react/jsx-runtime':jsx,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'../utils/equalizer':math});
  const p=math.flatPreset();p.bands[0].enabled=true;p.bands[0].gain_db=12;
@@ -42,16 +52,38 @@ test('graph safely maps per-filter gains through ±15 dB and expands for stacked
   for(const pair of path.replace(/[ML]/g,' ').trim().split(/\s+/)){const [x,y]=pair.split(',').map(Number);assert.ok(Number.isFinite(x)&&Number.isFinite(y));assert.ok(y>=28-1e-7&&y<=296+1e-7);}
  }
 });
-test('Style and Mood choices render translated groups, retain homonymous users and only select on intent',async()=>{
- const legacy=JSON.parse(readFileSync(new URL('../src-tauri/src/equalizer_builtin_legacy_v1.json',import.meta.url),'utf8'));
- const fresh=JSON.parse(readFileSync(new URL('fixtures/equalizer-collection.json',import.meta.url),'utf8')).map(c=>c.preset);
- const data=catalog();data.built_ins=[...legacy,...fresh];data.config.user_presets=[{...math.flatPreset(),id:'user_rock',name:'Rock'}];
- data.builtin_groups=[{id:'reference',preset_ids:['flat']},{id:'styles',preset_ids:fresh.filter(p=>p.id.startsWith('style_')).map(p=>p.id)},{id:'moods',preset_ids:[...fresh.filter(p=>p.id.startsWith('mood_')).map(p=>p.id),'voices_v2']},{id:'tonal',preset_ids:['gentle_bass_v2','smooth_v2','light_loudness_v2']},{id:'legacy',preset_ids:['style_rock']}];
- const calls=[];const h=host({get:async()=>data,edit:async(revision,edit)=>{calls.push(edit);assert.equal(edit.action,'select');data.config.active_preset=edit.reference;return data},apply:async()=>{throw Error('Selection must not apply')}});h.render();await flush();
- for(const lang of ['en','pt-BR']){await i18n.changeLanguage(lang);let tree=h.render();let library=nodes(tree,n=>n.type?.name==='EqLibrary')[0];assert.ok(library,'the single editor keeps its library at the bottom');assert.equal(library.props.catalog,data);assert.equal(library.props.draft,h.states[1]);const select=nodes(tree,n=>n.type==='select'&&n.props['aria-label']===i18n.t('equalizer.preset'))[0];assert.ok(select,'preset selection remains beside the editor controls');const groups=nodes(tree,n=>n.type==='optgroup');assert.deepEqual(groups.map(g=>g.props.label),['reference','styles','moods','tonal','legacy','user'].map(id=>i18n.t('equalizer.groups.'+id)));const options=nodes(tree,n=>n.type==='option'&&n.props.value?.startsWith('{'));assert.equal(options.length,17);assert.equal(new Set(options.map(o=>o.props.value)).size,17);assert.equal(options.filter(o=>o.props.children==='Rock').length,3);
-  for(const reference of [{kind:'built_in',id:'style_rock_v2'},{kind:'built_in',id:'mood_cozy_v2'},{kind:'built_in',id:'style_rock'},{kind:'user',id:'user_rock'}]){select.props.onChange({target:{value:JSON.stringify(reference)}});await flush();tree=h.render();assert.deepEqual(data.config.active_preset,reference);assert.equal(h.states[1].id,reference.id);assert.equal(h.states[5],null);assert.equal(nodes(tree,n=>n.props?.['data-eq-preset-description']!==undefined).length,reference.kind==='built_in'?1:0);}
+test('catalog shows 19 canonical built-ins and displays a saved alias as its destination',async()=>{
+ const visibleIds=['flat','style_rock_v2','style_metal_v1','style_jazz_v2','style_acoustic_v2','style_pop_v2','tone_classic_v3','style_electronic_v2','tone_hip_hop_v3','style_bass_v1','style_deep_bass_v1','voices_v2','style_clear_v1','smooth_v2','style_movie_v1','mood_balanced_v2','mood_relaxing_v2','mood_energetic_v2','mood_cozy_v2'];
+ const names=JSON.parse(readFileSync(new URL('../src/locales/en.json',import.meta.url),'utf8')).equalizer.builtin;
+ const makePreset=id=>({...math.flatPreset(),id,name:names[id]});
+ const data=catalog();data.built_ins=visibleIds.map(makePreset);data.builtin_aliases={style_reggae_v2:'style_deep_bass_v1',tone_dance_v3:'style_bass_v1'};
+ data.builtin_groups=[{id:'reference',preset_ids:['flat']},{id:'styles',preset_ids:visibleIds.filter(id=>id!=='flat'&&id!=='smooth_v2'&&!id.startsWith('mood_'))},{id:'moods',preset_ids:visibleIds.filter(id=>id.startsWith('mood_'))},{id:'tonal',preset_ids:['smooth_v2']}];
+ data.config.active_preset={kind:'built_in',id:'style_reggae_v2'};data.config.user_presets=[{...math.flatPreset(),id:'user_rock',name:'Rock'}];
+ const originalReference={...data.config.active_preset};const calls=[];
+ const h=host({get:async()=>data,edit:async(revision,edit)=>{calls.push(edit);assert.equal(edit.action,'select');data.config.active_preset=edit.reference;return data},apply:async()=>{throw Error('Selection must not apply')}});h.render();await flush();
+ for(const lang of ['en','pt-BR']){
+  await i18n.changeLanguage(lang);let tree=h.render();
+  const select=nodes(tree,n=>n.type==='select'&&n.props['aria-label']===i18n.t('equalizer.preset'))[0];
+  const expectedActiveId=lang==='en'?'style_deep_bass_v1':'style_metal_v1';
+  assert.equal(select.props.value,JSON.stringify({kind:'built_in',id:expectedActiveId}));
+  assert.equal(h.states[1].id,expectedActiveId,'the draft resolves with the canonical curve');
+  const groups=nodes(tree,n=>n.type==='optgroup');
+  assert.deepEqual(groups.map(g=>g.props.label),['reference','styles','moods','tonal','user'].map(id=>i18n.t('equalizer.groups.'+id)));
+  const options=nodes(tree,n=>n.type==='option'&&n.props.value?.startsWith('{'));
+  const builtinOptions=options.filter(option=>JSON.parse(option.props.value).kind==='built_in');
+  assert.equal(builtinOptions.length,19);assert.equal(new Set(builtinOptions.map(option=>option.props.value)).size,19);
+  assert.equal(builtinOptions.filter(option=>JSON.parse(option.props.value).id==='mood_balanced_v2').length,1);
+  assert.equal(groups.find(group=>group.props.label===i18n.t('equalizer.groups.moods')).props.children.length,4);
+  assert.equal(builtinOptions.filter(option=>option.props.children===i18n.t('equalizer.builtin.style_rock_v2')).length,1);
+  assert.equal(options.filter(option=>option.props.children==='Rock').length,2,'the personal homonym remains separate from the built-in');
+  assert.equal(options.some(option=>String(option.props.children).includes('style_reggae_v2')),false);
+  if(lang==='en')assert.equal(data.config.active_preset.id,'style_reggae_v2','catalog display does not rewrite the saved reference');
+  assert.equal(nodes(tree,node=>node.props?.['data-eq-preset-description']!==undefined).length,1);
+  select.props.onChange({target:{value:JSON.stringify({kind:'built_in',id:'style_metal_v1'})}});await flush();tree=h.render();
+  assert.equal(data.config.active_preset.id,'style_metal_v1','only explicit selection saves a canonical ID');
  }
- assert.equal(calls.length,8);assert.ok(calls.every(c=>c.action==='select'));h.unmount();await i18n.changeLanguage('en');
+ assert.equal(calls.length,2);assert.ok(calls.every(call=>call.action==='select'));assert.notEqual(originalReference.id,data.config.active_preset.id);
+ h.unmount();await i18n.changeLanguage('en');
 });
 test('natural factory collection preserves identities and moderate shapes with the exact Rust budget',()=>{
  const cases=JSON.parse(readFileSync(new URL('fixtures/equalizer-collection.json',import.meta.url),'utf8'));assert.equal(cases.length,14);const signatures=[];
@@ -81,6 +113,42 @@ test('EqualizerView exposes ±15 dB, associates inline gain errors outside the s
  h.unmount();await i18n.changeLanguage('en');
 });
 test('load and draft edits do not activate; explicit Apply sends one complete draft',async()=>{const calls=[];const data=catalog();const h=host({get:async()=>{calls.push('get');return data},apply:async(...v)=>{calls.push(['apply',...v]);return{runtime:{...off,revision:2,phase:'ready',applied:v[1],verified:true},audioRoute:null}}});h.render();await flush();let tree=h.render();assert.deepEqual(calls,['get']);nodes(tree,n=>n.type==='button'&&Array.isArray(n.props.children)&&n.props.children.includes(i18n.t('equalizer.addBand')))[0].props.onClick();tree=h.render();nodes(tree,n=>n.props.min===-15&&n.props.max===15&&n.props.onValueChange)[0].props.onValueChange(3);tree=h.render();assert.deepEqual(calls,['get']);by(tree,i18n.t('equalizer.apply')).props.onClick();await flush();assert.deepEqual(calls.map(v=>Array.isArray(v)?v[0]:v),['get','apply','get']);assert.equal(calls[1][1],true);assert.equal(calls[1][2].bands[0].gain_db,3);h.render({runtime:off});assert.equal(h.states[6].revision,2);h.unmount();});
+test('saved personal preamp at -24 dB remains editable and unlocks after Apply before catalog refresh',async()=>{
+ const data=catalog(),saved={...math.flatPreset(),id:'personal-low-gain',name:'Personal low gain',preamp_db:-24};
+ data.config.active_preset={kind:'user',id:saved.id};data.config.user_presets=[saved];let reads=0,finishRefresh;const applied=[];
+ const service={get:async()=>{reads++;if(reads===1)return data;return new Promise(resolve=>{finishRefresh=resolve})},apply:async(...args)=>{applied.push(args);return{runtime:{...off,revision:4,phase:'ready',applied:args[1],verified:true},audioRoute:null}}};
+ const h=host(service);h.render();await flush();let tree=h.render();
+ const slider=()=>nodes(h.render(),n=>n.type==='input'&&n.props.type==='range'&&n.props['aria-label']===i18n.t('equalizer.preamp'))[0];
+ assert.equal(slider().props.value,-24);assert.equal(slider().props.disabled,false);
+ const summary=nodes(tree,n=>n.props?.['data-eq-protection']!==undefined)[0];
+ assert.equal(summary.props.children,i18n.t('equalizer.manualGainNoReduction',{requested:'-24'}));
+ slider().props.onChange({target:{value:'-23.5'}});tree=h.render();assert.equal(h.states[1].preamp_db,-23.5);
+ const preampLabel=nodes(tree,n=>n.type==='label'&&n.props.htmlFor==='equalizer-preamp-range')[0];
+ const numberField=nodes(tree,n=>typeof n.type==='function'&&n.props?.['aria-label']===i18n.t('equalizer.preampValue'))[0];
+ assert.ok(preampLabel);assert.equal(numberField.props.disabled,false);assert.equal(numberField.props.min,-24);assert.equal(numberField.props.max,12);
+ numberField.props.onValueChange(-23.25);assert.equal(h.states[1].preamp_db,-23.25);tree=h.render();
+ assert.equal(data.config.user_presets[0].preamp_db,-24,'draft editing does not rewrite the saved personal preset');
+ by(tree,i18n.t('equalizer.apply')).props.onClick();await flush();tree=h.render();
+ assert.equal(applied.length,1);assert.equal(applied[0][1].preamp_db,-23.25);assert.equal(h.states[6].applied.preamp_db,-23.25);
+ assert.equal(slider().props.disabled,false,'catalog refresh is not part of the audio-apply lock');
+ slider().props.onChange({target:{value:'-22.5'}});assert.equal(h.states[1].preamp_db,-22.5);
+ finishRefresh(data);await flush();assert.equal(h.states[1].preamp_db,-22.5,'a late catalog refresh must not replace the newer editable draft');
+ assert.equal(data.config.user_presets[0].preamp_db,-24);h.unmount();
+});
+test('editing an embedded preset changes only its draft and leaves the embedded entry read-only',async()=>{
+ const data=catalog(),calls=[];const h=host({get:async()=>data,apply:async(...args)=>{calls.push(args);return{runtime:{...off,revision:2,phase:'ready',applied:args[1],verified:true}}}});
+ h.render();await flush();let tree=h.render();const slider=nodes(tree,n=>n.type==='input'&&n.props.type==='range'&&n.props['aria-label']===i18n.t('equalizer.preamp'))[0];
+ slider.props.onChange({target:{value:'-2'}});tree=h.render();assert.equal(h.states[1].preamp_db,-2);assert.equal(data.built_ins[0].preamp_db,0);
+ assert.equal(by(tree,i18n.t('equalizer.save')).props.disabled,true,'the built-in definition cannot be overwritten');
+ by(tree,i18n.t('equalizer.apply')).props.onClick();await flush();assert.equal(calls[0][1].preamp_db,-2);assert.equal(data.built_ins[0].preamp_db,0);h.unmount();
+});
+test('gain status separates manual gain from automatic protection only when it applies',async()=>{
+ const h=host({get:async()=>catalog()});h.render();await flush();let tree=h.render(),summary=nodes(tree,n=>n.props?.['data-eq-protection']!==undefined)[0];
+ assert.equal(summary.props.children,i18n.t('equalizer.manualAndAutomaticGain',{requested:'0',attenuation:'1',effective:'-1'}));
+ const slider=nodes(tree,n=>n.type==='input'&&n.props.type==='range'&&n.props['aria-label']===i18n.t('equalizer.preamp'))[0];slider.props.onChange({target:{value:'6'}});tree=h.render();summary=nodes(tree,n=>n.props?.['data-eq-protection']!==undefined)[0];
+ assert.equal(summary.props.children,i18n.t('equalizer.manualAndAutomaticGain',{requested:'6',attenuation:'7',effective:'-1'}));
+ assert.doesNotMatch(summary.props.children,/After Apply|Após Aplicar/);h.unmount();
+});
 test('Direct disables activation; ten accessible bands and translated UI in both languages',async()=>{const calls=[];const h=host({get:async()=>catalog(),apply:async()=>calls.push('apply')},{shared:false});h.render();await flush();for(const lang of ['en','pt-BR']){await i18n.changeLanguage(lang);const tree=h.render();assert.equal(by(tree,i18n.t('equalizer.apply')).props.disabled,true);assert.equal(nodes(tree,n=>n.type==='input'&&n.props.type==='checkbox'&&n.props['aria-label']!==i18n.t('equalizer.showGlobalGain')).length,0);assert.ok(nodes(tree,n=>n.type==='select'&&n.props['aria-label']===i18n.t('equalizer.selectBand')).length);const html=renderToStaticMarkup(tree);assert.doesNotMatch(html,/equalizer\.[a-z]/);assert.match(html,/aria-label/);}assert.deepEqual(calls,[]);h.unmount();await i18n.changeLanguage('en');});
 test('unmount ignores late catalog; corrupt store never defaults into writable catalog',async()=>{let done;const h=host({get:()=>new Promise(r=>done=r)});h.render();h.unmount();done(catalog());await flush();assert.equal(h.states[0],null);const broken=host({get:async()=>{throw Error('broken')}});broken.render();await flush();assert.equal(broken.states[0],null);assert.equal(broken.states[5],'EQ_UNCONFIRMED');assert.equal(nodes(broken.render(),n=>n.type==='select').length,0);broken.unmount();});
 test('IPC service uses explicit payloads without reads or transport commands',async()=>{const calls=[];const {equalizerService:s}=compile('services/equalizer.ts',{'@tauri-apps/api/core':{invoke:async(...args)=>calls.push(args)}});await s.apply(true,math.flatPreset());await s.edit('rev',{action:'select',reference:{kind:'built_in',id:'flat'}});assert.deepEqual(calls.map(c=>c[0]),['apply_equalizer','edit_equalizer']);assert.equal(calls[1][1].expectedRevision,'rev');});
@@ -92,6 +160,17 @@ test('points have log coordinates, keyboard fine steps, ten reusable identities 
  assert.equal(math.xFrequency(-10),20);assert.equal(math.xFrequency(10),20000);
  const p=math.flatPreset();let b=p.bands[0];assert.ok(math.movePoint(b,'ArrowRight',true).frequency_hz>b.frequency_hz);assert.ok(math.movePoint(b,'ArrowRight',true).frequency_hz<math.movePoint(b,'ArrowRight').frequency_hz);assert.equal(math.movePoint({...b,gain_db:15},'ArrowUp').gain_db,15);
  let budget=math.protection(p);assert.ok(budget.effective_preamp_db<=-1);const flatGain=budget.effective_preamp_db;p.preamp_db=12;budget=math.protection(p);assert.equal(budget.effective_preamp_db,flatGain);assert.equal(budget.attenuation_db,12-flatGain);for(const b of p.bands){b.enabled=true;b.frequency_hz=997;b.gain_db=12;}assert.equal(math.protection(p),null);
+});
+
+test('negative preamp reports only additional automatic attenuation and keeps the strict rate budget',()=>{
+ const p=math.flatPreset();
+ let budget=math.protection(p,48000);assert.ok(budget);assert.equal(budget.effective_preamp_db,-1);assert.equal(budget.attenuation_db,1);
+ p.preamp_db=-6;budget=math.protection(p,48000);assert.ok(budget);assert.equal(budget.effective_preamp_db,-6);assert.equal(budget.attenuation_db,0);
+ p.preamp_db=6;budget=math.protection(p,48000);assert.ok(budget);assert.equal(budget.effective_preamp_db,-1);assert.equal(budget.attenuation_db,7);
+ p.preamp_db=-6;p.bands[0].enabled=true;p.bands[0].frequency_hz=1000;p.bands[0].q=.707;p.bands[0].gain_db=12;
+ budget=math.protection(p,48000);assert.ok(budget);assert.ok(budget.effective_preamp_db < -6);assert.ok(budget.attenuation_db>0);
+ p.preamp_db=-24;budget=math.protection(p,48000);assert.ok(budget);assert.equal(budget.effective_preamp_db,-24);assert.equal(budget.attenuation_db,0);
+ for(const rate of [44100,48000,96000,192000]){const flat=math.flatPreset();flat.preamp_db=-6;const atRate=math.protection(flat,rate);assert.ok(atRate);assert.ok(atRate.effective_preamp_db<=-6);assert.ok(atRate.effective_preamp_db+atRate.filter_bound_db+atRate.resampler_bound_db<=atRate.ceiling_db+1e-9);assert.ok(Math.abs(atRate.attenuation_db-(-6-atRate.effective_preamp_db))<1e-10);}
 });
 test('actual editor adds/removes/reuses slots without IPC and discards back to applied settings',async()=>{
  const calls=[];const h=host({get:async()=>catalog(),apply:async()=>calls.push('unexpected')});h.render();await flush();const add=tree=>nodes(tree,n=>n.type==='button'&&Array.isArray(n.props.children)&&n.props.children.includes(i18n.t('equalizer.addBand')))[0];

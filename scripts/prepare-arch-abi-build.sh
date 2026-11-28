@@ -68,7 +68,7 @@ fi
 
 pacman --config "$config" -Syyuu --noconfirm --needed --ignore=archlinux-keyring \
   curl git nodejs npm rust python file binutils gtk3 webkit2gtk-4.1 \
-  alsa-lib alsa-utils openssl xdg-utils xdg-desktop-portal desktop-file-utils
+  alsa-lib alsa-utils libbsd openssl xdg-utils xdg-desktop-portal desktop-file-utils
 
 if foreign="$(pacman --config "$config" -Qm 2>&1)"; then
   :

@@ -27,31 +27,43 @@ const { DirectVolumeChoiceDialog } = compile("components/DirectVolumeChoiceDialo
 });
 
 test("Direct confirmation keeps concise bilingual device, volume and resume guidance", async () => {
-  for (const language of ["pt-BR", "en"]) {
-    dictionary = JSON.parse(readFileSync(new URL(`../src/locales/${language}.json`, import.meta.url), "utf8"));
-    const answer = prompt.requestDirectVolumeChoice();
-    const html = renderToStaticMarkup(React.createElement(DirectVolumeChoiceDialog));
-    assert.ok(html.includes(t("player.directVolumeChoiceTitle")));
-    assert.ok(html.includes(t("player.directVolumeChoiceDescription")));
-    assert.ok(html.includes(t("player.directVolumeChoiceSafety")));
-    assert.ok(html.includes(t("player.directVolumeChoiceCancel")));
-    assert.ok(html.includes(t("player.directVolumeChoiceContinue")));
-    assert.ok(!html.includes(t("audioExperience.directAvailabilityNotice")), "the duplicate availability paragraph is omitted");
-    prompt.respondToDirectVolumeChoice(true);
-    assert.equal(await answer, true);
+  // Server rendering does not run useSyncExternalStore subscriptions, so
+  // model the mounted presenter explicitly while inspecting its open state.
+  const unsubscribe = prompt.subscribeDirectVolumeChoicePrompt(() => {});
+  try {
+    for (const language of ["pt-BR", "en"]) {
+      dictionary = JSON.parse(readFileSync(new URL(`../src/locales/${language}.json`, import.meta.url), "utf8"));
+      const answer = prompt.requestDirectVolumeChoice();
+      const html = renderToStaticMarkup(React.createElement(DirectVolumeChoiceDialog));
+      assert.ok(html.includes(t("player.directVolumeChoiceTitle")));
+      assert.ok(html.includes(t("player.directVolumeChoiceDescription")));
+      assert.ok(html.includes(t("player.directVolumeChoiceSafety")));
+      assert.ok(html.includes(t("player.directVolumeChoiceCancel")));
+      assert.ok(html.includes(t("player.directVolumeChoiceContinue")));
+      assert.ok(!html.includes(t("audioExperience.directAvailabilityNotice")), "the duplicate availability paragraph is omitted");
+      prompt.respondToDirectVolumeChoice(true);
+      assert.equal(await answer, true);
+    }
+  } finally {
+    unsubscribe();
   }
 });
 
 test("confirmation requests remain serialized and cancellation resolves before the next prompt", async () => {
-  const first = prompt.requestDirectVolumeChoice(), second = prompt.requestDirectVolumeChoice();
-  assert.equal(prompt.getDirectVolumeChoicePromptSnapshot().open, true);
-  prompt.respondToDirectVolumeChoice(false);
-  assert.equal(await first, false);
-  await Promise.resolve();
-  assert.equal(prompt.getDirectVolumeChoicePromptSnapshot().open, true);
-  prompt.respondToDirectVolumeChoice(true);
-  assert.equal(await second, true);
-  assert.equal(prompt.getDirectVolumeChoicePromptSnapshot().open, false);
+  const unsubscribe = prompt.subscribeDirectVolumeChoicePrompt(() => {});
+  try {
+    const first = prompt.requestDirectVolumeChoice(), second = prompt.requestDirectVolumeChoice();
+    assert.equal(prompt.getDirectVolumeChoicePromptSnapshot().open, true);
+    prompt.respondToDirectVolumeChoice(false);
+    assert.equal(await first, false);
+    await Promise.resolve();
+    assert.equal(prompt.getDirectVolumeChoicePromptSnapshot().open, true);
+    prompt.respondToDirectVolumeChoice(true);
+    assert.equal(await second, true);
+    assert.equal(prompt.getDirectVolumeChoicePromptSnapshot().open, false);
+  } finally {
+    unsubscribe();
+  }
 });
 
 test("App mounts the dialog and Direct authorization no longer calls the native confirmation window", () => {

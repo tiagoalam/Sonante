@@ -10,6 +10,7 @@ import ts from "typescript";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { localLibrarySelectorPresentation } from "./localLibraryScope.ts";
+import { canPlayLocalAlbum } from "./sacdPlaybackAvailability.ts";
 
 const localSource = readFileSync(new URL("../components/LocalBrowserView.tsx", import.meta.url), "utf8");
 const plexSource = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
@@ -273,7 +274,7 @@ function renderGenreBranch(source, variable, end, bindings) {
   const from = source.indexOf(start, source.indexOf(variable === "viewMode" ? 'ref={setScrollContainer}' : 'items={selectedPlexYearAlbums}'));
   assert.ok(from >= 0);
   const expression = source.slice(from + start.length, source.indexOf(end, from));
-  return compile(expression, { React, AlbumGenreGrid, t: (key, values) => values?.count !== undefined ? `${key}:${values.count}` : key, ...bindings });
+  return compile(expression, { React, AlbumGenreGrid, canPlayLocalAlbum, t: (key, values) => values?.count !== undefined ? `${key}:${values.count}` : key, ...bindings });
 }
 
 test("Local genre page reuses the virtual grid and real album identities, isolated from other views", () => {

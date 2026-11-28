@@ -5,11 +5,12 @@ import { albumAddedDate } from "../utils/albumPresentation";
 interface Props {
   title: string; artist: string; year?: string; trackCount?: number | null; discCount?: number;
   genres?: readonly string[]; library?: string | null; addedAt?: string | null;
+  mediaBadge?: string;
   detailed: boolean; artwork?: ReactNode; favorite: boolean; readable: boolean; playable: boolean; favoriteDisabled?: boolean;
   onOpen: ()=>void; onPlay: (event: React.MouseEvent)=>void; onFavorite: (event: React.MouseEvent)=>void;
   queueAction: ReactNode; artistAction?: ReactNode;
 }
-export function AlbumCatalogRow({title,artist,year,trackCount,discCount,genres,library,addedAt,detailed,artwork,favorite,readable,playable,favoriteDisabled=false,onOpen,onPlay,onFavorite,queueAction,artistAction}: Props) {
+export function AlbumCatalogRow({title,artist,year,trackCount,discCount,genres,library,addedAt,mediaBadge,detailed,artwork,favorite,readable,playable,favoriteDisabled=false,onOpen,onPlay,onFavorite,queueAction,artistAction}: Props) {
  const {t,i18n}=useTranslation(); const added=detailed?albumAddedDate(addedAt,i18n.language):null;
  return <div className="group flex h-full min-w-0 items-center gap-3 border-b border-[color:var(--theme-border-soft,#272727)] px-2 py-2 hover:bg-[var(--theme-surface-raised,#202020)] sm:px-3">
   <button type="button" disabled={!readable} onClick={onOpen} className="flex min-w-0 flex-1 items-center gap-3 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-default">
@@ -19,6 +20,7 @@ export function AlbumCatalogRow({title,artist,year,trackCount,discCount,genres,l
      <span className="block truncate text-sm font-semibold text-[color:var(--theme-fg-primary,#fff)]" title={title}>{title}</span>
      {!artistAction && <span className="block truncate text-xs text-[color:var(--theme-fg-secondary,#aaa)] sm:self-center" title={artist}>{artist}</span>}
     </span>
+    {mediaBadge&&<span className="mt-1 block truncate text-[10px] font-semibold text-[color:var(--theme-fg-accent,#E5A00D)]">{mediaBadge}</span>}
     <span className="mt-1 flex max-h-10 flex-wrap gap-x-3 gap-y-0.5 overflow-hidden text-[11px] text-[color:var(--theme-fg-muted,#888)]">
      {year&&<span>{year}</span>}{trackCount != null&&<span>{t('localBrowser.trackCount',{count:trackCount})}</span>}
      {detailed&&<>

@@ -1,0 +1,183 @@
+{
+  "source": {
+    "commit": "0cc4310f97181e40be142d11b103f696f8b36ce3",
+    "tree": "6b99e24d9bfc0fbdb6611cb7324b592738163d83",
+    "epoch": 1795893562,
+    "version": "0.7.4",
+    "assembler_commit": "0cc4310f97181e40be142d11b103f696f8b36ce3",
+    "public_source_tag": "v0.7.4",
+    "public_source_archive": "https://github.com/tiagoalam/Sonante/archive/refs/tags/v0.7.4.tar.gz"
+  },
+  "packages": [
+    {
+      "schema": 1,
+      "version": "0.7.4",
+      "revision": "1",
+      "variant": "ubuntu",
+      "source_commit": "0cc4310f97181e40be142d11b103f696f8b36ce3",
+      "source_tree": "6b99e24d9bfc0fbdb6611cb7324b592738163d83",
+      "base_installer_sha256": "b2b5c9273685b9efde527741e9b05ac3f83dade625a9ab0ecbcff3c7a77237c2",
+      "application_sha256": "23f2c11e9bec14a8ea35c34b0d370f132d5da31ff8d3deb1f8e3a776380eddd3",
+      "compiled_descriptor_sha256": "1929d2b73360e67cd8d5ada4f785acf8f6af1b0877f3bd3c8f71375b723ab6d4",
+      "runtime_pins_unchanged": true,
+      "minimum_glibc": "2.35",
+      "ELF_files_checked": 100,
+      "source_materials": [
+        {
+          "filename": "runtime-source-materials-consumer-clock.tar.zst",
+          "url": "https://github.com/tiagoalam/Sonante/releases/download/v0.5.5/runtime-source-materials-consumer-clock.tar.zst",
+          "sha256": "0b0f8a91f965711398a36b912b7ae8d193c1230622fd14d67f8c3a8c5e503af6",
+          "bytes": 272635700
+        },
+        {
+          "filename": "fedora-compat-source-materials-20261020.3.tar.zst",
+          "url": "https://github.com/tiagoalam/Sonante/releases/download/v0.5.5/fedora-compat-source-materials-20261020.3.tar.zst",
+          "sha256": "b6ed25e1c11614ab5e07c3112710f9309a1ad211a321d05220dc18c187880533",
+          "bytes": 1071301
+        },
+        {
+          "filename": "libshout3_2.4.5-1build3_amd64.deb",
+          "url": "https://us.archive.ubuntu.com/ubuntu/pool/main/libs/libshout/libshout3_2.4.5-1build3_amd64.deb",
+          "sha256": "f86e092281d9bb7083aeea388d0830a15fec24b29ec26f17cc63e879f1fce5c7",
+          "bytes": 54468
+        },
+        {
+          "filename": "libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
+          "url": "https://archive.ubuntu.com/ubuntu/pool/universe/libs/libssh2/libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
+          "sha256": "349febf164139d7b0433e16cfb91b763bc1a87c806b1fa9e584ac57e827f9d71",
+          "bytes": 109942
+        },
+        {
+          "filename": "libsndio7.0_1.8.1-1.1_amd64.deb",
+          "url": "https://us-east-1.clouds.archive.ubuntu.com/ubuntu/ubuntu/pool/universe/s/sndio/libsndio7.0_1.8.1-1.1_amd64.deb",
+          "sha256": "80cde4ad8d384bf34022b0b40071081c8a211fdca2edd81ca310eb99b46ef742",
+          "bytes": 29346
+        },
+        {
+          "filename": "libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb",
+          "url": "https://archive.ubuntu.com/ubuntu/pool/main/libt/libtheora/libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb",
+          "sha256": "549485bfe7ad431b387aa084fd0e088b025feb3dcdb77a5a1d130b29a62875dd",
+          "bytes": 209030
+        }
+      ],
+      "validation": "Encoded payload, dependency, descriptor, runtime hash and ELF ABI checks; no installation or hardware execution.",
+      "package": "sonante_0.7.4-1_amd64.deb",
+      "package_sha256": "d3d905879e4ad02d986a25e67bd79daa59b0ad23502479433b47ba85ab3e7643",
+      "package_bytes": 87763976
+    },
+    {
+      "schema": 1,
+      "version": "0.7.4",
+      "revision": "1",
+      "variant": "fedora",
+      "source_commit": "0cc4310f97181e40be142d11b103f696f8b36ce3",
+      "source_tree": "6b99e24d9bfc0fbdb6611cb7324b592738163d83",
+      "base_installer_sha256": "0f76dd33c190fbdca1c4b76b56c8e85e31213b6b095d85a34fdfa15f80cd91a8",
+      "application_sha256": "82cc6d41f045c0920bf995c256b563583271525bc76ac2636bc5c09e33006707",
+      "compiled_descriptor_sha256": "c93f1ac2dc06a8dcee5101858381efc265c3907e50dc2a334a11d293a21cf02f",
+      "runtime_pins_unchanged": true,
+      "minimum_glibc": "2.35",
+      "ELF_files_checked": 98,
+      "source_materials": [
+        {
+          "filename": "runtime-source-materials-consumer-clock.tar.zst",
+          "url": "https://github.com/tiagoalam/Sonante/releases/download/v0.5.5/runtime-source-materials-consumer-clock.tar.zst",
+          "sha256": "0b0f8a91f965711398a36b912b7ae8d193c1230622fd14d67f8c3a8c5e503af6",
+          "bytes": 272635700
+        },
+        {
+          "filename": "fedora-compat-source-materials-20261020.3.tar.zst",
+          "url": "https://github.com/tiagoalam/Sonante/releases/download/v0.5.5/fedora-compat-source-materials-20261020.3.tar.zst",
+          "sha256": "b6ed25e1c11614ab5e07c3112710f9309a1ad211a321d05220dc18c187880533",
+          "bytes": 1071301
+        },
+        {
+          "filename": "libshout3_2.4.5-1build3_amd64.deb",
+          "url": "https://us.archive.ubuntu.com/ubuntu/pool/main/libs/libshout/libshout3_2.4.5-1build3_amd64.deb",
+          "sha256": "f86e092281d9bb7083aeea388d0830a15fec24b29ec26f17cc63e879f1fce5c7",
+          "bytes": 54468
+        },
+        {
+          "filename": "libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
+          "url": "https://archive.ubuntu.com/ubuntu/pool/universe/libs/libssh2/libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
+          "sha256": "349febf164139d7b0433e16cfb91b763bc1a87c806b1fa9e584ac57e827f9d71",
+          "bytes": 109942
+        },
+        {
+          "filename": "libsndio7.0_1.8.1-1.1_amd64.deb",
+          "url": "https://us-east-1.clouds.archive.ubuntu.com/ubuntu/ubuntu/pool/universe/s/sndio/libsndio7.0_1.8.1-1.1_amd64.deb",
+          "sha256": "80cde4ad8d384bf34022b0b40071081c8a211fdca2edd81ca310eb99b46ef742",
+          "bytes": 29346
+        },
+        {
+          "filename": "libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb",
+          "url": "https://archive.ubuntu.com/ubuntu/pool/main/libt/libtheora/libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb",
+          "sha256": "549485bfe7ad431b387aa084fd0e088b025feb3dcdb77a5a1d130b29a62875dd",
+          "bytes": 209030
+        }
+      ],
+      "validation": "Encoded payload, dependency, descriptor, runtime hash and ELF ABI checks; no installation or hardware execution.",
+      "package": "sonante-0.7.4-1.x86_64.rpm",
+      "package_sha256": "ca53742ffa4911f97bcfe015251e75e93763defd91dc7a0b45baf5207640ee79",
+      "package_bytes": 86739825
+    },
+    {
+      "schema": 1,
+      "version": "0.7.4",
+      "revision": "1",
+      "variant": "arch",
+      "source_commit": "0cc4310f97181e40be142d11b103f696f8b36ce3",
+      "source_tree": "6b99e24d9bfc0fbdb6611cb7324b592738163d83",
+      "base_installer_sha256": "c00bb1acc2a4a2f0d126501e1407773e90cbd48ae36d051519f1272c3a0aabc4",
+      "application_sha256": "6841197a647857ca8041df907521e06001cc5acfb6592215d9ea857121f4b9c8",
+      "compiled_descriptor_sha256": "7339e38f334e1a4c798b687ec6a2727599fff63bc2be46210f3c81339bf0719c",
+      "runtime_pins_unchanged": true,
+      "minimum_glibc": "2.43",
+      "ELF_files_checked": 101,
+      "source_materials": [
+        {
+          "filename": "runtime-source-materials-consumer-clock.tar.zst",
+          "url": "https://github.com/tiagoalam/Sonante/releases/download/v0.5.5/runtime-source-materials-consumer-clock.tar.zst",
+          "sha256": "0b0f8a91f965711398a36b912b7ae8d193c1230622fd14d67f8c3a8c5e503af6",
+          "bytes": 272635700
+        },
+        {
+          "filename": "fedora-compat-source-materials-20261020.3.tar.zst",
+          "url": "https://github.com/tiagoalam/Sonante/releases/download/v0.5.5/fedora-compat-source-materials-20261020.3.tar.zst",
+          "sha256": "b6ed25e1c11614ab5e07c3112710f9309a1ad211a321d05220dc18c187880533",
+          "bytes": 1071301
+        },
+        {
+          "filename": "libshout3_2.4.5-1build3_amd64.deb",
+          "url": "https://us.archive.ubuntu.com/ubuntu/pool/main/libs/libshout/libshout3_2.4.5-1build3_amd64.deb",
+          "sha256": "f86e092281d9bb7083aeea388d0830a15fec24b29ec26f17cc63e879f1fce5c7",
+          "bytes": 54468
+        },
+        {
+          "filename": "libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
+          "url": "https://archive.ubuntu.com/ubuntu/pool/universe/libs/libssh2/libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
+          "sha256": "349febf164139d7b0433e16cfb91b763bc1a87c806b1fa9e584ac57e827f9d71",
+          "bytes": 109942
+        },
+        {
+          "filename": "libsndio7.0_1.8.1-1.1_amd64.deb",
+          "url": "https://us-east-1.clouds.archive.ubuntu.com/ubuntu/ubuntu/pool/universe/s/sndio/libsndio7.0_1.8.1-1.1_amd64.deb",
+          "sha256": "80cde4ad8d384bf34022b0b40071081c8a211fdca2edd81ca310eb99b46ef742",
+          "bytes": 29346
+        },
+        {
+          "filename": "libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb",
+          "url": "https://archive.ubuntu.com/ubuntu/pool/main/libt/libtheora/libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb",
+          "sha256": "549485bfe7ad431b387aa084fd0e088b025feb3dcdb77a5a1d130b29a62875dd",
+          "bytes": 209030
+        }
+      ],
+      "validation": "Encoded payload, dependency, descriptor, runtime hash and ELF ABI checks; no installation or hardware execution.",
+      "package": "sonante-0.7.4-1-x86_64.pkg.tar.zst",
+      "package_sha256": "c3c2212e1d3b03eaba86999429579620adfbb702903f14390d6a405b3ead06fe",
+      "package_bytes": 107436653
+    }
+  ],
+  "source_materials_manifest": "SOURCE-MATERIALS.json",
+  "installed_or_executed": false
+}

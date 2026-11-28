@@ -1,12 +1,19 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowLeft, Database, Disc3, Folder, Layers3, LoaderCircle, Pencil, Plus, Server, Trash2 } from "lucide-react";
+import { AlertTriangle, ArrowLeft, CheckCircle2, Database, Disc3, Folder, Layers3, LoaderCircle, Pencil, Plus, Server, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { sqliteLibrary, type PersonalCollection, type PersonalCollectionMember, type PersonalCollectionResolution } from "../services/sqliteLibrary";
 import { AlbumCatalog } from "./AlbumCatalog";
 import { AlbumViewControls } from "./AlbumViewControls";
 import { readAlbumPresentation, saveAlbumPresentation, type AlbumPresentation } from "../utils/albumPresentation";
 import { PersonalCollectionArtwork } from "./PersonalCollectionArtwork";
+import { PersonalCollectionMosaic } from "./PersonalCollectionMosaic";
 import { createVisibleResolutionQueue } from "../utils/personalCollectionOperations.mjs";
+import {
+  chooseCollectionMosaicMembers,
+  collectionMosaicCacheIdentity,
+  personalCollectionMosaicCache,
+  type CollectionMosaicCacheHit,
+} from "../utils/personalCollectionMosaic";
 
 const sourceIcons = { local: Folder, plex: Server, subsonic: Database } as const;
 type Props = {
@@ -14,14 +21,20 @@ type Props = {
   onContextChange?: () => void;
   requestedCollectionId?: number | null;
   onRequestHandled?: () => void;
-  sourceContext?: object;
+  sourceContext?: { cacheRevision?: string };
 };
 type ResolutionState = { result: PersonalCollectionResolution | null; error: boolean };
+type MosaicEntry = { cacheIdentity: { collectionKey: string; baseKey: string } | null; cache: CollectionMosaicCacheHit | null };
 
 export function PersonalCollectionsView({ onOpenAlbum, onContextChange, requestedCollectionId, onRequestHandled, sourceContext }: Props) {
   const { t } = useTranslation();
   const [collections, setCollections] = useState<PersonalCollection[]>([]);
   const [counts, setCounts] = useState<Record<number, number | null>>({});
+  const [mosaicPreviews, setMosaicPreviews] = useState<Record<number, PersonalCollectionMember[]>>({});
+  const [mosaicEntries, setMosaicEntries] = useState<Record<number, MosaicEntry>>({});
+  const [mosaicResolutions, setMosaicResolutions] = useState<Record<string, ResolutionState>>({});
+  const mosaicResolutionsRef = useRef(mosaicResolutions);
+  mosaicResolutionsRef.current = mosaicResolutions;
   const [selected, setSelected] = useState<PersonalCollection | null>(null);
   const [members, setMembers] = useState<PersonalCollectionMember[]>([]);
   const [resolutions, setResolutions] = useState<Record<number, ResolutionState>>({});
@@ -29,9 +42,13 @@ export function PersonalCollectionsView({ onOpenAlbum, onContextChange, requeste
   const [loading, setLoading] = useState(true);
   const [membersLoading, setMembersLoading] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [warningMember, setWarningMember] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const generation = useRef(0);
+  const sourceContextRevision = useRef(0);
+  const sourceContextCacheRevision = useRef(sourceContext?.cacheRevision ?? "");
   const gridRef = useRef<HTMLDivElement>(null);
+  const overviewRef = useRef<HTMLDivElement>(null);
   const [scrollContainer, setScrollContainer] = useState<HTMLElement | null>(null);
   const [presentation, setPresentation] = useState<AlbumPresentation>(() => {
     const saved = readAlbumPresentation("collections");
@@ -42,15 +59,31 @@ export function PersonalCollectionsView({ onOpenAlbum, onContextChange, requeste
   const loadCollections = useCallback(async () => {
     const own = ++generation.current;
     setLoading(true); setError(null);
+    setMosaicResolutions({});
     try {
-      const rows = await sqliteLibrary.personalCollections();
+      const [rows, namespace] = await Promise.all([
+        sqliteLibrary.personalCollections(),
+        sqliteLibrary.personalCollectionArtworkCacheNamespace().catch(() => null),
+      ]);
       if (generation.current !== own) return;
       setCollections(rows);
       const values = await Promise.all(rows.map(async collection => {
-        try { return [collection.id, (await sqliteLibrary.personalCollectionMembers(collection.id)).length] as const; }
-        catch { return [collection.id, null] as const; }
+        try {
+          const members = await sqliteLibrary.personalCollectionMembers(collection.id);
+          if (generation.current !== own) return { id: collection.id, count: members.length, preview: [] as PersonalCollectionMember[], cacheIdentity: null, cache: null };
+          const preview = chooseCollectionMosaicMembers(members);
+          const cacheRevision = JSON.stringify([sourceContextCacheRevision.current, sourceContextRevision.current]);
+          const cacheIdentity = namespace ? await collectionMosaicCacheIdentity(namespace, collection, preview, cacheRevision).catch(() => null) : null;
+          if (generation.current !== own) return { id: collection.id, count: members.length, preview: [] as PersonalCollectionMember[], cacheIdentity: null, cache: null };
+          const cache = cacheIdentity ? personalCollectionMosaicCache.get(cacheIdentity.baseKey, cacheIdentity.collectionKey) : null;
+          return { id: collection.id, count: members.length, preview, cacheIdentity, cache };
+        } catch { return { id: collection.id, count: null, preview: [] as PersonalCollectionMember[], cacheIdentity: null, cache: null }; }
       }));
-      if (generation.current === own) setCounts(Object.fromEntries(values));
+      if (generation.current === own) {
+        setCounts(Object.fromEntries(values.map(value => [value.id, value.count])));
+        setMosaicPreviews(Object.fromEntries(values.map(value => [value.id, value.preview])));
+        setMosaicEntries(Object.fromEntries(values.map(value => [value.id, { cacheIdentity: value.cacheIdentity, cache: value.cache }])));
+      }
     } catch {
       if (generation.current === own) setError(t("collections.errors.loadFailed"));
     } finally {
@@ -59,6 +92,36 @@ export function PersonalCollectionsView({ onOpenAlbum, onContextChange, requeste
   }, [t]);
 
   useEffect(() => { void loadCollections(); return () => { generation.current++; }; }, [loadCollections]);
+
+  useEffect(() => {
+    const grid = overviewRef.current;
+    if (selected || loading || !grid || !collections.length) return;
+    const own = generation.current;
+    const visible = new Map<number, HTMLElement>();
+    const ownerByMember = new Map<number, number>();
+    Object.entries(mosaicPreviews).forEach(([collectionId, preview]) => preview.forEach(member => ownerByMember.set(member.id, Number(collectionId))));
+    const queue = createVisibleResolutionQueue<PersonalCollectionMember>(
+      member => sqliteLibrary.personalCollectionResolve(member.collection_id, member.id),
+      (memberId, result, failure) => {
+        const collectionId = ownerByMember.get(memberId);
+        if (collectionId == null) return;
+        const key = JSON.stringify([collectionId, memberId]);
+        setMosaicResolutions(current => ({ ...current, [key]: { result: result as PersonalCollectionResolution | null, error: Boolean(failure) } }));
+      }, 3);
+    const change = (node: HTMLElement, shown: boolean) => {
+      const collectionId = Number(node.dataset.collectionPreview);
+      if (!Number.isSafeInteger(collectionId) || collectionId <= 0) return;
+      if (!shown) { if (visible.get(collectionId) === node) visible.delete(collectionId); return; }
+      visible.set(collectionId, node);
+      for (const member of mosaicPreviews[collectionId] ?? []) {
+        const key = JSON.stringify([collectionId, member.id]);
+        if (!mosaicEntries[collectionId]?.cache?.fresh && !mosaicResolutionsRef.current[key]) queue.enqueue(member, () => generation.current === own && Boolean(visible.get(collectionId)?.isConnected));
+      }
+    };
+    const observer = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(entries => entries.forEach(entry => change(entry.target as HTMLElement, entry.isIntersecting)), { rootMargin: "160px" });
+    grid.querySelectorAll<HTMLElement>("[data-collection-preview]").forEach(node => observer ? observer.observe(node) : change(node, true));
+    return () => { observer?.disconnect(); queue.dispose(); };
+  }, [selected?.id, loading, collections, mosaicPreviews, mosaicEntries]);
 
   const openCollection = async (collection: PersonalCollection) => {
     onContextChange?.();
@@ -80,7 +143,10 @@ export function PersonalCollectionsView({ onOpenAlbum, onContextChange, requeste
   useLayoutEffect(() => {
     if (previousSourceContext.current === sourceContext) return;
     previousSourceContext.current = sourceContext;
+    sourceContextCacheRevision.current = sourceContext?.cacheRevision ?? "";
+    sourceContextRevision.current++;
     if (selected) void openCollection(selected);
+    else void loadCollections();
   }, [sourceContext]);
 
   useEffect(() => {
@@ -153,7 +219,7 @@ export function PersonalCollectionsView({ onOpenAlbum, onContextChange, requeste
     finally { setBusy(false); }
   };
   const removeMember = async (member: PersonalCollectionMember) => {
-    if (!selected || busy) return;
+    if (!selected || busy || !window.confirm(t("collections.removeConfirm", { title: member.title }))) return;
     setBusy(true); setError(null);
     try {
       await sqliteLibrary.personalCollectionRemove(selected.id, member.id);
@@ -171,19 +237,33 @@ export function PersonalCollectionsView({ onOpenAlbum, onContextChange, requeste
             : state?.result?.status;
           const Icon = sourceIcons[member.source];
           const canOpen = status === "available" && Boolean(state.result?.target);
-          return <article key={member.id} data-collection-member={member.id} className="group min-w-0 rounded-xl border border-[color:var(--theme-border-soft,#303030)] bg-[var(--theme-surface-panel,#191919)] p-3">
+          const warning = state?.error || status === "unresolved";
+          const warningText = state?.error ? t("collections.status.checkFailed") : t("collections.status.unresolvedHint");
+          const warningId = `collection-member-warning-${member.id}`;
+          return <article key={member.id} data-collection-member={member.id} className="group relative min-w-0 rounded-xl border border-[color:var(--theme-border-soft,#303030)] bg-[var(--theme-surface-panel,#191919)] p-2">
             <button type="button" data-album-open disabled={!canOpen} onClick={() => { if (canOpen && state.result?.target) onOpenAlbum(member, state.result.target); }} className="w-full text-left disabled:cursor-default">
-              <span className="mb-3 flex aspect-square items-center justify-center rounded-lg bg-[var(--theme-surface-raised,#242424)] text-[color:var(--theme-fg-muted,#777)]"><PersonalCollectionArtwork preferFullArtwork={carousel?.focused} source={member.source} key={JSON.stringify(canOpen ? [state.result?.target, state.result?.artwork] : null)} target={canOpen ? state.result?.target ?? null : null} artwork={canOpen ? state.result?.artwork ?? null : null} /></span>
+              <span className="mb-2 flex aspect-square items-center justify-center rounded-lg bg-[var(--theme-surface-raised,#242424)] text-[color:var(--theme-fg-muted,#777)]"><PersonalCollectionArtwork preferFullArtwork={carousel?.focused} source={member.source} key={JSON.stringify(canOpen ? [state.result?.target, state.result?.artwork] : null)} target={canOpen ? state.result?.target ?? null : null} artwork={canOpen ? state.result?.artwork ?? null : null} /></span>
               <span className="album-card-caption block truncate text-sm font-semibold" title={member.title}>{member.title}</span>
               {member.artist && <span className="album-card-caption mt-0.5 block truncate text-xs text-[color:var(--theme-fg-secondary,#999)]" title={member.artist}>{member.artist}</span>}
             </button>
-            <div className="mt-3 flex items-center justify-between gap-2 border-t border-[color:var(--theme-border-soft,#303030)] pt-2">
+            <button type="button" disabled={busy} onClick={event => { event.stopPropagation(); void removeMember(member); }} aria-label={t("collections.removeAlbum", { title: member.title })} title={t("collections.removeAlbum", { title: member.title })} className="absolute right-3 top-3 z-20 inline-flex h-7 w-7 items-center justify-center rounded-full bg-black/70 text-red-300 opacity-80 shadow-sm transition-opacity hover:bg-black hover:text-red-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-300 group-hover:opacity-100 disabled:opacity-40"><X size={14} /></button>
+            <div className="mt-2 flex min-h-7 items-center justify-between gap-2 border-t border-[color:var(--theme-border-soft,#303030)] pt-1.5">
               <span className="inline-flex min-w-0 items-center gap-1.5 text-[11px] text-[color:var(--theme-fg-secondary,#aaa)]"><Icon size={12} /><span className="truncate">{t(`collections.sources.${member.source}`)}</span></span>
-              <span className={`shrink-0 text-[10px] font-semibold ${status === "available" ? "text-emerald-400" : status === "unavailable" ? "text-amber-300" : status === "unresolved" || state?.error ? "text-[color:var(--theme-fg-muted,#888)]" : "text-[color:var(--theme-fg-secondary,#aaa)]"}`} role="status">{state?.error ? t("collections.status.checkFailed") : status ? t(`collections.status.${status}`) : <LoaderCircle size={12} className="animate-spin" />}</span>
+              {status === "available" ? <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-semibold text-emerald-400" role="status"><CheckCircle2 size={12} />{t("collections.status.available")}</span>
+                : status === "unavailable" ? <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-semibold text-amber-300" role="status"><AlertTriangle size={12} />{t("collections.status.unavailable")}</span>
+                : warning ? <button type="button" aria-label={warningText} aria-expanded={warningMember === member.id} aria-describedby={warningMember === member.id ? warningId : undefined} onClick={() => setWarningMember(current => current === member.id ? null : member.id)} className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-amber-300 hover:bg-[var(--theme-surface-raised,#242424)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"><AlertTriangle size={14} /></button>
+                : <span className="inline-flex h-6 w-6 items-center justify-center text-[color:var(--theme-fg-secondary,#aaa)]" role="status" aria-label={t("collections.loading")}><LoaderCircle size={12} className="animate-spin" /></span>}
             </div>
-            {status === "unresolved" && <p className="mt-2 text-[10px] leading-relaxed text-[color:var(--theme-fg-muted,#888)]">{t("collections.status.unresolvedHint")}</p>}
-            <button type="button" disabled={busy} onClick={() => void removeMember(member)} className="mt-2 w-full rounded-md px-2 py-1.5 text-left text-[11px] text-[color:var(--theme-fg-secondary,#aaa)] hover:bg-[var(--theme-surface-raised,#242424)] hover:text-[color:var(--theme-fg-error,#f99)] disabled:opacity-40">{t("collections.removeAlbum")}</button>
+            {warningMember === member.id && <span id={warningId} role="note" className="absolute bottom-9 right-2 z-30 max-w-56 rounded-lg border border-[color:var(--theme-border-soft,#444)] bg-[var(--theme-surface-raised,#242424)] p-2.5 text-[11px] leading-relaxed text-[color:var(--theme-fg-secondary,#ccc)] shadow-xl">{warningText}</span>}
           </article>;
+  };
+
+  const renderCollectionMosaic = (collection: PersonalCollection) => {
+    const entry = mosaicEntries[collection.id];
+    const memberStates = Object.fromEntries((mosaicPreviews[collection.id] ?? []).map(member => [member.id,
+      mosaicResolutions[JSON.stringify([collection.id, member.id])] ?? { result: null, error: false }]));
+    return <PersonalCollectionMosaic collection={collection} members={mosaicPreviews[collection.id] ?? []} resolutions={memberStates}
+      cacheIdentity={entry?.cacheIdentity ?? null} cached={entry?.cache ?? null} />;
   };
 
   const collectionHeader = <header className="flex flex-wrap items-start justify-between gap-4 border-b border-[color:var(--theme-border-soft,#262626)] px-6 py-6 sm:px-8">
@@ -200,7 +280,7 @@ export function PersonalCollectionsView({ onOpenAlbum, onContextChange, requeste
     <div ref={setScrollContainer} className="min-h-0 flex-1 overflow-y-auto p-6 sm:p-8">
       {loading && !selected && <p role="status" className="flex items-center gap-2 py-10 text-sm text-[color:var(--theme-fg-secondary,#aaa)]"><LoaderCircle size={16} className="animate-spin" />{t("collections.loading")}</p>}
       {!selected && !loading && !error && collections.length === 0 && <div className="flex min-h-64 flex-col items-center justify-center text-center"><Layers3 size={38} className="mb-3 text-[color:var(--theme-fg-muted,#777)]" /><p className="text-sm font-semibold">{t("collections.empty")}</p><p className="mt-1 text-xs text-[color:var(--theme-fg-secondary,#999)]">{t("collections.createHint")}</p></div>}
-      {!selected && collections.length > 0 && <div className="grid grid-cols-[repeat(auto-fill,minmax(190px,1fr))] gap-4">{collections.map(collection => <button key={collection.id} type="button" onClick={() => void openCollection(collection)} className="group rounded-xl border border-[color:var(--theme-border-soft,#303030)] bg-[var(--theme-surface-panel,#191919)] p-4 text-left transition-colors hover:border-[color:var(--theme-border-accent,#E5A00D)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]"><span className="mb-4 flex aspect-[1.6] items-center justify-center rounded-lg bg-[var(--theme-surface-raised,#242424)] text-[color:var(--theme-fg-accent,#E5A00D)]"><Layers3 size={34} className="transition-transform group-hover:scale-105" /></span><span className="block truncate text-sm font-bold">{collection.name}</span><span className="mt-1 block text-xs text-[color:var(--theme-fg-secondary,#999)]">{counts[collection.id] == null ? "—" : t("collections.albumCount", { count: counts[collection.id] })}</span></button>)}</div>}
+      {!selected && collections.length > 0 && <div ref={overviewRef} className="grid grid-cols-[repeat(auto-fill,minmax(190px,1fr))] gap-4">{collections.map(collection => <button key={collection.id} type="button" onClick={() => void openCollection(collection)} className="group rounded-xl border border-[color:var(--theme-border-soft,#303030)] bg-[var(--theme-surface-panel,#191919)] p-4 text-left transition-colors hover:border-[color:var(--theme-border-accent,#E5A00D)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]"><span data-collection-preview={collection.id} className="mb-4 block aspect-[1.6] overflow-hidden rounded-lg bg-[var(--theme-surface-raised,#242424)]">{renderCollectionMosaic(collection)}</span><span className="block truncate text-sm font-bold">{collection.name}</span><span className="mt-1 block text-xs text-[color:var(--theme-fg-secondary,#999)]">{counts[collection.id] == null ? "—" : t("collections.albumCount", { count: counts[collection.id] })}</span></button>)}</div>}
       {selected && <>
         {membersLoading && <p role="status" className="flex items-center gap-2 py-6 text-sm text-[color:var(--theme-fg-secondary,#aaa)]"><LoaderCircle size={16} className="animate-spin" />{t("collections.loading")}</p>}
         {!membersLoading && !error && members.length === 0 && <div className="flex min-h-48 flex-col items-center justify-center text-center"><Disc3 size={34} className="mb-3 text-[color:var(--theme-fg-muted,#777)]" /><p className="text-sm">{t("collections.emptyMembers")}</p></div>}

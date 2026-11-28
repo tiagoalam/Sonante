@@ -141,6 +141,7 @@ test('metadata and whole-album loading preserve exact source identities, CUE/dis
   const {loadQueuedAlbum}=compile('utils/queueAlbumLoader.ts',{
     '../services/audio':{audioService:{getLocalAlbums:async()=>{calls.push('index');return snapshot.albums;},getLocalAlbumTracks:async id=>{calls.push(['tracks',id]);return [{disc:{number:1},tracks:[cue]},{disc:{number:2},tracks:[disc2]}];}}},
     '../services/plex':{plexService:{resolvePlayerNavigation:async media=>{calls.push(['resolve',media]);return {navigation:{album:{rating_key:'plex-album'}}};},getAlbumTracks:async id=>{calls.push(['plex-tracks',id]);return [plex];}}},
+    '../services/sqliteLibrary':{sqliteLibrary:{albumForTrack:async()=>null}},
     './localAlbumCatalogSession':{localAlbumCatalog:{getSnapshot:()=>snapshot}},'./playerNavigation':{localAlbumForMedia},'./localAlbumDiscs':{flattenAlbumDiscs},'./queueActions':metadata,
   });
   const tracks=await loadQueuedAlbum(metadata.localQueueTrack(cue,album));assert.deepEqual(tracks.map(t=>t.media_locator.uri),[cue.path,disc2.path]);assert.deepEqual(calls,[['tracks','a']]);
@@ -240,6 +241,7 @@ async function historyFixture(f, initial) {
  const {HistoryView}=compile('components/HistoryView.tsx',{
   react:f.react,'react/jsx-runtime':jsx,'react-i18next':{useTranslation:()=>({t:f.t,i18n:{language:'en'}})},'lucide-react':icons,
   '../services/history':{historyService:service},'../services/audio':{audioService:audio},'../utils/localAlbumCatalogSession':{localAlbumCatalog:{getSnapshot:()=>({loaded:true,albums:[album]})}},
+  '../utils/queueAlbumLoader':{loadQueuedAlbum:async()=>{throw Error('unexpected album queue action');},resolveSqliteAlbumForTrack:async()=>{throw Error('unexpected SQLite album resolution');}},
   '../utils/playerNavigation':{localAlbumForMedia},'../utils/usePlaybackAttempt':playback,'./PlaybackRequestNotice':{PlaybackRequestNotice:()=>null},'./QueueInsertionMenu':{useQueueInsertion:f.useQueueInsertion},
   './LocalBrowserView':{LocalBrowserEntry:LocalEntry,LocalBrowserView:()=>null},'./AlbumView':{AlbumView:()=>null},'./NavidromeView':{NavidromeView:()=>null},'../services/navidrome':{navidromeService:{songNavigation:async locator=>{calls.push(['navNavigate',locator]);return{account_id:'a'.repeat(64),album_id:'nav-album'};}}},
  });
