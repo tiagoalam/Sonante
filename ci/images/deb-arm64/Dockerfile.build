@@ -1,0 +1,36 @@
+FROM debian@sha256:5f7804931eafcc35b5b18ed000c1858c88a5773ff78e1316e6bb6d10d0615fa0
+LABEL org.opencontainers.image.source="https://github.com/tiagoalam/Sonante" \
+      org.opencontainers.image.description="Sonante Debian 13 ARM64 distribution build tools; no application or audio runtimes"
+ENV DEBIAN_FRONTEND=noninteractive \
+    CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl xz-utils build-essential file git python3 binutils zstd pkg-config \
+      libwebkit2gtk-4.1-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+      libasound2-dev libxdo-dev libudev-dev \
+    && rm -rf /var/lib/apt/lists/*
+ARG NODE_VERSION=24.23.0
+ARG NODE_SHA256=2887a787e600588c0bac69748f8544b5627aff1e6957634225e6f59940297d7b
+RUN curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+      "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-arm64.tar.xz" \
+      --output /tmp/node.tar.xz \
+    && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
+    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
+    && rm /tmp/node.tar.xz \
+    && npm install --global npm@11.21.3 \
+    && node --version | grep -Fx "v${NODE_VERSION}" \
+    && npm --version | grep -Fx '11.21.3'
+ARG RUST_VERSION=1.100.1
+ARG RUSTUP_VERSION=1.29.3
+ARG RUSTUP_SHA256=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
+RUN curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+      "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/aarch64-unknown-linux-gnu/rustup-init" \
+      --output /tmp/rustup-init \
+    && echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c - \
+    && chmod 0755 /tmp/rustup-init \
+    && /tmp/rustup-init -y --no-modify-path --profile minimal \
+      --default-toolchain "${RUST_VERSION}" --default-host aarch64-unknown-linux-gnu \
+    && rm /tmp/rustup-init \
+    && rustc --version | grep -F "${RUST_VERSION}" \
+    && cargo --version | grep -F "${RUST_VERSION}"

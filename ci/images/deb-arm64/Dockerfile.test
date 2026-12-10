@@ -1,0 +1,7 @@
+FROM debian@sha256:5f7804931eafcc35b5b18ed000c1858c88a5773ff78e1316e6bb6d10d0615fa0
+LABEL org.opencontainers.image.source="https://github.com/tiagoalam/Sonante" \
+      org.opencontainers.image.description="Sonante Debian 13 ARM64 disposable package test tools; no application or audio runtimes"
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      apt binutils ca-certificates coreutils dpkg grep libc-bin python3 util-linux \
+    && rm -rf /var/lib/apt/lists/*

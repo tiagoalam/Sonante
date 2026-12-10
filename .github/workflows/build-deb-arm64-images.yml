@@ -1,0 +1,113 @@
+name: Build Debian ARM64 distribution images
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sonante-deb-arm64-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build_images:
+    if: github.repository == 'tiagoalam/Sonante'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      build_digest: ${{ steps.build.outputs.digest }}
+      test_digest: ${{ steps.test.outputs.digest }}
+      build_ref: ${{ steps.build.outputs.build_ref }}
+      test_ref: ${{ steps.test.outputs.test_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate runner and buildx
+        run: |
+          set -eu
+          test "$(uname -m)" = aarch64
+          docker buildx version
+          df -h .
+      - name: Login to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Build and publish build image
+        id: build
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/sonante-deb-arm64-build
+        run: |
+          set -eu
+          tag="ci-${GITHUB_SHA}-${GITHUB_RUN_ID}"
+          docker buildx build --platform linux/arm64 --provenance=false --sbom=false --push \
+            --file ci/images/deb-arm64/Dockerfile.build --tag "$IMAGE:$tag" \
+            --metadata-file "$RUNNER_TEMP/build-image.json" ci/images/deb-arm64
+          digest=$(jq -er '.["containerimage.digest"] | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/build-image.json")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "build_ref=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
+      - name: Build and publish test image
+        id: test
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/sonante-deb-arm64-test
+        run: |
+          set -eu
+          tag="ci-${GITHUB_SHA}-${GITHUB_RUN_ID}"
+          docker buildx build --platform linux/arm64 --provenance=false --sbom=false --push \
+            --file ci/images/deb-arm64/Dockerfile.test --tag "$IMAGE:$tag" \
+            --metadata-file "$RUNNER_TEMP/test-image.json" ci/images/deb-arm64
+          digest=$(jq -er '.["containerimage.digest"] | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/test-image.json")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "test_ref=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
+      - name: Confirm anonymous GHCR pulls
+        env:
+          BUILD_REF: ${{ steps.build.outputs.build_ref }}
+          TEST_REF: ${{ steps.test.outputs.test_ref }}
+        run: |
+          set -eu
+          docker logout ghcr.io
+          docker buildx imagetools inspect "$BUILD_REF" >/dev/null
+          docker buildx imagetools inspect "$TEST_REF" >/dev/null
+
+  configure_variable:
+    if: github.repository == 'tiagoalam/Sonante'
+    needs: build_images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUILD_REF: ${{ needs.build_images.outputs.build_ref }}
+      TEST_REF: ${{ needs.build_images.outputs.test_ref }}
+    steps:
+      - name: Merge ARM64 digests into SONANTE_DISTRIBUTION_IMAGES
+        run: |
+          set -eu
+          endpoint="repos/$GITHUB_REPOSITORY/actions/variables/SONANTE_DISTRIBUTION_IMAGES"
+          if current=$(gh api "$endpoint" --jq .value 2>/dev/null); then
+            jq -e 'type == "object"' <<< "$current" >/dev/null
+          else
+            current='{}'
+          fi
+          value=$(jq -cn --argjson old "$current" --arg build "$BUILD_REF" --arg test "$TEST_REF" \
+            '$old + {"deb-arm64":{"build":$build,"test":$test}}')
+          if gh api --method PATCH "$endpoint" -f value="$value" >/dev/null 2>&1; then
+            :
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/actions/variables" \
+              -f name=SONANTE_DISTRIBUTION_IMAGES -f value="$value" >/dev/null
+          fi
+          {
+            echo '## Debian ARM64 image pins'
+            echo
+            echo "- build: \`$BUILD_REF\`"
+            echo "- test: \`$TEST_REF\`"
+            echo '- The repository variable SONANTE_DISTRIBUTION_IMAGES was updated without changing other targets.'
+          } >> "$GITHUB_STEP_SUMMARY"
