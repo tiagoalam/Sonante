@@ -74,40 +74,23 @@ jobs:
           docker buildx imagetools inspect "$BUILD_REF" >/dev/null
           docker buildx imagetools inspect "$TEST_REF" >/dev/null
 
-  configure_variable:
-    if: github.repository == 'tiagoalam/Sonante'
-    needs: build_images
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      BUILD_REF: ${{ needs.build_images.outputs.build_ref }}
-      TEST_REF: ${{ needs.build_images.outputs.test_ref }}
-    steps:
-      - name: Merge ARM64 digests into SONANTE_DISTRIBUTION_IMAGES
+      - name: Publish immutable pins in the run summary
+        env:
+          BUILD_REF: ${{ steps.build.outputs.build_ref }}
+          TEST_REF: ${{ steps.test.outputs.test_ref }}
         run: |
           set -eu
-          endpoint="repos/$GITHUB_REPOSITORY/actions/variables/SONANTE_DISTRIBUTION_IMAGES"
-          if current=$(gh api "$endpoint" --jq .value 2>/dev/null); then
-            jq -e 'type == "object"' <<< "$current" >/dev/null
-          else
-            current='{}'
-          fi
-          value=$(jq -cn --argjson old "$current" --arg build "$BUILD_REF" --arg test "$TEST_REF" \
-            '$old + {"deb-arm64":{"build":$build,"test":$test}}')
-          if gh api --method PATCH "$endpoint" -f value="$value" >/dev/null 2>&1; then
-            :
-          else
-            gh api --method POST "repos/$GITHUB_REPOSITORY/actions/variables" \
-              -f name=SONANTE_DISTRIBUTION_IMAGES -f value="$value" >/dev/null
-          fi
+          value=$(jq -cn --arg build "$BUILD_REF" --arg test "$TEST_REF" \
+            '{"deb-arm64":{"build":$build,"test":$test}}')
           {
             echo '## Debian ARM64 image pins'
             echo
+            echo 'The anonymous GHCR pulls passed. Merge this target entry into the repository variable SONANTE_DISTRIBUTION_IMAGES using an authenticated maintainer gh session:'
+            echo
+            echo '\`\`\`json'
+            echo "$value"
+            echo '\`\`\`'
+            echo
             echo "- build: \`$BUILD_REF\`"
             echo "- test: \`$TEST_REF\`"
-            echo '- The repository variable SONANTE_DISTRIBUTION_IMAGES was updated without changing other targets.'
           } >> "$GITHUB_STEP_SUMMARY"
