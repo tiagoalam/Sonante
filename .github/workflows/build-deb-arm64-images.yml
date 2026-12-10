@@ -87,9 +87,9 @@ jobs:
             echo
             echo 'The anonymous GHCR pulls passed. Merge this target entry into the repository variable SONANTE_DISTRIBUTION_IMAGES using an authenticated maintainer gh session:'
             echo
-            echo '\`\`\`json'
+            echo '```json'
             echo "$value"
-            echo '\`\`\`'
+            echo '```'
             echo
             echo "- build: \`$BUILD_REF\`"
             echo "- test: \`$TEST_REF\`"
