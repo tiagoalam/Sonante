@@ -85,7 +85,7 @@ jobs:
         if: inputs.phase == 'build'
         with:
           name: distribution-inputs-${{ inputs.target }}
-          path: ${{ env.WORK }}/candidate.tar
+          path: ${{ runner.temp }}/sonante-distribution/candidate.tar
           compression-level: 0
           retention-days: 14
           if-no-files-found: error
@@ -113,7 +113,7 @@ jobs:
         if: inputs.phase == 'package'
         with:
           name: distribution-inputs-${{ inputs.target }}
-          path: ${{ env.WORK }}
+          path: ${{ runner.temp }}/sonante-distribution
           github-token: ${{ github.token }}
           run-id: ${{ inputs.build_run }}
       - name: Assemble approved candidate
@@ -149,6 +149,6 @@ jobs:
         if: inputs.phase == 'package'
         with:
           name: distribution-packages-${{ inputs.target }}
-          path: ${{ env.WORK }}/delivery/
+          path: ${{ runner.temp }}/sonante-distribution/delivery/
           retention-days: 14
           if-no-files-found: error

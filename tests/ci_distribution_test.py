@@ -2,6 +2,7 @@ import hashlib
 import importlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tarfile
@@ -13,6 +14,57 @@ ci = importlib.import_module('ci-distribution')
 
 
 class DistributionCITest(unittest.TestCase):
+    def test_cargo_hard_link_outputs_are_copied_with_hash_and_single_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'target/release').mkdir(parents=True)
+            (root / 'candidate').mkdir()
+            for role, name, data in (
+                ('application', 'sonante', b'cargo executable bytes'),
+                ('probe', 'runtime_resources_probe', b'cargo probe bytes'),
+            ):
+                with self.subTest(role=role):
+                    cargo_output = root / 'target/release' / name
+                    cargo_output.write_bytes(data)
+                    cargo_cache_link = root / f'{name}-cache-link'
+                    os.link(cargo_output, cargo_cache_link)
+                    self.assertEqual(cargo_output.lstat().st_nlink, 2)
+                    with self.assertRaisesRegex(ValueError, 'Expected a regular input file'):
+                        ci.legacy.checked_file(cargo_output)
+
+                    independent_copy = root / 'candidate' / name
+                    copied = ci.copy_build_output(cargo_output, independent_copy, role)
+
+                    self.assertEqual(cargo_output.read_bytes(), independent_copy.read_bytes())
+                    self.assertEqual(copied['source_type'], 'regular')
+                    self.assertEqual(copied['source_nlink'], 2)
+                    self.assertEqual(copied['copy_type'], 'regular')
+                    self.assertEqual(copied['copy_nlink'], 1)
+                    self.assertEqual(copied['sha256'], hashlib.sha256(data).hexdigest())
+                    self.assertEqual(independent_copy.lstat().st_nlink, 1)
+                    ci.legacy.checked_file(independent_copy)
+
+    def test_build_output_copy_rejects_symlinks_and_special_files_with_diagnostics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            regular = root / 'regular'
+            regular.write_bytes(b'input')
+            link = root / 'symlink'
+            link.symlink_to(regular)
+            with self.assertRaisesRegex(ValueError, r'file_type=symlink nlink=1'):
+                ci.copy_build_output(link, root / 'copy-link', 'probe')
+
+            fifo = root / 'fifo'
+            os.mkfifo(fifo)
+            with self.assertRaisesRegex(ValueError, r'file_type=fifo nlink=1'):
+                ci.copy_build_output(fifo, root / 'copy-fifo', 'probe')
+
+            existing = root / 'existing-copy'
+            existing.write_bytes(b'preserve')
+            with self.assertRaises(FileExistsError):
+                ci.copy_build_output(regular, existing, 'probe')
+            self.assertEqual(existing.read_bytes(), b'preserve')
+
     def test_unpack_accepts_regular_files_and_rejects_links_and_escape(self):
         cases = [('materials/notice.txt', tarfile.REGTYPE), ('../escape', tarfile.REGTYPE),
                  ('runtime/escape', tarfile.SYMTYPE), ('runtime/link', tarfile.LNKTYPE)]
@@ -37,15 +89,25 @@ class DistributionCITest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'materials').mkdir()
-            (root / 'probe').write_bytes(b'probe')
+            application = b'application'
+            probe = b'probe'
+            (root / 'sonante').write_bytes(application)
+            (root / 'probe').write_bytes(probe)
             (root / 'materials/receipt.json').write_text(json.dumps({
                 'source_commit': 'commit', 'target': 'deb-arm64',
-                'probe_sha256': hashlib.sha256(b'probe').hexdigest(),
+                'application_sha256': hashlib.sha256(application).hexdigest(),
+                'probe_sha256': hashlib.sha256(probe).hexdigest(),
+                'build_output_copies': {
+                    role: {'source_type': 'regular', 'source_nlink': 2,
+                           'copy_type': 'regular', 'copy_nlink': 1,
+                           'sha256': hashlib.sha256(data).hexdigest()}
+                    for role, data in (('application', application), ('probe', probe))
+                },
             }))
             ci.verify('deb-arm64', root, 'commit')
             for target, commit in [('deb-amd64', 'commit'), ('deb-arm64', 'other')]:
                 with self.assertRaisesRegex(ValueError, 'source or target'):
                     ci.verify(target, root, commit)
             (root / 'probe').write_bytes(b'different')
-            with self.assertRaisesRegex(ValueError, 'probe hash'):
+            with self.assertRaisesRegex(ValueError, 'probe copy identity'):
                 ci.verify('deb-arm64', root, 'commit')
