@@ -41,12 +41,14 @@ jobs:
       PHASE: ${{ inputs.phase }}
       BUILD_IMAGE: ${{ fromJSON(vars.SONANTE_DISTRIBUTION_IMAGES || '{}')[inputs.target].build }}
       TEST_IMAGE: ${{ fromJSON(vars.SONANTE_DISTRIBUTION_IMAGES || '{}')[inputs.target].test }}
-      WORK: ${{ runner.temp }}/sonante-distribution
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Initialize distribution workspace
+        run: |
+          echo "WORK=${RUNNER_TEMP}/sonante-distribution" >> "$GITHUB_ENV"
       - name: Validate environment
         run: |
           set -eu
