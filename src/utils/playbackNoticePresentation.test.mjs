@@ -1,0 +1,33 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { playbackNoticePresentation } from "./playbackNoticePresentation.ts";
+
+const diagnostic = code => ({ code });
+
+test("names an unavailable Direct output and offers audio settings", () => {
+  assert.deepEqual(playbackNoticePresentation(diagnostic("output_unavailable"), "direct", null, "USB DAC"), {
+    key: "player.directDeviceUnavailableNamed",
+    openAudioSettings: true,
+    values: { deviceName: "USB DAC" },
+  });
+  assert.deepEqual(playbackNoticePresentation(diagnostic("output_unavailable"), "direct", null), {
+    key: "player.directDeviceUnavailable",
+    openAudioSettings: true,
+  });
+});
+
+test("does not relabel busy, unsupported, generic, or non-Direct failures as a missing DAC", () => {
+  for (const code of ["output_busy", "format_unsupported", "playback_error", "queue_uncertain", "persistence_failed"]) {
+    const result = playbackNoticePresentation(diagnostic(code), "direct", null, "USB DAC");
+    assert.equal(result.key, `player.playbackError.${code}`);
+    assert.equal(result.openAudioSettings, false);
+  }
+  const shared = playbackNoticePresentation(diagnostic("output_unavailable"), "shared", null, "USB DAC");
+  assert.equal(shared.key, "player.playbackError.output_unavailable");
+  assert.equal(shared.openAudioSettings, false);
+});
+
+test("preserves source-specific format error messages", () => {
+  assert.equal(playbackNoticePresentation(diagnostic("format_unsupported"), "direct", "navidrome").key, "navidrome.streamError");
+  assert.equal(playbackNoticePresentation(diagnostic("format_unsupported"), "direct", "radio").key, "radio.directError");
+});

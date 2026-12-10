@@ -36,7 +36,7 @@ const replacements={...passiveQueueInsertion,
  '../services/audio':{audioService},'../services/favorites':{favoritesService:{getFavorites:async()=>[]}},
  '../utils/frontendDiagnostics':{logError:(op,error)=>logs.push({op,error})}, './frontendDiagnostics':{logError:(op,error)=>logs.push({op,error})},
  '../utils/localAlbumCatalogSession':{localAlbumCatalog:catalog},
- '../utils/localArtworkSession':{localAlbumThumbnails:{setOpeningOrder(){},get:()=>null},localArtworkResolver:artwork,localArtworkEnrichment:{subscribe:()=>()=>{},getOnlineActivitySnapshot:()=>undefined,getSnapshot:()=>({active:0,queued:0,inFlight:0,blocked:false}),setCatalog(){}}},
+ '../utils/localArtworkSession':{localAlbumThumbnails:{setOpeningOrder(){},get:()=>null},localArtworkResolver:{...artwork,resolve:()=>Object.assign(Promise.resolve(null),{cancel(){}})},localArtworkEnrichment:{subscribe:()=>()=>{},getOnlineActivitySnapshot:()=>undefined,getSnapshot:()=>({active:0,queued:0,inFlight:0,blocked:false}),setCatalog(){}}},
 };
 const cache=new Map();
 function load(path){
@@ -45,7 +45,7 @@ function load(path){
  const source=readFileSync(path,'utf8');
  // The component uses Vite's import.meta.env.DEV gate. This focused CommonJS
  // harness runs under Node, so model the production build as non-development.
- const harnessSource=source.replaceAll('import.meta.env.DEV','false');
+ const harnessSource=source.replaceAll('import.meta.env?.DEV','false').replaceAll('import.meta.env.DEV','false');
  const js=ts.transpileModule(harnessSource,{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2022}}).outputText;
  const localRequire=name=>{
   if(name in replacements)return replacements[name];

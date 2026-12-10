@@ -20,7 +20,9 @@ test('detach keeps embedded until both readiness/activation; reincorporate is co
  await c.show();const detach=c.detach();assert.equal(c.getSnapshot().mode,'embedded');assert.equal(c.getSnapshot().busy,true);
  await c.detach();open.resolve('runtime-one');await flush();assert.equal(c.getSnapshot().mode,'embedded');activation.resolve();await detach;
  assert.equal(c.getSnapshot().mode,'detached');assert.equal(c.isDetachedRuntime('runtime-old'),false);assert.equal(c.isDetachedRuntime('runtime-one'),true);
- await c.reincorporate();assert.equal(c.getSnapshot().mode,'embedded');assert.equal(c.getSnapshot().busy,false);assert.equal(calls.at(-1)[0],'close');
+ const detachedOwner=c.getDetachedOwner();assert.equal(detachedOwner.host,'now-playing');
+ assert.equal(c.isDetachedAnalyzerOwner('runtime-one',detachedOwner),true);assert.equal(c.isDetachedAnalyzerOwner('runtime-old',detachedOwner),false);
+ await c.reincorporate();assert.equal(c.getDetachedOwner(),null);assert.equal(c.getSnapshot().mode,'embedded');assert.equal(c.getSnapshot().busy,false);assert.equal(calls.at(-1)[0],'close');
 });
 test('opening failure keeps the approved embedded host and exposes an error',async()=>{
  const {coordinator:c}=fixture({open:async()=>{throw Error('private message');}});await c.show();const owner=c.getSnapshot().owner;await c.detach();

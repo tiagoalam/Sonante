@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const FILE_NAME: &str = "equalizer-shared-v1.json";
+pub(crate) const FILE_NAME: &str = "equalizer-shared-v1.json";
 const SCHEMA_VERSION: u32 = 3;
 const FLAT_ID: &str = "flat";
 const MAX_USER_PRESETS: usize = 64;

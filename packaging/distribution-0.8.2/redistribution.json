@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "approved_receipts": {
+    "deb-arm64": "e2c4410e4027afd0e4cacaf34892fbdf74a0e5949fea232622d8ba9c0e636b0c"
+  },
+  "pending": [
+    "Review and approve the curated corresponding-source archive and notices; do not add a target hash to approved_receipts before that review",
+    "Build the target Tauri executable and review its ELF dependency/version receipt for arch-x86_64 in the pinned Arch ABI snapshot",
+    "Build the target Tauri executable and review its ELF dependency/version receipt for deb-amd64 in a Jammy-compatible x86_64 environment",
+    "Build the target Tauri executable and review its ELF dependency/version receipt for rpm-x86_64 in a representative Fedora environment",
+    "Build the target Tauri executable and review its ELF dependency/version receipt for deb-arm64 on Debian 13 ARM64",
+    "Identify and verify the ALSA UCM/card-profile provider for the Orange Pi Debian 13 installation before adding it to deb-arm64 Depends",
+    "Run the existing DEB/Arch extraction and assembly tests in an environment with dpkg-deb, readelf, cc, bsdtar and zstd; dpkg-deb is missing here",
+    "Complete and approve one final schema-1 application/source receipt per target, then stage packages only after all ABI and dependency evidence is present"
+  ]
+}

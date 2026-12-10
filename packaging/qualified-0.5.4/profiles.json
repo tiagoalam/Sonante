@@ -9,11 +9,11 @@
       "package_sha256": "5b83f44cf83d6ef2168f1593a56ec472443b20dbc47e0f61ba1baf3f26c08de2",
       "package_bytes": 110363373,
       "compiled_descriptor": {
-        "file": "ubuntu-arch.runtime.json",
+        "file": "historical/ubuntu-arch.runtime.json",
         "sha256": "ad27855332a39f0433cd038813fd5c71ced64cf22fb293e22dd7f24281d94769"
       },
       "payload_manifest": {
-        "file": "ubuntu-arch.payload.json",
+        "file": "historical/ubuntu-arch.payload.json",
         "sha256": "e6f10bc291874a780b95772682c6ba7edacc7d74295bf7f62d48bb48b73d27ff"
       },
       "source_base_commit": "26d25d5ed7cfce59b234aaedc8070e2659e179f8",
@@ -73,11 +73,11 @@
       "package_sha256": "620551b5f25ecc768645dcbfb99ad58d4540aff1f664e328159d2c9ed44ee082",
       "package_bytes": 83145228,
       "compiled_descriptor": {
-        "file": "ubuntu-arch.runtime.json",
+        "file": "historical/ubuntu-arch.runtime.json",
         "sha256": "ad27855332a39f0433cd038813fd5c71ced64cf22fb293e22dd7f24281d94769"
       },
       "payload_manifest": {
-        "file": "ubuntu-arch.payload.json",
+        "file": "historical/ubuntu-arch.payload.json",
         "sha256": "e6f10bc291874a780b95772682c6ba7edacc7d74295bf7f62d48bb48b73d27ff"
       },
       "source_base_commit": "26d25d5ed7cfce59b234aaedc8070e2659e179f8",
@@ -123,11 +123,11 @@
       "package_sha256": "7ed8966860028d5255675395040985d741b0ca7eb7cf3247a66255439621ef70",
       "package_bytes": 89834064,
       "compiled_descriptor": {
-        "file": "fedora.runtime.json",
+        "file": "historical/fedora.runtime.json",
         "sha256": "c93f1ac2dc06a8dcee5101858381efc265c3907e50dc2a334a11d293a21cf02f"
       },
       "payload_manifest": {
-        "file": "fedora.payload.json",
+        "file": "historical/fedora.payload.json",
         "sha256": "1fbdf801a101bfa2b7f3275d11512b550092605615d1882e53ae87e637f32f1e"
       },
       "source_base_commit": "26d25d5ed7cfce59b234aaedc8070e2659e179f8",

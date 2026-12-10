@@ -1,2 +1,5 @@
 src-tauri/src/analyzer.rs text eol=lf
 src-tauri/src/windows_analyzer/linux_policy.rs text eol=lf
+
+# A unified diff stores context prefixes as whitespace; scope the exception to this patch payload.
+packaging/mpd-direct-dop-period-silence.patch whitespace=-blank-at-eol,-space-before-tab

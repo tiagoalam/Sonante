@@ -499,16 +499,23 @@ pub(crate) fn prepare_work(
     })
 }
 
+pub(crate) fn indexed_paths(connection: &rusqlite::Connection, source_id: i64) -> Result<Vec<PathBuf>> {
+    let format = path_codec::native_format()?;
+    let mut statement = connection.prepare("SELECT relative_path FROM sacd_images WHERE source_id=?")
+        .map_err(|error| error.to_string())?;
+    let rows = statement.query_map([source_id], |row| row.get::<_, Vec<u8>>(0))
+        .map_err(|error| error.to_string())?;
+    rows.map(|row| path_codec::decode_relative(format, &row.map_err(|error| error.to_string())?)).collect()
+}
+
 pub(crate) fn replace_catalog(tx: &crate::Tx<'_>, source_id: i64, work: &SacdWork) -> Result<()> {
     if !work.changed {
         return Ok(());
     }
-    tx.execute(
-        "DELETE FROM sacd_images WHERE source_id=?",
-        &[crate::val_i(source_id)],
-    )?;
     for image in &work.images {
         let relative = path_codec::encode_relative(&image.file.relative)?;
+        tx.execute("DELETE FROM sacd_images WHERE source_id=? AND relative_path=?",
+            &[crate::val_i(source_id), crate::val_b(relative.clone())])?;
         match &image.parsed {
             None => {
                 tx.execute(
@@ -701,6 +708,9 @@ impl Catalog {
     /// Resolve only catalog-owned identities. Multichannel areas are browsable
     /// but are not authorized by the first stereo-only reader backend.
     pub fn resolve_sacd_locator(&self, locator: &SacdTrackLocator) -> Result<SacdResolvedTrack> {
+        if crate::unavailable_files(&self.db.connection, locator.source_id)?.contains(&locator.relative_path) {
+            return Err("catalog SACD image unavailable".into());
+        }
         if locator.area_slot != SacdAreaSlot::Stereo {
             return Err("multichannel SACD playback is not enabled".into());
         }
@@ -752,6 +762,9 @@ impl Catalog {
     /// identity, TOC and area track. This admits multichannel metadata reads
     /// without making those areas eligible for the stereo playback reader.
     pub fn verify_sacd_locator(&self, locator: &SacdTrackLocator) -> Result<()> {
+        if crate::unavailable_files(&self.db.connection, locator.source_id)?.contains(&locator.relative_path) {
+            return Err("catalog SACD image unavailable".into());
+        }
         let source = crate::source_row(&self.db.connection, locator.source_id)?;
         let relative = path_codec::encode_relative(&locator.relative_path)?;
         let row = self
@@ -1050,6 +1063,22 @@ mod tests {
         let old_locator = catalog.sacd_albums_for_source(source_id).unwrap()[0].tracks[0]
             .locator
             .clone();
+        std::fs::remove_file(&image_path).unwrap();
+        catalog.verify_source(source_id).unwrap();
+        assert_eq!(catalog.unavailable_file_count(source_id).unwrap(), 1);
+        assert_eq!(catalog.sacd_albums_for_source(source_id).unwrap()[0].tracks[0].locator, old_locator);
+        assert!(catalog.resolve_sacd_locator(&old_locator).is_err());
+        std::fs::write(&image_path, SYNTHETIC_ISO).unwrap();
+        catalog.verify_source(source_id).unwrap();
+        assert_eq!(catalog.unavailable_file_count(source_id).unwrap(), 0);
+        assert!(catalog.resolve_sacd_locator(&old_locator).is_ok());
+        std::fs::remove_file(&image_path).unwrap();
+        catalog.verify_source(source_id).unwrap();
+        assert_eq!(catalog.purge_trash_source(source_id).unwrap().removed, 1);
+        assert!(catalog.sacd_albums_for_source(source_id).unwrap().is_empty());
+        assert!(catalog.resolve_sacd_locator(&old_locator).is_err());
+        std::fs::write(&image_path, SYNTHETIC_ISO).unwrap();
+        catalog.verify_source(source_id).unwrap();
         std::fs::write(&image_path, [0_u8; 4096]).unwrap();
         catalog.verify_source(source_id).unwrap();
         assert!(catalog
@@ -1124,7 +1153,7 @@ mod tests {
             .unwrap()
             .generation;
         catalog.db.connection.execute_batch(
-            "DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; PRAGMA user_version=10;",
+            "DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE trash_origins; DROP TABLE unavailable_files; PRAGMA user_version=10;",
         ).unwrap();
         crate::ensure_schema(&mut catalog.db.connection).unwrap();
         assert_eq!(

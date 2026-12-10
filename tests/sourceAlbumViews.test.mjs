@@ -8,6 +8,7 @@ import {renderToStaticMarkup} from 'react-dom/server';
 import ts from 'typescript';
 import i18next from 'i18next';
 import * as presentation from '../src/utils/albumPresentation.ts';
+import {plexAlbumArtistTarget} from '../src/utils/plexArtistNavigation.ts';
 const read=path=>readFileSync(new URL('../src/'+path,import.meta.url),'utf8');
 function nodes(tree,predicate){if(Array.isArray(tree))return tree.flatMap(node=>nodes(node,predicate));if(!tree||typeof tree!=='object')return[];return[...(predicate(tree)?[tree]:[]),...nodes(tree.props?.children,predicate)];}
 const ast=ts.createSourceFile('App.tsx',read('App.tsx'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
@@ -20,7 +21,7 @@ for(const locale of ['en','pt-BR'])test(`Plex row views preserve source actions 
  const calls=[],queueRequests=[];let coverReads=0;
  let collectionSelection={enabled:false,isSelected:()=>false,toggle(){}};
  const PlexImage=()=>{coverReads++;return jsx.jsx('img',{alt:'Fixture cover'});};
- const {Card}=compile(`export const Card=${cardSource}`,{Disc3:icons.Disc3,Heart:icons.Heart,Play:icons.Play,CheckCircle2:icons.CheckCircle2,ListPlus:icons.ListPlus,memo:fn=>fn,useTranslation:()=>({t:i18n.t.bind(i18n)}),usePersonalCollectionSelection:()=>collectionSelection,useMemo:fn=>fn(),useQueueInsertion:()=>({menu:null,notice:null,trigger:request=>{queueRequests.push(request);return null},open:(_event,request)=>queueRequests.push(request)}),plexService:{getAlbumTracks:async key=>{calls.push(['tracks',key]);return[]}},plexQueueTrack:()=>assert.fail('no catalog track reads'),PlexImage,AlbumCatalogRow:rowExports.AlbumCatalogRow});
+ const {Card}=compile(`export const Card=${cardSource}`,{Disc3:icons.Disc3,Heart:icons.Heart,Play:icons.Play,CheckCircle2:icons.CheckCircle2,ListPlus:icons.ListPlus,memo:fn=>fn,useTranslation:()=>({t:i18n.t.bind(i18n)}),usePersonalCollectionSelection:()=>collectionSelection,useMemo:fn=>fn(),useQueueInsertion:()=>({menu:null,notice:null,trigger:request=>{queueRequests.push(request);return null},open:(_event,request)=>queueRequests.push(request)}),plexAlbumArtistTarget,plexService:{getAlbumTracks:async key=>{calls.push(['tracks',key]);return[]}},plexQueueTrack:()=>assert.fail('no catalog track reads'),PlexImage,AlbumCatalogRow:rowExports.AlbumCatalogRow});
  const album={rating_key:'opaque:album/4',server_id:'fixture-server',library_id:'library-a',library_title:'Collection A',title:'Synthetic album',artist:'Synthetic artist',year:1998,thumb:{server_id:'fixture-server',path:'/fixture'},genres:['Jazz'],added_at:1762000000};
  const props={album,isFav:false,isPlaybackAvailable:true,onSelect:a=>calls.push(['open',a]),onPlayQuick:(_event,a)=>calls.push(['play',a]),onToggleFav:(_event,a)=>calls.push(['favorite',a]),onSelectArtist:()=>{},removeFavText:'remove',addFavText:'add',playAlbumText:'play'};
  let tree=Card({...props,layout:'details'});const html=renderToStaticMarkup(tree);assert.equal(coverReads,0);assert.doesNotMatch(html,/<img|0 tracks|0 faixas|albumViews\./);assert.ok(html.includes('Collection A'));assert.ok(html.includes('Jazz'));assert.deepEqual(calls,[]);

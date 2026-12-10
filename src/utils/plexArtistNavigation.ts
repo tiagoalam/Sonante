@@ -1,4 +1,4 @@
-import type { PlexAlbum } from "../types/plex";
+import type { PlexAlbum, SelectedArtist } from "../types/plex";
 import {
   compareLocalNavigationText,
   localNavigationBucket,
@@ -14,6 +14,17 @@ export interface PlexArtistSummary {
 }
 
 export type PlexArtistSortMode = "artist_asc" | "artist_desc";
+
+export function plexAlbumArtistTarget(album: PlexAlbum): SelectedArtist | null {
+  const ratingKey = album.artist_rating_key?.trim();
+  if (!ratingKey) return null;
+  return {
+    rating_key: ratingKey,
+    name: album.artist,
+    server_id: album.server_id,
+    library_id: album.library_id,
+  };
+}
 
 function deterministicDisplayName(left: string, right: string): string {
   const compared = compareLocalNavigationText(left, right);

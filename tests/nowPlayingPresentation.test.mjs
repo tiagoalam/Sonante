@@ -1,6 +1,7 @@
 import { sourceEnabled } from "../src/utils/musicSources.ts";
 import { NowPlayingFullscreen } from "../src/utils/nowPlayingFullscreen.ts";
 import { NowPlayingIdle } from "../src/utils/nowPlayingIdle.ts";
+import * as instrumentMotion from "../src/utils/instrumentMotion.ts";
 import * as layoutHelpers from "../src/utils/nowPlayingLayout.ts";
 import * as psychoScene from "../src/utils/psychoScene.ts";
 import { passiveQueueInsertion } from "./support/passiveQueueInsertion.mjs";
@@ -10,6 +11,7 @@ import { createLocalCoverBatch } from "../src/utils/localCoverBatch.ts";
 import { createLocalSourceReadQueue } from "../src/utils/localSourceReadQueue.ts";
 import * as directVolumeHelpers from "../src/utils/signalPath.ts";
 import * as playbackIntents from "../src/utils/playbackIntent.ts";
+import * as playbackNoticeHelpers from "../src/utils/playbackNoticePresentation.ts";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -24,7 +26,7 @@ import { analyzerOwnerMatches } from '../src/utils/nowPlayingHosting.ts';
 import { signalPathInformation, requiresDeviceVolumeControl } from '../src/utils/signalPath.ts';
 const i18n=i18next.createInstance();await i18n.init({lng:'en',resources:Object.fromEntries(['en','pt-BR'].map(l=>[l,{translation:JSON.parse(readFileSync(new URL(`../src/locales/${l}.json`,import.meta.url)))}]))});
 globalThis.window={localStorage:{getItem:()=>null,setItem(){}},screen:{availWidth:1920,availHeight:1040},crypto:{randomUUID:()=> 'synthetic-session'},setTimeout,clearTimeout,addEventListener(){},removeEventListener(){}};
-const dependencies={'../utils/nowPlayingFullscreen':{NowPlayingFullscreen},'./TrackLyrics':{TrackLyrics:()=>null},'./DirectVolumeChoiceDialog':{DirectVolumeChoiceDialog:()=>null},'./SleepTimerControl':{SleepTimerControl:()=>null},'./playerBar.css':{},'../utils/nowPlayingLayout':layoutHelpers,'../../utils/psychoScene':psychoScene,...passiveQueueInsertion,'../utils/queuePresentation':queuePresentationHelpers,'../utils/localCoverBatch':{createLocalCoverBatch},'../utils/localSourceReadQueue':{createLocalSourceReadQueue,localSourceReadQueue:createLocalSourceReadQueue()},'../utils/sqliteExperimentalMode':{isSqliteCatalogEnabled:()=>true},'./config':{ensureDirectOutputChoice:async()=>{}},'../utils/playbackIntent':{...playbackIntents,beginPlaybackIntent:()=>({current:()=>true,confirmCurrent:async()=>true,token:Promise.resolve(null),cancel(){}}),configurePlaybackIntents(){}},'../utils/useNavidromeQueueArtwork':{useNavidromeQueueArtwork:()=>item=>item},'../utils/useLocalQueueArtwork':{useLocalQueueArtwork:()=>item=>item},'react':{...React,default:React},'react/jsx-runtime':jsx,'lucide-react':icons,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'../utils/nowPlayingHosting':{analyzerOwnerMatches},'../utils/signalPath':{...directVolumeHelpers,signalPathInformation,requiresDeviceVolumeControl},'../utils/nowPlayingPresentation':{nowPlayingWindowBounds,queueItemArtwork,queueItemIsCurrent,queueVisibleRange,QueuePreviewReader,playConfirmedQueuePosition},'./nowPlaying.css':{},'../utils/frontendDiagnostics':{logError(){}}};
+const dependencies={'../utils/instrumentMotion':instrumentMotion,'../utils/nowPlayingFullscreen':{NowPlayingFullscreen},'./TrackLyrics':{TrackLyrics:()=>null},'./DirectVolumeChoiceDialog':{DirectVolumeChoiceDialog:()=>null},'./SleepTimerControl':{SleepTimerControl:()=>null},'./playerBar.css':{},'../utils/nowPlayingLayout':layoutHelpers,'../utils/playbackNoticePresentation':playbackNoticeHelpers,'../../utils/psychoScene':psychoScene,...passiveQueueInsertion,'../utils/queuePresentation':queuePresentationHelpers,'../utils/localCoverBatch':{createLocalCoverBatch},'../utils/localSourceReadQueue':{createLocalSourceReadQueue,localSourceReadQueue:createLocalSourceReadQueue()},'../utils/sqliteExperimentalMode':{isSqliteCatalogEnabled:()=>true},'./config':{ensureDirectOutputChoice:async()=>{}},'../utils/playbackIntent':{...playbackIntents,beginPlaybackIntent:()=>({current:()=>true,confirmCurrent:async()=>true,token:Promise.resolve(null),cancel(){}}),configurePlaybackIntents(){}},'../utils/useNavidromeQueueArtwork':{useNavidromeQueueArtwork:()=>item=>item},'../utils/useLocalQueueArtwork':{useLocalQueueArtwork:()=>item=>item},'react':{...React,default:React},'react/jsx-runtime':jsx,'lucide-react':icons,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'../utils/nowPlayingHosting':{analyzerOwnerMatches},'../utils/signalPath':{...directVolumeHelpers,signalPathInformation,requiresDeviceVolumeControl},'../utils/nowPlayingPresentation':{nowPlayingWindowBounds,queueItemArtwork,queueItemIsCurrent,queueVisibleRange,QueuePreviewReader,playConfirmedQueuePosition},'./nowPlaying.css':{},'../utils/frontendDiagnostics':{logError(){}}};
 const compile=(file,extra={})=>{const js=ts.transpileModule(readFileSync(new URL(`../src/${file}`,import.meta.url),'utf8'),{fileName:file,compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;const ex={};new Function('require','exports',js)(name=>{assert.ok(name in extra||name in dependencies,name);return extra[name]??dependencies[name];},ex);return ex;};
 dependencies['./PlexImage']={PlexImage:({alt,className})=>React.createElement('div',{'data-plex-artwork':true,'aria-label':alt,className})};
 dependencies['./TrackArtwork']=compile('components/TrackArtwork.tsx');
@@ -273,13 +275,15 @@ if(process.env.SONANTE_SYNTHETIC_PREVIEW){
 test('detached requests require runtime/transition and reject delayed activation after suspension',async()=>{
  const effects=[],slots=[],handlers=new Map(),replies=[];let cursor=0;
  const hooks={...React,default:React,useEffect:fn=>effects.push(fn),useRef:value=>{const i=cursor++;return slots[i]??={current:value};},useState:value=>{const i=cursor++;if(!(i in slots))slots[i]=value;return[slots[i],next=>slots[i]=next];}};
- const {NowPlayingWindow}=compile('components/NowPlayingWindow.tsx',{'react':hooks,'./NowPlayingHost':{NowPlayingHost:()=>null},'@tauri-apps/api/event':{listen:async(name,fn)=>{handlers.set(name,fn);return()=>handlers.delete(name);},emitTo:async(target,event,payload)=>replies.push([event,payload])},'../services/nowPlayingWindow':{HOST_REQUEST_EVENT:'request',HOST_REPLY_EVENT:'reply',NAVIGATE_EVENT:'navigate',NOW_PLAYING_READY_EVENT:'ready',NOW_PLAYING_SNAPSHOT_EVENT:'snapshot',REINCORPORATE_EVENT:'reincorporate'}});
+ const {NowPlayingWindow}=compile('components/NowPlayingWindow.tsx',{'react':hooks,'./NowPlayingHost':{NowPlayingHost:()=>null},'@tauri-apps/api/event':{listen:async(name,fn)=>{handlers.set(name,fn);return()=>handlers.delete(name);},emitTo:async(target,event,payload)=>replies.push([event,payload])},'../services/nowPlayingWindow':{HOST_REQUEST_EVENT:'request',HOST_REPLY_EVENT:'reply',NAVIGATE_EVENT:'navigate',NOW_PLAYING_READY_EVENT:'ready',NOW_PLAYING_SNAPSHOT_EVENT:'snapshot',OPEN_AUDIO_SETTINGS_EVENT:'open-audio-settings',REINCORPORATE_EVENT:'reincorporate'}});
  const render=()=>{cursor=0;return NowPlayingWindow();};render();const cleanup=effects[0]();await flush();
  handlers.get('snapshot')({payload:snapshot});
  const hostElement=tree=>Array.isArray(tree.props.children)?tree.props.children[0]:tree;
  const request=data=>handlers.get('request')({payload:data});const target={...owner,host:'now-playing'};
  request({action:'activate',requestId:'a',runtime:'wrong',owner:target,transition:1});assert.equal(replies.at(-1)[1].ok,false);
  request({action:'activate',requestId:'b',runtime:'synthetic-session',owner:target,transition:2});const active=hostElement(render());assert.equal(active.props.owner,target);active.props.onReady(target);await flush();assert.equal(replies.at(-1)[1].requestId,'b');assert.equal(replies.at(-1)[1].ok,true);
+ active.props.onOpenAudioSettings();await flush();assert.deepEqual(replies.at(-1),['open-audio-settings',{runtime:'synthetic-session'}]);
+ const app=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');assert.match(app,/register<\{ runtime: string \}>\(OPEN_AUDIO_SETTINGS_EVENT/);
  request({action:'suspend',requestId:'c',runtime:'synthetic-session',transition:3});assert.equal(hostElement(render()).props.owner,null);
  active.props.onReady(target);request({action:'activate',requestId:'d',runtime:'synthetic-session',owner:target,transition:2});assert.equal(hostElement(render()).props.owner,null);assert.equal(replies.at(-1)[1].ok,false);cleanup();assert.equal(handlers.size,0);
 });
@@ -291,7 +295,7 @@ test('App uses one visible primary control set, keeps previous page mounted and 
  assert.ok(page.children.some(n=>ts.isJsxElement(n)||ts.isJsxExpression(n)));assert.match(page.openingElement.getText(ast),/inert=\{nowPlayingEmbedded/);
  assert.equal(embedded.parent.left.getText(ast),'nowPlayingEmbedded');
  for(const isEmbedded of [false,true]){const barVisible=!new Function('nowPlayingEmbedded',`return ${hidden}`)(isEmbedded);const npVisible=isEmbedded;assert.equal(Number(barVisible)+Number(npVisible),1);}
- assert.match(source,/isOpen=\{showQueue && !nowPlayingEmbedded\}/);assert.match(source,/onOpenNowPlaying=\{showNowPlaying\}/);
+ assert.match(source,/isOpen=\{queueTargets\.drawer\}/);assert.match(source,/onOpenNowPlaying=\{showNowPlaying\}/);
  const drawer=readFileSync(new URL('../src/components/QueueDrawer.tsx',import.meta.url),'utf8');assert.match(drawer,/<NowPlayingQueue/);assert.doesNotMatch(drawer,/audioService|fetchQueue|playQueueIndex|clearQueue/);
 });
 test('embedded presentation retains detach/back and album/artist navigation alongside fullscreen',()=>{
@@ -433,7 +437,7 @@ test('recovered current Local artwork reaches PlayerBar, both Now Playing hosts 
 });
 
 
-test('inactive visualizers show readable guidance, hide idle graphs, and keep keyboard help in every mode',async()=>{
+test('idle instruments stay visible in every mode alongside guidance for actual failures',async()=>{
  const Notice=dependencies['./AnalyzerUnavailableNotice'].AnalyzerUnavailableNotice;
  for(const language of ['en','pt-BR']){
   await i18n.changeLanguage(language);
@@ -441,13 +445,16 @@ test('inactive visualizers show readable guidance, hide idle graphs, and keep ke
    const hooks={...React,default:React,useState:()=>[mode,()=>{}],useEffect(){}};
    const {VisualizerPanel}=compile('components/visualizer/VisualizerPanel.tsx',{'react':hooks});
    const label=i18n.t('nowPlaying.analyzerReason.current_audio_format_is_dsd'),help=i18n.t('nowPlaying.visualizer.helpDsdDirect');
-   const tree=VisualizerPanel({levels:props.levels,active:false,inactiveLabel:label,inactiveHelp:help,fullscreen:false,artworkTrack:{thumb:'/fixture/cover.jpg'}});
+   const tree=VisualizerPanel({levels:props.levels,active:false,showUnavailable:true,inactiveLabel:label,inactiveHelp:help,fullscreen:false,artworkTrack:{thumb:'/fixture/cover.jpg'}});
    assert.equal(nodes(tree,n=>n.type===Notice).length,1);
    const message=Notice({label,help,artworkTrack:{thumb:'/fixture/cover.jpg'}});
    assert.equal(message.props.role,'status');
    const messageHtml=renderToStaticMarkup(message);assert.ok(messageHtml.includes(label));assert.ok(messageHtml.includes(help));assert.ok(messageHtml.includes('data-visualizer-static-art'));assert.doesNotMatch(messageHtml,/truncate|text-\[8px\]/);
    const stillHtml=renderToStaticMarkup(Notice({label,help}));assert.match(stillHtml,/data-visualizer-still-mark/);assert.doesNotMatch(stillHtml,/<img/);
-   assert.doesNotMatch(renderToStaticMarkup(tree),/<svg[^>]*role="img"/);
+   assert.match(renderToStaticMarkup(tree),/<svg[^>]*role="img"/);
+   const idle=VisualizerPanel({levels:props.levels,active:false,fullscreen:false});
+   assert.equal(nodes(idle,n=>n.type===Notice).length,0);
+   assert.match(renderToStaticMarkup(idle),/<svg[^>]*role="img"/);
    const details=nodes(tree,n=>n.type==='details')[0];const summary=nodes(details,n=>n.type==='summary')[0];assert.equal(summary.props['aria-label'],i18n.t('nowPlaying.visualizer.howItWorks'));
    const html=renderToStaticMarkup(details);for(const key of ['helpOverview','worksPcm','worksDsd','directDsd'])assert.ok(html.includes(i18n.t('nowPlaying.visualizer.'+key)));
    let focused=false,prevented=false,stopped=false;const target={open:true,querySelector:()=>({focus(){focused=true;}})};
@@ -458,7 +465,7 @@ test('inactive visualizers show readable guidance, hide idle graphs, and keep ke
  await i18n.changeLanguage('en');
 });
 
-test('both player hosts explain paused, stopped and unavailable states instead of showing a stale analyzer reason',()=>{
+test('both player hosts distinguish silent instruments in Pause and Stop from an engine failure',()=>{
  const panel=dependencies['./visualizer/VisualizerPanel'].VisualizerPanel;
  for(const embedded of [true,false]){
   const cases=[
@@ -468,7 +475,7 @@ test('both player hosts explain paused, stopped and unavailable states instead o
   ];
   for(const [change,label,help]of cases){
    const tree=View({...props,...change,embedded,analyzerInactiveLabel:'old DSD reason',analyzerInactiveHelp:'old DSD help'});
-   const visualizer=nodes(tree,n=>n.type===panel)[0];assert.equal(visualizer.props.active,false);assert.equal(visualizer.props.inactiveLabel,i18n.t(label));assert.equal(visualizer.props.inactiveHelp,i18n.t(help));
+   const visualizer=nodes(tree,n=>n.type===panel)[0];assert.equal(visualizer.props.active,false);assert.equal(visualizer.props.showUnavailable,change.snapshot.health.state==='unavailable');assert.equal(visualizer.props.inactiveLabel,i18n.t(label));assert.equal(visualizer.props.inactiveHelp,i18n.t(help));
   }
  }
 });
@@ -537,7 +544,7 @@ test('actual App and PlayerBar callbacks retain a decoded cover across reopening
  const storage={getItem:()=>value,setItem:(_key,next)=>{value=next},removeItem:()=>{value=null}};
  const cache=new LocalPlaybackThumbnail(()=>storage,()=>{reductions++;return jpeg});
  const configFn=ts.transpileModule('exports.configure = '+configure,{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText;
- const configExports={};new Function('sourceEnabled','exports','localPlaybackThumbnail','localAlbumThumbnails','localAlbumCatalog','setConfigState','sqliteMode','sqliteArtworkContextRequest','setSqliteSourcesLoaded','sqliteLibrary','sqliteAlbumThumbnailContext',configFn)(sourceEnabled,configExports,cache,{setContext(){}},{setPresentationContext(){}},()=>{},false,{current:0},()=>{},{sources:async()=>[]},()=>[]);
+ const configExports={};new Function('sourceEnabled','exports','localPlaybackThumbnail','localAlbumThumbnails','localAlbumCatalog','setConfigState','sqliteMode','sqliteArtworkContextRequest','setSqliteSourcesLoaded','sqliteLibrary','sqliteAlbumThumbnailContext',configFn)(sourceEnabled,configExports,cache,{setContext(){},setPersistenceEnabled(){}},{setPresentationContext(){}},()=>{},false,{current:0},()=>{},{sources:async()=>[]},()=>[]);
  configExports.configure({first_run:false,local_folders:['/music']});
  const callback=name=>new Function('localPlaybackThumbnail','return ('+player.attributes.properties.find(p=>p.name?.getText(ast)===name).initializer.expression.getText(ast)+')')(cache);
  const loaded=callback('onArtworkLoaded'),failed=callback('onArtworkFailed');
@@ -574,6 +581,19 @@ test('Now Playing suppresses stale DAC output notices only after confirmed playb
   const html=renderToStaticMarkup(React.createElement(View,{...props,snapshot:{...snapshot,playback:{...snapshot.playback,state,playback_error:{code}}}}));
   assert.equal(html.includes(i18n.t(`player.playbackError.${code}`)),state==='stop');
  }
+});
+
+test('the Now Playing Direct DAC message names the device and exposes audio settings',()=>{
+ let opened=0;
+ const viewProps={...props,onOpenAudioSettings:()=>opened++,snapshot:{
+  ...snapshot,selectedOutputName:'USB DAC',route:{mode:'direct',endpoint:'hw:USB,0'},
+  playback:{...snapshot.playback,state:'stop',playback_error:{code:'output_unavailable'}},
+ }};
+ const tree=View(viewProps);
+ const html=renderToStaticMarkup(tree);
+ assert.ok(html.includes(i18n.t('player.directDeviceUnavailableNamed',{deviceName:'USB DAC'})));
+ const action=nodes(tree,n=>n.type==='button'&&n.props.children===i18n.t('player.openAudioSettings'))[0];
+ assert.ok(action);action.props.onClick();assert.equal(opened,1);
 });
 
 test('Radio presentation is live/nonseekable in both players and never offers album navigation',async()=>{
@@ -746,6 +766,30 @@ test('the visible layout picker exposes five translated choices and scopes Effec
    if(layout==='psycho'){selects[1].props.onChange({target:{value:'background'}});assert.deepEqual(changes,['poster','background']);}
   }
  }await i18n.changeLanguage('en');
+});
+
+test('resume ignores old capture leases and accepts the new PCM stream',async()=>{
+ const savedCrypto=window.crypto;
+ const effects=[], listeners=new Map(), forwarded=[], leases=[];
+ let id=0;
+ window.crypto={randomUUID:()=>`lease-${++id}`};
+ const hooks={...React,default:React,useState:initial=>[typeof initial==='function'?initial():initial,()=>{}],useEffect:fn=>effects.push(fn),useRef:initial=>({current:initial})};
+ const {NowPlayingHost}=compile('components/NowPlayingHost.tsx',{'react':hooks,'./NowPlayingPresentation':{NowPlayingPresentation:()=>null},'./NowPlayingQueue':{NowPlayingQueue:()=>null},'@tauri-apps/api/event':{listen:async(name,fn)=>{listeners.set(name,fn);return()=>listeners.delete(name)}},'@tauri-apps/api/window':{},'../services/audio':{audioService:{}},'../services/nowPlayingWindow':{AUDIO_LEVEL_EVENT:'levels',ANALYZER_STATUS_EVENT:'status',startAudioAnalyzer:async(_owner,lease)=>{leases.push(lease)},stopAudioAnalyzer:async()=>{}}});
+ const render=state=>{
+  effects.length=0;
+  NowPlayingHost({snapshot:{...snapshot,playback:{...snapshot.playback,state}},owner,embedded:true,onReady(){},onAnalyzerFrame:frame=>forwarded.push(frame)});
+  return effects[2]();
+ };
+ const event=leaseId=>({payload:{owner:{...owner,leaseId},data:{...props.levels,pcmReadAtMs:Date.now()}}});
+ try{
+  const stop=render('play');await flush();const oldListener=listeners.get('levels');
+  oldListener(event(leases[0]));assert.equal(forwarded.length,1);
+  stop();assert.equal(render('pause'),undefined);oldListener(event(leases[0]));assert.equal(forwarded.length,1);
+  const stopResumed=render('play');await flush();const currentListener=listeners.get('levels');
+  currentListener(event(leases[0]));assert.equal(forwarded.length,1);
+  currentListener(event(leases[1]));assert.equal(forwarded.length,2);
+  stopResumed();
+ } finally {window.crypto=savedCrypto;}
 });
 
 test('Encarte and Poster skip analyzer subscriptions while visual layouts still paint incoming frames',async()=>{
@@ -945,15 +989,15 @@ test('Navidrome lower player and Now Playing expose artist and album links while
 
 test('visualizer capture follows the selected layout in both modes and stops when hidden', async () => {
  const storage=window.localStorage;
- try { for (const embedded of [true,false]) for (const usageMode of ['simple','full']) for (const layout of layoutHelpers.NOW_PLAYING_LAYOUTS) {
+ try { for (const embedded of [true,false]) for (const usageMode of ['simple','full']) for (const layout of layoutHelpers.NOW_PLAYING_LAYOUTS) for (const analyzerRequested of [false,true]) for (const state of ['play','pause','stop']) {
   window.localStorage={getItem:key=>key===layoutHelpers.NOW_PLAYING_LOOK_KEY?JSON.stringify({layout,psychoPlacement:'frame'}):null,setItem(){}};
   const effects=[],calls=[],ready=[];
   const hooks={...React,default:React,useEffect:effect=>effects.push(effect),useRef:value=>({current:value}),useState:initial=>[typeof initial==='function'?initial():initial,()=>{}]};
   const {NowPlayingHost}=compile('components/NowPlayingHost.tsx',{'react':hooks,'./NowPlayingPresentation':{NowPlayingPresentation:View},'./NowPlayingQueue':{NowPlayingQueue:()=>null},'@tauri-apps/api/event':{listen:async name=>{calls.push(['listen',name]);return()=>calls.push(['unlisten',name])}},'@tauri-apps/api/window':{},'../services/audio':{audioService:{}},'../services/nowPlayingWindow':{AUDIO_LEVEL_EVENT:'levels',ANALYZER_STATUS_EVENT:'status',startAudioAnalyzer:async()=>calls.push(['start']),stopAudioAnalyzer:async()=>calls.push(['stop'])}});
   const currentOwner={...owner,host:embedded?'main':'now-playing'};
-  const rendered=NowPlayingHost({snapshot:{...snapshot,usageMode},owner:currentOwner,embedded,onReady:value=>ready.push(value)});
+  const rendered=NowPlayingHost({snapshot:{...snapshot,usageMode,playback:{...snapshot.playback,state}},owner:currentOwner,embedded,analyzerRequested,onReady:value=>ready.push(value)});
   const cleanup=effects[2]();for(let i=0;i<12;i++)await Promise.resolve();
-  const shouldCapture=layoutHelpers.nowPlayingVisualizersEnabled(layout);
+  const shouldCapture=state==='play'&&(layoutHelpers.nowPlayingVisualizersEnabled(layout)||analyzerRequested);
   assert.deepEqual(ready,[currentOwner]);assert.equal(rendered.props.snapshot.usageMode,usageMode);
   assert.equal(calls.filter(([kind])=>kind==='start').length,shouldCapture?1:0);
   assert.equal(calls.filter(([kind])=>kind==='listen').length,shouldCapture?2:0);

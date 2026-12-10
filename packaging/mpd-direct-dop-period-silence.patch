@@ -1,0 +1,559 @@
+--- a/src/lib/alsa/PeriodBuffer.hxx
++++ b/src/lib/alsa/PeriodBuffer.hxx
+@@ -9,6 +9,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cstdint>
++#include <span>
+ 
+ namespace Alsa {
+ 
+@@ -85,6 +86,11 @@
+ 		return buffer + tail;
+ 	}
+ 
++	/** Return the bytes currently queued for the next ALSA write. */
++	std::span<std::byte> GetPending() noexcept {
++		return {buffer + head, tail - head};
++	}
++
+ 	/**
+ 	 * Determine how much data can be appended at GetTail().
+ 	 *
+@@ -109,15 +115,21 @@
+ 	}
+ 
+ 	/**
+-	 * Fill the rest of this period with silence.  We do this when
+-	 * the decoder misses its deadline and we don't have enough
+-	 * data.
++	 * Fill the rest of this period with a repeating silence pattern.
++	 * We do this when the decoder misses its deadline and we don't
++	 * have enough data.
+ 	 *
+-	 * @param _silence one period worth of silence
++	 * @param _silence one or more complete frames of silence
++	 * @param first_silence_frame the starting frame within the pattern
+ 	 */
+-	void FillWithSilence(const std::byte *_silence,
+-			     const size_t frame_size) noexcept {
++	void FillWithSilence(std::span<const std::byte> _silence,
++			     const size_t frame_size,
++			     size_t first_silence_frame = 0) noexcept {
+ 		assert(!IsFull());
++		assert(!_silence.empty());
++		assert(frame_size > 0);
++		assert(_silence.size() >= frame_size);
++		assert(_silence.size() % frame_size == 0);
+ 
+ 		size_t partial_frame = tail % frame_size;
+ 		auto *dest = GetTail() - partial_frame;
+@@ -126,7 +138,28 @@
+ 		std::copy(dest, GetTail(), buffer + capacity);
+ 
+ 		size_t silence_size = capacity - tail - partial_frame;
+-		std::copy_n(_silence, silence_size, dest);
++		const size_t silence_frames = _silence.size() / frame_size;
++		size_t silence_offset = (first_silence_frame % silence_frames) * frame_size;
++		const size_t initial_size = std::min(silence_size, _silence.size());
++		size_t copied = 0;
++		while (copied < initial_size) {
++			const size_t n = std::min(initial_size - copied,
++						   _silence.size() - silence_offset);
++			std::copy_n(_silence.begin() + silence_offset, n, dest + copied);
++			copied += n;
++			silence_offset = (silence_offset + n) % _silence.size();
++		}
++
++		dest += copied;
++		silence_size -= copied;
++		size_t filled = copied;
++		while (silence_size > 0) {
++			const size_t n = std::min(silence_size, filled);
++			std::copy_n(dest - filled, n, dest);
++			dest += n;
++			silence_size -= n;
++			filled += n;
++		}
+ 
+ 		tail = capacity + partial_frame;
+ 	}
+--- a/src/output/plugins/AlsaOutputPlugin.cxx
++++ b/src/output/plugins/AlsaOutputPlugin.cxx
+@@ -163,6 +163,9 @@
+ 	 */
+ 	bool use_dsd;
+ 
++	/** Expected DoP marker for the next frame accepted by ALSA. */
++	bool dop_next_marker_fa;
++
+ 	/**
+ 	 * Play some silence before closing the output in DSD mode?
+ 	 * This is a workaround for some DACs which emit noise when
+@@ -377,6 +380,7 @@
+ 	bool CopyRingToPeriodBuffer() noexcept;
+ 
+ 	snd_pcm_sframes_t WriteFromPeriodBuffer() noexcept;
++	void FillPeriodWithSilence() noexcept;
+ 
+ 	void LockCaughtError() noexcept {
+ 		assert(GetEventLoop().IsInside());
+@@ -771,6 +775,9 @@
+ 	ring_buffer = RingBuffer{period_size * 4};
+ 
+ 	period_buffer.Allocate(period_frames, out_frame_size);
++#ifdef ENABLE_DSD
++	dop_next_marker_fa = false;
++#endif
+ 
+ 	active = false;
+ 	waiting = false;
+@@ -892,10 +899,20 @@
+ 	assert(period_buffer.IsFull());
+ 	assert(period_buffer.GetFrames(out_frame_size) > 0);
+ 
++#ifdef ENABLE_DSD
++	if (use_dsd && pcm_export->IsDop())
++		pcm_export->EnsureDopMarkerPhase(period_buffer.GetPending(),
++					  dop_next_marker_fa);
++#endif
++
+ 	auto frames_written = snd_pcm_writei(pcm, period_buffer.GetHead(),
+ 					     period_buffer.GetFrames(out_frame_size));
+ 	if (frames_written > 0) {
+ 		written = true;
++#ifdef ENABLE_DSD
++		if (use_dsd && pcm_export->IsDop())
++			dop_next_marker_fa ^= (frames_written & 1) != 0;
++#endif
+ 		period_buffer.ConsumeFrames(frames_written,
+ 					    out_frame_size);
+ 	}
+@@ -903,6 +920,38 @@
+ 	return frames_written;
+ }
+ 
++void
++AlsaOutput::FillPeriodWithSilence() noexcept
++{
++#ifdef ENABLE_DSD
++	if (use_dsd) {
++		/* PcmExport knows the negotiated DSD representation.  In
++		   DoP mode this is a correctly framed silence block; native
++		   DSD keeps its existing 0x69 silence. */
++		const auto silence_pattern = pcm_export->GetSilence();
++		size_t first_silence_frame = 0;
++		if (pcm_export->IsDop()) {
++			auto pending = period_buffer.GetPending();
++			assert(pending.size() % out_frame_size == 0);
++			pcm_export->EnsureDopMarkerPhase(pending,
++						  dop_next_marker_fa);
++			const size_t pending_frames = pending.size() / out_frame_size;
++			const bool silence_starts_fa = dop_next_marker_fa ^
++				(pending_frames % 2 != 0);
++			first_silence_frame = silence_starts_fa ? 1 : 0;
++		}
++		period_buffer.FillWithSilence(silence_pattern, out_frame_size,
++					      first_silence_frame);
++		return;
++	}
++#endif
++
++	/* Keep libasound's format-specific silence unchanged for PCM. */
++	period_buffer.FillWithSilence(
++		{silence, static_cast<size_t>(period_frames) * out_frame_size},
++		out_frame_size);
++}
++
+ inline bool
+ AlsaOutput::DrainInternal()
+ {
+@@ -914,7 +963,7 @@
+ 		in_stop_dsd_silence = false;
+ 		ring_buffer.Clear();
+ 		period_buffer.Clear();
+-		period_buffer.FillWithSilence(silence, out_frame_size);
++		FillPeriodWithSilence();
+ 	}
+ #endif
+ 
+@@ -926,7 +975,7 @@
+ 		if (!period_buffer.IsFull())
+ 			/* generate some silence to finish the partial
+ 			   period */
+-			period_buffer.FillWithSilence(silence, out_frame_size);
++			FillPeriodWithSilence();
+ 
+ 		/* drain period_buffer */
+ 		unsigned int retry_count = 0;
+@@ -986,7 +1035,7 @@
+ 	    ) {
+ 		assert(period_buffer.IsCleared());
+ 		assert(ring_buffer.IsEmptyRelaxed());
+-		period_buffer.FillWithSilence(silence, out_frame_size);
++		FillPeriodWithSilence();
+ 		pcm_eof_period_queued = true;
+ 		return false;
+ 	}
+@@ -1037,6 +1086,9 @@
+ 	snd_pcm_drop(pcm);
+ 
+ 	pcm_export->Reset();
++#ifdef ENABLE_DSD
++	dop_next_marker_fa = false;
++#endif
+ 	period_buffer.Clear();
+ 	ring_buffer.Clear();
+ 
+@@ -1060,6 +1112,9 @@
+ 		   synchronization */
+ 
+ 		pcm_export->Reset();
++#ifdef ENABLE_DSD
++		dop_next_marker_fa = false;
++#endif
+ 		assert(period_buffer.IsCleared());
+ 		ring_buffer.Clear();
+ 
+@@ -1074,6 +1129,7 @@
+ 		drain = true;
+ 		cond.wait(lock, [this]{ return !drain || !active; });
+ 		pcm_export->Reset();
++		dop_next_marker_fa = false;
+ 		return;
+ 	}
+ #endif
+@@ -1296,7 +1352,7 @@
+ 
+ 		/* insert some silence if the buffer has not enough
+ 		   data yet, to avoid ALSA xrun */
+-		period_buffer.FillWithSilence(silence, out_frame_size);
++		FillPeriodWithSilence();
+ 	}
+ 
+ 	auto frames_written = WriteFromPeriodBuffer();
+--- a/src/pcm/Export.hxx
++++ b/src/pcm/Export.hxx
+@@ -174,6 +174,16 @@
+ #endif
+ 	}
+ 
++#ifdef ENABLE_DSD
++	bool IsDop() const noexcept {
++		return dsd_mode == DsdMode::DOP;
++	}
++
++	/** Flip DoP markers in output data when its first marker is out of phase. */
++	void EnsureDopMarkerPhase(std::span<std::byte> data,
++				  bool first_marker_fa) const noexcept;
++#endif
++
+ 	/**
+ 	 * Reset the filter's state, e.g. drop/flush buffers.
+ 	 */
+--- a/src/pcm/Export.cxx
++++ b/src/pcm/Export.cxx
+@@ -6,6 +6,7 @@
+ #include "Pack.hxx"
+ #include "Silence.hxx"
+ #include "util/ByteReverse.hxx"
++#include "util/ByteOrder.hxx"
+ #include "util/SpanCast.hxx"
+ 
+ #include <algorithm>
+@@ -189,6 +190,43 @@
+ 	return {silence_buffer, silence_size};
+ }
+ 
++#ifdef ENABLE_DSD
++void
++PcmExport::EnsureDopMarkerPhase(std::span<std::byte> data,
++				 bool first_marker_fa) const noexcept
++{
++	if (dsd_mode != DsdMode::DOP || data.empty())
++		return;
++
++	assert(!pack24);
++	assert(data.size() % (channels * sizeof(uint32_t)) == 0);
++
++	/* DoP's marker occupies byte 2 of a native 24-in-32 word, or
++	   byte 3 when shifted into S32.  Account for host and negotiated
++	   sample byte order, without touching the DSD payload. */
++	size_t marker_offset = shift8 ? 3 : 2;
++	if (IsBigEndian())
++		marker_offset = 3 - marker_offset;
++	if (reverse_endian > 0) {
++		assert(reverse_endian == sizeof(uint32_t));
++		marker_offset = reverse_endian - 1 - marker_offset;
++	}
++
++	const auto first = std::to_integer<uint8_t>(data[marker_offset]);
++	const uint8_t expected = first_marker_fa ? 0xfa : 0x05;
++	if (first != 0x05 && first != 0xfa)
++		return;
++	if (first == expected)
++		return;
++
++	for (size_t offset = marker_offset; offset < data.size(); offset += sizeof(uint32_t)) {
++		const auto marker = std::to_integer<uint8_t>(data[offset]);
++		if (marker == 0x05 || marker == 0xfa)
++			data[offset] ^= std::byte{0xff};
++	}
++}
++#endif
++
+ unsigned
+ PcmExport::Params::CalcOutputSampleRate(unsigned sample_rate) const noexcept
+ {
+--- a/test/meson.build
++++ b/test/meson.build
+@@ -525,6 +525,23 @@
+   protocol: 'gtest',
+ )
+ 
++if alsa_dep.found()
++  test(
++    'test_dop_period_silence',
++    executable(
++      'test_dop_period_silence',
++      'test_dop_period_silence.cxx',
++      include_directories: inc,
++      dependencies: [
++        alsa_dep,
++        pcm_dep,
++        gtest_dep,
++      ],
++    ),
++    protocol: 'gtest',
++  )
++endif
++
+ executable(
+   'run_filter',
+   'run_filter.cxx',
+--- a/test/test_dop_period_silence.cxx
++++ b/test/test_dop_period_silence.cxx
+@@ -0,0 +1,223 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright The Music Player Daemon Project
++
++#include "config.h"
++#include "lib/alsa/PeriodBuffer.hxx"
++#include "pcm/Export.hxx"
++#include "util/ByteOrder.hxx"
++
++#include <gtest/gtest.h>
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <span>
++#include <vector>
++
++#ifdef ENABLE_DSD
++static uint8_t
++DopMarker(const std::byte *frame, unsigned channel,
++	  size_t marker_offset = 2) noexcept
++{
++	return std::to_integer<uint8_t>(frame[channel * sizeof(uint32_t) + marker_offset]);
++}
++
++static void
++ExpectAlternatingMarkers(std::span<const std::byte> frames,
++			 size_t frame_size, size_t first_frame,
++			 size_t marker_offset = 2)
++{
++	ASSERT_EQ(frames.size() % frame_size, 0u);
++	const size_t count = frames.size() / frame_size;
++	for (size_t i = 0; i < count; ++i) {
++		const uint8_t expected = (first_frame + i) % 2 == 0 ? 0x05 : 0xfa;
++		EXPECT_EQ(DopMarker(frames.data() + i * frame_size, 0, marker_offset), expected);
++		EXPECT_EQ(DopMarker(frames.data() + i * frame_size, 1, marker_offset), expected);
++	}
++}
++
++TEST(AlsaPeriodBuffer, DopSilenceFillsOddAndEvenPeriods)
++{
++	PcmExport::Params params;
++	params.dsd_mode = PcmExport::DsdMode::DOP;
++
++	PcmExport export_pcm;
++	export_pcm.Open(SampleFormat::DSD, 2, params);
++	const auto silence = export_pcm.GetSilence();
++	ASSERT_EQ(silence.size(), 4 * sizeof(uint32_t));
++	constexpr std::array<uint32_t, 4> expected_silence{
++		0xff056969, 0xff056969, 0xfffa6969, 0xfffa6969,
++	};
++	EXPECT_EQ(std::memcmp(silence.data(), expected_silence.data(),
++			      sizeof(expected_silence)), 0);
++
++	constexpr std::array<uint32_t, 4> music{
++		0xff050102, 0xff050304,
++		0xfffa0506, 0xfffa0708,
++	};
++	const size_t frame_size = export_pcm.GetOutputFrameSize();
++	ASSERT_EQ(frame_size, 2 * sizeof(uint32_t));
++	ASSERT_EQ(silence.size() % frame_size, 0u);
++
++	for (const size_t period_frames : {5u, 6u}) {
++		Alsa::PeriodBuffer period;
++		period.Allocate(period_frames, frame_size);
++		std::memcpy(period.GetTail(), music.data(), sizeof(music));
++		period.AppendBytes(sizeof(music));
++		period.FillWithSilence(silence, frame_size);
++
++		ASSERT_EQ(period.GetFrames(frame_size), period_frames);
++		EXPECT_EQ(std::memcmp(period.GetHead(), music.data(), sizeof(music)), 0);
++		ExpectAlternatingMarkers(
++			{period.GetHead(), period_frames * frame_size}, frame_size, 0);
++
++		/* A short snd_pcm_writei() consumes only complete frames; the
++		   remaining payload and DoP phase must stay in order. */
++		period.ConsumeFrames(1, frame_size);
++		ASSERT_EQ(period.GetFrames(frame_size), period_frames - 1);
++		ExpectAlternatingMarkers(
++			{period.GetHead(), (period_frames - 1) * frame_size}, frame_size, 1);
++		period.Free();
++	}
++}
++
++TEST(AlsaPeriodBuffer, DopSilenceContinuesAfterOddPeriodBoundary)
++{
++	PcmExport::Params params;
++	params.dsd_mode = PcmExport::DsdMode::DOP;
++	PcmExport export_pcm;
++	export_pcm.Open(SampleFormat::DSD, 2, params);
++
++	std::array<uint8_t, 32> dsd_source{};
++	for (size_t i = 0; i < dsd_source.size(); ++i)
++		dsd_source[i] = static_cast<uint8_t>(i * 13 + 7);
++	const auto dop = export_pcm.Export(std::as_bytes(std::span{dsd_source}));
++	const size_t frame_size = export_pcm.GetOutputFrameSize();
++	ASSERT_EQ(dop.size(), 8 * frame_size);
++	const auto silence = export_pcm.GetSilence();
++
++	/* Five frames cross an odd period boundary.  The remaining three
++	   musical frames end on the next marker phase, then silence starts
++	   at marker 0x05 and the capture terminates after that period. */
++	Alsa::PeriodBuffer first;
++	first.Allocate(5, frame_size);
++	std::memcpy(first.GetTail(), dop.data(), 5 * frame_size);
++	first.AppendBytes(5 * frame_size);
++	ASSERT_EQ(first.GetFrames(frame_size), 5u);
++	EXPECT_EQ(std::memcmp(first.GetHead(), dop.data(), 5 * frame_size), 0);
++	ExpectAlternatingMarkers({first.GetHead(), 5 * frame_size}, frame_size, 0);
++	first.ConsumeFrames(1, frame_size);
++	ExpectAlternatingMarkers({first.GetHead(), 4 * frame_size}, frame_size, 1);
++	first.ConsumeFrames(4, frame_size);
++	first.Free();
++
++	Alsa::PeriodBuffer final;
++	final.Allocate(5, frame_size);
++	std::memcpy(final.GetTail(), dop.data() + 5 * frame_size, 3 * frame_size);
++	final.AppendBytes(3 * frame_size);
++	final.FillWithSilence(silence, frame_size);
++	ASSERT_EQ(final.GetFrames(frame_size), 5u);
++	EXPECT_EQ(std::memcmp(final.GetHead(), dop.data() + 5 * frame_size,
++			      3 * frame_size), 0);
++	ExpectAlternatingMarkers({final.GetHead(), 5 * frame_size}, frame_size, 5);
++	final.ConsumeFrames(2, frame_size);
++	ExpectAlternatingMarkers({final.GetHead(), 3 * frame_size}, frame_size, 7);
++	final.Free();
++}
++
++TEST(PcmExport, DopMarkerPhaseFlipPreservesPayloadAcrossContainers)
++{
++	constexpr std::array<uint8_t, 8> dsd_source{
++		0x03, 0x15, 0x27, 0x39, 0x4b, 0x5d, 0x6f, 0x81,
++	};
++
++	for (const bool shift8 : {false, true}) {
++		for (const bool reverse_endian : {false, true}) {
++			PcmExport::Params params;
++			params.dsd_mode = PcmExport::DsdMode::DOP;
++			params.shift8 = shift8;
++			params.reverse_endian = reverse_endian;
++
++			PcmExport export_pcm;
++			export_pcm.Open(SampleFormat::DSD, 2, params);
++			const auto encoded = export_pcm.Export(std::as_bytes(std::span{dsd_source}));
++			ASSERT_EQ(encoded.size(), 2 * export_pcm.GetOutputFrameSize());
++
++			std::vector<std::byte> adjusted(encoded.begin(), encoded.end());
++			export_pcm.EnsureDopMarkerPhase(adjusted, true);
++
++			size_t marker_offset = shift8 ? 3 : 2;
++			if (IsBigEndian())
++				marker_offset = 3 - marker_offset;
++			if (reverse_endian)
++				marker_offset = 3 - marker_offset;
++			ExpectAlternatingMarkers(adjusted, export_pcm.GetOutputFrameSize(),
++						 1, marker_offset);
++
++			for (size_t sample = 0; sample < adjusted.size() / sizeof(uint32_t); ++sample) {
++				for (size_t byte = 0; byte < sizeof(uint32_t); ++byte) {
++					const size_t offset = sample * sizeof(uint32_t) + byte;
++					if (byte == marker_offset) {
++						const auto before = std::to_integer<uint8_t>(encoded[offset]);
++						const auto after = std::to_integer<uint8_t>(adjusted[offset]);
++						EXPECT_EQ(static_cast<uint8_t>(before ^ 0xff), after);
++					} else {
++						EXPECT_EQ(adjusted[offset], encoded[offset]);
++					}
++				}
++			}
++		}
++	}
++}
++
++TEST(AlsaPeriodBuffer, DopSilenceCanContinueAcrossOddPeriods)
++{
++	PcmExport::Params params;
++	params.dsd_mode = PcmExport::DsdMode::DOP;
++	PcmExport export_pcm;
++	export_pcm.Open(SampleFormat::DSD, 2, params);
++	const auto silence = export_pcm.GetSilence();
++	const size_t frame_size = export_pcm.GetOutputFrameSize();
++
++	for (size_t period_index = 0; period_index < 2; ++period_index) {
++		const size_t first_frame = period_index * 5;
++		Alsa::PeriodBuffer period;
++		period.Allocate(5, frame_size);
++		period.FillWithSilence(silence, frame_size, first_frame);
++		ExpectAlternatingMarkers({period.GetHead(), 5 * frame_size},
++					 frame_size, first_frame);
++		period.ConsumeFrames(1, frame_size);
++		ExpectAlternatingMarkers({period.GetHead(), 4 * frame_size},
++					 frame_size, first_frame + 1);
++		period.Free();
++	}
++}
++
++TEST(AlsaPeriodBuffer, PcmAndNativeDsdSilenceRemainUnchanged)
++{
++	PcmExport::Params params;
++	PcmExport pcm;
++	pcm.Open(SampleFormat::S24_P32, 2, params);
++	const auto pcm_silence = pcm.GetSilence();
++	ASSERT_EQ(pcm_silence.size(), 8u);
++	EXPECT_TRUE(std::all_of(pcm_silence.begin(), pcm_silence.end(),
++			[](std::byte sample) { return sample == std::byte{0}; }));
++
++	params.dsd_mode = PcmExport::DsdMode::U16;
++	PcmExport native_u16;
++	native_u16.Open(SampleFormat::DSD, 2, params);
++	const auto u16_silence = native_u16.GetSilence();
++	ASSERT_EQ(u16_silence.size(), 4u);
++	EXPECT_TRUE(std::all_of(u16_silence.begin(), u16_silence.end(),
++			[](std::byte sample) { return sample == std::byte{0x69}; }));
++
++	params.dsd_mode = PcmExport::DsdMode::U32;
++	PcmExport native_u32;
++	native_u32.Open(SampleFormat::DSD, 2, params);
++	const auto u32_silence = native_u32.GetSilence();
++	ASSERT_EQ(u32_silence.size(), 8u);
++	EXPECT_TRUE(std::all_of(u32_silence.begin(), u32_silence.end(),
++			[](std::byte sample) { return sample == std::byte{0x69}; }));
++}
++#endif

@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"]
+  },
+  "include": [
+    "src-tauri/remote-web-ui/src/**/*.ts",
+    "src-tauri/remote-web-ui/src/**/*.tsx",
+    "src-tauri/remote-web-ui/src/**/*.d.ts"
+  ],
+  "exclude": ["node_modules", "dist"]
+}

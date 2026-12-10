@@ -25,6 +25,7 @@ interface Props {
   isPlaybackAvailable: boolean;
   requestIdentity?: object;
   active?: boolean;
+  appliance?: boolean;
   loadContent?: (artist: SelectedArtist) => Promise<{ albums: PlexAlbum[]; topTracks: PlexTrack[] }>;
 }
 
@@ -37,6 +38,7 @@ export const ArtistView: React.FC<Props> = ({
   isPlaybackAvailable,
   requestIdentity,
   active = true,
+  appliance = false,
   loadContent,
 }) => {
   const { t } = useTranslation();
@@ -141,11 +143,13 @@ export const ArtistView: React.FC<Props> = ({
   return (
     <main ref={viewport} onScroll={event => { if (active) scroll.current = event.currentTarget.scrollTop; }}
       onKeyDown={event => { if ((event.target as HTMLElement).closest?.("[data-artist-album]")) event.stopPropagation(); }}
+      data-appliance-detail={appliance ? "artist" : undefined}
       className="flex-1 flex min-h-0 flex-col overflow-y-auto bg-gradient-to-b from-[var(--theme-surface-panel,#1C1812)] via-[var(--theme-surface-base,#121212)] to-[var(--theme-surface-base,#121212)] select-none p-8">
       <PlaybackRequestNotice failure={request.failure} />
       {queueActions.notice}{queueActions.menu}
       {/* Botão de Retorno */}
       <button
+        data-appliance-detail-back
         onClick={onBack}
         className="flex items-center space-x-2 text-xs font-bold text-[color:var(--theme-fg-muted,#888888)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] transition-colors mb-6 cursor-pointer w-fit"
       >
@@ -154,8 +158,8 @@ export const ArtistView: React.FC<Props> = ({
       </button>
 
       {/* Cabeçalho do Artista */}
-      <div className="flex items-end space-x-6 pb-8 border-b border-[color:var(--theme-border-soft,#252525)]">
-        <div className="w-44 h-44 rounded-full bg-[var(--theme-surface-panel,#1C1C1C)] overflow-hidden shadow-2xl shrink-0 border-2 border-[color:var(--theme-border-soft,#2B2B2B)]">
+      <div data-appliance-artist-hero className="flex items-end space-x-6 pb-8 border-b border-[color:var(--theme-border-soft,#252525)]">
+        <div data-appliance-detail-art className="w-44 h-44 rounded-full bg-[var(--theme-surface-panel,#1C1C1C)] overflow-hidden shadow-2xl shrink-0 border-2 border-[color:var(--theme-border-soft,#2B2B2B)]">
           {artistThumb ? (
             <PlexImage image={artistThumb} cacheScope={requestIdentity} alt={artist.name} className="w-full h-full object-cover" />
           ) : (
@@ -165,7 +169,7 @@ export const ArtistView: React.FC<Props> = ({
           )}
         </div>
 
-        <div className="flex flex-col justify-end space-y-2">
+        <div data-appliance-detail-info className="flex flex-col justify-end space-y-2">
           <span className="text-[11px] font-bold text-[color:var(--theme-fg-accent,#E5A00D)] tracking-widest uppercase">
             {t("artistView.artist")}
           </span>
@@ -195,7 +199,7 @@ export const ArtistView: React.FC<Props> = ({
                 </h3>
               </div>
 
-              <div className="divide-y divide-[color:var(--theme-border-soft,#1A1A1A)]">
+              <div data-appliance-popular-tracks className="divide-y divide-[color:var(--theme-border-soft,#1A1A1A)]">
                 {topTracks.slice(0, visibleTracksCount).map((track, idx) => {
                   const active = isTrackActive(track);
                   const isPlaying = active && status.state === "play";
@@ -301,13 +305,13 @@ export const ArtistView: React.FC<Props> = ({
           )}
 
           {/* Discografia com Cards Clicáveis e Links Reativos */}
-          <div>
+          <div data-appliance-artist-discography>
             <h3 className="text-lg font-bold text-[color:var(--theme-fg-primary,#ffffff)] tracking-tight mb-4">
               {t("artistView.discography")}
             </h3>
             <div className="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-6">
               {albums.map((alb) => (
-                <button type="button" data-artist-album={alb.rating_key}
+                <button type="button" data-artist-album={alb.rating_key} data-appliance-album-card
                   key={alb.rating_key}
                   disabled={!active || !current}
                   onContextMenu={event => queueActions.open(event, { track: { title: alb.title, artist: alb.artist, album: alb.title }, scope: "album", load: async () => (await plexService.getAlbumTracks(alb.rating_key)).map(track => plexQueueTrack(track, alb)) })}

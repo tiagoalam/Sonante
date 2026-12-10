@@ -225,7 +225,8 @@ const expression = browser.slice(start + branchStart.length, browser.indexOf(bra
 const layoutJs = ts.transpileModule(`function Layout(props) {
   const {filteredAlbums, visibleImportPreview, emptyCatalogState, scrollContainer, catalog} = props;
   const sortedAlbums = filteredAlbums, catalogActivity = "indexing", activeSourceId = null, albumSearch = "", albumSortMode = "album-asc";
-  const importArtworkCache = undefined, sqliteBacked = false;
+  const diagnosticGridMode = undefined;
+  const importArtworkCache = undefined, sqliteBacked = false, isApplianceLibraryRoot = false;
   const albumGridRef = null, favoriteIds = new Set(), catalogConfirmed = false, isPlaybackAvailable = true, onlineArtworkEnabled = false, artworkBlocked = true, metadataMode = false;
   const handleToggleFavoriteLocal = () => {}, handleSelectAlbum = () => {}, handlePlayEntireAlbum = () => {};
   const localAlbumNavigationResetKey = () => "existing-navigation";

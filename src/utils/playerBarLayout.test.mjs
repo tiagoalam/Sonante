@@ -11,6 +11,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { signalPathInformation, requiresDeviceVolumeControl } from "./signalPath.ts";
 import { currentMediaKey } from "./playerNavigation.ts";
 import { sourceAudioBadge, albumAudioBadge } from "./sourceAudio.ts";
+import * as playbackNoticeHelpers from "./playbackNoticePresentation.ts";
 
 const resource = language => JSON.parse(readFileSync(new URL(`../locales/${language}.json`, import.meta.url)));
 const source = name => readFileSync(new URL(`../components/${name}.tsx`, import.meta.url), "utf8");
@@ -27,7 +28,7 @@ async function fixture(language = "en", sharedMuteError = null) {
   const i18n = i18next.createInstance();
   await i18n.init({ lng: language, resources: { [language]: { translation: resource(language) } }, interpolation: { escapeValue: false } });
   const t = i18n.t.bind(i18n), calls = [], diagnostics = [];
-  const dependencies = { react: { ...React, default: React, __esModule: true }, "react/jsx-runtime": jsx, "lucide-react": icons, "react-i18next": { useTranslation: () => ({ t }) }, "../utils/signalPath": {...directVolumeHelpers, signalPathInformation, requiresDeviceVolumeControl } };
+  const dependencies = { react: { ...React, default: React, __esModule: true }, "react/jsx-runtime": jsx, "lucide-react": icons, "react-i18next": { useTranslation: () => ({ t }) }, "../utils/signalPath": {...directVolumeHelpers, signalPathInformation, requiresDeviceVolumeControl }, "../utils/playbackNoticePresentation": playbackNoticeHelpers };
   const SignalPath = compile("SignalPath", dependencies);
   const SourceAudioBadges = compile("SourceAudioBadges", { ...dependencies, "../utils/sourceAudio": { sourceAudioBadge, albumAudioBadge } });
   const hooks = { ...React, useState: initial => [initial, () => {}], useRef: initial => ({ current: initial }), useEffect() {} };
@@ -188,8 +189,17 @@ test("compact player header aligns the configured route, live MPD state and volu
 test("queue drawer and Save feedback clear the new 112px player without shifting unrelated layouts", () => {
   const app = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
   const queue = source("QueueDrawer");
+  const QueueDrawer = compile("QueueDrawer", {
+    react: { ...React, default: React, __esModule: true }, "react/jsx-runtime": jsx,
+    "lucide-react": icons, "react-i18next": { useTranslation: () => ({ t: key => key }) },
+    "./NowPlayingQueue": { NowPlayingQueue: () => null }, "./nowPlaying.css": {},
+  });
+  const drawerHtml = renderToStaticMarkup(React.createElement(QueueDrawer, {
+    isOpen: true, status, isPlaybackAvailable: true, onClose() {},
+  }));
   assert.match(app, /bottom-\[var\(--player-compact-height,112px\)\]/);
-  assert.match(queue, /className="np-queue-drawer"/);
+  assert.match(drawerHtml, /class="np-queue-drawer"/);
+  assert.doesNotMatch(drawerHtml, /np-queue-drawer-integrated/);
   const css = readFileSync(new URL("../components/nowPlaying.css", import.meta.url), "utf8");
   const drawer = css.match(/\.np-queue-drawer\s*\{([^}]+)\}/)[1];
   for (const rule of [/position:\s*fixed/, /top:\s*0/, /right:\s*0/, /bottom:\s*var\(--player-compact-height,112px\)/]) assert.match(drawer, rule);
@@ -356,7 +366,8 @@ test('current generic MPD errors appear while stopped or paused, then clear afte
  const cleared=renderToStaticMarkup(render({status:{...status,state:'stop',playback_error:null}}));
  assert.ok(!cleared.includes(t('player.playbackError.playback_error')));
  for(const code of ['queue_uncertain','persistence_failed','format_unsupported','output_busy','output_unavailable']) {
-  assert.ok(renderToStaticMarkup(render({status:{...status,state:'stop',playback_error:{code}}})).includes(t(`player.playbackError.${code}`)));
+  const key=code==='output_unavailable'?'player.directDeviceUnavailable':`player.playbackError.${code}`;
+  assert.ok(renderToStaticMarkup(render({status:{...status,state:'stop',playback_error:{code}}})).includes(t(key)), code);
  }
 });
 
@@ -365,10 +376,22 @@ test('DAC output diagnostics stop appearing after confirmed playback but remain 
  const {render,t}=await fixture();
  for(const code of ['output_busy','output_unavailable']) {
   const resumed=renderToStaticMarkup(render({status:{...status,state:'play',playback_error:{code}}}));
-  assert.ok(!resumed.includes(t(`player.playbackError.${code}`)));
+  assert.ok(!resumed.includes(t(code==='output_unavailable'?'player.directDeviceUnavailable':`player.playbackError.${code}`)));
   const stopped=renderToStaticMarkup(render({status:{...status,state:'stop',playback_error:{code}}}));
-  assert.ok(stopped.includes(t(`player.playbackError.${code}`)));
+  assert.ok(stopped.includes(t(code==='output_unavailable'?'player.directDeviceUnavailable':`player.playbackError.${code}`)));
  }
+});
+
+test('an unavailable Direct DAC is named and links to audio settings',async()=>{
+ const {render,t}=await fixture();let opened=0;
+ const deviceName='USB DAC';
+ const tree=render({status:{...status,state:'stop',playback_error:{code:'output_unavailable'}},selectedOutputName:deviceName,onOpenAudioSettings:()=>opened++});
+ const html=renderToStaticMarkup(tree);
+ assert.ok(html.includes(t('player.directDeviceUnavailableNamed',{deviceName})));
+ const action=nodes(tree).find(node=>node.type==='button'&&node.props.children===t('player.openAudioSettings'));
+ assert.ok(action);action.props.onClick();assert.equal(opened,1);
+ const busy=renderToStaticMarkup(render({status:{...status,state:'stop',playback_error:{code:'output_busy'}},selectedOutputName:deviceName}));
+ assert.ok(!busy.includes(t('player.directDeviceUnavailableNamed',{deviceName})));
 });
 
 test('Radio Direct refusals use a cause-neutral station message; Local and Plex keep their format notice',async()=>{

@@ -40,6 +40,7 @@ import { interpretLegacyAudioRoute } from "../utils/audioRoute.ts";
 import { wizardPlexConnectionReady, wizardSaveErrorKey, type WizardSaveErrorKey } from "../utils/welcomeWizard";
 import { isSqliteCatalogEnabled } from "../utils/sqliteExperimentalMode";
 import { sqliteLibrary, type SqliteIndexProgress } from "../services/sqliteLibrary";
+import { rememberAudioDeviceName } from "../utils/audioDeviceNames";
 
 const OPENING_PAGES = ["appearance", "audio", "sources"];
 
@@ -110,6 +111,11 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
   }, []);
 
   useEffect(() => { headingRef.current?.focus(); }, [step]);
+
+  useEffect(() => {
+    const selected = devices.find(device => device.id === config.alsa_device);
+    if (selected) rememberAudioDeviceName(selected.id, selected.name);
+  }, [config.alsa_device, devices]);
 
   const handleLanguageChange = (lang: string) => {
     setSelectedLang(lang);
@@ -470,7 +476,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
               </div>
 
               <AudioModeSelector selected={isDirect ? "direct" : "shared"}
-                disabled={isFinishing} onSelect={selectAudioMode} />
+              disabled={isFinishing} onSelect={mode => { if (mode !== "equalized") selectAudioMode(mode); }} />
 
               {/* Configuração Contextual */}
               {isDirect ? (
@@ -494,6 +500,8 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
                         const proposed: AppConfig = { ...config, audio_output_type: "alsa", alsa_device: id };
                         availabilityQueryRef.current?.invalidate();
                         setPendingDirect(false);
+                        const selectedDevice = devices.find(device => device.id === id);
+                        if (selectedDevice) rememberAudioDeviceName(selectedDevice.id, selectedDevice.name);
                         setConfig(proposed);
                         if (shouldCheckContextualDevice(initialConfig, proposed, devices.map(device => device.id))) {
                           void availabilityQueryRef.current?.check(id);

@@ -17,7 +17,9 @@ export function LocalDiagnostics() {
         const native = await invoke('get_local_diagnostics');
         if (!alive.current)
             return;
-        const text = JSON.stringify({ application: 'Sonante', native, frontend_startup: frontendStartup.snapshot(), frontend: localDiagnosticErrors() }, null, 2);
+        const text = JSON.stringify({ application: 'Sonante',
+            clock_domains: { native: 'native_monotonic_since_rust_process_entry', frontend_startup: 'performance.now_since_renderer_navigation' },
+            native, frontend_startup: frontendStartup.snapshot(), frontend: localDiagnosticErrors() }, null, 2);
         setReport(text);
         try {
             await navigator.clipboard.writeText(text);

@@ -1,4 +1,73 @@
 {
+  "interfaceMode": {
+    "title": "Apresentação",
+    "desktop": "Desktop",
+    "appliance": "Appliance"
+  },
+  "appliance": {
+    "title": "Sonante Appliance",
+    "brand": "SONANTE",
+    "edition": "APPLIANCE",
+    "navigation": "Navegação Appliance",
+    "home": "Início",
+    "yourMusic": "Sua música",
+    "quickAccess": "Acesso rápido à música",
+    "quickActions": "Atalhos rápidos",
+    "shortcutLabels": { "decades": "Décadas", "sources": "Fontes", "genres": "Gêneros" },
+    "shortcutSettings": {
+      "open": "Personalizar atalhos rápidos",
+      "customize": "Personalizar",
+      "title": "Personalizar atalhos",
+      "count": "{{count}} de 6 selecionados",
+      "restore": "Restaurar padrão",
+      "cancel": "Cancelar",
+      "save": "Salvar",
+      "close": "Fechar",
+      "moveUp": "Mover {{title}} para cima",
+      "moveDown": "Mover {{title}} para baixo"
+    },
+    "audioOutput": "Saída de áudio",
+    "audioModeUnavailable": "Modo de áudio não confirmado",
+    "recentlyHeard": "Ouvidos recentemente",
+    "player": "Reproduzindo",
+    "library": "Biblioteca",
+    "filters": "Filtros",
+    "progress": "Progresso da faixa",
+    "explore": "Explorar",
+    "queue": "Fila",
+    "settings": "Configurações",
+    "nowPlaying": "Reproduzindo agora",
+    "views": {
+      "label": "Apresentações",
+      "cover": "Capa",
+      "vu": "VU analógico",
+      "spectrum": "Espectro",
+      "technical": "Informações técnicas"
+    },
+    "technicalAudio": "Informações de áudio",
+    "idleTitle": "Seu espaço para ouvir",
+    "idleDescription": "Escolha uma faixa da sua coleção para começar.",
+    "openCollection": "Abrir coleção",
+    "originalFormat": "Arquivo original",
+    "mono": "Mono",
+    "trackTitleUnavailable": "Título não informado",
+    "artistUnavailable": "Artista indisponível",
+    "albumUnavailable": "Álbum indisponível",
+    "output": "Saída",
+    "outputUnavailable": "Dispositivo não informado",
+    "route": "Modo de áudio",
+    "format": "Formato informado pelo motor",
+    "formatUnavailable": "Não informado",
+    "fullscreen": "Entrar em tela cheia",
+    "exitFullscreen": "Sair da tela cheia",
+    "immersive": "Abrir reprodução imersiva",
+    "exitImmersive": "Sair da reprodução imersiva",
+    "openPlayer": "Abrir reprodução",
+    "recentlyAdded": "Adicionados recentemente",
+    "openRecentAlbum": "Abrir {{title}}",
+    "viewAll": "Ver todos",
+    "viewHistory": "Ver histórico"
+  },
   "equalizer": {
     "invalidDraft": "Há valores fora da faixa ou campos vazios. Corrija-os antes de aplicar; a rota atual não mudou.",
     "sharedProcessingHelp": "Processamento PCM do Sonante em Shared, com conversão e ajuste de taxa quando necessários. Não é bit-perfect nem DSD nativo; os dados da origem continuam separados desta rota.",
@@ -408,18 +477,38 @@
     "selectedMode": "Modo selecionado",
     "confirmedMode": "Rota confirmada",
     "mode": {
+      "directLabel": "Direct",
       "shared": "Compartilhado",
-      "direct": "Exclusivo",
-      "equalized": "Equalizado (EQ)"
+      "direct": "Direct",
+      "equalized": "Equalizador"
     },
     "description": {
-      "shared": "Outros aplicativos também podem usar o áudio.",
-      "direct": "Acesso direto ao dispositivo, reservado ao Sonante.",
-      "equalized": "Usa a saída Shared com o EQ do Sonante. A rota DSP ativa é confirmada separadamente abaixo."
+      "shared": "Áudio do sistema, sem equalização.",
+      "direct": "Saída exclusiva, sem equalização.",
+      "equalized": "Personalize o som com presets e filtros."
     },
     "equalizerLabel": "Usar equalizador",
     "equalizerDescription": "Personalize o som com filtros e presets.",
+    "appliance": {
+      "directLabel": "Direct",
+      "directDescription": "Recomendado para uma nova instalação Appliance. Reprodução direta, sem equalização.",
+      "dspLabel": "Equalizador / DSP",
+      "dspDescription": "Personalize a reprodução com processamento digital.",
+      "advanced": "Opções avançadas",
+      "sharedActive": "Modo Compartilhado está ativo.",
+      "sharedDspActive": "Saída Compartilhada com processamento DSP ativo."
+    },
     "equalizerSharedOnly": "Disponível no modo Compartilhado.",
+    "coordinated": {
+      "useDirect": "Voltar ao Direct",
+      "useShared": "Usar Shared sem EQ",
+      "authorizeDsd": "O EQ converte DSD nativo para PCM. Autoriza essa conversão ao usar o EQ?",
+      "busy": "Outra alteração de áudio está em andamento. Tente novamente quando ela terminar.",
+      "chooseDevice": "Selecione um dispositivo para Direct nas configurações de Áudio e tente novamente.",
+      "dopDirect": "Esta faixa usa DoP. Use Direct para continuar a reprodução.",
+      "unavailable": "O motor de áudio para a transição coordenada de EQ está indisponível.",
+      "failed": "Não foi possível alterar o modo de áudio. Confira a rota confirmada antes de tentar novamente."
+    },
     "status": {
       "shared": "Saída compartilhada",
       "direct": "Saída exclusiva",
@@ -634,6 +723,9 @@
     "filteredArtistsCount": "{{count}} de {{total}} artistas"
   },
   "player": {
+    "startupRestoring": "Restaurando a fila e a saída de áudio…",
+    "startupRecoveryRequired": "Não foi possível confirmar a fila ou a saída de áudio. A fila salva foi preservada.",
+    "startupRetry": "Tentar restaurar a reprodução",
     "repeat": {
       "off": "Repetir: desligado",
       "all": "Repetir: toda a fila",
@@ -664,6 +756,9 @@
       "queue_uncertain": "Não foi possível confirmar a reprodução. Selecione uma faixa novamente para restabelecer a fila.",
       "persistence_failed": "A reprodução mudou, mas não foi possível confirmar o salvamento da fila."
     },
+    "directDeviceUnavailable": "O dispositivo selecionado para reprodução em Direct está indisponível. Verifique se está ligado e conectado.",
+    "directDeviceUnavailableNamed": "O dispositivo {{deviceName}}, selecionado para reprodução em Direct, está indisponível. Verifique se está ligado e conectado.",
+    "openAudioSettings": "Abrir configurações de áudio",
     "noTrack": "Nenhuma faixa em reprodução",
     "formatReportedByMpd": "Formato reportado pelo MPD; não confirma a saída efetiva no ALSA/DAC.",
     "source": {
@@ -2280,10 +2375,10 @@
     "keyboardHint": "↑ ↓ percorrem os resultados · Enter abre ou toca · Esc volta ou limpa"
   },
   "upnp": {
-    "title": "Receptor UPnP",
-    "help": "Controle o Sonante pelo BubbleUPnP ou outro controlador na mesma rede local. Uma música enviada pelo controlador substitui a fila atual. O volume continua sujeito à saída de áudio escolhida.",
-    "enable": "Permitir controle pela rede local",
-    "name": "Nome exibido nos controladores",
+    "title": "RECEPTOR UPnP/DLNA",
+    "help": "Utilize o Sonante como dispositivo de reprodução para aplicativos e controladores UPnP/DLNA disponíveis na rede.",
+    "enable": "Habilitar receptor UPnP/DLNA",
+    "name": "Nome do dispositivo na rede",
     "apply": "Aplicar",
     "retry": "Tentar novamente",
     "applying": "Aplicando…",
@@ -2964,18 +3059,24 @@
     "notice": "Recurso em desenvolvimento, em versão beta e sujeito a erros. Será aprimorado nas próximas versões."
   },
   "remote": {
-    "saveBetaFirst": "Salve as preferências para configurar o controle remoto beta.",
+    "saveBetaFirst": "Salve as preferências para configurar a versão beta do Sonante Remote.",
     "portNote": "Porta {{port}}. Acesse pelo IP e pela porta abaixo, na mesma rede.",
-    "title": "Controle remoto",
-    "help": "Controle o Sonante pelo navegador de um celular ou outro dispositivo na mesma rede local. O áudio continua neste computador; o Sonante precisa permanecer aberto.",
-    "enable": "Permitir controle remoto pela rede local",
-    "port": "Porta",
+    "title": "SONANTE REMOTE",
+    "help": "Controle a biblioteca, a fila e a reprodução do Sonante pelo celular, tablet ou navegador. O áudio continua sendo reproduzido neste computador.",
+    "trustedNetwork": "Para sua segurança, utilize o Sonante Remote apenas na sua rede local de confiança.",
+    "securityDetails": "Detalhes de segurança",
+    "httpWarning": "O Remote usa HTTP, que não é criptografado. Use somente em uma rede local confiável.",
+    "publicNetworkWarning": "Uma interface de rede tem um endereço IP público. Isso não confirma acesso pela Internet. O Sonante Remote foi projetado para redes locais confiáveis. Não exponha a porta do Remote à Internet.",
+    "enable": "Habilitar Sonante Remote",
+    "port": "Porta do servidor",
     "apply": "Aplicar",
     "retry": "Tentar novamente",
     "applying": "Aplicando…",
-    "active": "Controle remoto ativo na rede local.",
+    "serverRunning": "Servidor Sonante Remote em execução.",
+    "available": "Disponível no endereço de rede listado.",
+    "localOnly": "Nenhum endereço de rede elegível foi encontrado. O endereço disponível permite acesso apenas neste computador.",
     "inactive": "Controle remoto desativado.",
-    "address": "Endereço para acessar",
+    "address": "Endereço de conexão",
     "copyAddress": "Endereço para copiar (selecione e copie)",
     "pair": "Gerar código de pareamento",
     "revoke": "Revogar acessos",
@@ -2984,10 +3085,19 @@
     "expiry": "Expira em {{seconds}} s",
     "devices_one": "{{count}} dispositivo autorizado",
     "devices_other": "{{count}} dispositivos autorizados",
-    "note": "O código autoriza um dispositivo por até 30 dias, inclusive após reiniciar. Revogue os acessos quando quiser. Use na sua rede local.",
+    "noDevices": "Nenhum dispositivo autorizado.",
+    "deviceId": "ID {{id}}",
+    "deviceExpires": "Expira em {{date}}",
+    "revokeClient": "Revogar",
+    "revokeClientConfirm": "Revogar o acesso de {{name}}? Será necessário parear este dispositivo novamente.",
+    "note": "O Sonante precisa permanecer aberto. O código autoriza um dispositivo por até 30 dias, inclusive após reiniciar. Revogue os acessos quando quiser. Use na sua rede local.",
     "errors": {
       "port": "Esta porta já está em uso. Escolha outra e aplique novamente.",
-      "unavailable": "Não foi possível configurar o controle remoto. Confira a porta e tente novamente."
+      "address": "Nenhum endereço de rede elegível está disponível para o Sonante Remote.",
+      "permission": "O sistema recusou a abertura do servidor Sonante Remote.",
+      "network": "Não foi possível preparar a rede para o Sonante Remote.",
+      "preferences": "Não foi possível carregar ou gravar as preferências do Sonante Remote.",
+      "unavailable": "Não foi possível configurar o controle remoto. Tente novamente."
     }
   },
   "usageMode": {
@@ -3295,6 +3405,40 @@
     "readOnlySettings": "Algumas configurações não estão disponíveis porque esta sessão é somente para leitura.",
     "nullOutputTestSettings": "Teste de saída null ativo. A saída permanece null e dispositivos físicos não podem ser ativados.",
     "nullOutputServicesUnavailable": "Serviços de rede e scrobbling ficam indisponíveis durante o teste de saída null.",
-    "settingsUnavailable": "Este serviço externo não está iniciado neste perfil."
+    "settingsUnavailable": "Este serviço externo não está iniciado neste perfil.",
+    "refreshLibrary": "Atualizar biblioteca",
+    "libraryMaintenance": "Manutenção da biblioteca",
+    "incrementalUpdate": "Atualização incremental",
+    "incrementalUpdateAction": "Atualizar incrementalmente",
+    "incrementalUpdateDescription": "Verificar arquivos novos, alterados ou ausentes e aplicar as mudanças incrementalmente.",
+    "fullReindex": "Reindexação completa",
+    "fullReindexAction": "Reindexar todos os arquivos",
+    "fullReindexDescription": "Verificar todos os arquivos desta fonte e reconstruir seus registros no catálogo.",
+    "refreshTrashList": "Atualizar lista",
+    "trashLoading": "Carregando…",
+    "trashEmpty": "Nenhum registro de arquivo indisponível.",
+    "trashFileImpact": "{{albums}} álbuns afetados · {{tracks}} faixas no catálogo",
+    "trashTitle": "Arquivos indisponíveis",
+    "trashCount": "{{count}} arquivos indisponíveis",
+    "trashNoPhysicalDelete": "A limpeza remove somente registros do catálogo. Nenhum arquivo de música será excluído do disco.",
+    "trashSourceCount": "{{count}} arquivos · {{eligible}} elegíveis para limpeza",
+    "purgeSource": "Limpar fonte",
+    "purging": "Limpando…",
+    "purgeConfirm": "Remover {{count}} registros de arquivos indisponíveis desta fonte? Os arquivos de música não serão excluídos.",
+    "purgeResult": "Removidos {{removed}} · recuperados {{recovered}} · bloqueados {{blocked}}",
+    "purgeFailed": "Não foi possível limpar esta fonte. Atualize a situação e tente novamente.",
+    "trashLoadFailed": "Não foi possível consultar os arquivos indisponíveis.",
+    "eligible": "Elegível",
+    "blocked": "Bloqueado",
+    "recovered": "Recuperado",
+    "origin": {
+      "confirmed": "Identidade do armazenamento confirmada",
+      "unconfirmed": "A identidade do armazenamento original não foi confirmada",
+      "changed": "A identidade do armazenamento mudou ou não pôde ser revalidada",
+      "network_origin_unverified": "Não foi possível confirmar a identidade do armazenamento de rede para uma limpeza segura",
+      "unavailable_or_unconfirmed": "Armazenamento indisponível ou não confirmado",
+      "pending_reconciliation": "É preciso reconciliar uma edição do catálogo",
+      "revalidation_failed": "Não foi possível verificar um arquivo com segurança"
+    }
   }
 }

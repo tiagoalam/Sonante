@@ -2,14 +2,56 @@
 //! Choice is durable policy; gain evidence remains per PID/session/readback.
 use crate::{audio::AudioEngine,config::{AppConfig,DirectVolumeChoice},config_save_operation::Coordinator,direct_volume::{self,Session}};
 use std::sync::{Arc,RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 const NOT_ADMITTED:&str="DIRECT_PLAY_NOT_ADMITTED:";
 #[derive(Clone)]
 struct Owned {pid:u32,session:Arc<Session>,context:DirectVolumeChoice}
 #[derive(Default)]
 struct Binding {available:bool,direct:bool,owned:Option<Owned>,committed:Option<DirectVolumeChoice>}
-pub(crate) struct Gate {binding:RwLock<Binding>,operations:Arc<Coordinator>}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StartupPlayback { Ready, Restoring, RecoveryRequired }
+
+pub(crate) struct Gate {
+    binding: RwLock<Binding>,
+    operations: Arc<Coordinator>,
+    eq_restore_required: AtomicBool,
+    startup: AtomicU8,
+}
 impl Gate {
-    pub(crate) fn new(operations:Arc<Coordinator>)->Self{Self{binding:RwLock::new(Binding::default()),operations}}
+    pub(crate) fn new(operations:Arc<Coordinator>)->Self{Self{binding:RwLock::new(Binding::default()),operations,eq_restore_required:AtomicBool::new(false),startup:AtomicU8::new(StartupPlayback::Ready as u8)}}
+    pub(crate) fn set_eq_restore_required(&self, required: bool) { self.eq_restore_required.store(required, Ordering::Release); }
+    pub(crate) fn startup(&self) -> StartupPlayback {
+        match self.startup.load(Ordering::Acquire) {
+            value if value == StartupPlayback::Restoring as u8 => StartupPlayback::Restoring,
+            value if value == StartupPlayback::RecoveryRequired as u8 => StartupPlayback::RecoveryRequired,
+            _ => StartupPlayback::Ready,
+        }
+    }
+
+    pub(crate) fn set_startup(&self, state: StartupPlayback) {
+        self.startup.store(state as u8, Ordering::Release);
+    }
+
+    pub(crate) fn begin_startup_retry(&self) -> bool {
+        self.startup.compare_exchange(
+            StartupPlayback::RecoveryRequired as u8, StartupPlayback::Restoring as u8,
+            Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok()
+    }
+
+    pub(crate) fn ensure_playback_allowed(&self, command: &str) -> Result<(), String> {
+        if may_start(command) {
+            match self.startup() {
+                StartupPlayback::Restoring => return Err("PLAYBACK_STARTUP_PENDING".into()),
+                StartupPlayback::RecoveryRequired => return Err("PLAYBACK_STARTUP_RECOVERY_REQUIRED".into()),
+                StartupPlayback::Ready => {}
+            }
+        }
+        if self.eq_restore_required.load(Ordering::Acquire) && may_start(command) {
+            Err("EQ_RESTORE_REQUIRED".into())
+        } else { Ok(()) }
+    }
     pub(crate) fn bind(&self,cfg:&AppConfig,pid:u32,session:Option<Arc<Session>>) {
         let mut b=self.binding.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         b.available=true;b.direct=cfg.direct_context().is_some();
@@ -42,6 +84,7 @@ impl Gate {
         self.send_with(command,|pid,cmd|match pid{Some(pid)=>AudioEngine::send_owned_command_to_socket(socket,pid,cmd),None=>AudioEngine::send_command_to_socket(socket,cmd)})
     }
     pub(crate) fn send_with(&self,command:&str,mut io:impl FnMut(Option<u32>,&str)->Result<Vec<String>,String>)->Result<Vec<String>,String> {
+        self.ensure_playback_allowed(command)?;
         if !may_start(command){return io(None,command);}
         // This lease belongs to this exact coordinator's explicit Check. Hold
         // it through gain readback AND the MPD command, fencing publication and
@@ -64,8 +107,21 @@ impl Gate {
     pub(crate) fn start_saved_route(&self,socket:&str,owner:&crate::config_save_operation::Transaction<'_>,current:impl Fn()->bool,index:usize,elapsed:f64,verify:impl FnOnce()->Result<(),String>)->Result<Vec<String>,String>{
         self.start_saved_route_with(owner,current,index,elapsed,verify,|pid,cmd|match pid{Some(pid)=>AudioEngine::send_owned_command_to_socket(socket,pid,cmd),None=>AudioEngine::send_command_to_socket(socket,cmd)})
     }
-    fn start_saved_route_with(&self,owner:&crate::config_save_operation::Transaction<'_>,current:impl Fn()->bool,index:usize,elapsed:f64,verify:impl FnOnce()->Result<(),String>,mut io:impl FnMut(Option<u32>,&str)->Result<Vec<String>,String>)->Result<Vec<String>,String>{
+    pub(crate) fn start_saved_route_transition(&self,socket:&str,owner:&crate::config_save_operation::AudioTransitionHandle,current:impl Fn()->bool,index:usize,elapsed:f64,verify:impl FnOnce()->Result<(),String>)->Result<Vec<String>,String>{
+        if !owner.belongs_to(&self.operations)||!owner.is_current()||!elapsed.is_finite()||elapsed<0. {
+            return Err(format!("{NOT_ADMITTED}OUTPUT_SAVE_RESUME_INVALID"));
+        }
+        self.start_saved_route_authorized(current,index,elapsed,verify,|pid,cmd|match pid{Some(pid)=>AudioEngine::send_owned_command_to_socket(socket,pid,cmd),None=>AudioEngine::send_command_to_socket(socket,cmd)})
+    }
+    pub(crate) fn pause_transition(&self,socket:&str,owner:&crate::config_save_operation::AudioTransitionHandle)->Result<Vec<String>,String>{
+        if !owner.belongs_to(&self.operations)||!owner.is_current(){return Err(format!("{NOT_ADMITTED}AUDIO_TRANSITION_OWNER_INVALID"));}
+        self.send_admitted_with("pause 1",&mut |pid,cmd|match pid{Some(pid)=>AudioEngine::send_owned_command_to_socket(socket,pid,cmd),None=>AudioEngine::send_command_to_socket(socket,cmd)},||owner.is_current(),false)
+    }
+    fn start_saved_route_with(&self,owner:&crate::config_save_operation::Transaction<'_>,current:impl Fn()->bool,index:usize,elapsed:f64,verify:impl FnOnce()->Result<(),String>,io:impl FnMut(Option<u32>,&str)->Result<Vec<String>,String>)->Result<Vec<String>,String>{
         if !owner.belongs_to(&self.operations)||!elapsed.is_finite()||elapsed<0. {return Err(format!("{NOT_ADMITTED}OUTPUT_SAVE_RESUME_INVALID"));}
+        self.start_saved_route_authorized(current,index,elapsed,verify,io)
+    }
+    fn start_saved_route_authorized(&self,current:impl Fn()->bool,index:usize,elapsed:f64,verify:impl FnOnce()->Result<(),String>,mut io:impl FnMut(Option<u32>,&str)->Result<Vec<String>,String>)->Result<Vec<String>,String>{
         let command=format!("seek {index} {elapsed:.3}");let mut verify=Some(verify);
         self.send_admitted_with(&command,&mut |pid,cmd|{
             if cmd==command {
@@ -97,7 +153,9 @@ impl Gate {
     }
 
 }
-pub(crate) fn is_admission_refusal(error:&str)->bool{error.starts_with(NOT_ADMITTED)}
+pub(crate) fn is_admission_refusal(error:&str)->bool{error.starts_with(NOT_ADMITTED)
+    || matches!(error, "EQ_RESTORE_REQUIRED" | "PLAYBACK_STARTUP_PENDING" | "PLAYBACK_STARTUP_RECOVERY_REQUIRED")
+}
 fn may_start(command:&str)->bool {
     command.lines().any(|line|matches!(line.split_whitespace().next(),Some("play"|"playid"|"next"|"previous"|"seek"|"seekid"|"seekcur"))||line=="pause 0"||line=="pause")
 }
@@ -124,6 +182,21 @@ mod tests {
   if confirmed{cfg.direct_volume_choice=cfg.direct_context();}
   if muted{session.set_mute(true,false,&session.token(),|c|m.io(c)).unwrap();}
   let gate=Gate::new(Arc::new(Coordinator::new()));gate.commit_choice(&cfg);gate.bind(&cfg,7,Some(session.clone()));m.commands.clear();(gate,session,m,cfg)
+ }
+ #[test]
+ fn eq_restore_gate_blocks_user_transport_until_explicit_recovery() {
+  let (g,_,mut mpd,_)=fixture(true,false);
+  g.set_eq_restore_required(true);
+  for command in ["play", "play 0", "next", "previous", "seekcur 2", "pause 0", "pause"] {
+   assert_eq!(g.send_with(command,|_,cmd|mpd.io(cmd)).unwrap_err(), "EQ_RESTORE_REQUIRED", "{command}");
+  }
+  for command in ["status", "pause 1", "stop"] {
+   g.send_with(command,|_,cmd|mpd.io(cmd)).unwrap();
+  }
+  assert!(!mpd.commands.iter().any(|command| matches!(command.as_str(), "play" | "play 0" | "next" | "previous" | "seekcur 2" | "pause 0" | "pause")));
+  g.set_eq_restore_required(false);
+  g.send_with("play",|_,cmd|mpd.io(cmd)).unwrap();
+  assert!(mpd.commands.iter().any(|command| command == "play"));
  }
  #[test]
  fn manual_check_preparation_and_bound_catalog_allow_explicit_direct_transport_without_releasing_writer() {

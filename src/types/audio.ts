@@ -31,6 +31,7 @@ export type AudioRouteDiagnostic =
 
 /** Read-only runtime projection. A confirmed software route does not claim audible output. */
 export interface AudioRouteProjection {
+  coordinatedMode?: { confirmed: import("./config").CoordinatedAudioMode | "shared" | null };
   generation: number;
   operationId: string | null;
   operation: AudioRouteOperationState;
@@ -158,6 +159,7 @@ export type MpdHealth =
   | { state: "stopping" };
 
 export interface MpdStatusSnapshot {
+  startup_playback?: "ready" | "restoring" | "recovery_required";
   manual_check_playback?: boolean;
   manual_check_artwork?: boolean;
   output_observation?: OutputObservation | null;
@@ -181,6 +183,7 @@ export interface QueueArtworkContext {
 
 export interface NowPlayingSnapshot {
   usageMode?: import("../utils/usageMode").UsageMode;
+  selectedOutputName?: string | null;
   queueArtwork?: QueueArtworkContext;
   sourceInfo?: import("./sourceAudio").PlayerSourceInfo | null;
   route: ConfiguredSignalRoute | null;
@@ -189,6 +192,8 @@ export interface NowPlayingSnapshot {
 }
 
 export interface AudioLevelFrame {
+  /** Time of the FIFO read completing this frame, before FFT and IPC. */
+  pcmReadAtMs?: number;
   leftRms: number;
   rightRms: number;
   leftPeak: number;

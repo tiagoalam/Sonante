@@ -295,7 +295,7 @@
  height: clamp(104px,14cqh,132px); min-height: 104px; padding-block: 7px; border-radius: 12px;
 }
 .np-visualizer[data-visualizer-density="compact"] > [data-visualizer-screw] { display: none; }
-.np-visualizer[data-visualizer-density="compact"] .np-visualizer-graphs > [data-visualizer-inactive] { padding-block: 3px; }
+.np-visualizer[data-visualizer-density="compact"] .np-visualizer-graphs [data-visualizer-inactive] { padding-block: 3px; }
 .np-psycho-stage-compact { flex: none; height: clamp(150px,22cqh,200px); min-height: 150px; }
 .np-psycho-stage-compact .np-psycho-caption { padding: 8px 10px; }
 [data-usage-mode="simple"].np-look-psycho .np-media,

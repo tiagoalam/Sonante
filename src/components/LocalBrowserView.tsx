@@ -1,5 +1,6 @@
 import { AlbumEditionsButton } from "./AlbumEditionsButton";
 import { AlbumCatalog } from "./AlbumCatalog";
+import { ApplianceLibraryToolbar } from "./appliance/ApplianceLibraryToolbar";
 import { LocalCatalogReadError } from "./LocalCatalogReadError";
 import { AlbumCatalogRow } from "./AlbumCatalogRow";
 import { AlbumViewControls } from "./AlbumViewControls";
@@ -45,6 +46,7 @@ import { filterImportPreview, importPreviewForCatalog } from "../utils/localImpo
 import type { ImportArtworkCache } from "../utils/importArtworkCache";
 import type { PreviewAlbum } from "../types/localImportPreview";
 import { LocalItem, LocalAlbum } from "../types/local";
+import type { PlaybackStatus } from "../types/audio";
 import { FavoriteAlbum } from "../types/favorite";
 import { audioService } from "../services/audio";
 import { favoritesService } from "../services/favorites";
@@ -99,7 +101,7 @@ import { LocalTagEditorModal } from "./LocalTagEditorModal";
 import type { Source as SqliteSource, SqliteIndexProgress } from "../services/sqliteLibrary";
 import type { LocalTrackTags } from "../types/localTags";
 import { createAlbumTracksLoader, type AlbumTracksState } from "../utils/localAlbumTracks";
-import { artworkReadBlocked } from "../utils/localArtwork";
+import { artworkReadBlocked, type ArtworkRequest } from "../utils/localArtwork";
 import { validAlbumGenre } from "../utils/albumGenres";
 import { deriveLocalGenreFamilies, filterLocalAlbumsByFamily } from "../utils/localGenreFamilies";
 import { AlbumGenreGrid } from "./AlbumGenreGrid";
@@ -108,6 +110,14 @@ import { readSqliteLocalSourcePreference, saveSqliteLocalSourcePreference } from
 import { useExperimentalFeatures } from "./ExperimentalFeatures";
 import { SourceHeader } from "./SourceHeader";
 import { usePersonalCollectionSelection } from "./PersonalCollectionSelection";
+import { sqliteArtworkThumbnails } from "../utils/sqliteArtworkThumbnails";
+import {
+  recordGridIntersection,
+  recordPosterMount,
+  recordPosterRender,
+  recordPosterUnmount,
+  type GridDiagnosticMode,
+} from "../utils/gridDiagnostics";
 
 export { localAlbumCatalog } from "../utils/localAlbumCatalogSession";
 
@@ -120,7 +130,7 @@ type SacdPlaybackProgress = {
   restoredFromCache: boolean;
 };
 
-async function getLocalAlbumCover(album: LocalAlbum, onlineEnabled: boolean | (() => boolean), libraryUpdating: boolean | (() => boolean), consumerActive: () => boolean = () => true, sqliteBacked = false, preferOriginal = false): Promise<string | null> {
+function getLocalAlbumCover(album: LocalAlbum, onlineEnabled: boolean | (() => boolean), libraryUpdating: boolean | (() => boolean), consumerActive: () => boolean = () => true, sqliteBacked = false, preferOriginal = false): ArtworkRequest {
   const version = localAlbumCatalog.getSnapshot().albums;
   return localArtworkResolver.resolve(album, sqliteBacked ? false : onlineEnabled, () => {
     const catalog = localAlbumCatalog.getSnapshot();
@@ -147,7 +157,9 @@ const LocalAlbumCard: React.FC<{
   readEnabled: boolean;
   sqliteBacked?: boolean;
   preferFullArtwork?: boolean;
-}> = ({ layout = "grid", album, isFavorite, onToggleFavorite, onClick, onPlayQuick, isPlaybackAvailable, onlineArtworkEnabled, isLibraryUpdating, readEnabled, sqliteBacked = false, preferFullArtwork = false }) => {
+  diagnosticMode?: GridDiagnosticMode;
+}> = ({ layout = "grid", album, isFavorite, onToggleFavorite, onClick, onPlayQuick, isPlaybackAvailable, onlineArtworkEnabled, isLibraryUpdating, readEnabled, sqliteBacked = false, preferFullArtwork = false, diagnosticMode }) => {
+  if (diagnosticMode !== undefined) recordPosterRender();
   const { t } = useTranslation();
   const sacdAlbum = album.media_kind === "sacd_iso";
   const albumCanPlay = canPlayLocalAlbum(album, isPlaybackAvailable);
@@ -162,48 +174,68 @@ const LocalAlbumCard: React.FC<{
     ? { source: "local" as const, albumId: album.id, title: album.title, artist: album.artist }
     : null;
   const selectedForCollection = collectionAlbum ? collectionSelection.isSelected(collectionAlbum) : false;
-  const artworkEnabled = layout !== "details";
+  const artworkEnabled = layout !== "details" && diagnosticMode !== "placeholders";
+  const persistedOnly = diagnosticMode === "persisted";
+  const persistentSqliteAlbum = sqliteBacked && album.id.startsWith("sqlite:") && !sacdAlbum;
   const cardContext = useMemo(() => ({}), [album, readEnabled, layout]);
   const cardQueueAllowed = albumCanPlay && !sacdAlbum;
   const cardActions = useQueueInsertion(cardContext, readEnabled && cardQueueAllowed);
   const albumRequest = { track: { title: album.title, artist: album.artist, album: album.title }, scope: "album" as const, load: () => loadLocalAlbumQueue(album) };
   // A saved thumbnail is a temporary paint fallback, never proof that the
   // full-resolution album artwork has been resolved for this view.
-  const [cover, setCover] = useState<string | null>(() => readEnabled && artworkEnabled
+  const [cover, setCover] = useState<string | null>(() => readEnabled && artworkEnabled && !persistedOnly
     ? localArtworkResolver.get(album.id) : null);
+  const [sqliteThumbnail, setSqliteThumbnail] = useState<string | null>(() =>
+    persistentSqliteAlbum ? sqliteArtworkThumbnails.get(album.id) : null);
   const [failedCover, setFailedCover] = useState<string | null>(null);
 
   const cardRef = useRef<HTMLDivElement>(null);
   const imageRef = useRef<HTMLImageElement>(null);
   const [visible, setVisible] = useState(false);
   const [coverChecked, setCoverChecked] = useState(false);
-  const displayCover = artworkEnabled ? (readEnabled ? cover : null) || (!readEnabled || !coverChecked ? localAlbumThumbnails.get(album) : null) : null;
+  const displayCover = artworkEnabled ? (readEnabled ? (persistedOnly ? (persistentSqliteAlbum ? sqliteThumbnail : null) : cover || (persistentSqliteAlbum ? sqliteThumbnail : null)) : null)
+    || (!persistedOnly && !persistentSqliteAlbum && (!readEnabled || !coverChecked ? localAlbumThumbnails.get(album) : null)) : null;
   const readEnabledRef = useRef(readEnabled);
   readEnabledRef.current = readEnabled;
   const onlineEnabledRef = useRef(onlineArtworkEnabled);
   const libraryUpdatingRef = useRef(isLibraryUpdating);
+  const diagnosticPosterToken = useRef<object>({});
   onlineEnabledRef.current = onlineArtworkEnabled;
   libraryUpdatingRef.current = isLibraryUpdating;
 
   useEffect(() => {
+    if (diagnosticMode === undefined) return;
+    const token = diagnosticPosterToken.current;
+    recordPosterMount(token);
+    return () => recordPosterUnmount(token);
+  }, [album.id, diagnosticMode]);
+
+  useEffect(() => {
     setCoverChecked(false);
     if (!readEnabled || !artworkEnabled) { setCover(null); return; }
+    if (persistedOnly) {
+      setCover(null);
+      setSqliteThumbnail(persistentSqliteAlbum ? sqliteArtworkThumbnails.get(album.id) : null);
+      return;
+    }
     const unsubscribe = localArtworkResolver.subscribe(album.id, setCover);
-    const persistedThumbnail = sqliteBacked ? localAlbumThumbnails.get(album) : null;
+    const persistedThumbnail = sqliteBacked && !persistentSqliteAlbum ? localAlbumThumbnails.get(album) : null;
     if (persistedThumbnail) {
       localArtworkResolver.seedPersistedLocal(album.id, persistedThumbnail);
       setCover(persistedThumbnail);
       setCoverChecked(true);
     } else {
       setCover(localArtworkResolver.get(album.id));
+      setSqliteThumbnail(persistentSqliteAlbum ? sqliteArtworkThumbnails.get(album.id) : null);
     }
     return unsubscribe;
-  }, [album, readEnabled, artworkEnabled, sqliteBacked]);
+  }, [album, readEnabled, artworkEnabled, sqliteBacked, persistentSqliteAlbum, persistedOnly]);
 
   useEffect(() => {
     if (!artworkEnabled) return;
     const observer = new IntersectionObserver(
       (entries) => {
+        if (diagnosticMode !== undefined) recordGridIntersection();
         if (entries[0].isIntersecting) {
           setVisible(true);
           observer.disconnect();
@@ -219,10 +251,94 @@ const LocalAlbumCard: React.FC<{
     return () => {
       observer.disconnect();
     };
-  }, [album.folder_path, artworkEnabled]);
+  }, [album.folder_path, artworkEnabled, diagnosticMode]);
 
   useEffect(() => {
-    if (!readEnabled || !artworkEnabled || !visible || cover) return;
+    if (!readEnabled || !artworkEnabled || !visible) return;
+    if (persistedOnly) {
+      if (!persistentSqliteAlbum) { setSqliteThumbnail(null); setCoverChecked(true); return; }
+      const memoryHit = sqliteArtworkThumbnails.get(album.id);
+      if (memoryHit) { setSqliteThumbnail(memoryHit); setCoverChecked(true); return; }
+      let active = true;
+      void sqliteArtworkThumbnails.peek(album.id)
+        .then(response => {
+          if (!active) return;
+          setSqliteThumbnail(response.status === "ready" ? response.dataUri : null);
+          setCoverChecked(true);
+        })
+        .catch(error => {
+          if (active) { setCoverChecked(true); logError("artwork.album-load", error); }
+        });
+      return () => { active = false; };
+    }
+    if (cover) return;
+    if (persistentSqliteAlbum) {
+      const requestId = crypto.randomUUID();
+      let active = true;
+      let loading = false;
+      let completionArrived = false;
+      let cancelOnlineRequest: (() => void) | undefined;
+      let unsubscribe: (() => void) | undefined;
+      const load = async () => {
+        if (!active) return;
+        if (loading) { completionArrived = true; return; }
+        loading = true;
+        let status: string | null = null;
+        try {
+          const response = await sqliteArtworkThumbnails.request(album.id, requestId);
+          if (!active) return;
+          status = response.status;
+          if (response.status === "ready" && response.dataUri) {
+            setSqliteThumbnail(response.dataUri);
+            void sqliteArtworkThumbnails.cancel(requestId).catch(() => {});
+          } else if (["missing", "invalid", "retryable", "deferred"].includes(response.status)) {
+            setCoverChecked(true);
+            void sqliteArtworkThumbnails.cancel(requestId).catch(() => {});
+            if ((response.status === "missing" || response.status === "invalid") && onlineEnabledRef.current) {
+              const onlineRequest = localArtworkResolver.resolveOnlineOnly(
+                album,
+                () => onlineEnabledRef.current,
+                () => libraryUpdatingRef.current,
+                undefined,
+                () => active,
+              );
+              cancelOnlineRequest = onlineRequest.cancel;
+              try {
+                const onlineCover = await onlineRequest;
+                if (active && onlineCover) setCover(onlineCover);
+              } catch (error) {
+                if (active) logError("artwork.album-load", error);
+              } finally {
+                cancelOnlineRequest = undefined;
+              }
+            }
+          }
+        } catch (error) {
+          if (active) {
+            setCoverChecked(true);
+            logError("artwork.album-load", error);
+          }
+        } finally {
+          loading = false;
+          const shouldReload = completionArrived && status === "pending";
+          completionArrived = false;
+          if (active && shouldReload) void load();
+        }
+      };
+      void sqliteArtworkThumbnails.subscribe(album.id, () => {
+        if (!active) return;
+        if (loading) completionArrived = true;
+        else void load();
+      })
+        .then(stop => { if (active) { unsubscribe = stop; void load(); } else stop(); })
+        .catch(error => { if (active) { setCoverChecked(true); logError("artwork.album-load", error); } });
+      return () => {
+        active = false;
+        unsubscribe?.();
+        cancelOnlineRequest?.();
+        void sqliteArtworkThumbnails.cancel(requestId).catch(() => {});
+      };
+    }
     const persistedThumbnail = sqliteBacked ? localAlbumThumbnails.get(album) : null;
     if (persistedThumbnail) {
       localArtworkResolver.seedPersistedLocal(album.id, persistedThumbnail);
@@ -239,19 +355,21 @@ const LocalAlbumCard: React.FC<{
         : artworkReadBlocked(libraryUpdatingRef.current, catalog);
       return active && readEnabledRef.current && catalog.albums === version && catalog.albums.includes(album) && !blocked;
     };
-    getLocalAlbumCover(album, () => sqliteBacked ? false : onlineEnabledRef.current, () => libraryUpdatingRef.current,
-      () => active && readEnabledRef.current, sqliteBacked)
+    const request = getLocalAlbumCover(album, () => sqliteBacked ? false : onlineEnabledRef.current, () => libraryUpdatingRef.current,
+      () => active && readEnabledRef.current, sqliteBacked);
+    request
       .then((found) => {
         if (!active) return;
         if (found) { setCover(found); setCoverChecked(true); }
         else if (current()) { setCoverChecked(true); localAlbumThumbnails.forget(album, current); }
       })
       .catch((error) => logError("artwork.album-load", error));
-    return () => { active = false; };
-  }, [album, visible, cover, onlineArtworkEnabled, isLibraryUpdating, readEnabled, artworkEnabled, sqliteBacked]);
+    return () => { active = false; request.cancel(); };
+  }, [album, visible, cover, onlineArtworkEnabled, isLibraryUpdating, readEnabled, artworkEnabled, sqliteBacked, persistentSqliteAlbum, persistedOnly]);
 
   const captureResolvedImage = (image: HTMLImageElement, trigger: "on_load" | "already_complete") => {
     if (!artworkEnabled || !readEnabled || !cover || displayCover !== cover || (image.currentSrc || image.src) !== cover) return;
+    if (persistentSqliteAlbum) return;
     localAlbumThumbnails.capture(album, image, () => {
       const current = localAlbumCatalog.getSnapshot();
       return current.albums.includes(album) && (sqliteBacked
@@ -265,21 +383,22 @@ const LocalAlbumCard: React.FC<{
   useEffect(() => {
     const image = imageRef.current;
     if (image?.complete) captureResolvedImage(image, "already_complete");
-  }, [album, cover, displayCover, readEnabled, isLibraryUpdating]);
+  }, [album, cover, displayCover, readEnabled, isLibraryUpdating, persistentSqliteAlbum]);
 
-  useEffect(() => { if (artworkEnabled) localAlbumThumbnails.observeInitialCard(album); }, [album, artworkEnabled]);
+  useEffect(() => { if (artworkEnabled && !persistentSqliteAlbum && !persistedOnly) localAlbumThumbnails.observeInitialCard(album); }, [album, artworkEnabled, persistentSqliteAlbum, persistedOnly]);
 
   // Upgrade only the focused carousel card. The existing resolver keeps its
   // generation checks, request sharing and bounded I/O admission.
   useEffect(() => {
     if (!preferFullArtwork || !readEnabled || !artworkEnabled || !visible) return;
     let active = true;
-    void getLocalAlbumCover(album, () => sqliteBacked ? false : onlineEnabledRef.current,
-      () => libraryUpdatingRef.current, () => active && readEnabledRef.current, sqliteBacked, true)
+    const request = getLocalAlbumCover(album, () => sqliteBacked ? false : onlineEnabledRef.current,
+      () => libraryUpdatingRef.current, () => active && readEnabledRef.current, sqliteBacked, true);
+    void request
       .then(found => { if (active && found) setCover(found); })
       .catch(error => { if (active) logError("artwork.album-load", error); });
-    return () => { active = false; };
-  }, [album, preferFullArtwork, visible, readEnabled, artworkEnabled, sqliteBacked]);
+    return () => { active = false; request.cancel(); };
+  }, [album, preferFullArtwork, visible, readEnabled, artworkEnabled, sqliteBacked, persistedOnly]);
 
 
   const artwork = displayCover && displayCover !== failedCover ? (
@@ -306,7 +425,7 @@ const LocalAlbumCard: React.FC<{
   </div>;
 
   return (
-    <div ref={cardRef} data-album-open onContextMenu={event => { if (cardQueueAllowed) cardActions.open(event, albumRequest); }} onClick={readEnabled ? onClick : undefined} aria-disabled={!readEnabled} className={`group flex flex-col relative ${readEnabled ? "cursor-pointer" : "cursor-default"}`}>
+    <div ref={cardRef} data-album-open data-grid-diagnostic-poster={diagnosticMode} onContextMenu={event => { if (cardQueueAllowed) cardActions.open(event, albumRequest); }} onClick={readEnabled ? onClick : undefined} aria-disabled={!readEnabled} className={`group flex flex-col relative ${readEnabled ? "cursor-pointer" : "cursor-default"}`}>
       {cardQueueAllowed && cardActions.menu}{cardQueueAllowed && cardActions.notice}
       <div className="relative aspect-square w-full rounded-lg bg-[var(--theme-surface-raised,#202020)] overflow-hidden mb-2.5 shadow-md">
         <span className="album-queue-trigger">{cardQueueAllowed ? cardActions.trigger(albumRequest) : null}</span>
@@ -360,9 +479,11 @@ const LocalAlbumCard: React.FC<{
 };
 
 export type LocalSubview = "browser" | "metadata";
+export type LocalBrowserViewMode = "albums" | "artists" | "years" | "genres" | "folders";
 
 export interface LocalBrowserViewProps {
   subview?: LocalSubview;
+  initialViewMode?: LocalBrowserViewMode;
   onSubviewChange?: (subview: LocalSubview) => void;
   initialAlbumId?: string;
   albumNavigationAvailable?: boolean;
@@ -395,6 +516,9 @@ export interface LocalBrowserViewProps {
   onImportLegacySqliteSources?: () => void;
   onSqliteVerifySource?: (sourceId: string) => Promise<boolean>;
   onSqliteReindexSource?: (sourceId: string) => Promise<void>;
+  appliance?: boolean;
+  applianceSourceNavigation?: React.ReactNode;
+  playbackStatus?: PlaybackStatus;
 }
 
 /** SQLite catalog state that must accompany every Local album entry point. */
@@ -424,6 +548,7 @@ export const LocalBrowserEntry: React.FC<LocalBrowserEntryProps> = ({ catalogCon
 
 export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   subview = "browser",
+  initialViewMode = "albums",
   onSubviewChange,
   initialAlbumId,
   albumNavigationAvailable = true,
@@ -456,6 +581,9 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   onImportLegacySqliteSources,
   onSqliteVerifySource,
   onSqliteReindexSource,
+  appliance = false,
+  applianceSourceNavigation,
+  playbackStatus,
 }) => {
   const { t } = useTranslation();
   const experimentalEnabled = useExperimentalFeatures();
@@ -473,7 +601,10 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   const [metadataAlbumId, setMetadataAlbumId] = useState<string | null>(playerTarget?.albumId ?? initialAlbumId ?? null);
   const playerAlbum = useMemo(() => playerTarget
     ? albums.find(item => item.id === playerTarget.albumId) ?? null : null, [playerTarget, albums]);
-  const [viewMode, setViewMode] = useState<"albums" | "artists" | "years" | "genres" | "folders">(playerTarget?.view === "artist" ? "artists" : "albums");
+  const [viewMode, setViewMode] = useState<LocalBrowserViewMode>(playerTarget?.view === "artist" ? "artists" : initialViewMode);
+  useEffect(() => {
+    if (!playerTarget) setViewMode(initialViewMode);
+  }, [initialViewMode, playerTarget]);
   // In SQLite mode, MPD update state belongs to a different catalog. Only the
   // explicit SQLite operation may show Local indexing/organization activity.
   const catalogUpdating = sqliteBacked ? sqliteIndexing : isLibraryUpdating;
@@ -486,6 +617,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     playerAlbum?.source_id ?? initialAlbum?.source_id ?? (sqliteBacked ? readSqliteLocalSourcePreference() : null));
   const [albumPresentation, setAlbumPresentation] = useState<AlbumPresentation>(()=>readAlbumPresentation("local"));
   const changeAlbumPresentation = (next: AlbumPresentation) => { setAlbumPresentation(next); saveAlbumPresentation("local", next); };
+  const gridDiagnosticsEnabled = Boolean(import.meta.env?.DEV && sqliteBacked && !metadataMode);
   const [albumSortMode, setAlbumSortMode] = useState<LocalAlbumSortMode>("album-asc");
   const [artistSortMode, setArtistSortMode] = useState<LocalArtistSortMode>("artist-asc");
   const [selectedDecade, setSelectedDecade] = useState<number | null>(null);
@@ -525,6 +657,8 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   const { tracks: albumTracks, sections: albumSections } = useMemo(
     () => flattenAlbumDiscs(tracksReady ? trackState.groups : []), [tracksReady, trackState.groups],
   );
+  const isCurrentAlbumTrack = (track: LocalItem) => playbackStatus?.current_media?.kind === "local"
+    && playbackStatus.current_media.uri === track.path;
   const [albumCover, setAlbumCover] = useState<string | null>(null);
   const albumGridRef = useRef<VirtualAlbumGridHandle>(null);
   const artistListRef = useRef<VirtualListHandle>(null);
@@ -568,6 +702,9 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   const tagEditorOpen = useRef(false);
   tagEditorOpen.current = Boolean(tagEditorAlbum || tagEditorTrack || fileInfoTrack);
   const [scrollContainer, setScrollContainer] = useState<HTMLDivElement | null>(null);
+  const diagnosticGridMode = gridDiagnosticsEnabled && !selectedAlbum && !selectedArtist && viewMode === "albums"
+    && albumPresentation.layout === "grid"
+    ? "normal" : undefined;
 
   const [currentPath, setCurrentPath] = useState<string>("");
   const [items, setItems] = useState<LocalItem[]>([]);
@@ -640,11 +777,12 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
       return;
     }
     let active = true;
-    void getLocalAlbumCover(selectedAlbum, () => sqliteBacked ? false : onlineEnabledRef.current,
-      () => artworkBlockedRef.current, () => active && browserReads.current, sqliteBacked)
+    const request = getLocalAlbumCover(selectedAlbum, () => sqliteBacked ? false : onlineEnabledRef.current,
+      () => artworkBlockedRef.current, () => active && browserReads.current, sqliteBacked);
+    void request
       .then(cover => { if (active && cover) setAlbumCover(cover); })
       .catch(error => logError("artwork.album-load", error));
-    return () => { active = false; };
+    return () => { active = false; request.cancel(); };
   }, [selectedAlbum, artworkBlocked, sqliteBacked]);
 
   useEffect(() => {
@@ -1242,8 +1380,68 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     if (album) setDoctorAlbum(album);
   };
 
+  const isApplianceLibraryRoot = appliance && subview === "browser" && !metadataMode && !detailUnavailable
+    && !selectedAlbum && !selectedArtist && currentPath === "";
+  const applianceCategories = ([
+    ["albums", Grid, t("localBrowser.tabAlbums")],
+    ["artists", Users, t("localBrowser.tabArtists")],
+    ["years", CalendarDays, t("localBrowser.tabYears")],
+    ["genres", Tags, t("common.genresLabel")],
+    ...(!sqliteBacked ? [["folders", ListTree, t("localBrowser.tabFolders")] as const] : []),
+  ] as const).map(([mode, Icon, label]) => <button key={mode} type="button" aria-pressed={viewMode === mode}
+    onClick={() => selectViewMode(mode)} className="appliance-library-category">
+    <Icon size={17} aria-hidden="true" /><span>{label}{catalog.loaded && !catalog.error && tabCounts[mode] !== null
+      ? <span className="ml-1 tabular-nums opacity-70">{tabCounts[mode]}</span> : null}</span>
+  </button>);
+  const applianceSort = viewMode === "albums" || (viewMode === "genres" && activeGenre !== null)
+    ? <div className="appliance-library-sort"><ToolbarSelect value={albumSortMode} options={localAlbumSortOptions}
+        onChange={nextValue => setAlbumSortMode(nextValue as LocalAlbumSortMode)} label={t("localBrowser.sortLabel")} /></div>
+    : viewMode === "artists" ? <div className="appliance-library-sort"><ToolbarSelect value={artistSortMode} options={localArtistSortOptions}
+        onChange={nextValue => setArtistSortMode(nextValue as LocalArtistSortMode)} label={t("localBrowser.sortLabel")} /></div> : null;
+  const applianceLibrarySelection = libraryPresentation.mode === "empty" ? null : <div className="appliance-library-selection">
+    <span className="appliance-library-selection-label">{t("localBrowser.libraryScope")}</span>
+    {libraryPresentation.mode === "single"
+      ? <span className="appliance-library-selection-value" title={libraryPresentation.label}>{libraryPresentation.label}</span>
+      : <ToolbarSelect value={activeSourceId ?? ""} options={librarySelectOptions}
+          onChange={nextValue => setSelectedSourceId(nextValue || null)} label={t("localBrowser.libraryScope")} className="appliance-library-selection-select" />}
+  </div>;
+  const applianceFilters = <>
+    {(viewMode === "albums" || (viewMode === "genres" && activeGenre !== null)) && <input type="text" value={albumSearch}
+      onChange={event => setAlbumSearch(event.target.value)} placeholder={t("localBrowser.filterPlaceholder")}
+      aria-label={t("localBrowser.filterPlaceholder")} className="min-h-12 min-w-56 flex-1 rounded-lg border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#1A1A1A)] px-3 text-sm text-[color:var(--theme-fg-primary,#fff)] placeholder-[color:var(--theme-fg-muted,#888)] outline-none focus:border-[color:var(--theme-border-accent,#E5A00D)]" />}
+    {viewMode === "artists" && <input type="text" value={artistSearch} onChange={event => setArtistSearch(event.target.value)}
+      placeholder={t("localBrowser.artistSearchPlaceholder")} aria-label={t("localBrowser.artistSearchPlaceholder")}
+      className="min-h-12 min-w-56 flex-1 rounded-lg border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#1A1A1A)] px-3 text-sm text-[color:var(--theme-fg-primary,#fff)] placeholder-[color:var(--theme-fg-muted,#888)] outline-none focus:border-[color:var(--theme-border-accent,#E5A00D)]" />}
+    {(viewMode === "albums" || !!selectedArtist || activeGenre !== null || selectedYear !== null || unknownYearSelected) && <div className="appliance-library-filter-view-controls"><AlbumViewControls value={albumPresentation} onChange={changeAlbumPresentation} /></div>}
+    {sqliteBacked && legacySqliteSourcesPending > 0 && <button type="button" onClick={onImportLegacySqliteSources} disabled={sqliteIndexing}
+      title={t("sqliteLibrary.legacyImportDescription", { count: legacySqliteSourcesPending })} className="min-h-12 rounded-lg border border-[color:var(--theme-border-soft,#383838)] px-4 text-sm text-[color:var(--theme-fg-secondary,#ccc)] disabled:opacity-50">
+      {t("sqliteLibrary.legacyImportButton", { count: legacySqliteSourcesPending })}</button>}
+    {sqliteBacked && <button type="button" onClick={onSqliteAddFolder} disabled={sqliteIndexing}
+      className="min-h-12 rounded-lg bg-[#E5A00D] px-4 text-sm font-semibold text-black disabled:opacity-50">
+      {sqliteIndexing ? t("sqliteLibrary.indexing") : t("sqliteLibrary.addFolder")}</button>}
+    {sqliteBacked && activeSourceId && <button type="button" disabled={sqliteIndexing || !onSqliteReindexSource}
+      onClick={() => { if (onSqliteReindexSource) void onSqliteReindexSource(activeSourceId).catch(error => logError("sqlite-library.reindex", error)); }}
+      className="min-h-12 rounded-lg border border-[color:var(--theme-border-soft,#383838)] px-4 text-sm text-[color:var(--theme-fg-secondary,#ccc)] disabled:opacity-50">
+      {t("sqliteLibrary.reindexSource")}</button>}
+    {canSelectLibraryCheck && <button type="button" onClick={handleLibraryCheck} disabled={checkDisabled} aria-busy={checkingLibrary}
+      title={t(checkingLibrary ? "localBrowser.checkLibrary.checking" : activeSourceId !== null || libraryPresentation.mode === "single" ? "localBrowser.checkLibrary.help" : "localBrowser.checkLibrary.helpAll")}
+      className="min-h-12 rounded-lg border border-[color:var(--theme-border-soft,#383838)] px-4 text-sm text-[color:var(--theme-fg-secondary,#ccc)] disabled:opacity-50">
+      <span className="inline-flex items-center gap-2"><RefreshCw size={16} className={checkingLibrary ? "animate-spin" : ""} />{sqliteBacked ? t("sqliteLibrary.refreshLibrary") : t("localBrowser.checkLibrary.button")}</span></button>}
+    {checkFeedback?.scope === libraryCheckScope && <span role="status" className="text-sm text-[color:var(--theme-fg-secondary,#bbb)]">
+      {t(checkFeedback.kind === "unconfirmed" ? "windowsPort.errors.windows_library_check_unconfirmed"
+        : checkFeedback.kind === "updated" ? "localBrowser.checkLibrary.updated"
+        : checkFeedback.kind === "unchanged" ? "localBrowser.checkLibrary.unchanged"
+        : checkFeedback.kind === "other-source-unavailable" ? "localBrowser.checkLibrary.otherSourceUnavailable" : "localBrowser.checkLibrary.failed")}</span>}
+  </>;
+  const applianceStatus = sqliteBacked ? <div className="flex min-w-0 items-center gap-2 text-xs text-[color:var(--theme-fg-secondary,#bbb)]">
+    {artworkStatus.active && viewMode === "albums" ? artworkProgress : <LibraryActivityPanel activity={sqliteProgress} hidden={sqliteActivityHidden} onDismiss={onSqliteActivityDismiss} />}
+  </div> : windowsLibraryStatus !== undefined ? <div className="flex min-w-0 items-center gap-3 text-xs text-[color:var(--theme-fg-secondary,#bbb)]">{windowsLibraryStatus}{artworkProgress}</div>
+    : artworkProgress;
+
   return (
-    <main className="flex-1 flex flex-col overflow-hidden bg-[var(--theme-surface-base,#121212)] select-none">
+    <main data-appliance-library={isApplianceLibraryRoot ? "true" : undefined}
+      data-appliance-detail={appliance ? selectedAlbum ? "album" : selectedArtist ? "artist" : undefined : undefined}
+      className="flex-1 flex flex-col overflow-hidden bg-[var(--theme-surface-base,#121212)] select-none">
       {queueActions.notice}{queueActions.menu}
       {detailUnavailable && <div role="status" className="space-y-3 p-6 text-sm text-[color:var(--theme-fg-secondary,#BBBBBB)]">
         <p>{t("explore.detailUnavailable")}</p>
@@ -1257,14 +1455,18 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
           onBack={() => { if (!tagEditorOpen.current && !doctorAlbum) onSubviewChange?.("browser"); }} />
       </div>
       <div className={metadataMode ? "hidden" : "contents"}>
-      <div className={sqliteBacked
+      {isApplianceLibraryRoot && <ApplianceLibraryToolbar title={t("appliance.library")} count={headerCount}
+        sourceNavigation={applianceSourceNavigation} librarySelection={applianceLibrarySelection} categories={applianceCategories} sort={applianceSort}
+        filters={applianceFilters} status={applianceStatus} />}
+      <div className={isApplianceLibraryRoot ? "hidden" : sqliteBacked
         ? "grid min-h-[84px] shrink-0 grid-cols-[minmax(0,1fr)] items-center gap-3 px-4 py-3 sm:grid-cols-[minmax(220px,1fr)_minmax(0,1.8fr)_auto] sm:gap-3 sm:px-8"
         : windowsLibraryStatus !== undefined
           ? "flex items-center justify-between gap-3 px-8 pt-8 pb-4"
           : "flex flex-wrap items-center justify-between gap-4 px-8 pt-8 pb-4"}>
-        <div className="flex min-w-0 flex-1 items-center space-x-3">
+        <div data-appliance-artist-hero={appliance && selectedArtist ? "true" : undefined} className="flex min-w-0 flex-1 items-center space-x-3">
           {showContextBack && !(externalBackNavigation && (initialAlbumId && (!selectedAlbum || selectedAlbum.id === initialAlbumId) || initialArtist && !selectedAlbum)) && (
             <button
+              data-appliance-detail-back={appliance && (selectedAlbum || selectedArtist) ? "true" : undefined}
               onClick={handleContextBack}
               className="p-1.5 rounded-lg bg-[var(--theme-surface-raised,#1E1E1E)] border border-[color:var(--theme-border-soft,#333333)] hover:bg-[var(--theme-surface-hover,#2A2A2A)] text-[color:var(--theme-fg-primary,#ffffff)] transition-colors cursor-pointer mr-1"
               title={t("localBrowser.back")}
@@ -1273,10 +1475,11 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
             </button>
           )}
 
+          {appliance && selectedArtist && <div data-appliance-detail-art aria-hidden="true" className="appliance-local-artist-placeholder"><Users size={32} /></div>}
           {showLocalSourceHeader ? <div className="min-w-0 flex-1">
             <SourceHeader icon={Music2} title={t("sources.names.local")} description={t("sourceHeaders.localDescription")} meta={headerCount}
               accentClassName="text-emerald-400" />
-          </div> : <div className="min-w-0 flex-1">
+          </div> : <div data-appliance-detail-info={appliance && (selectedAlbum || selectedArtist) ? "true" : undefined} className="min-w-0 flex-1">
             <h2 className="truncate text-2xl font-bold text-[color:var(--theme-fg-primary,#ffffff)] tracking-tight">{headerTitle}</h2>
             <p className={`${selectedAlbum || viewMode === "folders"
               ? "mt-0.5 text-xs text-[color:var(--theme-fg-muted,#888888)]"
@@ -1305,7 +1508,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
         </div>}
       </div>
 
-      {!selectedAlbum && !selectedArtist && (
+      {!isApplianceLibraryRoot && !selectedAlbum && !selectedArtist && (
         <div className="flex flex-wrap gap-1 border-b border-[color:var(--theme-border-soft,#222222)] px-8 pb-3">
           {([
             ["albums", Grid, t("localBrowser.tabAlbums")],
@@ -1329,7 +1532,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
         </div>
       )}
 
-      {!selectedAlbum && viewMode !== "folders" && (
+      {!isApplianceLibraryRoot && !selectedAlbum && viewMode !== "folders" && (
         <div className="grid grid-cols-1 gap-y-2 border-b border-[color:var(--theme-border-soft,#222222)] px-4 py-3 sm:px-8">
           <div className="flex min-w-0 flex-wrap items-center gap-2.5">
           {libraryPresentation.mode !== "empty" && <div className="flex min-w-0 items-center gap-2 text-xs text-[color:var(--theme-fg-muted,#888888)]">
@@ -1353,7 +1556,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
           </div>}
           {(viewMode === "albums" || (viewMode === "genres" && activeGenre !== null)) && (
             <>
-              <div className="relative flex min-w-0 w-full max-w-64 flex-1 items-center sm:flex-none">
+              <div className="relative flex min-w-0 w-full max-w-64 flex-1 items-center sm:w-auto sm:flex-none">
                 <Search size={14} className="absolute left-3 text-[color:var(--theme-fg-muted,#666666)]" />
                 <input type="text" value={albumSearch} onChange={(event) => setAlbumSearch(event.target.value)} placeholder={t("localBrowser.filterPlaceholder")} className="w-full rounded-lg border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#1A1A1A)] py-1.5 pl-9 pr-3 text-xs text-[color:var(--theme-fg-primary,#ffffff)] placeholder-[color:var(--theme-fg-muted,#666666)] outline-none focus:border-[color:var(--theme-border-accent,#E5A00D)]" />
               </div>
@@ -1371,7 +1574,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
           )}
           {viewMode === "artists" && !selectedArtist && (
             <>
-              <div className="relative flex min-w-0 w-full max-w-64 flex-1 items-center sm:flex-none">
+              <div className="relative flex min-w-0 w-full max-w-64 flex-1 items-center sm:w-auto sm:flex-none">
                 <Search size={14} className="absolute left-3 text-[color:var(--theme-fg-muted,#666666)]" />
                 <input type="text" value={artistSearch} onChange={(event) => setArtistSearch(event.target.value)} placeholder={t("localBrowser.artistSearchPlaceholder")} className="w-full rounded-lg border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#1A1A1A)] py-1.5 pl-9 pr-3 text-xs text-[color:var(--theme-fg-primary,#ffffff)] placeholder-[color:var(--theme-fg-muted,#666666)] outline-none focus:border-[color:var(--theme-border-accent,#E5A00D)]" />
               </div>
@@ -1388,13 +1591,13 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
             </>
           )}
           {(viewMode === 'albums' || !!selectedArtist || activeGenre !== null || selectedYear !== null || unknownYearSelected) && <AlbumViewControls value={albumPresentation} onChange={changeAlbumPresentation} />}
-          {canSelectLibraryCheck && <div className="ml-auto flex min-w-0 shrink-0 items-center gap-2">
+                {canSelectLibraryCheck && <div className="ml-auto flex min-w-0 shrink-0 items-center gap-2">
             <button type="button" onClick={handleLibraryCheck} disabled={checkDisabled} aria-busy={checkingLibrary}
               title={t(checkingLibrary ? "localBrowser.checkLibrary.checking" : activeSourceId !== null || libraryPresentation.mode === "single"
                 ? "localBrowser.checkLibrary.help" : "localBrowser.checkLibrary.helpAll")}
               className="inline-flex shrink-0 items-center gap-1.5 rounded px-2 py-1 text-xs text-[color:var(--theme-fg-muted,#888888)] hover:text-[color:var(--theme-fg-primary,#ffffff)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-default disabled:opacity-50">
               <RefreshCw size={12} aria-hidden="true" className={checkingLibrary ? "animate-spin motion-reduce:animate-none" : ""} />
-              {sqliteBacked ? t("sqliteLibrary.verifyChanges") : t("localBrowser.checkLibrary.button")}
+              {sqliteBacked ? t("sqliteLibrary.refreshLibrary") : t("localBrowser.checkLibrary.button")}
             </button>
             {checkFeedback?.scope === libraryCheckScope && <span role="status"
               title={checkFeedback.kind === "other-source-unavailable" ? t("localBrowser.checkLibrary.otherSourceUnavailableHelp") : undefined}
@@ -1412,7 +1615,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
       {!selectedAlbum && !selectedArtist && viewMode === "albums" && isTextLocalAlbumSort(albumSortMode) && (
         <nav
           aria-label={t("localBrowser.albumIndex")}
-          className="flex flex-wrap items-center gap-1 border-b border-[color:var(--theme-border-soft,#222222)] px-8 py-2"
+          className={isApplianceLibraryRoot ? "appliance-library-index flex items-center gap-1 overflow-x-auto px-8 py-1" : "flex flex-wrap items-center gap-1 border-b border-[color:var(--theme-border-soft,#222222)] px-8 py-2"}
         >
           {LOCAL_ALBUM_INDEX_BUCKETS.map((bucket) => {
             const index = albumBucketIndices.get(bucket);
@@ -1428,7 +1631,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                 onClick={() => {
                   if (index !== undefined) albumGridRef.current?.scrollToIndex(index);
                 }}
-                className="h-6 min-w-6 rounded px-1 text-[11px] font-semibold text-[color:var(--theme-fg-secondary,#999999)] transition-colors hover:bg-[var(--theme-surface-hover,#282828)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-default disabled:text-[color:var(--theme-fg-faint,#444444)] disabled:hover:bg-transparent"
+                className={`${isApplianceLibraryRoot ? "min-h-10 min-w-10" : "h-6 min-w-6"} rounded px-1 text-[11px] font-semibold text-[color:var(--theme-fg-secondary,#999999)] transition-colors hover:bg-[var(--theme-surface-hover,#282828)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-default disabled:text-[color:var(--theme-fg-faint,#444444)] disabled:hover:bg-transparent`}
               >
                 {bucket}
               </button>
@@ -1437,12 +1640,12 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
         </nav>
       )}
       {!selectedAlbum && !selectedArtist && viewMode === "artists" && (
-        <nav aria-label={t("localBrowser.artistIndex")} className="flex flex-wrap items-center gap-1 border-b border-[color:var(--theme-border-soft,#222222)] px-8 py-2">
+        <nav aria-label={t("localBrowser.artistIndex")} className={isApplianceLibraryRoot ? "appliance-library-index flex items-center gap-1 overflow-x-auto px-8 py-1" : "flex flex-wrap items-center gap-1 border-b border-[color:var(--theme-border-soft,#222222)] px-8 py-2"}>
           {LOCAL_ALBUM_INDEX_BUCKETS.map((bucket) => {
             const index = artistBucketIndices.get(bucket);
             const label = t("localBrowser.jumpToArtistBucket", { bucket });
             return (
-              <button key={bucket} type="button" disabled={index === undefined} title={label} aria-label={label} onClick={() => index !== undefined && artistListRef.current?.scrollToIndex(index)} className="h-6 min-w-6 rounded px-1 text-[11px] font-semibold text-[color:var(--theme-fg-secondary,#999999)] transition-colors hover:bg-[var(--theme-surface-hover,#282828)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-default disabled:text-[color:var(--theme-fg-faint,#444444)] disabled:hover:bg-transparent">
+              <button key={bucket} type="button" disabled={index === undefined} title={label} aria-label={label} onClick={() => index !== undefined && artistListRef.current?.scrollToIndex(index)} className={`${isApplianceLibraryRoot ? "min-h-10 min-w-10" : "h-6 min-w-6"} rounded px-1 text-[11px] font-semibold text-[color:var(--theme-fg-secondary,#999999)] transition-colors hover:bg-[var(--theme-surface-hover,#282828)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-default disabled:text-[color:var(--theme-fg-faint,#444444)] disabled:hover:bg-transparent`}>
                 {bucket}
               </button>
             );
@@ -1482,12 +1685,12 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
           if (canRetryLocalCatalog(localAlbumCatalog.getSnapshot(), libraryUpdatingRef.current, isPlaybackAvailable)) localAlbumCatalog.requestRefresh();
         }} />
       )}
-      <div ref={setScrollContainer} className="flex-1 overflow-y-auto p-8">
+      <div data-appliance-detail-scroll={appliance && (selectedAlbum || selectedArtist) ? "true" : undefined} ref={setScrollContainer} className={isApplianceLibraryRoot ? "appliance-library-content min-h-0 flex-1 overflow-y-auto" : "flex-1 overflow-y-auto p-8"}>
 
         {selectedAlbum ? (
           <div className="space-y-8 animate-in fade-in duration-100">
-            <div className="flex items-end space-x-6">
-              <div className="w-52 h-52 rounded-xl bg-[var(--theme-surface-raised,#202020)] border border-[color:var(--theme-border-soft,#2B2B2B)] overflow-hidden shrink-0 shadow-2xl flex items-center justify-center">
+            <div data-appliance-album-hero className="flex items-end space-x-6">
+              <div data-appliance-detail-art className="w-52 h-52 rounded-xl bg-[var(--theme-surface-raised,#202020)] border border-[color:var(--theme-border-soft,#2B2B2B)] overflow-hidden shrink-0 shadow-2xl flex items-center justify-center">
                 {albumCover ? (
                   <img src={albumCover} alt={selectedAlbum.title} className="w-full h-full object-cover" />
                 ) : (
@@ -1495,7 +1698,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                 )}
               </div>
 
-              <div className="space-y-3">
+              <div data-appliance-detail-info className="space-y-3">
                 <span className="text-xs font-bold text-[color:var(--theme-fg-accent,#E5A00D)] uppercase tracking-wider flex items-center space-x-1">
                   <Sparkles size={13} />
                   <span>{t("localBrowser.albumsTitle")}</span>
@@ -1612,7 +1815,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
               </div>
             </div>
 
-            <div className="bg-[var(--theme-surface-base,#141414)] border border-[color:var(--theme-border-soft,#222222)] rounded-xl overflow-hidden divide-y divide-[color:var(--theme-border-soft,#1D1D1D)]">
+            <div data-appliance-detail-tracks className="bg-[var(--theme-surface-base,#141414)] border border-[color:var(--theme-border-soft,#222222)] rounded-xl overflow-hidden divide-y divide-[color:var(--theme-border-soft,#1D1D1D)]">
               {!tracksReady && (
                 <div role={catalogConfirmed && trackState.albumId === selectedAlbum.id && trackState.phase === "error" ? "alert" : "status"} className="px-4 py-4 text-sm text-[color:var(--theme-fg-secondary,#CCCCCC)]">
                   {catalogConfirmed && trackState.albumId === selectedAlbum.id && trackState.phase === "error" ? trackState.error : t(catalogConfirmed && trackState.phase === "loading" ? "localBrowser.loadingTracks" : "localBrowser.waitingTracks")}
@@ -1640,11 +1843,15 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                   {section.tracks.map((track, idx) => (
                     <div
                       key={track.path}
+                      aria-current={appliance && isCurrentAlbumTrack(track) ? "true" : undefined}
+                      data-current-track={appliance && isCurrentAlbumTrack(track) ? "true" : undefined}
                       onClick={event => { if (!selectedAlbumCanPlay) return; if (!selection.click(event, section.startIndex + idx)) void handlePlayEntireAlbum(selectedAlbum, albumTracks, section.startIndex + idx); }}
                       onContextMenu={event => { if (selectedAlbumCanPlay && !selectedAlbumIsSacd) queueActions.open(event, queueRequest(track, selectedAlbum)); }}
                   aria-disabled={!selectedAlbumCanPlay || !catalogConfirmed}
-                  className={`${selection.checked(section.startIndex + idx) ? "track-selected " : ""}grid grid-cols-[2rem_minmax(0,1fr)_auto] px-4 py-3 text-xs items-center transition-colors group ${
-                    selectedAlbumCanPlay && catalogConfirmed
+                      data-appliance-track-row={appliance ? "true" : undefined}
+                      className={`${selection.checked(section.startIndex + idx) ? "track-selected " : ""}grid grid-cols-[2rem_minmax(0,1fr)_auto] px-4 py-3 text-xs items-center transition-colors group ${
+                    isCurrentAlbumTrack(track) ? "bg-[var(--theme-surface-accent,#251E10)] text-[color:var(--theme-fg-accent,#E5A00D)]"
+                    : selectedAlbumCanPlay && catalogConfirmed
                       ? "hover:bg-[var(--theme-surface-raised,#1E1E1E)] cursor-pointer"
                       : "opacity-60 cursor-not-allowed"
                   }`}
@@ -1714,7 +1921,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                 <span className="text-xs">{t("localBrowser.emptyAlbums")}</span>
               </div>
             ) : (
-              <AlbumCatalog sourceLabel={t("sources.names.local")} presentation={albumPresentation}
+              <AlbumCatalog sourceLabel={t("sources.names.local")} presentation={albumPresentation} applianceGrid={isApplianceLibraryRoot || (appliance && Boolean(selectedArtist))}
                 items={artistAlbums}
                 getItemKey={(album) => album.id}
                 scrollContainer={scrollContainer}
@@ -1752,11 +1959,12 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                 <span className="text-xs">{t("localBrowser.emptyAlbums")}</span>
               </div>
             ) : (
-              <AlbumCatalog sourceLabel={t("sources.names.local")} presentation={albumPresentation}
+              <AlbumCatalog sourceLabel={t("sources.names.local")} presentation={albumPresentation} applianceGrid={isApplianceLibraryRoot}
                 ref={albumGridRef}
                 items={sortedAlbums}
                 getItemKey={(album) => album.id}
                 scrollContainer={scrollContainer}
+                diagnosticMode={diagnosticGridMode}
                 resetKey={JSON.stringify([localAlbumNavigationResetKey(activeSourceId, albumSearch, albumSortMode)])}
                 renderItem={(album, carousel) => (
                   <LocalAlbumCard preferFullArtwork={carousel?.focused} layout={albumPresentation.layout === 'carousel' || albumPresentation.layout === 'shelf' ? 'grid' : albumPresentation.layout}
@@ -1773,6 +1981,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                     onlineArtworkEnabled={onlineArtworkEnabled && !catalog.manualCheckPlayback}
                     isLibraryUpdating={artworkBlocked}
                     sqliteBacked={sqliteBacked}
+                    diagnosticMode={diagnosticGridMode}
                   />
                 )}
               />
@@ -1817,7 +2026,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                 {t("localBrowser.emptyAlbums")}
               </div>
             ) : (
-              <AlbumCatalog sourceLabel={t("sources.names.local")} presentation={albumPresentation}
+              <AlbumCatalog sourceLabel={t("sources.names.local")} presentation={albumPresentation} applianceGrid={isApplianceLibraryRoot}
                 items={genreAlbums}
                 getItemKey={(album) => album.id}
                 scrollContainer={scrollContainer}
@@ -1857,7 +2066,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                 <span className="text-xs">{t("localBrowser.emptyAlbums")}</span>
               </div>
             ) : (
-              <AlbumCatalog sourceLabel={t("sources.names.local")} presentation={albumPresentation}
+              <AlbumCatalog sourceLabel={t("sources.names.local")} presentation={albumPresentation} applianceGrid={isApplianceLibraryRoot}
                 items={yearAlbums}
                 getItemKey={(album) => album.id}
                 scrollContainer={scrollContainer}

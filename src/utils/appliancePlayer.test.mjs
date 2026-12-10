@@ -1,0 +1,282 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import React from "react";
+import * as jsx from "react/jsx-runtime";
+import * as icons from "lucide-react";
+import { renderToStaticMarkup } from "react-dom/server";
+import ts from "typescript";
+import i18next from "i18next";
+import * as audioExperience from "./audioExperience.ts";
+import * as playerNavigation from "./playerNavigation.ts";
+import * as signalPath from "./signalPath.ts";
+import * as presentation from "./appliancePlayerPresentation.ts";
+
+const resource = language => JSON.parse(readFileSync(new URL("../locales/" + language + ".json", import.meta.url), "utf8"));
+const source = file => readFileSync(new URL("../components/" + file + ".tsx", import.meta.url), "utf8");
+const compile = (file, dependencies) => {
+  const exports = {};
+  const js = ts.transpileModule(source(file), { fileName: file + ".tsx", compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
+  new Function("require", "exports", js)(id => { assert.ok(id in dependencies, `${file}: ${id}`); return dependencies[id]; }, exports);
+  return exports;
+};
+
+async function fixture(language = "en") {
+  const i18n = i18next.createInstance();
+  await i18n.init({ lng: language, resources: { [language]: { translation: resource(language) } }, interpolation: { escapeValue: false } });
+  const diagnostics = [];
+  const calls = [];
+  const audioService = Object.fromEntries(["previous", "togglePlay", "next", "seek", "changePlaybackOption"].map(name => [name, async (...args) => { calls.push([name, ...args]); return {}; }]));
+  const common = {
+    react: { ...React, default: React, __esModule: true },
+    "react/jsx-runtime": jsx,
+    "lucide-react": icons,
+    "react-i18next": { useTranslation: () => ({ t: i18n.t.bind(i18n), i18n }) },
+    "../../services/audio": { audioService },
+    "../../utils/audioExperience": audioExperience,
+    "../../utils/frontendDiagnostics": { logError: (...args) => diagnostics.push(args) },
+    "../../utils/playerNavigation": playerNavigation,
+    "../../utils/signalPath": signalPath,
+    "../../utils/appliancePlayerPresentation": presentation,
+  };
+  const playbackOptions = compile("PlaybackOptionsControls", {
+    ...common,
+    "../services/audio": { audioService },
+    "../utils/frontendDiagnostics": common["../../utils/frontendDiagnostics"],
+  });
+  const artwork = compile("TrackArtwork", {
+    react: common.react, "react/jsx-runtime": jsx, "lucide-react": icons,
+    "./PlexImage": { PlexImage: () => null },
+  });
+  const instrument = ({ active }) => React.createElement("canvas", { "data-active": String(active) });
+  const { ApplianceAnalyzerVisual } = compile("appliance/ApplianceAnalyzerVisual", {
+    ...common,
+    "../../utils/applianceAnalyzer": { useApplianceAnalyzer: () => ({ levels: { spectrum: [0.4] }, status: { available: true, reason: null } }) },
+    "../visualizer/AnalogVu": { AnalogVu: instrument },
+    "../visualizer/SpectrumNeon": { SpectrumNeon: instrument },
+    "../visualizer/AnalyzerUnavailableNotice": { AnalyzerUnavailableNotice: ({ label }) => React.createElement("p", { role: "status", "data-analysis-failure": true }, label) },
+  });
+  const playerModule = compile("appliance/AppliancePlayer", {
+    ...common,
+    "../PlaybackOptionsControls": { repeatMode: playbackOptions.repeatMode },
+    "../TrackArtwork": { TrackArtwork: artwork.TrackArtwork },
+    "./ApplianceAnalyzerVisual": { ApplianceAnalyzerVisual },
+  });
+  const player = playerModule.AppliancePlayer;
+  const miniPlayer = playerModule.ApplianceMiniPlayer;
+  const status = {
+    state: "play", elapsed: 31, duration: 210, audio_format: "44100:16:2",
+    current_media: { kind: "local", uri: "fixture.flac", queue_index: 0 },
+    title: "A quiet morning", artist: "The Example", album: "Small Rooms", thumb: null, plex_image: null,
+    options: { repeat: false, single: "off", random: false },
+    volume: { value: 100, muted: false, writable: true, available: true, backend: "mpd_software" }, is_updating: false,
+  };
+  const props = { status, health: { state: "available" }, route: { mode: "direct", endpoint: "hw:CARD=Fixture,DEV=0" }, selectedOutputName: "Fixture USB DAC", onOpenLibrary() {} };
+  return {
+    i18n, player, miniPlayer, props, calls, diagnostics,
+    render: changes => renderToStaticMarkup(React.createElement(player, { ...props, ...changes })),
+    renderWithView: (view, changes) => {
+      const previous = globalThis.window;
+      const storage = { getItem: () => view, setItem: () => {} };
+      globalThis.window = { localStorage: storage };
+      try { return renderToStaticMarkup(React.createElement(player, { ...props, ...changes })); }
+      finally { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; }
+    },
+    renderMini: changes => renderToStaticMarkup(React.createElement(miniPlayer, {
+      status, health: props.health, onOpenPlayer() {}, onOpenQueue() {}, ...changes,
+    })),
+  };
+}
+
+test("Appliance keeps VU and spectrum visible through Pause, Stop, and an empty queue", async () => {
+  const { renderWithView, props } = await fixture();
+  for (const view of ["vu", "spectrum"]) {
+    assert.match(renderWithView(view), /<canvas data-active="true"/);
+    for (const state of ["pause", "stop"]) {
+      const html = renderWithView(view, { status: { ...props.status, state } });
+      assert.match(html, /<canvas data-active="false"/);
+      assert.doesNotMatch(html, /data-analysis-failure/);
+    }
+    const empty = renderWithView(view, { status: { ...props.status, state: "stop", current_media: null } });
+    assert.match(empty, /<canvas data-active="false"/);
+    assert.doesNotMatch(empty, /data-analysis-failure/);
+    const failure = renderWithView(view, { health: { state: "unavailable" } });
+    assert.match(failure, /data-analysis-failure/);
+  }
+});
+
+test("Appliance mini-player shows real playback state, elapsed/total time, progress and transport actions", async () => {
+  const { i18n, renderMini, props } = await fixture("pt-BR");
+  const playing = renderMini();
+  assert.ok(playing.includes(i18n.t("signalPath.playingCompact")));
+  assert.ok(playing.includes("0:31"));
+  assert.ok(playing.includes("3:30"));
+  assert.ok(playing.includes('max="210"'));
+  assert.ok(playing.includes('value="31"'));
+  assert.ok(playing.includes(i18n.t("appliance.progress")));
+  for (const label of [i18n.t("player.previous"), i18n.t("player.pause"), i18n.t("player.next"), i18n.t("appliance.queue")]) {
+    assert.ok(playing.includes(`aria-label="${label}"`));
+  }
+
+  const paused = renderMini({ status: { ...props.status, state: "pause", elapsed: 94 } });
+  assert.ok(paused.includes(i18n.t("signalPath.pausedCompact")));
+  assert.ok(paused.includes("1:34"));
+  assert.ok(paused.includes(i18n.t("player.play")));
+  assert.ok(!paused.includes(i18n.t("signalPath.playingCompact")));
+});
+
+test("Appliance mini-player omits made-up duration/progress when duration is unknown", async () => {
+  const { i18n, renderMini, props } = await fixture("en");
+  const unknown = renderMini({ status: { ...props.status, duration: 0, elapsed: 18 } });
+  assert.ok(unknown.includes("0:18"));
+  assert.ok(!unknown.includes("<progress"));
+  assert.ok(!unknown.includes("3:30"));
+
+  const unavailable = renderMini({ health: { state: "unavailable" } });
+  assert.ok(unavailable.includes(i18n.t("signalPath.unavailableCompact")));
+});
+
+test("idle and paused playback are distinct, and an idle player offers the real collection action", async () => {
+  const { i18n, render, props } = await fixture("pt-BR");
+  const idle = render({ status: { ...props.status, state: "pause", current_media: null, title: "", artist: "", album: "", audio_format: "" }, sourceInfo: null });
+  assert.ok(idle.includes(i18n.t("appliance.idleTitle")));
+  assert.ok(idle.includes(i18n.t("appliance.openCollection")));
+  assert.ok(!idle.includes(i18n.t("player.noTrack")));
+  assert.ok(!idle.includes(i18n.t("appliance.artistUnavailable")));
+  assert.ok(!idle.includes("data-audio-format"));
+  assert.ok(idle.includes('data-appliance-view="cover"'));
+  for (const view of ["cover", "vu", "spectrum", "technical"]) assert.ok(idle.includes(i18n.t(`appliance.views.${view}`)));
+
+  const paused = render({ status: { ...props.status, state: "pause" } });
+  assert.ok(paused.includes(i18n.t("player.play")));
+  assert.ok(paused.includes("A quiet morning"));
+  assert.ok(!paused.includes(i18n.t("player.pause")));
+  assert.ok(paused.includes('data-appliance-immersive="true"'));
+  assert.ok(!paused.includes(i18n.t("appliance.exitImmersive")));
+});
+
+test("the persisted Appliance view accepts only supported choices and analyzer demand follows playback", () => {
+  const values = new Map();
+  const storage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
+  assert.equal(presentation.readAppliancePlayerView(storage), "cover");
+  for (const view of ["cover", "vu", "spectrum", "technical"]) {
+    presentation.saveAppliancePlayerView(view, storage);
+    assert.equal(presentation.readAppliancePlayerView(storage), view);
+  }
+  values.set(presentation.APPLIANCE_PLAYER_VIEW_KEY, "immersive");
+  assert.equal(presentation.readAppliancePlayerView(storage), "cover");
+  for (const view of ["vu", "spectrum"]) {
+    assert.equal(presentation.applianceAnalyzerDemand(view, true, "play"), true);
+    assert.equal(presentation.applianceAnalyzerDemand(view, true, "pause"), false);
+    assert.equal(presentation.applianceAnalyzerDemand(view, false, "play"), false);
+  }
+  assert.equal(presentation.applianceAnalyzerDemand("cover", true, "play"), false);
+  assert.equal(presentation.applianceAnalyzerDemand("technical", true, "play"), false);
+});
+
+test("playing screen keeps all five main controls ordered, accessible, and reflects shuffle/repeat state", async () => {
+  const { i18n, render, props } = await fixture();
+  const status = { ...props.status, title: "An unusually long track title that remains fully present in the document and wraps to fit the player", options: { repeat: true, single: "on", random: true } };
+  const html = render({ status });
+  const expected = [i18n.t("player.random.on"), i18n.t("player.previous"), i18n.t("player.pause"), i18n.t("player.next"), i18n.t("player.repeat.one")];
+  const positions = expected.map(label => html.indexOf(`aria-label="${label}"`));
+  assert.ok(positions.every(position => position >= 0));
+  assert.deepEqual([...positions].sort((a, b) => a - b), positions);
+  assert.equal((html.match(/aria-pressed="true"/g) ?? []).length, 3);
+  assert.ok(html.includes(status.title));
+  assert.ok(html.includes("Fixture USB DAC"));
+  assert.ok(!html.includes("hw:CARD=Fixture"));
+  assert.ok(html.includes("44.1 kHz / 16 bit"));
+  assert.ok(html.includes("PCM · stereo"));
+  assert.ok(!html.includes("bit-perfect"));
+  assert.ok(!html.includes("<img"), "missing artwork uses the existing disc fallback");
+
+  const unnamed = render({ selectedOutputName: null });
+  assert.ok(unnamed.includes(i18n.t("appliance.outputUnavailable")));
+  assert.ok(!unnamed.includes("hw:CARD=Fixture"), "internal ALSA identifiers never replace the friendly DAC name");
+
+  const internalName = render({ selectedOutputName: "hw:CARD=Fixture,DEV=0" });
+  assert.ok(internalName.includes(i18n.t("appliance.outputUnavailable")));
+  assert.ok(!internalName.includes("hw:CARD=Fixture"), "an ALSA endpoint is not a user-facing DAC name");
+
+  const enumeratedName = render({ selectedOutputName: "FIIO K17 — DAC USB (hw:CARD=K17,DEV=0)" });
+  assert.ok(enumeratedName.includes("FIIO K17 — DAC USB"));
+  assert.ok(!enumeratedName.includes("hw:CARD=K17"), "enumerator suffixes do not leak into the player summary or tooltip");
+});
+
+test("source facts and an observed ALSA output remain separate from MPD's decoded format", async () => {
+  const { renderWithView, props } = await fixture();
+  const sourceInfo = { media: props.status.current_media, info: { provenance: "local", codec: "FLAC", compression: "lossless", sample_type: "integer", sample_rate: 96000, bit_depth: 24, dsd_level: null, revision: "fixture" } };
+  const observation = { state: "observed", configured_endpoint: "hw:CARD=Fixture,DEV=0", card: 1, device: 0, subdevice: 0, format: "S24_LE", rate: 192000, channels: 2 };
+  const playing = renderWithView("technical", { status: { ...props.status, output_observation: observation }, sourceInfo });
+  assert.ok(playing.includes("FLAC · 96 kHz / 24 bit"));
+  assert.ok(playing.includes("S24_LE"));
+  assert.ok(playing.includes("192 kHz · stereo"));
+  assert.ok(playing.includes("data-audio-format=\"engine\""));
+  assert.ok(playing.includes("data-audio-format=\"source\""));
+  assert.ok(playing.includes("data-audio-format=\"observed\""));
+
+  const paused = renderWithView("technical", { status: { ...props.status, state: "pause", output_observation: observation }, sourceInfo });
+  assert.ok(!paused.includes("data-audio-format=\"observed\""), "an output observation is not presented as live while paused");
+});
+
+test("the player labels DSD source and observed DoP transport only with matching engine evidence", async () => {
+  const { renderWithView, props } = await fixture();
+  const output_observation = { state: "observed", configured_endpoint: "hw:CARD=Fixture,DEV=0", card: 1, device: 0, subdevice: 0, format: "S32_LE", rate: 176400, channels: 2 };
+  const status = {
+    ...props.status,
+    audio_format: "352800:dsd:2",
+    snapshot_consistent: true,
+    output_observation,
+    engine_evidence: { state: "identified", evidence_id: "mpd-route-20261017", scope: "pcm_dsd_route", pcm_eof_flush: true },
+    processing: { transport: { kind: "dop", source_rate: 352800, output_rate: 176400, channels: 2, epoch: 4 }, mpd_volume: null },
+  };
+  const html = renderWithView("technical", { status });
+  assert.ok(html.includes("DSD64 · 2.8224 MHz"));
+  assert.ok(html.includes("DoP (DSD over PCM) · S32_LE"));
+  assert.ok(!html.includes("PCM · stereo"), "DoP output is not described as ordinary PCM audio");
+});
+
+test("Appliance player CSS keeps the wide composition responsive and the controls touch sized", () => {
+  const css = readFileSync(new URL("../components/appliance/appliance.css", import.meta.url), "utf8");
+  assert.match(css, /grid-template-columns:\s*minmax\(0,\s*44fr\)\s+minmax\(0,\s*56fr\)/);
+  assert.match(css, /\.appliance-player-art\s*\{[^}]*aspect-ratio:\s*1/);
+  assert.match(css, /\.appliance-control-button,[\s\S]*?width:\s*56px;[\s\S]*?height:\s*56px;/);
+  assert.match(css, /\.appliance-play-button\s*\{[^}]*width:\s*76px;[^}]*height:\s*76px;/);
+  assert.match(css, /\.appliance-progress\s*\{[^}]*height:\s*36px;/);
+  assert.match(css, /\.appliance-track-title-long/);
+  assert.doesNotMatch(css, /\.appliance-track-title\s*\{[^}]*-webkit-line-clamp/);
+  for (const [width, height, outer, padding, gap] of [[1280, 720, 1280, 64, 46.08], [1920, 1080, 1680, 88, 64]]) {
+    const inside = outer - padding * 2 - gap;
+    const info = inside * .56;
+    const controls = 4 * 56 + 76 + 4 * Math.max(8, Math.min(width * .012, 22));
+    assert.ok(info > controls, `${width}px has room for the five transport controls`);
+    const cover = Math.min(inside * .44, 68 * height / 100, 640);
+    assert.ok(cover > (width === 1280 ? 450 : 600), `${width}px keeps the cover prominent without a fixed resolution`);
+  }
+});
+
+test("immersive VU and spectrum use a wide stage with proportionate stereo meters at 1280x720 and 1920x1080", () => {
+  const css = readFileSync(new URL("../components/appliance/appliance.css", import.meta.url), "utf8");
+  assert.match(css, /\.appliance-player-immersive\[data-appliance-view="vu"\],[\s\S]*?grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(css, /\.appliance-player-immersive\[data-appliance-view="vu"\] \.appliance-player-art,[\s\S]*?aspect-ratio:\s*4\s*\/\s*1/);
+  assert.match(css, /\.appliance-analyzer-stage > \.np-instrument-canvas[^{]*\{[^}]*width:\s*100%;[^}]*height:\s*100%/);
+
+  for (const [viewportWidth, viewportHeight, playerContentWidth] of [[1280, 720, 1152], [1920, 1080, 1504]]) {
+    const canvasWidth = Math.min(playerContentWidth * .9, 1600, viewportHeight * (viewportHeight <= 760 ? 1.3 : 1.36));
+    const canvasHeight = canvasWidth / 4;
+    const faceGap = Math.max(8, canvasWidth * .025);
+    const faceRatio = ((canvasWidth - faceGap) / 2) / canvasHeight;
+    assert.ok(faceRatio >= 1.8 && faceRatio <= 2, `${viewportWidth}x${viewportHeight} meter faces are near 2:1`);
+    assert.ok(canvasHeight <= viewportHeight * .35, `${viewportWidth}x${viewportHeight} analyzer stage leaves vertical space below`);
+  }
+});
+
+test("the internal ALSA endpoint is retained in technical details only", () => {
+  const source = readFileSync(new URL("../components/appliance/AppliancePlayer.tsx", import.meta.url), "utf8");
+  assert.match(source, /data-audio-format="endpoint"[\s\S]*?route\.endpoint/);
+  const technicalDetails = source.indexOf('immersiveView === "technical" ? <div className="appliance-technical-facts"');
+  const endpointDetails = source.indexOf('data-audio-format="endpoint"');
+  const summaryDetails = source.indexOf('className={`appliance-immersive-facts${analyzerView');
+  assert.ok(technicalDetails >= 0 && endpointDetails > technicalDetails && endpointDetails < summaryDetails);
+});

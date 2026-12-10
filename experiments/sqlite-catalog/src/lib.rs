@@ -40,7 +40,19 @@ const SCHEMA_V7_VERSION: i64 = 7;
 const SCHEMA_V8_VERSION: i64 = 8;
 const SCHEMA_V9_VERSION: i64 = 9;
 const SCHEMA_V10_VERSION: i64 = 10;
-const CURRENT_SCHEMA_VERSION: i64 = 11;
+const SCHEMA_V11_VERSION: i64 = 11;
+const SCHEMA_V12_VERSION: i64 = 12;
+const CURRENT_SCHEMA_VERSION: i64 = 13;
+const TRASH_SCHEMA: &str = "CREATE TABLE trash_origins(
+    source_id INTEGER PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+    identity TEXT NOT NULL
+);";
+mod trash;
+const AVAILABILITY_SCHEMA: &str = "CREATE TABLE unavailable_files(
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    relative_path BLOB NOT NULL,
+    PRIMARY KEY(source_id, relative_path)
+);";
 const BASE_SCHEMA_SQL: &str = "CREATE TABLE sources(\
     id INTEGER PRIMARY KEY AUTOINCREMENT, path_format INTEGER NOT NULL CHECK(path_format IN (1,2)),\
     canonical_path BLOB NOT NULL CHECK(typeof(canonical_path)='blob'), display_name TEXT NOT NULL,\
@@ -596,9 +608,23 @@ fn ensure_schema(connection: &mut Connection) -> Result<()> {
         validate_schema_v8(connection)?;
         collections::validate_schema(connection)?;
         collections::validate_evidence_schema(connection)?;
-        apply_schema_change(connection, CURRENT_SCHEMA_VERSION, |tx| {
+        apply_schema_change(connection, SCHEMA_V11_VERSION, |tx| {
             tx.execute_batch(SACD_SCHEMA_SQL).map_err(|e| e.to_string())?;
             validate_sacd_schema(tx)
+        })?;
+        version = SCHEMA_V11_VERSION;
+    }
+    if version == SCHEMA_V11_VERSION {
+        validate_sacd_schema(connection)?;
+        apply_schema_change(connection, SCHEMA_V12_VERSION, |tx| {
+            tx.execute_batch(AVAILABILITY_SCHEMA).map_err(|error| error.to_string())
+        })?;
+        version = SCHEMA_V12_VERSION;
+    }
+
+    if version == SCHEMA_V12_VERSION {
+        apply_schema_change(connection, CURRENT_SCHEMA_VERSION, |tx| {
+            tx.execute_batch(TRASH_SCHEMA).map_err(|error| error.to_string())
         })?;
         version = CURRENT_SCHEMA_VERSION;
     }
@@ -639,6 +665,8 @@ fn initialize_current_schema(connection: &mut Connection) -> Result<()> {
         transaction
             .execute_batch(SACD_SCHEMA_SQL)
             .map_err(|error| format!("create SACD schema: {error}"))?;
+        transaction.execute_batch(TRASH_SCHEMA).map_err(|error| error.to_string())?;
+        transaction.execute_batch(AVAILABILITY_SCHEMA).map_err(|error| error.to_string())?;
         add_cue_audio_identity_columns(transaction)?;
         transaction.execute_batch(collections::SCHEMA).map_err(|e| e.to_string())?;
         collections::validate_schema(transaction)?;
@@ -1187,6 +1215,20 @@ fn validate_schema_base(
                 .iter()
                 .map(|(kind, name)| (kind.to_string(), name.to_string())),
         );
+    }
+    let version = schema_version(connection)?;
+    if version == CURRENT_SCHEMA_VERSION {
+        expected_objects.push(("table".into(), "trash_origins".into()));
+        validate_table_columns(connection, "trash_origins", &[
+            ("source_id", "INTEGER", 0, 1), ("identity", "TEXT", 1, 0),
+        ])?;
+    }
+    if version >= SCHEMA_V12_VERSION {
+        expected_objects.push(("table".into(), "unavailable_files".into()));
+        validate_table_columns(connection, "unavailable_files", &[
+            ("source_id", "INTEGER", 1, 1),
+            ("relative_path", "BLOB", 1, 2),
+        ])?;
     }
     expected_objects.sort();
     if objects != expected_objects {
@@ -2255,9 +2297,20 @@ fn prepare_cue_work(
 
 fn replace_cue_catalog(tx: &Tx<'_>, source_id: i64, work: &CueWork) -> Result<()> {
     if !work.changed { return Ok(()); }
-    tx.execute("DELETE FROM cue_sheets WHERE source_id=?", &[val_i(source_id)])?;
     for sheet in &work.sheets {
         let cue_blob = path_codec::encode_relative(&sheet.file.relative)?;
+        // Keep previously indexed segments if their backing files are missing.
+        if matches!(&sheet.status, CueSheetStatus::Rejected { error_code }
+            if error_code == "cue_file_reference_unavailable")
+        {
+            let indexed: bool = tx.transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM cue_sheets WHERE source_id=? AND relative_path=? AND status=1)",
+                rusqlite::params![source_id, &cue_blob], |row| row.get(0),
+            ).map_err(|error| error.to_string())?;
+            if indexed { continue; }
+        }
+        tx.execute("DELETE FROM cue_sheets WHERE source_id=? AND relative_path=?",
+            &[val_i(source_id), val_b(cue_blob.clone())])?;
         let (status, error_code) = match &sheet.status {
             CueSheetStatus::Indexed => (1, None),
             CueSheetStatus::Rejected { error_code } => (2, Some(error_code.as_str())),
@@ -3328,6 +3381,24 @@ pub struct Catalog {
     db: Db,
 }
 
+#[cfg(target_os = "linux")]
+fn scan_root_identity(root: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(root).map_err(|error| error.to_string())?;
+    if !metadata.is_dir() { return Err("source root is not a directory".into()); }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn unavailable_files(connection: &Connection, source_id: i64) -> Result<BTreeSet<PathBuf>> {
+    let format = path_codec::native_format()?;
+    let mut statement = connection.prepare(
+        "SELECT relative_path FROM unavailable_files WHERE source_id=?"
+    ).map_err(|error| error.to_string())?;
+    let rows = statement.query_map([source_id], |row| row.get::<_, Vec<u8>>(0))
+        .map_err(|error| error.to_string())?;
+    rows.map(|row| path_codec::decode_relative(format, &row.map_err(|error| error.to_string())?)).collect()
+}
+
 /// Immutable, source-scoped navigation snapshot built from one SQLite read
 /// snapshot. It owns its data and performs no filesystem or SQLite access while
 /// being browsed. Call [`Catalog::is_source_library_view_current`] when a
@@ -3337,6 +3408,7 @@ pub struct SourceLibraryView {
     source_id: i64,
     generation: i64,
     source_root: PathBuf,
+    unavailable: BTreeSet<PathBuf>,
     tracks: Vec<AlbumTrack>,
     albums: Vec<Album>,
     artists: Vec<Artist>,
@@ -3347,6 +3419,14 @@ pub struct SourceLibraryView {
 }
 
 impl SourceLibraryView {
+    pub fn file_available(&self, relative_path: &Path) -> bool {
+        !self.unavailable.contains(relative_path)
+    }
+
+    pub fn cue_available(&self, track: &CueVirtualTrack) -> bool {
+        self.file_available(&track.cue_path) && self.file_available(&track.audio_path)
+    }
+
     pub fn source_id(&self) -> i64 {
         self.source_id
     }
@@ -3375,6 +3455,7 @@ impl SourceLibraryView {
     /// necessarily opens the returned path later, so callers must hand it off
     /// immediately; this does not eliminate that final path-based TOCTOU window.
     pub fn verified_track_path(&self, relative_path: &Path) -> Result<Option<PathBuf>> {
+        if !self.file_available(relative_path) { return Err("catalog file unavailable".into()); }
         let Some(track) = self
             .tracks
             .iter()
@@ -3395,6 +3476,7 @@ impl SourceLibraryView {
     /// is intended for decoders that can consume an already-open reader and
     /// must not reopen a user path after validation.
     pub fn open_verified_track_file(&self, relative_path: &Path) -> Result<Option<VerifiedTrackFile>> {
+        if !self.file_available(relative_path) { return Err("catalog file unavailable".into()); }
         let Some(track) = self.tracks.iter().find(|track| track.track.relative_path == relative_path) else {
             return Ok(None);
         };
@@ -3428,6 +3510,7 @@ impl SourceLibraryView {
         }) else {
             return Ok(None);
         };
+        if !self.cue_available(track) { return Err("catalog CUE unavailable".into()); }
         let sheet = DiskFile {
             relative: track.cue_path.clone(),
             size: track.cue_size,
@@ -3525,6 +3608,95 @@ impl SourceLibraryView {
             }
         }
         Ok(None)
+    }
+
+    /// Read conventional artwork while retaining whether candidates existed
+    /// but were not decodable images. This is used by the asynchronous
+    /// thumbnail preparer so a confirmed invalid sidecar can be cached
+    /// separately from an absent cover. Source I/O remains descriptor-anchored.
+    pub fn read_album_artwork_detailed(
+        &self,
+        album_id: &AlbumId,
+        names: &[&str],
+        max_bytes: usize,
+    ) -> Result<AlbumArtworkLookup> {
+        if album_id.source_id != self.source_id {
+            return Ok(AlbumArtworkLookup::Missing);
+        }
+        let Some(album) = self.albums.iter().find(|album| album.id == *album_id) else {
+            return Ok(AlbumArtworkLookup::Missing);
+        };
+
+        let mut directories = Vec::<PathBuf>::new();
+        let mut seen = BTreeSet::<PathBuf>::new();
+        if seen.insert(album.directory_hint.clone()) {
+            directories.push(album.directory_hint.clone());
+        }
+        if let Some(indexes) = self.tracks_by_album.get(album_id) {
+            for index in indexes {
+                if let Some(parent) = self.tracks[*index].track.relative_path.parent() {
+                    let parent = parent.to_path_buf();
+                    if seen.insert(parent.clone()) {
+                        directories.push(parent);
+                    }
+                }
+            }
+        }
+
+        let mut invalid = false;
+        for directory in directories {
+            for name in names {
+                let relative = directory.join(name);
+                let Some(bytes) = scanner::read_relative_file(&self.source_root, &relative, max_bytes)? else {
+                    continue;
+                };
+                if let Some(mime_type) = image_mime_type(&bytes) {
+                    return Ok(AlbumArtworkLookup::Found(AlbumArtwork { mime_type, bytes }));
+                }
+                invalid = true;
+            }
+        }
+        Ok(if invalid { AlbumArtworkLookup::Invalid } else { AlbumArtworkLookup::Missing })
+    }
+
+    /// Select the first eligible physical track in the catalog's stable
+    /// disc/track/path order. The caller can use this to inspect one
+    /// deterministic embedded-art source rather than probing a track fanout.
+    pub fn representative_album_track(
+        &self,
+        album_id: &AlbumId,
+        max_source_bytes: u64,
+    ) -> Option<&AlbumTrack> {
+        self.tracks_for_album(album_id)?.find(|track| {
+            track.track.size > 0 && track.track.size as u64 <= max_source_bytes
+        })
+    }
+
+    /// Read embedded artwork from one indexed physical track selected by the
+    /// caller. The read is bounded and revalidates the indexed file stamp.
+    pub fn read_track_embedded_artwork(
+        &self,
+        relative_path: &Path,
+        max_source_bytes: u64,
+        max_image_bytes: usize,
+    ) -> Result<Option<AlbumArtwork>> {
+        let Some(track) = self.tracks.iter().find(|track| track.track.relative_path == relative_path) else {
+            return Ok(None);
+        };
+        if track.track.size <= 0 || track.track.size as u64 > max_source_bytes {
+            return Ok(None);
+        }
+        scanner::with_verified_file(
+            &self.source_root,
+            &track.track.relative_path,
+            track.track.size,
+            track.track.mtime_ns,
+            |reader, length| {
+                (length <= max_source_bytes)
+                    .then(|| metadata::extract_embedded_artwork(reader, max_image_bytes))
+                    .flatten()
+            },
+        )
     }
 
     /// Read conventional artwork from a source-relative directory selected by
@@ -3729,6 +3901,13 @@ pub struct AlbumArtwork {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlbumArtworkLookup {
+    Found(AlbumArtwork),
+    Missing,
+    Invalid,
+}
+
 fn image_mime_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         Some("image/jpeg")
@@ -3807,6 +3986,7 @@ impl Catalog {
     {
         let started = Instant::now();
         let root = canonical_dir(folder.as_ref())?;
+        let trash_origin = scanner::trash_origin(&root).ok();
         validate_non_overlap(&self.db.connection, &root)?;
         let scanned =
             scanner::walk_with_progress(&root, |entries, files_examined, audio_files| {
@@ -3901,6 +4081,11 @@ impl Catalog {
         }
         replace_cue_catalog(&tx, id, &cue_work)?;
         sacd::replace_catalog(&tx, id, &sacd_work)?;
+        let has_catalog_files = !scanned.files.is_empty() || !scanned.cue_files.is_empty() || !scanned.sacd_files.is_empty();
+        if let Some(identity) = trash_origin.filter(|identity| has_catalog_files
+            && scanner::trash_origin(&root).as_ref() == Ok(identity)) {
+            tx.execute("INSERT INTO trash_origins VALUES(?,?)", &[val_i(id), val_t(identity)])?;
+        }
         tx.commit()?;
         progress(IndexProgress {
             phase: IndexPhase::Completed,
@@ -4319,11 +4504,16 @@ impl Catalog {
                 "source has no pending tag edit to reconcile".into()
             });
         }
+        let trash_origin = trash::stored_origin(&self.db.connection, id)?;
         let root = canonical_dir(&source.canonical_path)?;
         if root != source.canonical_path {
             return Err("source identity changed; explicit repair required".into());
         }
+        #[cfg(target_os = "linux")]
+        let root_identity = scan_root_identity(&root)?;
         // Filesystem I/O intentionally remains outside the SQLite write transaction.
+        let observed_origin = trash_origin.as_ref().and_then(|identity|
+            scanner::trash_origin(&root).ok().filter(|observed| trash::matches_origin(identity, observed)));
         let scanned = scan(&root, &mut |entries, files_examined, audio_files_found| {
             progress(IndexProgress {
                 phase: IndexPhase::Scanning,
@@ -4386,8 +4576,6 @@ impl Catalog {
             identified_artists: 0,
             counts_provisional: false,
         });
-        let found: std::collections::HashSet<PathBuf> =
-            scanned.files.iter().map(|f| f.relative.clone()).collect();
         let mut new = 0;
         let mut modified = 0;
         let mut unchanged = 0;
@@ -4400,13 +4588,20 @@ impl Catalog {
                 _ => modified += 1,
             }
         }
-        let removed = old.keys().filter(|p| !found.contains(*p)).count();
+        let present: BTreeSet<_> = scanned.files.iter().chain(&scanned.cue_files)
+            .chain(&scanned.sacd_files).map(|file| file.relative.clone()).collect();
+        let mut indexed: BTreeSet<_> = old.keys().cloned().collect();
+        indexed.extend(existing_cue_sheets(&self.db.connection, id)?.into_keys());
+        indexed.extend(sacd::indexed_paths(&self.db.connection, id)?);
+        let unavailable: BTreeSet<_> = indexed.difference(&present).cloned().collect();
+        let previously_unavailable = unavailable_files(&self.db.connection, id)?;
         after_scan();
 
         if !force
+            && (trash_origin.is_none() || trash_origin.as_ref() == observed_origin.as_ref())
             && new == 0
             && modified == 0
-            && removed == 0
+            && unavailable == previously_unavailable
             && metadata_work.updates.is_empty()
             && !cue_work.changed
             && !sacd_work.changed
@@ -4434,6 +4629,10 @@ impl Catalog {
                     "DELETE FROM source_tag_edit_pending WHERE source_id=? AND generation=?",
                     &[val_i(id), val_i(source.generation)],
                 )?;
+            }
+            #[cfg(target_os = "linux")]
+            if scan_root_identity(&root)? != root_identity {
+                return Err("source root changed during verification".into());
             }
             tx.commit()?;
             return Ok(ScanReport {
@@ -4485,11 +4684,26 @@ impl Catalog {
         }
         replace_cue_catalog(&tx, id, &cue_work)?;
         sacd::replace_catalog(&tx, id, &sacd_work)?;
-        for p in old.keys().filter(|p| !found.contains(*p)) {
-            tx.execute(
-                "DELETE FROM tracks WHERE source_id=? AND relative_path=?",
-                &[val_i(id), val_b(path_codec::encode_relative(Path::new(p))?)],
-            )?;
+        for path in unavailable.difference(&previously_unavailable) {
+            tx.execute("INSERT INTO unavailable_files(source_id,relative_path) VALUES(?,?)",
+                &[val_i(id), val_b(path_codec::encode_relative(path)?)])?;
+        }
+        for path in previously_unavailable.difference(&unavailable) {
+            tx.execute("DELETE FROM unavailable_files WHERE source_id=? AND relative_path=?",
+                &[val_i(id), val_b(path_codec::encode_relative(path)?)])?;
+        }
+        if let Some(identity) = trash_origin.as_ref() {
+            let observed_at_end = scanner::trash_origin(&root).ok();
+            match observed_origin.as_ref().filter(|start| Some(*start) == observed_at_end.as_ref()) {
+                Some(proof) if proof != identity => {
+                    tx.execute("UPDATE trash_origins SET identity=? WHERE source_id=?",
+                        &[val_t(proof.clone()), val_i(id)])?;
+                }
+                Some(_) => {}
+                None => {
+                    tx.execute("DELETE FROM trash_origins WHERE source_id=?", &[val_i(id)])?;
+                }
+            }
         }
         if interrupt {
             return Err("simulated interruption before transaction commit".into());
@@ -4510,6 +4724,10 @@ impl Catalog {
                 &[val_i(id), val_i(source.generation)],
             )?;
         }
+        #[cfg(target_os = "linux")]
+        if scan_root_identity(&root)? != root_identity {
+            return Err("source root changed during verification".into());
+        }
         tx.commit()?;
         let writes = if force {
             scanned.files.len()
@@ -4525,8 +4743,7 @@ impl Catalog {
                 files_new: new,
                 files_modified: modified,
                 files_unchanged: unchanged,
-                files_removed: removed,
-                records_written: writes + removed + 1,
+                records_written: writes + unavailable.symmetric_difference(&previously_unavailable).count() + 1,
                 duration_us: started.elapsed().as_micros(),
                 ..metadata_work.metrics
             },
@@ -4555,6 +4772,11 @@ impl Catalog {
     pub fn sources(&self) -> Result<Vec<Source>> {
         self.db.query("SELECT id,path_format,canonical_path,display_name,generation,last_checked_ns FROM sources ORDER BY id",&[])?.iter().map(|r|Ok(Source{id:int(r,0),canonical_path:path_codec::decode_root(int(r,1),&blob(r,2))?,display_name:text(r,3),generation:int(r,4),last_checked_ns:int(r,5)})).collect()
     }
+    /// Counts physical catalog files, including CUE sheets and SACD images.
+    pub fn unavailable_file_count(&self, source_id: i64) -> Result<usize> {
+        Ok(unavailable_files(&self.db.connection, source_id)?.len())
+    }
+
     pub fn tracks(&self, id: i64) -> Result<Vec<Track>> {
         let mut tracks = self.db.query("SELECT tracks.source_id,sources.path_format,tracks.relative_path,tracks.size,tracks.mtime_ns,tracks.generation,tracks.first_seen_ns FROM tracks JOIN sources ON sources.id=tracks.source_id WHERE tracks.source_id=?",&[val_i(id)])?.iter().map(|r|Ok(Track{source_id:int(r,0),relative_path:path_codec::decode_relative(int(r,1),&blob(r,2))?,size:int(r,3),mtime_ns:int(r,4),generation:int(r,5),first_seen_ns:optional_int(r,6)})).collect::<Result<Vec<_>>>()?;
         tracks.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
@@ -5116,6 +5338,7 @@ impl Catalog {
             source_id,
             generation,
             source_root: source.canonical_path,
+            unavailable: unavailable_files(&self.db.connection, source_id)?,
             tracks: batch.tracks,
             albums,
             artists,
@@ -5265,9 +5488,9 @@ mod tests {
         time::Duration,
     };
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    struct Fixture(PathBuf);
+    pub(super) struct Fixture(PathBuf);
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let p = std::env::temp_dir().join(format!(
                 "sonante-sqlite-catalog-{}-{}",
                 std::process::id(),
@@ -5276,15 +5499,15 @@ mod tests {
             fs::create_dir_all(&p).unwrap();
             Self(p)
         }
-        fn path(&self, p: &str) -> PathBuf {
+        pub(crate) fn path(&self, p: &str) -> PathBuf {
             self.0.join(p)
         }
-        fn dir(&self, p: &str) -> PathBuf {
+        pub(crate) fn dir(&self, p: &str) -> PathBuf {
             let x = self.path(p);
             fs::create_dir_all(&x).unwrap();
             x
         }
-        fn db(&self) -> PathBuf {
+        pub(crate) fn db(&self) -> PathBuf {
             self.path("catalog.sqlite3")
         }
         fn file(p: &Path, contents: &[u8]) {
@@ -6228,7 +6451,7 @@ mod tests {
              ALTER TABLE cue_tracks DROP COLUMN audio_device;\
              ALTER TABLE cue_tracks DROP COLUMN audio_inode;\
              ALTER TABLE cue_tracks DROP COLUMN audio_ctime_ns;\
-             PRAGMA user_version=7;",
+             DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=7;",
         ).unwrap();
         drop(connection);
         let schema_v7 = schema_signature(&Connection::open(fixture.db()).unwrap());
@@ -6328,11 +6551,24 @@ mod tests {
         assert!(updated.generation > old_generation);
         assert_eq!(catalog.cue_tracks_for_source(source_id).unwrap()[0].title.as_deref(), Some("New track title"));
 
+        fs::remove_file(root.join("image.wav")).unwrap();
+        catalog.verify_source(source_id).unwrap();
+        assert_eq!(catalog.purge_trash_source(source_id).unwrap().blocked, 1);
+        assert_eq!(catalog.cue_tracks_for_source(source_id).unwrap().len(), 1);
+        Fixture::file(&root.join("image.wav"), &pcm_wav(Some("Image")));
+        catalog.verify_source(source_id).unwrap();
         fs::remove_file(root.join("album.cue")).unwrap();
         catalog.verify_source(source_id).unwrap();
+        assert_eq!(catalog.cue_sheets_for_source(source_id).unwrap().len(), 1);
+        assert_eq!(catalog.cue_tracks_for_source(source_id).unwrap().len(), 1);
+        assert_eq!(catalog.unavailable_file_count(source_id).unwrap(), 1);
+        let view = catalog.source_library_view(source_id).unwrap();
+        assert!(!view.cue_available(&view.cue_tracks()[0]));
+        assert_eq!(catalog.track_count_for(source_id).unwrap(), 1, "removing a CUE sheet must not remove its physical audio file");
+        assert_eq!(catalog.purge_trash_source(source_id).unwrap().removed, 1);
         assert!(catalog.cue_sheets_for_source(source_id).unwrap().is_empty());
         assert!(catalog.cue_tracks_for_source(source_id).unwrap().is_empty());
-        assert_eq!(catalog.track_count_for(source_id).unwrap(), 1, "removing a CUE sheet must not remove its physical audio file");
+        assert_eq!(catalog.track_count_for(source_id).unwrap(), 1);
         catalog.remove_source(source_id).unwrap();
         assert!(catalog.cue_sheets_for_source(source_id).is_err());
     }
@@ -8256,7 +8492,7 @@ mod tests {
         );
     }
 
-    fn one_track_catalog() -> (Fixture, PathBuf, PathBuf, i64) {
+    pub(crate) fn one_track_catalog() -> (Fixture, PathBuf, PathBuf, i64) {
         let fixture = Fixture::new();
         let root = fixture.dir("source");
         let track = root.join("one.flac");
@@ -8265,6 +8501,60 @@ mod tests {
         let id = catalog.add_source(&root, "source").unwrap().source_id;
         drop(catalog);
         (fixture, root, track, id)
+    }
+
+    #[test]
+    fn exposed_empty_mount_directory_preserves_catalog_and_recovers() {
+        let (fixture, root, _track, source_id) = one_track_catalog();
+        let storage = fixture.path("original-storage");
+        fs::rename(&root, &storage).unwrap();
+        fs::create_dir(&root).unwrap();
+        let mut catalog = Catalog::open(fixture.db()).unwrap();
+        catalog.verify_source(source_id).unwrap();
+        assert_eq!(catalog.track_count_for(source_id).unwrap(), 1);
+        assert_eq!(catalog.unavailable_file_count(source_id).unwrap(), 1);
+        fs::remove_dir(&root).unwrap();
+        fs::rename(&storage, &root).unwrap();
+        catalog.verify_source(source_id).unwrap();
+        assert_eq!(catalog.track_count_for(source_id).unwrap(), 1);
+        assert_eq!(catalog.unavailable_file_count(source_id).unwrap(), 0);
+    }
+
+    #[test]
+    fn v11_migration_missing_file_and_recovery_preserve_album_identity() {
+        let (fixture, _root, track, source_id) = one_track_catalog();
+        let mut legacy = Catalog::open(fixture.db()).unwrap();
+        let collection = legacy.collection_create("Favorites").unwrap();
+        let member = legacy.collection_add(collection, collections::NewMember {
+            source: "local".into(),
+            scope: "album".into(),
+            reference: format!("sqlite:{source_id}:fixture"),
+            title: "One".into(),
+            artist: None,
+        }).unwrap();
+        let saved = legacy.collection_member(collection, member).unwrap();
+        drop(legacy);
+        Connection::open(fixture.db()).unwrap().execute_batch(
+            "DROP TABLE trash_origins; DROP TABLE unavailable_files; PRAGMA user_version=11;"
+        ).unwrap();
+        let mut catalog = Catalog::open(fixture.db()).unwrap();
+        assert_eq!(schema_version(&catalog.db.connection).unwrap(), CURRENT_SCHEMA_VERSION);
+        let before = catalog.source_library_view(source_id).unwrap();
+        let album_id = before.albums()[0].id.clone();
+        fs::remove_file(&track).unwrap();
+        catalog.verify_source(source_id).unwrap();
+        drop(catalog);
+
+        let mut catalog = Catalog::open(fixture.db()).unwrap();
+        assert_eq!(catalog.unavailable_file_count(source_id).unwrap(), 1);
+        let view = catalog.source_library_view(source_id).unwrap();
+        assert_eq!(catalog.collection_member(collection, member).unwrap(), saved);
+        assert_eq!(view.albums()[0].id, album_id);
+        Fixture::file(&track, b"old");
+        assert!(view.verified_track_path(Path::new("one.flac")).is_err());
+        catalog.verify_source(source_id).unwrap();
+        assert_eq!(catalog.unavailable_file_count(source_id).unwrap(), 0);
+        assert_eq!(catalog.source_library_view(source_id).unwrap().albums()[0].id, album_id);
     }
 
     #[test]
@@ -8483,9 +8773,10 @@ mod tests {
         assert_eq!(report.generation, 2);
         assert_eq!(report.metrics.files_new, 1);
         assert_eq!(report.metrics.files_modified, 1);
-        assert_eq!(report.metrics.files_removed, 1);
+        assert_eq!(report.metrics.files_removed, 0);
         let tracks = reopened.tracks(source_id).unwrap();
-        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks.len(), 4);
+        assert_eq!(reopened.unavailable_file_count(source_id).unwrap(), 1);
         assert_eq!(
             tracks
                 .iter()
@@ -8494,6 +8785,7 @@ mod tests {
             [
                 Path::new("new.flac"),
                 Path::new("track-00000.flac"),
+                Path::new("track-00001.flac"),
                 Path::new("track-00002.flac")
             ]
         );
@@ -8549,7 +8841,8 @@ mod tests {
         let mut reopened = Catalog::open(fixture.db()).unwrap();
         let report = reopened.verify_source(source_id).unwrap();
         assert_eq!(report.generation, 2);
-        assert_eq!(reopened.track_count_for(source_id).unwrap(), 2);
+        assert_eq!(reopened.track_count_for(source_id).unwrap(), 3);
+        assert_eq!(reopened.unavailable_file_count(source_id).unwrap(), 1);
         assert_database_integrity(&fixture.db());
     }
 
@@ -8597,14 +8890,15 @@ mod tests {
     }
 
     #[test]
-    fn empty_available_source_is_distinct_from_unavailable_and_removes_rows() {
+    fn empty_available_source_marks_rows_unavailable() {
         let (fixture, root, _track, source_id) = one_track_catalog();
         fs::remove_file(root.join("one.flac")).unwrap();
         let mut catalog = Catalog::open(fixture.db()).unwrap();
         let report = catalog.verify_source(source_id).unwrap();
         assert_eq!(report.generation, 2);
-        assert_eq!(report.metrics.files_removed, 1);
-        assert_eq!(catalog.track_count_for(source_id).unwrap(), 0);
+        assert_eq!(report.metrics.files_removed, 0);
+        assert_eq!(catalog.track_count_for(source_id).unwrap(), 1);
+        assert_eq!(catalog.unavailable_file_count(source_id).unwrap(), 1);
         assert_eq!(catalog.sources().unwrap()[0].generation, 2);
         drop(catalog);
         assert_database_integrity(&fixture.db());
@@ -8715,7 +9009,7 @@ mod tests {
         let connection = Connection::open(path).unwrap();
         connection
             .execute_batch(
-                "DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; DROP TABLE track_metadata; ALTER TABLE tracks DROP COLUMN first_seen_ns; PRAGMA user_version=2;",
+                "DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; DROP TABLE track_metadata; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=2;",
             )
             .unwrap();
     }
@@ -8723,7 +9017,7 @@ mod tests {
     fn downgrade_fixture_to_v3(path: &Path) {
         let connection = Connection::open(path).unwrap();
         connection
-            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; ALTER TABLE tracks DROP COLUMN first_seen_ns; PRAGMA user_version=3;")
+            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=3;")
             .unwrap();
     }
 
@@ -8733,7 +9027,7 @@ mod tests {
         let fixture = Fixture::new();
         drop(Catalog::open(fixture.db()).unwrap());
         let db = Connection::open(fixture.db()).unwrap();
-        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; PRAGMA user_version=8;").unwrap();
+        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=8;").unwrap();
         drop(db);
         let mut catalog = Catalog::open(fixture.db()).unwrap();
         let first = catalog.collection_create("Favorites").unwrap();
@@ -8778,7 +9072,7 @@ mod tests {
         }).unwrap();
         drop(catalog);
         let db = Connection::open(fixture.db()).unwrap();
-        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; PRAGMA user_version=9;").unwrap();
+        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=9;").unwrap();
         drop(db);
         let catalog = Catalog::open(fixture.db()).unwrap();
         assert_eq!(catalog.collection_members(collection).unwrap().len(), 2);
@@ -8840,7 +9134,7 @@ mod tests {
         let before_tracks = Catalog::open(f.db()).unwrap().tracks(source_id).unwrap();
         {
             let connection = Connection::open(f.db()).unwrap();
-            connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; PRAGMA user_version=6;").unwrap();
+            connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=6;").unwrap();
         }
         let before_schema = schema_signature(&Connection::open(f.db()).unwrap());
         let mut connection = Connection::open(f.db()).unwrap();
@@ -8867,7 +9161,7 @@ mod tests {
         assert!(before_tracks.iter().all(|track| track.first_seen_ns.is_some()));
 
         let connection = Connection::open(f.db()).unwrap();
-        connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; ALTER TABLE tracks DROP COLUMN first_seen_ns; PRAGMA user_version=5;").unwrap();
+        connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=5;").unwrap();
         drop(connection);
         let before_schema = schema_signature(&Connection::open(f.db()).unwrap());
         let mut connection = Connection::open(f.db()).unwrap();
@@ -8979,7 +9273,7 @@ mod tests {
                 .execute_batch(
                     "CREATE TABLE sentinel(value TEXT NOT NULL);\
                      INSERT INTO sentinel(value) VALUES('preserve');\
-                     PRAGMA user_version=2;",
+                     DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=2;",
                 )
                 .unwrap();
         }
@@ -9269,7 +9563,7 @@ mod tests {
         }
         Connection::open(f.db())
             .unwrap()
-            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; ALTER TABLE tracks DROP COLUMN first_seen_ns; PRAGMA user_version=4;")
+            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=4;")
             .unwrap();
         let before = schema_signature(&Connection::open(f.db()).unwrap());
 
@@ -9546,9 +9840,10 @@ mod tests {
         let report = catalog.verify_source(source_id).unwrap();
 
         assert_eq!(report.metrics.files_new, 1);
-        assert_eq!(report.metrics.files_removed, 1);
+        assert_eq!(report.metrics.files_removed, 0);
         let tracks = catalog.tracks(source_id).unwrap();
-        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(catalog.unavailable_file_count(source_id).unwrap(), 1);
         assert_eq!(tracks[0].relative_path, Path::new("after.flac"));
     }
 
@@ -10345,8 +10640,9 @@ mod tests {
         fs::remove_file(&second).unwrap();
         catalog.verify_source(source_id).unwrap();
         let after_remove = catalog.albums_for_source(source_id).unwrap();
-        assert_eq!(after_remove.len(), 1);
-        assert_eq!(after_remove[0].title, "Original");
+        assert_eq!(after_remove.len(), 2);
+        assert_eq!(catalog.unavailable_file_count(source_id).unwrap(), 1);
+        assert!(after_remove.iter().any(|album| album.title == "Original"));
         assert_eq!(after_remove[0].track_count, 1);
     }
 
@@ -10404,6 +10700,29 @@ mod tests {
             PathBuf::from("album/01.flac")
         );
         assert!(view.search_tracks("no match", 10).is_empty());
+    }
+
+    #[test]
+    fn album_artwork_representative_is_stable_disc_track_path_and_size_bounded() {
+        let fixture = Fixture::new();
+        let root = fixture.dir("artwork-representative");
+        for (relative, disc, number) in [
+            ("Box/CD 2/02.flac", "2", "2"),
+            ("Box/CD 1/03.flac", "1", "3"),
+            ("Box/CD 1/01.flac", "1", "1"),
+        ] {
+            Fixture::file(&root.join(relative), &metadata::synthetic_flac(&[
+                ("TITLE", "Track"), ("ALBUM", "Box"), ("ALBUMARTIST", "Band"),
+                ("DISCNUMBER", disc), ("TRACKNUMBER", number),
+            ]));
+        }
+        let mut catalog = Catalog::open(fixture.db()).unwrap();
+        let source_id = catalog.add_source(&root, "artwork").unwrap().source_id;
+        let album = catalog.albums_for_source(source_id).unwrap().remove(0);
+        let view = catalog.source_library_view(source_id).unwrap();
+        assert_eq!(view.representative_album_track(&album.id, u64::MAX).unwrap().track.relative_path,
+            PathBuf::from("Box/CD 1/01.flac"));
+        assert!(view.representative_album_track(&album.id, 1).is_none());
     }
 
     #[cfg(unix)]
@@ -10795,7 +11114,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_every_track_removes_the_derived_album() {
+    fn removing_every_track_preserves_the_unavailable_album() {
         let fixture = Fixture::new();
         let root = fixture.dir("library");
         for name in ["one.flac", "two.flac"] {
@@ -10812,14 +11131,19 @@ mod tests {
         let source_id = catalog.add_source(&root, "library").unwrap().source_id;
         let album_id = catalog.albums_for_source(source_id).unwrap()[0].id.clone();
         fs::remove_file(root.join("one.flac")).unwrap();
+        catalog.verify_source(source_id).unwrap();
+        let partial = catalog.source_library_view(source_id).unwrap();
+        assert_eq!(partial.albums()[0].id, album_id);
+        let tracks = partial.tracks_for_album(&album_id).unwrap().collect::<Vec<_>>();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks.iter().filter(|track| partial.file_available(&track.track.relative_path)).count(), 1);
         fs::remove_file(root.join("two.flac")).unwrap();
         catalog.verify_source(source_id).unwrap();
-        assert!(catalog.albums_for_source(source_id).unwrap().is_empty());
-        assert!(catalog.tracks_for_album(&album_id).unwrap().is_empty());
-        assert!(catalog
-            .albums_for_artist(source_id, "Artist")
-            .unwrap()
-            .is_empty());
+        let view = catalog.source_library_view(source_id).unwrap();
+        assert_eq!(view.albums()[0].id, album_id);
+        assert_eq!(catalog.unavailable_file_count(source_id).unwrap(), 2);
+        assert!(view.tracks_for_album(&album_id).unwrap()
+            .all(|track| !view.file_available(&track.track.relative_path)));
     }
 
     #[test]

@@ -105,11 +105,11 @@ test("production launches the original Sonante UI with SQLite Local catalog read
   assert.match(rust, /pub async fn sqlite_library_search_tracks/);
   assert.match(playlistRust, /sqlite_track_locator_is_persisted_opaquely_and_keeps_source_identity/);
   assert.match(appRust, /if SqliteLibraryState::is_sqlite_track_locator\(uri\)[\s\S]*?resolve_playback_locator_with_roots\(uri, &configured_roots\)[\s\S]*?local_media_exists\(uri\)/);
-  assert.match(appRust, /revalidate_sqlite_playback_bindings\(&prepared\.tracks, &prepared\.playback_uris, &sqlite_library, &configured_roots\)/);
+  assert.match(appRust, /revalidate_sqlite_playback_bindings\(\s*&prepared\.tracks,\s*&prepared\.playback_uris,\s*&sqlite_library,\s*&configured_roots,?\s*\)/);
 
   assert.match(tauri, /"identifier":\s*"com\.sonante\.player"/);
   assert.doesNotMatch(tauri, /sqlite-experimental/);
-  assert.match(read("../src-tauri/tauri.dev.conf.json"), /com\.sonante\.player\.dev/);
+  assert.doesNotMatch(tauri, /com\.sonante\.player\.dev/);
   assert.match(read("../src/utils/sqliteExperimentalMode.ts"), /isDevelopment && new URLSearchParams\(search\)\.get\("local-catalog"\) === "mpd"/);
 });
 
@@ -125,7 +125,7 @@ test("experimental navigation bootstrap preserves persisted Local/Plex destinati
   assert.match(app, /preferredSqlitePlexLibrary/);
 });
 
-test("startup selects the development or public data profile before opening the catalog", () => {
+test("interactive builds share one data profile and tests keep isolated null-output state", () => {
   const rust = read("../src-tauri/src/lib.rs");
   const profile = rust.indexOf("fn prepare_application_profile(");
   const run = rust.indexOf("pub fn run()");
@@ -140,8 +140,9 @@ test("startup selects the development or public data profile before opening the 
   assert.match(rust.slice(profile, run), /XDG_STATE_HOME/);
   assert.match(rust.slice(profile, run), /XDG_RUNTIME_DIR/);
   assert.match(rust.slice(profile, run), /data_home\.join\("sonante"\)/);
-  assert.match(rust.slice(profile, run), /sonante-0\.6\.4-sqlite/);
-  assert.match(rust.slice(profile, run), /if null_output_test\s*\{[\s\S]*?SONANTE_EQ_MPD_PATH[\s\S]*?SONANTE_EQ_CAMILLA_PATH/);
+  assert.match(rust.slice(profile, run), /application_profile_root\(&home, &data_home, null_output_test\)/);
+  assert.match(rust.slice(profile, run), /share\.join\("sonante-null-output-test"\)/);
+  assert.doesNotMatch(rust.slice(profile, run), /SONANTE_EXPERIMENTAL_PROFILE_ROOT|cfg!\(debug_assertions\)/);
   assert.match(rust.slice(profile, run), /"MPD_HOST"[\s\S]*?"LISTEN_FDS"/);
   assert.match(rust, /sqlite_library::sqlite_library_add_and_index/);
   assert.match(rust.slice(run), /let sqlite_mode = true/);

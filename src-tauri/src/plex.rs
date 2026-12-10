@@ -870,6 +870,33 @@ impl PlexConnectionManager {
         }
     }
 
+    async fn request_remote_thumbnail(&self, image: &PlexImageRef) -> Result<Vec<u8>, PlexError> {
+        validate_plex_server_id(&image.server_id)?;
+        validate_plex_image_path(&image.path)?;
+        let snapshot = self.snapshot()?;
+        if snapshot.identity.as_ref().map(|identity| identity.machine_identifier.as_str())
+            != Some(image.server_id.as_str())
+        {
+            return Err(invalid_image_reference());
+        }
+
+        let connection = self.resolve().await?;
+        let path = plex_image_transcode_path(&image.path);
+        let first = self.send_authenticated_image(&connection, &path).await;
+        let (connection, result) = match first {
+            result @ Ok(_) => (connection, result),
+            Err(error) if error.is_route_unavailable() => {
+                let refreshed = self.refresh(connection.generation).await?;
+                if refreshed.server_id != image.server_id { return Err(invalid_image_reference()); }
+                let result = self.send_authenticated_image(&refreshed, &path).await;
+                (refreshed, result)
+            }
+            result @ Err(_) => (connection, result),
+        };
+        self.validate_source_connection(&connection)?;
+        result
+    }
+
     async fn send_authenticated_image(
         &self,
         connection: &ResolvedPlexConnection,
@@ -1953,6 +1980,135 @@ mod tests {
             .contains("configuração Plex mudou"));
     }
 
+    #[test]
+    fn remote_plex_categories_and_filtered_pages_reject_secrets_foreign_membership_and_zero_progress() {
+        let connection=navigation_connection();
+        let tokens=["account-token","server-token"];
+        let album=serde_json::json!({"type":"album","ratingKey":"42","parentRatingKey":"7","title":"Album","parentTitle":"Artist","librarySectionID":"3"});
+        let category=serde_json::json!({"type":"artist","ratingKey":"7","title":"Artist","librarySectionID":"3"});
+        let page=|field:&str,row:serde_json::Value|serde_json::json!({"MediaContainer":{"offset":0,"size":1,"totalSize":1,field:[row]}});
+        assert_eq!(parse_remote_filtered_albums(&page("Metadata",album.clone()),&connection,"3",Some("7"),0,36,&tokens).unwrap().albums.len(),1);
+        assert_eq!(parse_remote_categories(&page("Metadata",category.clone()),"3",true,0,36,&tokens).unwrap().0.len(),1);
+        for bad in ["account-token","%61ccount-token","server-token","%73erver-token"] {
+            for key in ["title","parentTitle"] {
+                let mut row=album.clone();row[key]=serde_json::json!(bad);
+                assert!(parse_remote_filtered_albums(&page("Metadata",row),&connection,"3",Some("7"),0,36,&tokens).is_err());
+            }
+            for artist in [true,false] {
+                let mut row=category.clone();row["title"]=serde_json::json!(bad);row["key"]=serde_json::json!("6");
+                assert!(parse_remote_categories(&page(if artist {"Metadata"} else {"Directory"},row),"3",artist,0,36,&tokens).is_err());
+            }
+        }
+        let mut foreign=album.clone();foreign["librarySectionID"]=serde_json::json!("9");
+        assert!(parse_remote_filtered_albums(&page("Metadata",foreign),&connection,"3",Some("7"),0,36,&tokens).is_err());
+        let mut wrong=album;wrong["parentRatingKey"]=serde_json::json!("99");
+        assert!(parse_remote_filtered_albums(&page("Metadata",wrong),&connection,"3",Some("7"),0,36,&tokens).is_err());
+        for invalid in [serde_json::json!({"size":0,"offset":0,"totalSize":2}),serde_json::json!({"size":0,"Directory":{},"totalSize":0}),
+                        serde_json::json!({"size":0,"offset":0,"totalSize":100001})] {
+            assert!(parse_remote_categories(&serde_json::json!({"MediaContainer":invalid}),"3",false,0,36,&tokens).is_err());
+        }
+    }
+
+    #[test]
+    fn remote_artist_parent_requires_native_identity_and_exact_library_scope() {
+        let artist = serde_json::json!({"MediaContainer":{"Metadata":[{
+            "type":"artist","ratingKey":"7","librarySectionID":"3","title":"Homonym"
+        }]}});
+        assert_eq!(validate_remote_artist_parent(&artist, "3", "7"), Ok(()));
+        assert_eq!(validate_remote_artist_parent(&artist, "9", "7").unwrap_err(), "REMOTE_CHANGED");
+        assert_eq!(validate_remote_artist_parent(&artist, "3", "8").unwrap_err(), "REMOTE_CHANGED");
+        let mut wrong_type = artist.clone();
+        wrong_type["MediaContainer"]["Metadata"][0]["type"] = serde_json::json!("album");
+        assert_eq!(validate_remote_artist_parent(&wrong_type, "3", "7").unwrap_err(), "REMOTE_CHANGED");
+        let incomplete = serde_json::json!({"MediaContainer":{"Metadata":[]}});
+        assert_eq!(validate_remote_artist_parent(&incomplete, "3", "7").unwrap_err(), "REMOTE_UNAVAILABLE");
+    }
+
+    #[tokio::test]
+    async fn remote_favorite_artist_reference_loads_scoped_plex_children() {
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = requests.clone();
+        let server = MockServer::start(move |path| {
+            captured.lock().unwrap().push(path.to_owned());
+            if path.starts_with("/identity") {
+                MockResponse::json("200 OK", serde_json::json!({
+                    "MediaContainer": {"machineIdentifier":"fixture-machine-id"}
+                }))
+            } else if path == "/library/sections" {
+                MockResponse::json("200 OK", serde_json::json!({"MediaContainer": {}}))
+            } else if path.starts_with("/library/metadata/album-42?") {
+                MockResponse::json("200 OK", serde_json::json!({"MediaContainer": {
+                    "machineIdentifier":"fixture-machine-id",
+                    "Metadata":[{"type":"album","ratingKey":"album-42","librarySectionID":"3",
+                    "title":"Favorite album","parentTitle":"Shared artist","parentRatingKey":"7"}]
+                }}))
+            } else if path == "/library/metadata/7" {
+                MockResponse::json("200 OK", serde_json::json!({"MediaContainer": {
+                    "machineIdentifier":"fixture-machine-id",
+                    "Metadata":[{"type":"artist","ratingKey":"7","librarySectionID":"3","title":"Shared artist"}]
+                }}))
+            } else if path.starts_with("/library/metadata/7/children?") {
+                MockResponse::json("200 OK", serde_json::json!({"MediaContainer": {
+                    "machineIdentifier":"fixture-machine-id","offset":0,"size":1,"totalSize":1,
+                    "Metadata":[{"type":"album","ratingKey":"album-42","librarySectionID":"3",
+                        "parentTitle":"Shared artist","parentRatingKey":"7","title":"Favorite album"}]
+                }}))
+            } else {
+                MockResponse::json("404 Not Found", serde_json::json!({"MediaContainer": {}}))
+            }
+        });
+        let config = manager_config(&server.base_url, Some("fixture-machine-id"));
+        let client = media_client_for_test(&config);
+
+        let favorite = client.get_album_metadata("album-42").await.unwrap();
+        assert_eq!(favorite.server_id.as_deref(), Some("fixture-machine-id"));
+        assert_eq!(favorite.library_id.as_deref(), Some("3"));
+        let artist_id = favorite.artist_rating_key.as_deref().unwrap();
+        let page = client.remote_filtered_albums(
+            favorite.server_id.as_deref().unwrap(), favorite.library_id.as_deref().unwrap(),
+            true, artist_id, 0, 36,
+        ).await.unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.albums.len(), 1);
+        assert_eq!(page.albums[0].rating_key, "album-42");
+        assert_eq!(page.albums[0].artist_rating_key.as_deref(), Some("7"));
+        assert_eq!(page.albums[0].library_id.as_deref(), Some("3"));
+
+        let paths = requests.lock().unwrap();
+        assert!(paths.iter().any(|path| path.starts_with("/library/metadata/album-42?")));
+        assert!(paths.iter().any(|path| path == "/library/metadata/7"));
+        assert!(paths.iter().any(|path| path.starts_with(
+            "/library/metadata/7/children?X-Plex-Container-Start=0&X-Plex-Container-Size=36"
+        )));
+        assert!(!paths.iter().any(|path| path.contains("artist.id=")));
+    }
+
+    #[tokio::test]
+    async fn remote_artist_children_query_error_is_returned_not_as_an_empty_page() {
+        let server = MockServer::start(|path| {
+            if path.starts_with("/identity") {
+                MockResponse::json("200 OK", serde_json::json!({
+                    "MediaContainer": {"machineIdentifier":"fixture-machine-id"}
+                }))
+            } else if path == "/library/sections" {
+                MockResponse::json("200 OK", serde_json::json!({"MediaContainer": {}}))
+            } else if path == "/library/metadata/7" {
+                MockResponse::json("200 OK", serde_json::json!({"MediaContainer": {
+                    "machineIdentifier":"fixture-machine-id",
+                    "Metadata":[{"type":"artist","ratingKey":"7","librarySectionID":"3","title":"Shared artist"}]
+                }}))
+            } else if path.starts_with("/library/metadata/7/children?") {
+                MockResponse::json("503 Service Unavailable", serde_json::json!({"MediaContainer": {}}))
+            } else {
+                MockResponse::json("404 Not Found", serde_json::json!({"MediaContainer": {}}))
+            }
+        });
+        let config = manager_config(&server.base_url, Some("fixture-machine-id"));
+        let client = media_client_for_test(&config);
+        assert_eq!(client.remote_filtered_albums("fixture-machine-id", "3", true, "7", 0, 36)
+            .await.unwrap_err(), "PLEX_DISCOVER_UNAVAILABLE");
+    }
+
     fn navigation_connection() -> ResolvedPlexConnection {
         ResolvedPlexConnection {
             server_id: "fixture-machine-id".to_string(),
@@ -1960,6 +2116,62 @@ mod tests {
             token: "SECRET".to_string(),
             generation: 0,
         }
+    }
+
+    #[test]
+    fn exact_favorite_album_metadata_keeps_native_artist_and_library_scope() {
+        let connection = navigation_connection();
+        let response = serde_json::json!({"MediaContainer": {
+            "machineIdentifier": "fixture-machine-id",
+            "Metadata": [{"type":"album", "ratingKey":"album-42", "librarySectionID":7,
+                "title":"Fixture album", "parentTitle":"Fixture artist", "parentRatingKey":"artist-9",
+                "thumb":"/library/metadata/album-42/thumb/1", "year":1974}]
+        }});
+        let album = parse_exact_remote_album(&response, &connection, "album-42").unwrap();
+        assert_eq!(album.server_id.as_deref(), Some("fixture-machine-id"));
+        assert_eq!(album.library_id.as_deref(), Some("7"));
+        assert_eq!(album.artist_rating_key.as_deref(), Some("artist-9"));
+        assert_eq!(album.artist, "Fixture artist");
+        assert!(parse_exact_remote_album(&response, &connection, "album-43").is_err());
+
+        let mut container_scope = response.clone();
+        container_scope["MediaContainer"]["librarySectionID"] = serde_json::json!(7);
+        container_scope["MediaContainer"]["Metadata"][0].as_object_mut().unwrap().remove("librarySectionID");
+        assert_eq!(parse_exact_remote_album(&container_scope, &connection, "album-42").unwrap().library_id.as_deref(), Some("7"));
+
+        let mut foreign = response.clone();
+        foreign["MediaContainer"]["Metadata"][0]["librarySectionID"] = serde_json::Value::Null;
+        assert!(parse_exact_remote_album(&foreign, &connection, "album-42").is_err());
+
+        let mut no_native_artist = response;
+        no_native_artist["MediaContainer"]["Metadata"][0]["parentRatingKey"] = serde_json::json!("../artist");
+        let album = parse_exact_remote_album(&no_native_artist, &connection, "album-42").unwrap();
+        assert_eq!(album.artist_rating_key, None, "invalid IDs do not become artist links");
+    }
+
+    #[test]
+    fn bounded_plex_album_page_validates_offsets_totals_and_opaque_metadata() {
+        let connection = navigation_connection();
+        let response = serde_json::json!({"MediaContainer": {
+            "offset": 36, "size": 1, "totalSize": 37,
+            "Metadata": [{"ratingKey":"album-37","title":"Fixture","parentTitle":"Artist","year":1974,
+                "Genre":[{"tag":"Jazz"},{"tag":"SECRET"}],"thumb":"/library/metadata/album-37/thumb/1"}]
+        }});
+        let page = parse_plex_album_page(&response, &connection, "4", 36, 36).unwrap();
+        assert_eq!(page.total, 37);
+        assert_eq!(page.albums[0].library_id.as_deref(), Some("4"));
+        assert_eq!(page.albums[0].genres, ["Jazz"]);
+        assert_eq!(page.albums[0].thumb.as_ref().unwrap().server_id, "fixture-machine-id");
+
+        let mut mismatched_offset = response.clone();
+        mismatched_offset["MediaContainer"]["offset"] = serde_json::json!(0);
+        assert!(parse_plex_album_page(&mismatched_offset, &connection, "4", 36, 36).is_err());
+        let mut excessive_total = response.clone();
+        excessive_total["MediaContainer"]["totalSize"] = serde_json::json!(200_001);
+        assert!(parse_plex_album_page(&excessive_total, &connection, "4", 36, 36).is_err());
+        let mut invalid_identity = response;
+        invalid_identity["MediaContainer"]["Metadata"][0]["ratingKey"] = serde_json::json!("../private");
+        assert!(parse_plex_album_page(&invalid_identity, &connection, "4", 36, 36).is_err());
     }
 
     #[test]
@@ -3101,6 +3313,31 @@ mod tests {
     }
 
     #[test]
+    fn remote_thumbnail_uses_server_transcoding_for_a_validated_image_ref() {
+        let observed = Arc::new(Mutex::new(None::<String>));
+        let capture = observed.clone();
+        let (client, _server) = image_client_with_handler(move |path| {
+            *capture.lock().unwrap() = Some(path.to_string());
+            MockResponse {
+                status_line: "200 OK",
+                content_type: "image/jpeg",
+                body: "jpeg-thumbnail".to_string(),
+                delay: Duration::ZERO,
+                location: None,
+            }
+        });
+
+        let bytes = tauri::async_runtime::block_on(
+            client.get_remote_thumbnail(&image_ref("/library/metadata/42/thumb/1?quality=high")),
+        ).unwrap();
+
+        assert_eq!(bytes, b"jpeg-thumbnail");
+        assert_eq!(observed.lock().unwrap().as_deref(), Some(
+            "/photo/:/transcode?width=600&height=600&minSize=1&upscale=1&url=%2Flibrary%2Fmetadata%2F42%2Fthumb%2F1%3Fquality%3Dhigh"
+        ));
+    }
+
+    #[test]
     fn authenticated_image_redirect_is_not_followed_to_another_origin() {
         let destination_requests = Arc::new(AtomicUsize::new(0));
         let observed_destination = destination_requests.clone();
@@ -3361,6 +3598,12 @@ pub struct PlexAlbumCatalog {
     pub server_id: String,
     pub library_id: String,
     pub completeness: AlbumCatalogCompleteness,
+    pub total: usize,
+    pub albums: Vec<PlexAlbum>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlexAlbumPage {
     pub total: usize,
     pub albums: Vec<PlexAlbum>,
 }
@@ -3627,12 +3870,179 @@ fn plex_album_genres(item: &serde_json::Value, connection: &ResolvedPlexConnecti
     genres
 }
 
+fn parse_plex_album_page(
+    json: &serde_json::Value,
+    connection: &ResolvedPlexConnection,
+    section_key: &str,
+    offset: usize,
+    page_size: usize,
+) -> Result<PlexAlbumPage, String> {
+    let invalid = || PlexError::invalid_response("validar a página de álbuns").public_message();
+    if !navigation_rating_key(section_key) || page_size != 36 || offset > 200_000 { return Err(invalid()); }
+    let container = media_container(json, "consultar uma página de álbuns").map_err(|error| error.public_message())?;
+    let number = |key: &str| container.get(key).and_then(serde_json::Value::as_u64).and_then(|value| usize::try_from(value).ok());
+    let response_size = number("size").filter(|size| *size <= page_size).ok_or_else(&invalid)?;
+    if number("offset") != Some(offset) { return Err(invalid()); }
+    let metadata: &[serde_json::Value] = match container.get("Metadata") {
+        Some(value) => value.as_array().ok_or_else(&invalid)?.as_slice(),
+        None if response_size == 0 => &[],
+        None => return Err(invalid()),
+    };
+    if metadata.len() != response_size { return Err(invalid()); }
+    let mut page_ids = HashSet::new();
+    let albums = metadata.iter().map(|item| {
+        let rating_key = item["ratingKey"].as_str().filter(|id| navigation_rating_key(id)).ok_or_else(&invalid)?;
+        if !page_ids.insert(rating_key.to_owned()) { return Err(invalid()); }
+        Ok(PlexAlbum {
+            added_at: item["addedAt"].as_u64().filter(|value| *value > 0 && *value <= 253_402_300_799),
+            server_id: Some(connection.server_id.clone()),
+            library_id: Some(section_key.to_owned()),
+            rating_key: rating_key.to_owned(),
+            title: item["title"].as_str().unwrap_or("Desconhecido").to_owned(),
+            artist: item["parentTitle"].as_str().unwrap_or("Vários Artistas").to_owned(),
+            artist_rating_key: item["parentRatingKey"].as_str().map(str::to_owned),
+            year: item["year"].as_u64().and_then(|year| u32::try_from(year).ok()),
+            genres: plex_album_genres(item, connection),
+            thumb: item["thumb"].as_str().and_then(|path| PlexImageRef::from_connection(connection, path)),
+        })
+    }).collect::<Result<Vec<_>, String>>()?;
+    let end = offset.checked_add(albums.len()).ok_or_else(invalid)?;
+    let reported_total = number("totalSize");
+    if reported_total.is_some_and(|total| total > 200_000 || total < end) { return Err(invalid()); }
+    let total = reported_total.unwrap_or_else(|| end.saturating_add(if albums.len() == page_size { page_size } else { 0 }));
+    Ok(PlexAlbumPage { total, albums })
+}
+
+fn remote_plex_page<'a>(json: &'a serde_json::Value, field: &str, offset: usize, limit: usize)
+    -> Result<(&'a [serde_json::Value],usize), String> {
+    let container = json.get("MediaContainer").filter(|c| c.is_object()).ok_or("REMOTE_UNAVAILABLE")?;
+    if !container.get("offset").map_or(offset==0, |n|n.as_u64()==Some(offset as u64)) {return Err("REMOTE_CHANGED".into());}
+    let size = container["size"].as_u64().filter(|v| *v <= limit as u64).ok_or("REMOTE_UNAVAILABLE")? as usize;
+    let records = match container.get(field) {
+        Some(value) => value.as_array().map(Vec::as_slice).ok_or("REMOTE_UNAVAILABLE")?,
+        None if size==0 => &[],
+        None => return Err("REMOTE_UNAVAILABLE".into()),
+    };
+    let end=offset+size;
+    let total = match container.get("totalSize") {
+        Some(n) => n.as_u64().filter(|n| *n>=end as u64 && *n<=100_000).ok_or("REMOTE_UNAVAILABLE")? as usize,
+        None => (end+usize::from(size==limit)).min(100_000),
+    };
+    if records.len()!=size || (size==0 && total>offset) || end>total {return Err("REMOTE_UNAVAILABLE".into());}
+    Ok((records,total))
+}
+
+fn parse_remote_categories(json: &serde_json::Value, section: &str, artists: bool, offset: usize, limit: usize, tokens: &[&str])
+    -> Result<(Vec<(String,String,Option<u32>)>,usize),String> {
+    let (records,total) = remote_plex_page(json,if artists {"Metadata"} else {"Directory"},offset,limit)?;
+    let items=records.iter().map(|row| {
+        if row.get("librarySectionID").is_some() && source_info::source_library(row).as_deref()!=Some(section)
+            || artists && row["type"].as_str()!=Some("artist") {return Err("REMOTE_CHANGED".into());}
+        let id=discover::text(row,if artists {"ratingKey"} else {"key"},tokens).filter(|id|navigation_rating_key(id)).ok_or("REMOTE_UNAVAILABLE")?;
+        let name=discover::text(row,"title",tokens).filter(|name|name.len()<=192 && !name.contains("://")).ok_or("REMOTE_UNAVAILABLE")?;
+        Ok((id,name,row["childCount"].as_u64().and_then(|n|u32::try_from(n).ok())))
+    }).collect::<Result<Vec<_>,String>>()?;
+    Ok((items,total))
+}
+
+fn parse_remote_filtered_albums(json: &serde_json::Value, connection: &ResolvedPlexConnection, section: &str, artist: Option<&str>, offset:usize, limit:usize, tokens:&[&str])
+    -> Result<PlexAlbumPage,String> {
+    let (records,total) = remote_plex_page(json,"Metadata",offset,limit)?;
+    let mut seen=HashSet::new();
+    let albums=records.iter().map(|row|{
+        if row["type"].as_str()!=Some("album") || row.get("librarySectionID").is_some() && source_info::source_library(row).as_deref()!=Some(section)
+            || artist.is_some_and(|id|row["parentRatingKey"].as_str()!=Some(id)) {return Err("REMOTE_CHANGED".into());}
+        let id=discover::text(row,"ratingKey",tokens).filter(|id|navigation_rating_key(id)).ok_or("REMOTE_UNAVAILABLE")?;
+        if !seen.insert(id.clone()) {return Err("REMOTE_CHANGED".into());}
+        let title=discover::text(row,"title",tokens).ok_or("REMOTE_UNAVAILABLE")?;
+        let parent=match row.get("parentTitle") {None=>String::new(),Some(_)=>discover::text(row,"parentTitle",tokens).ok_or("REMOTE_UNAVAILABLE")?};
+        let genres=plex_album_genres(row,connection);
+        if genres.iter().any(|genre|discover::text(&serde_json::json!({"genre":genre}),"genre",tokens).is_none()) {return Err("REMOTE_UNAVAILABLE".into());}
+        Ok(PlexAlbum {
+            rating_key:id,title,artist:parent,artist_rating_key:discover::text(row,"parentRatingKey",tokens).filter(|id|navigation_rating_key(id)),
+            thumb:discover::text(row,"thumb",tokens).and_then(|path|PlexImageRef::from_connection(connection,&path)),
+            genres,year:row["year"].as_u64().and_then(|n|u32::try_from(n).ok()),
+            added_at:row["addedAt"].as_u64().filter(|n|*n>0 && *n<=253_402_300_799),
+            library_id:Some(section.to_owned()),server_id:Some(connection.server_id.clone()),
+        })
+    }).collect::<Result<Vec<_>,String>>()?;
+    Ok(PlexAlbumPage{total,albums})
+}
+
+fn validate_remote_artist_parent(json: &serde_json::Value, section: &str, artist: &str) -> Result<(), String> {
+    let parent = json["MediaContainer"]["Metadata"].as_array()
+        .filter(|items| items.len() == 1)
+        .and_then(|items| items.first())
+        .ok_or("REMOTE_UNAVAILABLE")?;
+    if parent["ratingKey"].as_str() != Some(artist)
+        || parent["type"].as_str() != Some("artist")
+        || source_info::source_library(parent).as_deref() != Some(section)
+    {
+        return Err("REMOTE_CHANGED".into());
+    }
+    Ok(())
+}
+
 fn navigation_rating_key(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+}
+
+fn parse_exact_remote_album(
+    json: &serde_json::Value,
+    connection: &ResolvedPlexConnection,
+    requested_rating_key: &str,
+) -> Result<PlexAlbum, String> {
+    let invalid = || PlexError::invalid_response("validar o álbum favoritado").public_message();
+    if !navigation_rating_key(requested_rating_key) {
+        return Err(invalid());
+    }
+    let container = media_container(json, "consultar o álbum favoritado")
+        .map_err(|error| error.public_message())?;
+    if container.get("machineIdentifier").is_some_and(|id| id.as_str() != Some(&connection.server_id)) {
+        return Err(invalid());
+    }
+    let metadata = container.get("Metadata").and_then(serde_json::Value::as_array)
+        .filter(|items| items.len() == 1).ok_or_else(invalid)?;
+    let item = &metadata[0];
+    if item["type"].as_str() != Some("album")
+        || item["ratingKey"].as_str() != Some(requested_rating_key)
+    {
+        return Err(invalid());
+    }
+    let library_id = source_info::source_library(item).or_else(|| {
+        let value = container.get("librarySectionID")?;
+        let id = value.as_str().map(str::to_owned)
+            .or_else(|| value.as_u64().map(|number| number.to_string()))?;
+        navigation_rating_key(&id).then_some(id)
+    }).ok_or_else(invalid)?;
+    let secrets = [connection.token.as_str()];
+    let title = discover::text(item, "title", &secrets).ok_or_else(invalid)?;
+    let artist = match item.get("parentTitle") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(_) => discover::text(item, "parentTitle", &secrets).unwrap_or_default(),
+    };
+    let artist_rating_key = ( !artist.is_empty() )
+        .then(|| discover::text(item, "parentRatingKey", &secrets))
+        .flatten()
+        .filter(|key| navigation_rating_key(key));
+    let thumb = discover::text(item, "thumb", &secrets)
+        .and_then(|path| PlexImageRef::from_connection(connection, &path));
+    Ok(PlexAlbum {
+        added_at: item["addedAt"].as_u64().filter(|value| *value > 0 && *value <= 253_402_300_799),
+        server_id: Some(connection.server_id.clone()),
+        library_id: Some(library_id),
+        rating_key: requested_rating_key.to_owned(),
+        title,
+        artist,
+        artist_rating_key,
+        year: item["year"].as_u64().and_then(|year| u32::try_from(year).ok()),
+        genres: plex_album_genres(item, connection),
+        thumb,
+    })
 }
 
 fn navigation_text(value: &serde_json::Value) -> Result<String, String> {
@@ -3862,6 +4272,21 @@ impl PlexClient {
             .ok()
             .and_then(|snapshot| snapshot.identity)
             .is_some_and(|identity| identity.machine_identifier == server_id)
+    }
+
+    /// Keep provider-private tokens native, including tokens embedded in
+    /// ordinary title/artist/genre strings by an unexpected upstream record.
+    pub(crate) fn validate_remote_metadata(&self, server: &str, value: impl Serialize) -> Result<(),String> {
+        let snapshot=self.connection_manager.snapshot().map_err(|_| "REMOTE_UNAVAILABLE")?;
+        if snapshot.identity.as_ref().map(|i|i.machine_identifier.as_str())!=Some(server) {return Err("REMOTE_CHANGED".into());}
+        let payload=serde_json::to_value(value).map_err(|_| "REMOTE_UNAVAILABLE")?;
+        let secrets=[snapshot.account_token.as_str(),snapshot.resolved_token.as_deref().unwrap_or("")];
+        crate::remote::validate_provider_text(&payload,&secrets)
+    }
+
+    pub fn selected_server_id(&self) -> Option<String> {
+        self.connection_manager.snapshot().ok()
+            .and_then(|snapshot| snapshot.identity.map(|identity| identity.machine_identifier))
     }
 
     pub async fn resolve_track_navigation(
@@ -4294,6 +4719,13 @@ impl PlexClient {
             .map_err(|error| error.public_message())
     }
 
+    pub(crate) async fn get_remote_thumbnail(&self, image: &PlexImageRef) -> Result<Vec<u8>, String> {
+        self.connection_manager
+            .request_remote_thumbnail(image)
+            .await
+            .map_err(|error| error.public_message())
+    }
+
     /// Helper reutilizável para converter itens brutos do JSON do Plex em PlexTrack
     fn parse_track_item(
         &self,
@@ -4388,6 +4820,88 @@ impl PlexClient {
             || self.connection_manager.snapshot(),
         )
         .await
+    }
+
+    /// Read one bounded album page without constructing the full Plex catalog.
+    /// The same connection generation and server identity checks used by the
+    /// complete catalog reader are applied around the request.
+    pub async fn get_albums_page(
+        &self,
+        section_key: &str,
+        offset: usize,
+        page_size: usize,
+    ) -> Result<PlexAlbumPage, String> {
+        if !navigation_rating_key(section_key) || offset > 200_000 || page_size != 36 {
+            return Err("Plex album page parameters are invalid.".into());
+        }
+        let initial = self.connection_manager.snapshot().map_err(|error| error.public_message())?;
+        let path = format!(
+            "/library/sections/{section_key}/all?type=9&sort=titleSort:asc&X-Plex-Container-Start={offset}&X-Plex-Container-Size={page_size}"
+        );
+        let (json, connection) = self.connection_manager.request_json(&path, "consultar uma página de álbuns").await
+            .map_err(|error| error.public_message())?;
+        let current = self.connection_manager.snapshot().map_err(|error| error.public_message())?;
+        let server_id = connection.server_id.clone();
+        if connection.generation != initial.generation
+            || current.generation != initial.generation
+            || initial.identity.as_ref().is_some_and(|identity| identity.machine_identifier != server_id)
+        {
+            return Err("A conexão Plex mudou durante a consulta.".into());
+        }
+        parse_plex_album_page(&json, &connection, section_key, offset, page_size)
+    }
+
+    pub(crate) async fn remote_categories(&self, server: &str, section: &str, artists: bool, offset: usize, limit: usize)
+        -> Result<(Vec<(String, String, Option<u32>)>, usize), String> {
+        if !navigation_rating_key(section) || offset >= 100_000 || limit != 36 { return Err("REMOTE_INVALID".into()); }
+        let resource = if artists { "all?type=8&sort=titleSort:asc" } else { "genre?type=9" };
+        let path = format!("/library/sections/{section}/{resource}&X-Plex-Container-Start={offset}&X-Plex-Container-Size={limit}");
+        let (json, connection, _) = self.discover_json(server, section, &path, "en", "categories").await.map_err(|_| "REMOTE_UNAVAILABLE")?;
+        let tokens = self.discover_tokens(&connection)?;
+        parse_remote_categories(&json, section, artists, offset, limit, &tokens.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    pub(crate) async fn remote_filtered_albums(&self, server: &str, section: &str, artist: bool, id: &str, offset: usize, limit: usize)
+        -> Result<PlexAlbumPage, String> {
+        if !navigation_rating_key(section) || !navigation_rating_key(id) || offset >= 100_000 || limit != 36 { return Err("REMOTE_INVALID".into()); }
+        if artist {
+            return self.remote_artist_album_page(server, section, id, offset, limit).await;
+        }
+        // Keep the filter under its section. Never reinterpret a metadata
+        // child's missing section as evidence of membership in this source.
+        let path = format!("/library/sections/{section}/all?type=9&genre={id}&sort=titleSort:asc&X-Plex-Container-Start={offset}&X-Plex-Container-Size={limit}");
+        let (json, connection, _) = self.discover_json(server, section, &path, "en", "filtered_albums").await.map_err(|error| error.public_code())?;
+        let tokens = self.discover_tokens(&connection)?;
+        parse_remote_filtered_albums(&json, &connection, section, None, offset, limit, &tokens.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    async fn remote_artist_album_page(&self, server: &str, section: &str, artist: &str, offset: usize, limit: usize)
+        -> Result<PlexAlbumPage, String> {
+        // Use the same native artist children route as the library artist page.
+        // Validate that the artist itself belongs to this server/library first;
+        // a Plex ratingKey alone is not a library-scoped reference.
+        let artist_path = format!("/library/metadata/{artist}");
+        let (artist_json, artist_connection, _) = self.discover_json(
+            server, section, &artist_path, "en", "artist_albums",
+        ).await.map_err(|error| error.public_code())?;
+        validate_remote_artist_parent(&artist_json, section, artist)?;
+
+        let path = format!(
+            "/library/metadata/{artist}/children?X-Plex-Container-Start={offset}&X-Plex-Container-Size={limit}"
+        );
+        let (json, connection, _) = self.discover_json(
+            server, section, &path, "en", "artist_albums",
+        ).await.map_err(|error| error.public_code())?;
+        if connection.generation != artist_connection.generation
+            || connection.server_id != artist_connection.server_id
+        {
+            return Err("REMOTE_CHANGED".into());
+        }
+        let tokens = self.discover_tokens(&connection)?;
+        parse_remote_filtered_albums(
+            &json, &connection, section, Some(artist), offset, limit,
+            &tokens.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
     }
 
     pub async fn get_collections(&self, section_key: &str) -> Result<Vec<PlexCollection>, String> {
@@ -4683,6 +5197,32 @@ impl PlexClient {
         let (json,connection):(serde_json::Value,_)=self.connection_manager.request_json(&path,"consultar tamanhos do álbum").await.map_err(|e|e.public_message())?;
         if connection.server_id!=server || !self.navigation_server_is_selected(server) || !crate::music_sources::plex(){return Err("EDITIONS_SOURCE".into());}
         Ok(crate::album_file_sizes::plex_profile(&json,library,album))
+    }
+
+    pub async fn get_album_metadata(&self, album_rating_key: &str) -> Result<PlexAlbum, String> {
+        if !navigation_rating_key(album_rating_key) || !crate::music_sources::plex() {
+            return Err("REMOTE_CHANGED".into());
+        }
+        let initial = self.connection_manager.snapshot().map_err(|_| "REMOTE_UNAVAILABLE")?;
+        let server_id = initial.identity.as_ref().map(|identity| identity.machine_identifier.as_str())
+            .filter(|server| validate_plex_server_id(server).is_ok())
+            .ok_or("REMOTE_CHANGED")?.to_owned();
+        let path = format!("/library/metadata/{}", urlencoding::encode(album_rating_key));
+        let (json, connection): (serde_json::Value, _) = self.connection_manager
+            .request_json(&path, "consultar o álbum favoritado")
+            .await.map_err(|error| error.public_message())?;
+        let current = self.connection_manager.snapshot().map_err(|_| "REMOTE_UNAVAILABLE")?;
+        if !crate::music_sources::plex()
+            || initial.generation != connection.generation
+            || current.generation != connection.generation
+            || connection.server_id != server_id
+            || current.identity.as_ref().map(|identity| identity.machine_identifier.as_str()) != Some(server_id.as_str())
+        {
+            return Err("REMOTE_CHANGED".into());
+        }
+        let album = parse_exact_remote_album(&json, &connection, album_rating_key)?;
+        self.validate_remote_metadata(&server_id, &album)?;
+        Ok(album)
     }
 
     pub async fn get_album_tracks(&self, album_rating_key: &str) -> Result<Vec<PlexTrack>, String> {

@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs';
 import ts from 'typescript';
 import React from 'react';
 import * as jsx from 'react/jsx-runtime';
-import {InstrumentMotion,levelDbfs,meterPosition} from '../src/utils/instrumentMotion.ts';
+import {InstrumentMotion,isFreshAnalyzerFrame,levelDbfs,meterPosition} from '../src/utils/instrumentMotion.ts';
 const read=file=>readFileSync(new URL('../src/'+file,import.meta.url),'utf8');
 function compile(file,deps){const out={};new Function('require','exports',ts.transpileModule(read(file),{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText)(key=>{assert.ok(key in deps,key);return deps[key]},out);return out;}
 const drawing=compile('utils/instrumentDrawing.ts',{'./instrumentMotion':{INSTRUMENT_BANDS:48,levelDbfs,meterPosition}});
@@ -24,6 +24,28 @@ test('latest analyzer packet replaces older targets and display never mutates te
  m.setTarget(frame(NaN,{leftPeak:Infinity,rightPeak:-1,spectrum:[NaN,Infinity,-1]}),false);for(let i=0;i<150;i++)m.step(16.67);
  assert.ok([...m.frame.rms,...m.frame.peak,...m.frame.spectrum,...m.frame.spectrumPeaks].every(v=>v===0));
 });
+test('PCM frame freshness is measured from the FIFO read, including time spent in IPC',()=>{
+ assert.equal(isFreshAnalyzerFrame(frame(1,{pcmReadAtMs:850}),1000),false);
+ assert.equal(isFreshAnalyzerFrame(frame(1,{pcmReadAtMs:851}),1000),true);
+ assert.equal(isFreshAnalyzerFrame(frame(1,{pcmReadAtMs:1001}),1000),false);
+ assert.equal(isFreshAnalyzerFrame(frame(0),1000),true);
+});
+test('pausing releases both instruments gradually and stops drawing at rest',()=>{
+ const motion=new InstrumentMotion();
+ motion.setTarget(frame(.8),true);motion.step(17,true);motion.step(17);
+ motion.setTarget(frame(.8),false);
+ assert.equal(motion.step(17),true);
+ for(const value of [motion.frame.rms[0],motion.frame.peak[0],motion.frame.spectrum[0],motion.frame.spectrumPeaks[0]]){
+  assert.ok(value>0&&value<.8);
+ }
+ let frames=0;
+ while(motion.step(17)&&frames<150)frames++;
+ assert.ok(frames<90,'release must settle and permit requestAnimationFrame to stop');
+ assert.equal(motion.step(17),false);
+ assert.ok(Object.values(motion.frame).flat().every(value=>value===0));
+ motion.setTarget(frame(.4),true);assert.equal(motion.step(17),true);
+ assert.equal(motion.frame.peak[0],.4);
+});
 test('RMS and peak stay distinct per channel, digital zero is bounded and silence is not a positive measurement',()=>{
  assert.equal(levelDbfs(1),0);assert.ok(Math.abs(levelDbfs(.5)+6.0206)<.0001);assert.equal(meterPosition(0),0);assert.equal(meterPosition(NaN),0);
  const m=new InstrumentMotion();m.setTarget(frame(.2,{rightRms:.4,leftPeak:.5,rightPeak:.8}),true);m.step(16.67,true);
@@ -39,6 +61,25 @@ test('cached instrument faces and all dynamic modes draw finite bounded geometry
   if(mode==='vu-amber'||mode==='vu-blue')assert.ok(calls.some(([name,text])=>name==='fillText'&&text==='RMS')&&calls.some(([name,text])=>name==='fillText'&&text==='dBFS'));
  }
  assert.deepEqual(drawing.instrumentCanvasSize(7680,4320,3),{width:1422,height:800,ratio:800/4320,logicalWidth:7680,logicalHeight:4320});
+});
+
+test('wide Appliance canvas keeps equal-axis scaling and gives each RMS meter a horizontal face',()=>{
+ const calls=[],gradient={addColorStop(){}};
+ const ctx=new Proxy({createLinearGradient:()=>gradient,createRadialGradient:()=>gradient},{get:(obj,key)=>obj[key]??((...args)=>calls.push([key,...args])),set:(obj,key,value)=>{obj[key]=value;return true}});
+ for(const [viewportWidth,viewportHeight,playerContentWidth,cap]of [[1280,720,1152,1.3],[1920,1080,1504,1.36]]){
+  const width=Math.min(playerContentWidth*.9,1600,viewportHeight*cap),height=width/4;
+  const size=drawing.instrumentCanvasSize(width,height,2);
+  assert.ok(Math.abs(size.width/size.height-4)<.01,`${viewportWidth}x${viewportHeight} bitmap keeps the 4:1 aspect ratio`);
+  assert.equal(size.width/size.logicalWidth,size.height/size.logicalHeight,'device scaling is uniform on both axes');
+  calls.length=0;drawing.drawInstrumentBackground(ctx,size.logicalWidth,size.logicalHeight,'vu-amber',{left:'LEFT',right:'RIGHT',relative:'RMS · dBFS'});
+  const dialArcs=calls.filter(([name])=>name==='arc');
+  assert.equal(dialArcs.length,4,'both channels retain their original meter and warning-zone arcs');
+  assert.ok(Math.abs(dialArcs[0][3]-height*.62)<.01,'meter radius follows the canvas height without stretching');
+  assert.ok(Math.abs(dialArcs[2][3]-height*.62)<.01,'right meter uses the same undistorted scale geometry');
+  const gap=Math.max(8,width*.025),faceWidth=(width-gap)/2;
+  const faceRatio=faceWidth/height;
+  assert.ok(faceRatio>=1.8&&faceRatio<=2,`${viewportWidth}x${viewportHeight} each meter face is near 2:1`);
+ }
 });
 
 test('real combo has one animation loop, uses the latest frame, caches its face and releases hidden/unmounted work',()=>{
@@ -65,6 +106,13 @@ test('real combo has one animation loop, uses the latest frame, caches its face 
   motion.matches=false;motionEvents.get('change')();const count=draws.length;
   for(let i=0;i<60;i++){render(frame(i%2?.3:.6));tick(200+i*1000/60);}
   assert.ok(draws.length-count>=58,'floating-point RAF timestamps must not halve the drawing cadence');
+  for(const hz of [59.94,90,120,144]){
+   document.hidden=true;docEvents.get('visibilitychange')();
+   document.hidden=false;docEvents.get('visibilitychange')();
+   const start=draws.length;
+   for(let i=0;i<Math.ceil(hz);i++){render(frame(i%2?.3:.6));tick(2000+i*1000/hz);}
+   assert.ok(Math.abs(draws.length-start-60)<=1,`${hz} Hz produced ${draws.length-start} draws`);
+  }
   for(const slot of slots)slot?.cleanup?.();assert.equal(raf.size,0);assert.equal(docEvents.size,0);assert.equal(motionEvents.size,0);assert.equal(resize,null);assert.equal(intersect,null);
  }finally{globalThis.window=before.window;globalThis.document=before.document;globalThis.ResizeObserver=before.resize;globalThis.IntersectionObserver=before.intersection;}
 });

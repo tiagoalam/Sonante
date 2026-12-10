@@ -1,5 +1,6 @@
 //! Shared-only DSP: an owned MPD PCM pipe, never a system capture or Direct route.
 pub(crate) mod availability;
+#[cfg(not(feature = "homologation-package"))]
 mod binary;
 mod continuity;
 pub(crate) mod diagnostics;
@@ -19,6 +20,7 @@ use runtime::{
 };
 use serde::Serialize;
 use serde_json::json;
+#[cfg(not(feature = "homologation-package"))]
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -865,38 +867,78 @@ fn pcm() -> peq::PcmFormat {
 }
 
 pub(crate) fn binary_path() -> Result<PathBuf, Error> {
-    if !cfg!(debug_assertions) {
-        return crate::installed_runtimes::release(crate::installed_runtimes::Kind::Camilla,"SONANTE_EQ_CAMILLA_PATH")
+    #[cfg(feature = "homologation-package")]
+    {
+        return crate::installed_runtimes::resolve_homologation(crate::installed_runtimes::Kind::Camilla)
             .map_err(|e| if e == "SONANTE_RUNTIME_MISSING" { Error::RuntimeMissing } else { Error::RuntimeUntrusted });
     }
-    let path = std::env::var_os("SONANTE_EQ_CAMILLA_PATH")
-        .map(PathBuf::from)
-        .ok_or(Error::RuntimeMissing)?;
-    let m = fs::symlink_metadata(&path).map_err(|_| Error::RuntimeMissing)?;
-    if !path.is_absolute()
-        || !m.is_file()
-        || m.file_type().is_symlink()
-        || m.uid() != unsafe { libc::getuid() }
-        || m.mode() & 0o111 == 0
-        || m.len() > 128 * 1024 * 1024
+    #[cfg(not(feature = "homologation-package"))]
     {
-        return Err(Error::RuntimeUntrusted);
-    }
-    let mut file = File::open(&path).map_err(|_| Error::RuntimeUntrusted)?;
-    let mut hash = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buf).map_err(|_| Error::RuntimeUntrusted)?;
-        if n == 0 {
-            break;
+        if !cfg!(debug_assertions) {
+            return crate::installed_runtimes::release(crate::installed_runtimes::Kind::Camilla,"SONANTE_EQ_CAMILLA_PATH")
+                .map_err(|e| if e == "SONANTE_RUNTIME_MISSING" { Error::RuntimeMissing } else { Error::RuntimeUntrusted });
         }
-        hash.update(&buf[..n]);
+        #[cfg(all(debug_assertions, target_os = "linux"))]
+        if let Some(runtime_root) = std::env::var_os(crate::installed_runtimes::QUALIFIED_DEV_RUNTIME_ROOT_ENV) {
+            return crate::installed_runtimes::resolve_development_root(
+                crate::installed_runtimes::Kind::Camilla,
+                runtime_root.as_os_str(),
+            ).map_err(|error| if error == "SONANTE_RUNTIME_MISSING" { Error::RuntimeMissing } else { Error::RuntimeUntrusted });
+        }
+        let path = std::env::var_os("SONANTE_EQ_CAMILLA_PATH")
+            .map(PathBuf::from)
+            .ok_or(Error::RuntimeMissing)?;
+        let m = fs::symlink_metadata(&path).map_err(|_| Error::RuntimeMissing)?;
+        if !path.is_absolute()
+            || !m.is_file()
+            || m.file_type().is_symlink()
+            || m.uid() != unsafe { libc::getuid() }
+            || m.mode() & 0o111 == 0
+            || m.len() > 128 * 1024 * 1024
+        {
+            return Err(Error::RuntimeUntrusted);
+        }
+        let mut file = File::open(&path).map_err(|_| Error::RuntimeUntrusted)?;
+        let mut hash = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = file.read(&mut buf).map_err(|_| Error::RuntimeUntrusted)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
+        if format!("{:x}", hash.finalize()) != binary::CAMILLA_SHA256 {
+            return Err(Error::RuntimeUntrusted);
+        }
+        Ok(path)
     }
-    if format!("{:x}", hash.finalize()) != binary::CAMILLA_SHA256 {
-        return Err(Error::RuntimeUntrusted);
-    }
-    Ok(path)
 }
+
+#[cfg(all(test, debug_assertions, target_os = "linux", not(feature = "homologation-package")))]
+mod qualified_runtime_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "run with SONANTE_064_QUALIFIED_MPD_RUNTIME_ROOT set to the qualified bundle"]
+    fn qualified_development_root_selects_manifest_admitted_camilla_and_resources() {
+        let root = std::env::var_os(crate::installed_runtimes::QUALIFIED_DEV_RUNTIME_ROOT_ENV)
+            .expect("the qualified DEV runtime root is explicit");
+        let root = PathBuf::from(root);
+        assert_eq!(binary_path().unwrap(), root.join("camilladsp"));
+
+        let mut command = std::process::Command::new("true");
+        crate::installed_runtimes::configure_camilla(&mut command, &root);
+        let env = command.get_envs().filter_map(|(key, value)| {
+            Some((key.to_string_lossy().into_owned(), value?.to_string_lossy().into_owned()))
+        }).collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(env.get("LD_LIBRARY_PATH").map(String::as_str), Some(root.join("lib/camilla").to_str().unwrap()));
+        assert_eq!(env.get("PIPEWIRE_MODULE_DIR").map(String::as_str), Some(root.join("lib/pipewire-0.3").to_str().unwrap()));
+        assert_eq!(env.get("SPA_PLUGIN_DIR").map(String::as_str), Some(root.join("lib/spa-0.2").to_str().unwrap()));
+        assert_eq!(env.get("PIPEWIRE_CONFIG_DIR").map(String::as_str), Some(root.join("share/pipewire").to_str().unwrap()));
+    }
+}
+
 struct Session {
     reference: bool,
     comparison: Option<comparison::Active>,

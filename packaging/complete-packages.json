@@ -10,9 +10,11 @@
       "bytes": 83413924,
       "payload_files": 171,
       "descriptor": "packaging/private-runtimes.json",
-      "descriptor_sha256": "1929d2b73360e67cd8d5ada4f785acf8f6af1b0877f3bd3c8f71375b723ab6d4",
-      "baseline_descriptor": "packaging/qualified-0.5.4/ubuntu-arch.runtime.json",
-      "baseline_descriptor_sha256": "ad27855332a39f0433cd038813fd5c71ced64cf22fb293e22dd7f24281d94769"
+      "descriptor_sha256": "571eaa13b5348aa205b74ee703054920980c28ff10e635e8ddffcd1ccbee471c",
+      "baseline_descriptor": "packaging/qualified-0.5.4/historical/ubuntu-arch.runtime.json",
+      "baseline_descriptor_sha256": "ad27855332a39f0433cd038813fd5c71ced64cf22fb293e22dd7f24281d94769",
+      "runtime_payload_manifest": "packaging/qualified-0.5.4/ubuntu.payload.json",
+      "runtime_payload_manifest_sha256": "6f63c237167943c2297fe0c6b3353722d170f5c63baa0328169ba8686b0d1c99"
     },
     "fedora": {
       "filename": "sonante-0.5.5-10.x86_64.rpm",
@@ -21,9 +23,11 @@
       "bytes": 82896717,
       "payload_files": 174,
       "descriptor": "packaging/qualified-0.5.4/fedora.runtime.json",
-      "descriptor_sha256": "c93f1ac2dc06a8dcee5101858381efc265c3907e50dc2a334a11d293a21cf02f",
-      "baseline_descriptor": "packaging/qualified-0.5.4/fedora.runtime.json",
-      "baseline_descriptor_sha256": "c93f1ac2dc06a8dcee5101858381efc265c3907e50dc2a334a11d293a21cf02f"
+      "descriptor_sha256": "d6ac0c69f22c1c2dfba168a3cac208acc73962f01cbbb3eba666333bd17f5300",
+      "baseline_descriptor": "packaging/qualified-0.5.4/historical/fedora.runtime.json",
+      "baseline_descriptor_sha256": "c93f1ac2dc06a8dcee5101858381efc265c3907e50dc2a334a11d293a21cf02f",
+      "runtime_payload_manifest": "packaging/qualified-0.5.4/fedora.payload.json",
+      "runtime_payload_manifest_sha256": "70f83729f50642c2779ea4d65c3a3a2751f927d5892814f83441a2619575e3ac"
     },
     "arch": {
       "filename": "sonante-0.5.5-10-x86_64.pkg.tar.zst",
@@ -32,9 +36,11 @@
       "bytes": 102845158,
       "payload_files": 171,
       "descriptor": "packaging/arch-private-runtimes.json",
-      "descriptor_sha256": "7339e38f334e1a4c798b687ec6a2727599fff63bc2be46210f3c81339bf0719c",
-      "baseline_descriptor": "packaging/qualified-0.5.4/ubuntu-arch.runtime.json",
-      "baseline_descriptor_sha256": "ad27855332a39f0433cd038813fd5c71ced64cf22fb293e22dd7f24281d94769"
+      "descriptor_sha256": "ef267928eeaf150fc3df8eb6d3381dcac8d6fd9e798f61c1769fb84d158beb61",
+      "baseline_descriptor": "packaging/qualified-0.5.4/historical/ubuntu-arch.runtime.json",
+      "baseline_descriptor_sha256": "ad27855332a39f0433cd038813fd5c71ced64cf22fb293e22dd7f24281d94769",
+      "runtime_payload_manifest": "packaging/qualified-0.5.4/arch.payload.json",
+      "runtime_payload_manifest_sha256": "002ae50e88f23c04f465a60a623d0e314fb5dcbbf57017e99575b851f8d3327e"
     }
   },
   "sources": [
@@ -43,6 +49,12 @@
       "url": "https://github.com/tiagoalam/Sonante/releases/download/v0.5.5/runtime-source-materials-consumer-clock.tar.zst",
       "sha256": "0b0f8a91f965711398a36b912b7ae8d193c1230622fd14d67f8c3a8c5e503af6",
       "bytes": 272635700
+    },
+    {
+      "filename": "runtime-source-materials-consumer-clock-dop-tail.tar.zst",
+      "sha256": "3dcc805de5a31a6522e23d5cc5e01c4cf574d6d7f59f8d0062c42fc2a30ed96a",
+      "bytes": 261809589,
+      "delivery": "private-runtime-bundle"
     },
     {
       "filename": "fedora-compat-source-materials-20261020.3.tar.zst",
@@ -58,7 +70,7 @@
     },
     {
       "filename": "libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
-      "url": "https://archive.ubuntu.com/ubuntu/pool/universe/libs/libssh2/libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20260922T090000Z/pool/universe/libs/libssh2/libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
       "sha256": "349febf164139d7b0433e16cfb91b763bc1a87c806b1fa9e584ac57e827f9d71",
       "bytes": 109942
     },
@@ -77,18 +89,18 @@
   ],
   "sources_by_variant": {
     "ubuntu": [
-      "runtime-source-materials-consumer-clock.tar.zst",
+      "runtime-source-materials-consumer-clock-dop-tail.tar.zst",
       "libshout3_2.4.5-1build3_amd64.deb",
       "libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
       "libsndio7.0_1.8.1-1.1_amd64.deb",
       "libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb"
     ],
     "fedora": [
-      "runtime-source-materials-consumer-clock.tar.zst",
+      "runtime-source-materials-consumer-clock-dop-tail.tar.zst",
       "fedora-compat-source-materials-20261020.3.tar.zst"
     ],
     "arch": [
-      "runtime-source-materials-consumer-clock.tar.zst",
+      "runtime-source-materials-consumer-clock-dop-tail.tar.zst",
       "libshout3_2.4.5-1build3_amd64.deb",
       "libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
       "libsndio7.0_1.8.1-1.1_amd64.deb",
@@ -147,7 +159,7 @@
       "filename": "libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
       "sha256": "349febf164139d7b0433e16cfb91b763bc1a87c806b1fa9e584ac57e827f9d71",
       "bytes": 109942,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/universe/libs/libssh2/libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20260922T090000Z/pool/universe/libs/libssh2/libssh2-1_1.10.0-3ubuntu0.1_amd64.deb",
       "archive_library": "usr/lib/x86_64-linux-gnu/libssh2.so.1.0.1",
       "license_source": "usr/share/doc/libssh2-1/copyright",
       "license_destination": "usr/share/licenses/sonante/runtimes/compatibility/libssh2-1/copyright",

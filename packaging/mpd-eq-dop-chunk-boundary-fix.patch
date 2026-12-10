@@ -1,0 +1,157 @@
+--- a/src/pcm/Convert.hxx
++++ b/src/pcm/Convert.hxx
+@@ -37,6 +37,7 @@
+ 	const AudioFormat src_format;
+ 	bool sonante_dop_guard = false;
+ 	std::vector<std::byte> dop_pending, dop_output;
++	std::vector<std::size_t> dop_chunks;
+ 
+ 	bool enable_resampler, enable_format, enable_channels;
+ 
+@@ -44,6 +45,8 @@
+ 	bool dsd2pcm_float;
+ #endif
+ 
++	std::span<const std::byte> ConvertPcm(std::span<const std::byte> src);
++
+ public:
+ 
+ 	/**
+--- a/src/pcm/Convert.cxx
++++ b/src/pcm/Convert.cxx
+@@ -176,6 +176,7 @@
+ {
+ 	dop_pending.clear();
+ 	dop_output.clear();
++	dop_chunks.clear();
+ 	if (enable_resampler)
+ 		resampler.Reset();
+ 
+@@ -185,28 +186,57 @@
+ }
+ 
+ std::span<const std::byte>
++PcmConvert::ConvertPcm(std::span<const std::byte> buffer)
++{
++	if (enable_resampler)
++		buffer = resampler.Resample(buffer);
++
++	if (enable_format)
++		buffer = format_converter.Convert(buffer);
++
++	if (enable_channels)
++		buffer = channels_converter.Convert(buffer);
++
++	return buffer;
++}
++
++std::span<const std::byte>
+ PcmConvert::GuardDoP(std::span<const std::byte> src)
+ {
+ 	if (!sonante_dop_guard)
+ 		return src;
+ 
++	if (src.empty())
++		return {};
++
+ 	const size_t frame_size = sample_format_size(src_format.format) * src_format.channels;
+ 	if (src.size() % frame_size != 0)
+ 		throw std::runtime_error("SONANTE_EQ_PCM_FRAME_INVALID");
+ 	dop_pending.insert(dop_pending.end(), src.begin(), src.end());
++	dop_chunks.push_back(src.size());
+ 	const size_t frames = dop_pending.size() / frame_size;
+ 
+-	/* Keep a bounded look-behind so a marker run split at a decoder chunk or
+-	   FIFO write boundary is decided before either piece reaches the resampler. */
++	/* Inspect across decoder chunks, but keep each original chunk intact when
++	   feeding the existing resampler.  The tail stays pending until 31 later
++	   frames make a cross-boundary 32-frame DoP run decidable. */
+ 	if (IsDoPSequence(dop_pending, frames, frame_size, src_format.format,
+ 			  src_format.channels, DOP_CONFIRMATION_FRAMES))
+ 		throw std::runtime_error("SONANTE_EQ_DOP_UNSUPPORTED");
+ 
+-	const size_t safe_frames = frames > DOP_CONFIRMATION_FRAMES - 1
+-		? frames - (DOP_CONFIRMATION_FRAMES - 1) : 0;
+-	const size_t safe_bytes = safe_frames * frame_size;
+-	dop_output.assign(dop_pending.begin(), dop_pending.begin() + safe_bytes);
+-	dop_pending.erase(dop_pending.begin(), dop_pending.begin() + safe_bytes);
++	dop_output.clear();
++	while (!dop_chunks.empty()) {
++		const size_t chunk_size = dop_chunks.front();
++		assert(chunk_size <= dop_pending.size());
++		const size_t lookahead_frames = (dop_pending.size() - chunk_size) / frame_size;
++		if (lookahead_frames < DOP_CONFIRMATION_FRAMES - 1)
++			break;
++
++		const auto chunk = std::span<const std::byte>(dop_pending.data(), chunk_size);
++		const auto converted = ConvertPcm(chunk);
++		dop_output.insert(dop_output.end(), converted.begin(), converted.end());
++		dop_pending.erase(dop_pending.begin(), dop_pending.begin() + chunk_size);
++		dop_chunks.erase(dop_chunks.begin());
++	}
+ 	return dop_output;
+ }
+ 
+@@ -223,25 +253,13 @@
+ 		if (d.data() == nullptr)
+ 			throw std::runtime_error("DSD to PCM conversion failed");
+ 
+-		buffer = d;
++		return ConvertPcm(d);
+ 	}
+ #endif
+-	if (src_format.format != SampleFormat::DSD) {
+-		buffer = GuardDoP(buffer);
+-		if (buffer.empty())
+-			return {};
+-	}
+-
+-	if (enable_resampler)
+-		buffer = resampler.Resample(buffer);
+-
+-	if (enable_format)
+-		buffer = format_converter.Convert(buffer);
++	if (sonante_dop_guard)
++		return GuardDoP(buffer);
+ 
+-	if (enable_channels)
+-		buffer = channels_converter.Convert(buffer);
+-
+-	return buffer;
++	return ConvertPcm(buffer);
+ }
+ 
+ std::span<const std::byte>
+@@ -254,19 +272,20 @@
+ 			dop_pending, frames, frame_size, src_format.format,
+ 			src_format.channels, 8))
+ 			throw std::runtime_error("SONANTE_EQ_DOP_UNSUPPORTED");
+-		dop_output = std::move(dop_pending);
+-		dop_pending.clear();
+-		auto buffered = std::span<const std::byte>(dop_output);
+-		std::span<const std::byte> converted = buffered;
+-		if (enable_resampler)
+-			converted = resampler.Resample(buffered);
+-		if (converted.data() != nullptr && !converted.empty()) {
+-			if (enable_format)
+-				converted = format_converter.Convert(converted);
+-			if (enable_channels)
+-				converted = channels_converter.Convert(converted);
+-			return converted;
++
++		dop_output.clear();
++		while (!dop_chunks.empty()) {
++			const size_t chunk_size = dop_chunks.front();
++			assert(chunk_size <= dop_pending.size());
++			const auto chunk = std::span<const std::byte>(dop_pending.data(), chunk_size);
++			const auto converted = ConvertPcm(chunk);
++			dop_output.insert(dop_output.end(), converted.begin(), converted.end());
++			dop_pending.erase(dop_pending.begin(), dop_pending.begin() + chunk_size);
++			dop_chunks.erase(dop_chunks.begin());
+ 		}
++		assert(dop_pending.empty());
++		if (!dop_output.empty())
++			return dop_output;
+ 	}
+ 	if (enable_resampler) {
+ 		auto buffer = resampler.Flush();

@@ -20,7 +20,7 @@ fn strict_regression_failed_recovery_fences_queue_after_owner_release() {
             let before = serde_json::to_string(&engine.queue).unwrap();
             let resolved = engine.capture_device_switch_queue().unwrap()
                 .bind_resolved_uris(vec!["a.flac".into(), "b.flac".into()]).unwrap();
-            let snapshot = Some(DeviceSwitchSnapshot { queue_index: 1, elapsed: 30.0, state });
+            let snapshot = Some(DeviceSwitchSnapshot { queue_index: 1, elapsed: 30.0, state, selected_track: true });
             let selection = if state == PlaybackState::Stopped { "" } else { "play 1\n" };
             let batch = format!("command_list_begin\nclear\nadd \"a.flac\"\nadd \"b.flac\"\n{selection}command_list_end");
             let mut script = vec![(batch.clone(), Some("ACK [50@2] {add} unavailable\n".into()))];
@@ -58,7 +58,7 @@ fn strict_regression_partial_position_is_distinct_from_complete_success() {
     let engine = fixture();
     let mut commands = Vec::new();
     let result = engine.restore_after_device_switch_with(
-        Some(DeviceSwitchSnapshot { queue_index: 1, elapsed: 30.0, state: PlaybackState::Paused }),
+        Some(DeviceSwitchSnapshot { queue_index: 1, elapsed: 30.0, state: PlaybackState::Paused, selected_track: true }),
         &["a.flac".into(), "b.flac".into()], &mut |command| {
             commands.push(command.to_string());
             if command.starts_with("seekcur") { Err("ACK [5@0] {seekcur} Not seekable".into()) }
@@ -106,7 +106,7 @@ fn partial_restore_caller_publishes_warning_without_rollback_or_extra_play() {
             let mut commands = Vec::new();
             let mut seeks = 0;
             let result = engine.restore_after_device_switch_with(
-                Some(DeviceSwitchSnapshot { queue_index: 1, elapsed: 30.0, state }),
+                Some(DeviceSwitchSnapshot { queue_index: 1, elapsed: 30.0, state, selected_track: true }),
                 &["a.flac".into(), "b.flac".into()], &mut |command| {
                     commands.push(command.to_string());
                     if command.starts_with("seekcur") {
@@ -142,7 +142,7 @@ fn recovery_proved_by_same_owner_stages_paused_cursor_and_failed_queue_fences_it
         let mut engine = fixture();
         let resolved = engine.capture_device_switch_queue().unwrap()
             .bind_resolved_uris(vec!["a.flac".into(), "b.flac".into()]).unwrap();
-        let snapshot = Some(DeviceSwitchSnapshot { queue_index: 1, elapsed: 30.0, state: PlaybackState::Paused });
+        let snapshot = Some(DeviceSwitchSnapshot { queue_index: 1, elapsed: 30.0, state: PlaybackState::Paused, selected_track: true });
         // Rollback stages the queue without opening an output. The fake server
         // accepts exactly one batch, so Play/Seek/Pause cannot satisfy this test.
         let batch = "command_list_begin\nclear\nadd \"a.flac\"\nadd \"b.flac\"\ncommand_list_end";

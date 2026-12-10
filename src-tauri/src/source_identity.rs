@@ -25,7 +25,7 @@ use std::io::{Read, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 const NAME: &str = "local-source-identities.json";
 const LOCK: &str = "local-source-identities.lock";
@@ -1471,12 +1471,18 @@ impl ReadonlyDirectory {
     pub(crate) fn open(path: &Path) -> Result<Self, ()> {
         if !path.is_absolute() { return Err(()); }
         let before = fs::symlink_metadata(path).map_err(|_| ())?;
-        if !before.is_dir() { return Err(()); }
+        Self::open_from_observation(path, &before)
+    }
+    /// Reuses a caller's no-follow observation of this exact path. The opened
+    /// descriptor must still match it, then the normal descriptor/path
+    /// revalidation remains mandatory before the directory is accepted.
+    pub(crate) fn open_from_observation(path: &Path, before: &fs::Metadata) -> Result<Self, ()> {
+        if !path.is_absolute() || !before.is_dir() { return Err(()); }
         let file = OpenOptions::new().read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
             .open(path).map_err(|_| ())?;
         let stamp = ReadonlyStamp::of(&file.metadata().map_err(|_| ())?);
-        if stamp != ReadonlyStamp::of(&before) { return Err(()); }
+        if stamp != ReadonlyStamp::of(before) { return Err(()); }
         let result = Self { file, path: path.into(), stamp };
         result.revalidate()?;
         Ok(result)
@@ -1624,16 +1630,57 @@ pub(crate) struct ReadonlyIdentitySnapshot {
 }
 impl ReadonlyIdentitySnapshot {
     pub(crate) fn open(library: &Path) -> Result<Self, ()> {
+        Self::open_measured(library, &mut None)
+    }
+    pub(crate) fn open_for_startup(
+        library: &Path,
+        meter: &mut crate::local_diagnostics::LedgerReadMeter,
+    ) -> Result<Self, ()> {
+        Self::open_measured(library, &mut Some(meter))
+    }
+    fn open_measured(
+        library: &Path,
+        meter: &mut Option<&mut crate::local_diagnostics::LedgerReadMeter>,
+    ) -> Result<Self, ()> {
         let parent=ReadonlyDirectory::open(library.parent().ok_or(())?)?;
-        let ledger=ReadonlyBoundedFile::open(&parent, NAME, MAX_BYTES, true)?;
+        let started = meter.is_some().then(Instant::now);
+        let ledger_result = ReadonlyBoundedFile::open(&parent, NAME, MAX_BYTES, true);
+        if let (Some(meter), Some(started)) = (meter.as_deref_mut(), started) {
+            meter.record(
+                started.elapsed(),
+                ledger_result.as_ref().ok().map(|ledger| ledger.bytes().len()),
+            );
+        }
+        let ledger=ledger_result?;
         let anchor=ReadonlyBoundedFile::open(&parent, LOCK, 32, true)?;
         let registry:Registry=readonly_unique_json(ledger.bytes())?;
         registry.validate().map_err(|_| ())?;
         if anchor.bytes()!=registry.namespace.as_bytes() { return Err(()); }
-        let s=Self {parent, ledger, anchor, registry}; s.revalidate()?; Ok(s)
+        let s=Self {parent, ledger, anchor, registry}; s.revalidate_measured(meter)?; Ok(s)
     }
     pub(crate) fn revalidate(&self) -> Result<(), ()> {
-        self.ledger.revalidate(&self.parent)?; self.anchor.revalidate(&self.parent)
+        self.revalidate_measured(&mut None)
+    }
+    pub(crate) fn revalidate_for_startup(
+        &self,
+        meter: &mut crate::local_diagnostics::LedgerReadMeter,
+    ) -> Result<(), ()> {
+        self.revalidate_measured(&mut Some(meter))
+    }
+    fn revalidate_measured(
+        &self,
+        meter: &mut Option<&mut crate::local_diagnostics::LedgerReadMeter>,
+    ) -> Result<(), ()> {
+        let started = meter.is_some().then(Instant::now);
+        let result = self.ledger.revalidate(&self.parent);
+        if let (Some(meter), Some(started)) = (meter.as_deref_mut(), started) {
+            meter.record(
+                started.elapsed(),
+                result.as_ref().ok().map(|_| self.ledger.bytes().len()),
+            );
+        }
+        result?;
+        self.anchor.revalidate(&self.parent)
     }
     /// Addition playback may atomically replace queue_cache.json beside the
     /// ledger. Reopen only the SAME profile inode and unchanged ledger/anchor;
@@ -1658,22 +1705,58 @@ impl ReadonlyIdentitySnapshot {
     }
     /// No other root is touched, and no error string or raw Origin escapes.
     pub(crate) fn observe(&self, id:&str) -> Result<ReadonlyOriginObservation, ()> {
+        self.observe_measured(id, &mut None, &mut None)
+    }
+    pub(crate) fn observe_for_startup(
+        &self,
+        id: &str,
+        meter: &mut crate::local_diagnostics::LedgerReadMeter,
+        mut origin_meter: Option<&mut crate::local_diagnostics::OriginObservationMeter>,
+    ) -> Result<ReadonlyOriginObservation, ()> {
+        self.observe_measured(id, &mut Some(meter), &mut origin_meter)
+    }
+    fn observe_measured(
+        &self,
+        id: &str,
+        meter: &mut Option<&mut crate::local_diagnostics::LedgerReadMeter>,
+        origin_meter: &mut Option<&mut crate::local_diagnostics::OriginObservationMeter>,
+    ) -> Result<ReadonlyOriginObservation, ()> {
         use ReadonlyOriginObservation::*;
-        self.revalidate()?;
+        self.revalidate_measured(meter)?;
         let r=self.registry.ids.get(id).ok_or(())?;
         let root=r.root.as_ref().ok_or(())?; let expected=r.origin.as_ref().ok_or(())?;
         fn classify(e:std::io::Error)->ReadonlyOriginObservation {
             match e.kind() { std::io::ErrorKind::NotFound=>NotFound,
                 std::io::ErrorKind::PermissionDenied=>PermissionDenied, _=>IoError }
         }
-        let m=match fs::symlink_metadata(root) { Ok(m)=>m, Err(e)=>return Ok(classify(e)) };
+        let metadata_started = origin_meter.is_some().then(Instant::now);
+        let metadata_result = fs::symlink_metadata(root);
+        if let (Some(meter), Some(started)) = (origin_meter.as_deref_mut(), metadata_started) {
+            meter.record(crate::local_diagnostics::OriginObservationOperation::RootMetadata, started.elapsed());
+        }
+        let m=match metadata_result { Ok(m)=>m, Err(e)=>return Ok(classify(e)) };
         if !m.is_dir() { return Ok(Conflict); }
-        if let Err(e)=fs::read_dir(root) { return Ok(classify(e)); }
-        let current=Origin::capture(root).map_err(|_| ())?;
+        let directory_started = origin_meter.is_some().then(Instant::now);
+        let directory_result = fs::read_dir(root).map(drop);
+        if let (Some(meter), Some(started)) = (origin_meter.as_deref_mut(), directory_started) {
+            meter.record(crate::local_diagnostics::OriginObservationOperation::RootDirectory, started.elapsed());
+        }
+        if let Err(e)=directory_result { return Ok(classify(e)); }
+        let capture_started = origin_meter.is_some().then(Instant::now);
+        let current_result = Origin::capture(root);
+        if let (Some(meter), Some(started)) = (origin_meter.as_deref_mut(), capture_started) {
+            meter.record(crate::local_diagnostics::OriginObservationOperation::OriginCapture, started.elapsed());
+        }
+        let current=current_result.map_err(|_| ())?;
         if !expected.matches_active(&current) { return Ok(Conflict); }
         // Repeat actual D03 capture after access check; do not trust first observation.
-        let after=Origin::capture(root).map_err(|_| ())?;
+        let capture_started = origin_meter.is_some().then(Instant::now);
+        let after_result = Origin::capture(root);
+        if let (Some(meter), Some(started)) = (origin_meter.as_deref_mut(), capture_started) {
+            meter.record(crate::local_diagnostics::OriginObservationOperation::OriginCapture, started.elapsed());
+        }
+        let after=after_result.map_err(|_| ())?;
         if !expected.matches_active(&after) || !current.matches_active(&after) { return Ok(Conflict); }
-        self.revalidate()?; Ok(Available)
+        self.revalidate_measured(meter)?; Ok(Available)
     }
 }

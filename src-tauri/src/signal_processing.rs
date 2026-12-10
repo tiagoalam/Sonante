@@ -45,7 +45,7 @@ fn parse_transport(lines: &[String]) -> Option<OutputTransport> {
         .collect();
     for (index, start) in starts.iter().enumerate() {
         let group = &lines[*start..starts.get(index + 1).copied().unwrap_or(lines.len())];
-        if value(group, "outputname") == Some("Sonante Output")
+        if matches!(value(group, "outputname"), Some("Sonante Output" | "Sonante Shared"))
             && value(group, "plugin") == Some("alsa")
             && value(group, "outputenabled") == Some("1")
         {

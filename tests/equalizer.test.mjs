@@ -259,6 +259,29 @@ test('availability recheck in the editor preserves draft changes and never activ
  h.unmount();
 });
 
+test('the Equalizer reports a socket gap as a transition and keeps terminal errors visible', async () => {
+ const h = host({ get: async () => catalog() });
+ h.render();
+ await flush();
+
+ const reload = i18n.t('equalizer.reload');
+ const staleDsp = { ...off, revision: 1, phase: 'error', error: 'continuity_lost' };
+ const changing = h.render({ transitioning: true, available: false, runtime: staleDsp });
+ assert.equal(by(changing, reload), undefined);
+ assert.equal(nodes(changing, n => n.props['data-eq-state'] === 'transitioning')[0]?.props.children,
+  i18n.t('audioExperience.status.changing'));
+
+ const active = { ...off, revision: 2, phase: 'active', in_path: true, verified: true };
+ assert.equal(by(h.render({ transitioning: false, available: true, runtime: active }), reload), undefined);
+
+ const unavailable = h.render({ transitioning: false, available: false });
+ assert.ok(by(unavailable, reload), 'an unresolved observation remains visible after the operation');
+ const failed = h.render({ transitioning: false, available: true, runtime: staleDsp });
+ assert.equal(nodes(failed, n => n.props['data-eq-diagnostic'])[0]?.props.children,
+  i18n.t('equalizer.diagnosticCode', { code: 'continuity_lost' }));
+ h.unmount();
+});
+
 test('PulseAudio activation restriction preserves routed bypass and unrelated preset errors',async()=>{
  const calls=[];const p=math.flatPreset();
  const active={...off,revision:5,phase:'active',applied:p,verified:true,in_path:true};
@@ -314,4 +337,45 @@ test('Equalizer presents preset management in the single editor page and keeps d
  const restored=nodes(tree,n=>n.type==='input'&&n.props?.type==='range'&&n.props?.['aria-label']===i18n.t('equalizer.preamp'))[0];
  assert.equal(restored.props.value,0);assert.equal(applied.length,0);
  h.unmount();
+});
+
+test("coordinated editor applies a selected preset only after EQ is confirmed", async () => {
+ const data=catalog(), preset={...math.flatPreset(),id:'saved',name:'Saved',preamp_db:-3};
+ data.config.user_presets=[preset];
+ const events=[];
+ const h=host({get:async()=>data,
+  edit:async(_revision,edit)=>{events.push(edit.action);data.config.active_preset=edit.reference;return data},
+  apply:async(enabled,draft)=>{events.push([enabled,draft.id]);return {runtime:{...off,revision:2,verified:true,in_path:true,phase:'active',applied:draft}}}
+ });
+ const props=(active,busy=false)=>({shared:active,coordinated:{active,busy,switchMode:()=>events.push('switch')}});
+ h.render(props(false));await flush();
+ let tree=h.render(props(false));
+ assert.equal(by(tree,i18n.t('equalizer.apply')).props.disabled,true);
+ const select=nodes(tree,n=>n.type==='select'&&n.props['aria-label']===i18n.t('equalizer.preset'))[0];
+ select.props.onChange({target:{value:JSON.stringify({kind:'user',id:preset.id})}});
+ await flush();
+ assert.deepEqual(events,['select']);
+ tree=h.render(props(true,true));
+ assert.equal(by(tree,i18n.t('equalizer.apply')).props.disabled,true);
+ tree=h.render(props(true));
+ assert.equal(by(tree,i18n.t('equalizer.apply')).props.disabled,false);
+ by(tree,i18n.t('equalizer.apply')).props.onClick();await flush();
+ assert.deepEqual(events,['select',[true,preset.id]]);
+ tree=h.render(props(false));
+ assert.equal(h.states[0].config.active_preset.id,preset.id);
+ assert.equal(by(tree,i18n.t('equalizer.apply')).props.disabled,true);
+ h.unmount();
+});
+
+test('coordinate mode IPC sends the selected mode and optional explicit DSD authorization', async () => {
+ const calls=[];
+ const {equalizerService: service}=compile('services/equalizer.ts',{
+  '@tauri-apps/api/core':{invoke:async (...args)=>calls.push(args)},
+ });
+ await service.coordinateMode('direct');
+ await service.coordinateMode('equalizer',true);
+ assert.deepEqual(calls,[
+  ['coordinate_audio_mode',{mode:'direct',dsdToPcmAuthorized:null}],
+  ['coordinate_audio_mode',{mode:'equalizer',dsdToPcmAuthorized:true}],
+ ]);
 });

@@ -1,0 +1,345 @@
+import hashlib
+import importlib
+import json
+import os
+import platform
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+distribution = importlib.import_module('distribution_packages')
+legacy = importlib.import_module('complete-packages')
+
+
+def native_aarch64_available():
+    return (platform.machine().lower() in ('aarch64', 'arm64')
+            and all(shutil.which(tool) for tool in ('cc', 'readelf')))
+
+
+class DistributionPackagesTest(unittest.TestCase):
+    @unittest.skipUnless(os.geteuid() == 0, 'Run in a root-mapped user namespace')
+    def test_deb_preinst_checks_existing_runtime_ancestry(self):
+        script = distribution.ROOT / 'packaging/distribution-0.8.2/deb-runtime-preinst'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            usr = root / 'usr'
+            lib = usr / 'lib'
+            lib.mkdir(parents=True, mode=0o755)
+            usr.chmod(0o775)
+            lib.chmod(0o775)
+            env = dict(os.environ, DPKG_ROOT=directory)
+
+            def preinst(action):
+                return subprocess.run(['sh', script, action], env=env,
+                                      text=True, capture_output=True)
+
+            for action in ('install', 'upgrade'):
+                with self.subTest(action=action):
+                    result = preinst(action)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f'{usr} (uid=0 mode=775)', result.stderr)
+            self.assertEqual(usr.stat().st_mode & 0o777, 0o775)
+            usr.chmod(0o755)
+            self.assertIn(f'{lib} (uid=0 mode=775)', preinst('install').stderr)
+            lib.chmod(0o755)
+            self.assertEqual(preinst('install').returncode, 0)
+            runtime = lib / 'sonante'
+            runtime.symlink_to(lib, target_is_directory=True)
+            self.assertIn(f'{runtime} (symbolic link)', preinst('install').stderr)
+            runtime.unlink()
+            runtime.mkdir()
+            runtime.chmod(0o777)
+            self.assertIn(f'{runtime} (uid=0 mode=777)', preinst('install').stderr)
+            runtime.chmod(0o755)
+            self.assertEqual(preinst('upgrade').returncode, 0)
+
+    def build_native_aarch64_application(self, root, descriptor):
+        source = root / 'fixture.c'
+        app = root / 'fixture-sonante'
+        source.write_text(
+            'typedef struct ssl_method_st SSL_METHOD;\n'
+            'typedef struct ssl_ctx_st SSL_CTX;\n'
+            'extern const SSL_METHOD *TLS_method(void);\n'
+            'extern SSL_CTX *SSL_CTX_new(const SSL_METHOD *);\n'
+            'extern void SSL_CTX_free(SSL_CTX *);\n'
+            'extern unsigned long OpenSSL_version_num(void);\n'
+            'int main(void) { SSL_CTX *ctx = SSL_CTX_new(TLS_method()); '
+            'if (ctx) SSL_CTX_free(ctx); return OpenSSL_version_num() == 0; }\n'
+        )
+        subprocess.run([
+            'cc', str(source), '-Wl,--no-as-needed', '-l:libssl.so.3', '-l:libcrypto.so.3',
+            '-o', str(app),
+        ], check=True, capture_output=True)
+        with app.open('ab') as stream:
+            stream.write(descriptor)
+            stream.write(b'/index.html')
+        dynamic = legacy.run('readelf', '-dW', app)
+        versions = legacy.run('readelf', '-VW', app)
+        needed = sorted(set(re.findall(r'\(NEEDED\).*?\[([^\]]+)\]', dynamic)))
+        required_versions = versions.partition('Version needs section')[2]
+        symbols = sorted(set(re.findall(
+            r'Name: ((?:GLIBC(?:XX)?|CXXABI|OPENSSL)_[\w.]+)', required_versions)))
+        return app, {'needed': needed, 'version_needs': symbols}
+
+    def test_target_selects_expected_profile_without_legacy_eq(self):
+        for target, (arch, profile) in distribution.TARGETS.items():
+            with self.subTest(target=target):
+                descriptor, manifest = distribution.runtime.descriptor(arch, profile)
+                self.assertIn(arch.encode(), descriptor)
+                self.assertNotIn(manifest['binaries']['mpd-eq'][:10],
+                                 ('6b9cb9820c', 'd221749bbc'))
+                self.assertEqual('lib/libnettle.so.8' in manifest['resources']['mpd-direct'],
+                                 profile == 'arch')
+
+    def test_layout_dispatch_is_architecture_specific(self):
+        with patch.object(distribution.runtime, 'stage') as stage:
+            distribution.stage_runtime('deb-arm64', Path('in'), Path('out'))
+            stage.assert_called_once_with('aarch64', 'linux', Path('in'), Path('out'))
+
+    def test_receipt_binds_profile_and_material_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = {'sources.tar.zst': b'sources', 'notice.txt': b'notice'}
+            for name, data in files.items():
+                (root / name).write_bytes(data)
+            pins = {'mpd-eq': 'fixture'}
+            receipt = {'schema': 1, 'target': 'deb-arm64', 'manifest_sha256': 'fixture',
+                       'binaries': pins, 'materials': {n: hashlib.sha256(d).hexdigest() for n, d in files.items()},
+                       'source_archives': ['sources.tar.zst'], 'notices': ['notice.txt']}
+            distribution.validate_materials(receipt, root, 'deb-arm64', 'fixture', pins, legacy)
+            with self.assertRaisesRegex(ValueError, 'does not match'):
+                distribution.validate_materials(receipt, root, 'deb-amd64', 'fixture', pins, legacy)
+            (root / 'notice.txt').write_bytes(b'tampered')
+            with self.assertRaisesRegex(ValueError, 'hash mismatch'):
+                distribution.validate_materials(receipt, root, 'deb-arm64', 'fixture', pins, legacy)
+
+    def test_unapproved_receipt_blocks_before_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt = root / 'receipt.json'
+            receipt.write_text('{}')
+            output = root / 'out'
+            result = subprocess.run([
+                sys.executable, str(distribution.ROOT / 'scripts/complete-packages.py'), 'distribution',
+                '--target', 'deb-arm64', '--runtime', str(root), '--output', str(output),
+                '--receipt', str(receipt), '--app', str(root / 'sonante'),
+            ], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('No matching reviewed redistribution receipt', result.stderr)
+            self.assertFalse(output.exists())
+
+    @unittest.skipUnless(native_aarch64_available(), 'Native AArch64 compiler and readelf required')
+    def test_deb_arm64_application_validation_uses_native_aarch64_elf(self):
+        descriptor, _ = distribution.runtime.descriptor('aarch64', 'linux')
+        with tempfile.TemporaryDirectory(prefix='sonante-arm64-app-check-') as directory:
+            root = Path(directory)
+            app, reviewed = self.build_native_aarch64_application(root, descriptor)
+            self.assertIn('libssl.so.3', reviewed['needed'])
+            self.assertIn('libcrypto.so.3', reviewed['needed'])
+            self.assertTrue(any(item.startswith('OPENSSL_3.') for item in reviewed['version_needs']))
+            distribution.validate_application(app, 'aarch64', descriptor, reviewed, legacy)
+
+            wrong_arch = root / 'wrong-architecture'
+            data = bytearray(app.read_bytes())
+            data[18:20] = (62).to_bytes(2, 'little')
+            wrong_arch.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, 'Wrong application ELF architecture'):
+                distribution.validate_application(wrong_arch, 'aarch64', descriptor, reviewed, legacy)
+
+    @unittest.skipUnless(native_aarch64_available(), 'Native AArch64 compiler and readelf required')
+    def test_deb_arm64_requires_reviewed_alsa_profile_before_staging(self):
+        descriptor, manifest = distribution.runtime.descriptor('aarch64', 'linux')
+        with tempfile.TemporaryDirectory(prefix='sonante-arm64-receipt-gate-') as directory:
+            root = Path(directory)
+            materials = root / 'materials'
+            materials.mkdir()
+            app, reviewed = self.build_native_aarch64_application(root, descriptor)
+            material_bytes = {'sources.tar.zst': b'fixture corresponding sources',
+                              'copyrights.txt': b'fixture license notices'}
+            for name, data in material_bytes.items():
+                (materials / name).write_bytes(data)
+            receipt = {
+                'schema': 1,
+                'target': 'deb-arm64',
+                'manifest_sha256': hashlib.sha256(descriptor).hexdigest(),
+                'binaries': manifest['binaries'],
+                'application_sha256': legacy.digest(app),
+                'application_elf': reviewed,
+                'materials': {name: hashlib.sha256(data).hexdigest()
+                              for name, data in material_bytes.items()},
+                'source_archives': ['sources.tar.zst'],
+                'notices': ['copyrights.txt'],
+                'deb_depends': 'alsa-utils, libc6, libwebkit2gtk-4.1-0, libasound2, '
+                               'libssl3t64 (>= 3.2.0)',
+                'alsa_card_profile_package': 'alsa-ucm-conf',
+            }
+            receipt_path = materials / 'receipt.json'
+            receipt_path.write_text(json.dumps(receipt))
+
+            distribution_root = root / 'repo'
+            config = distribution_root / 'packaging/distribution-0.8.2'
+            config.mkdir(parents=True)
+            (config / 'redistribution.json').write_text(json.dumps({
+                'approved_receipts': {'deb-arm64': legacy.digest(receipt_path)},
+            }))
+            output = root / 'output'
+            args = type('Args', (), {
+                'target': 'deb-arm64',
+                'runtime': root / 'unused-runtime',
+                'output': output,
+                'receipt': receipt_path,
+                'app': app,
+                'revision': '1',
+                'layout_only': False,
+                'baseline': None,
+            })()
+            with patch.object(distribution, 'ROOT', distribution_root):
+                with self.assertRaisesRegex(ValueError, 'ARM64 needs a reviewed ALSA card-profile provider'):
+                    distribution.assemble(args, legacy)
+            self.assertFalse(output.exists())
+
+    def test_deb_arm64_depends_covers_private_curl_openssl_floor(self):
+        valid = {
+            'deb_depends': 'alsa-ucm-conf, libc6, libwebkit2gtk-4.1-0, libasound2, '
+                           'libssl3t64 (>= 3.2.0)',
+            'alsa_card_profile_package': 'alsa-ucm-conf',
+        }
+        distribution.validate_deb_dependencies('deb-arm64', valid)
+        for depends in (
+            'alsa-ucm-conf, libc6, libwebkit2gtk-4.1-0, libasound2, libssl3t64 (>= 3.0.0)',
+            'alsa-ucm-conf, libc6, libwebkit2gtk-4.1-0, libasound2, libssl3',
+        ):
+            with self.subTest(depends=depends), self.assertRaisesRegex(
+                    ValueError, 'libssl3t64 >= 3.2.0'):
+                distribution.validate_deb_dependencies('deb-arm64', {
+                    **valid, 'deb_depends': depends,
+                })
+
+    @unittest.skipUnless(native_aarch64_available() and shutil.which('dpkg-deb'),
+                         'Native AArch64 compiler, readelf and dpkg-deb required')
+    def test_deb_arm64_fixture_assembly_checks_metadata_payload_and_modes(self):
+        descriptor, manifest = distribution.runtime.descriptor('aarch64', 'linux')
+        with tempfile.TemporaryDirectory(prefix='sonante-arm64-deb-fixture-') as directory:
+            root = Path(directory)
+            repository = root / 'repository'
+            materials = repository / 'materials'
+            materials.mkdir(parents=True)
+            app, reviewed = self.build_native_aarch64_application(root, descriptor)
+
+            source_files = {
+                'sonante-arch/sonante.desktop': b'fixture desktop file',
+                'src-tauri/icons/icon.png': b'fixture icon bytes',
+                'packaging/debian-copyright': b'fixture copyright',
+                'LICENSE': b'fixture license',
+                'THIRD_PARTY_NOTICES': b'fixture notices',
+                'packaging/distribution-0.8.2/deb-runtime-preinst': (
+                    distribution.ROOT / 'packaging/distribution-0.8.2/deb-runtime-preinst'
+                ).read_bytes(),
+            }
+            for name, data in source_files.items():
+                path = repository / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            material_files = {
+                'sources.tar.zst': b'fixture source archive',
+                'copyrights.txt': b'fixture runtime notices',
+            }
+            for name, data in material_files.items():
+                (materials / name).write_bytes(data)
+            receipt = {
+                'schema': 1,
+                'target': 'deb-arm64',
+                'manifest_sha256': hashlib.sha256(descriptor).hexdigest(),
+                'binaries': manifest['binaries'],
+                'application_sha256': legacy.digest(app),
+                'application_elf': reviewed,
+                'materials': {name: hashlib.sha256(data).hexdigest()
+                              for name, data in material_files.items()},
+                'source_archives': ['sources.tar.zst'],
+                'notices': ['copyrights.txt'],
+                'deb_depends': 'alsa-ucm-conf, libc6 (>= 2.39), libwebkit2gtk-4.1-0, '
+                               'libasound2t64, libssl3t64 (>= 3.2.0)',
+                'alsa_card_profile_package': 'alsa-ucm-conf',
+            }
+            receipt_path = materials / 'receipt.json'
+            receipt_path.write_text(json.dumps(receipt))
+            config = repository / 'packaging/distribution-0.8.2'
+            (config / 'redistribution.json').write_text(json.dumps({
+                'approved_receipts': {'deb-arm64': legacy.digest(receipt_path)},
+            }))
+
+            def stage_native_fixture(architecture, profile, source, destination):
+                self.assertEqual((architecture, profile), ('aarch64', 'linux'))
+                destination.mkdir(parents=True)
+                runtime_root = destination / distribution.runtime.INSTALL_ROOT
+                for name in sorted(manifest['binaries']):
+                    path = runtime_root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    elf = bytearray(64)
+                    elf[:7] = b'\x7fELF\x02\x01\x01'
+                    elf[18:20] = (183).to_bytes(2, 'little')
+                    path.write_bytes(elf)
+                    path.chmod(0o755)
+                resources = {
+                    name for group in manifest['resources'].values() for name in group
+                }
+                for name in sorted(resources):
+                    path = runtime_root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b'fixture runtime resource')
+                    path.chmod(0o644)
+                manifest_path = runtime_root / 'manifest.json'
+                manifest_path.write_bytes(descriptor)
+                manifest_path.chmod(0o644)
+                (destination / 'DISTRIBUTION_BLOCKED').write_text('test fixture\n')
+                return hashlib.sha256(descriptor).hexdigest()
+
+            output = root / 'candidate-output'
+            args = type('Args', (), {
+                'target': 'deb-arm64',
+                'runtime': root / 'unused-runtime',
+                'output': output,
+                'receipt': receipt_path,
+                'app': app,
+                'revision': '1',
+                'layout_only': False,
+                'baseline': None,
+            })()
+            real_legacy_run = legacy.run
+
+            def fixture_legacy_run(*command):
+                if command[:2] == ('git', '-C') and Path(command[2]) == repository:
+                    return '1\n'
+                return real_legacy_run(*command)
+
+            with patch.object(distribution, 'ROOT', repository), \
+                    patch.object(distribution.runtime, 'stage', side_effect=stage_native_fixture), \
+                    patch.object(legacy, 'run', side_effect=fixture_legacy_run):
+                result = distribution.assemble(args, legacy)
+
+            package = Path(result['package'])
+            self.assertTrue(package.is_file())
+            control = root / 'control'
+            subprocess.run(['dpkg-deb', '-e', package, control], check=True)
+            preinst = control / 'preinst'
+            self.assertEqual(preinst.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(preinst.read_bytes(), source_files[
+                'packaging/distribution-0.8.2/deb-runtime-preinst'])
+            self.assertEqual(legacy.run('dpkg-deb', '-f', package, 'Architecture').strip(), 'arm64')
+            self.assertEqual(legacy.run('dpkg-deb', '-f', package, 'Version').strip(), '0.8.2-1')
+            self.assertIn('libssl3t64 (>= 3.2.0)',
+                          legacy.run('dpkg-deb', '-f', package, 'Depends'))
+            payload, _ = legacy.inspect_package(package, 'ubuntu')
+            self.assertEqual(payload['usr/bin/sonante']['sha256'], legacy.digest(app))
+            self.assertEqual(payload['usr/share/licenses/sonante/runtimes/copyrights.txt']['sha256'],
+                             hashlib.sha256(material_files['copyrights.txt']).hexdigest())
+            self.assertEqual(payload['usr/share/doc/sonante/runtime-source-receipt.json']['sha256'],
+                             legacy.digest(receipt_path))
+            self.assertEqual(legacy.digest(output / 'sources.tar.zst'),
+                             hashlib.sha256(material_files['sources.tar.zst']).hexdigest())

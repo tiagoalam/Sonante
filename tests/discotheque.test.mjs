@@ -41,7 +41,8 @@ test('shared integration keeps existing source cards and collection availability
   assert.match(read('components/NavidromeView.tsx'),/onReachEnd=.*feed\.more/);
   assert.match(read('components/LocalBrowserView.tsx'),/preferFullArtwork=\{carousel\?\.focused\}/);
   assert.match(read('components/PersonalCollectionArtwork.tsx'),/undefined, current, false, preferFullArtwork/);
-  assert.match(read('components/VirtualAlbumGrid.tsx'),/shelf \? <div className="album-shelf-item">/);
+  assert.match(read('components/VirtualAlbumGrid.tsx'),/className="album-shelf-row grid/);
+  assert.match(read('components/VirtualAlbumGrid.tsx'),/className="album-shelf-item"/);
   assert.match(read('components/discotheque.css'),/album-shelf-row::before/);
 });
 

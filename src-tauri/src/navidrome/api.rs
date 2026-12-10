@@ -336,6 +336,11 @@ pub async fn request(
 ) -> Result<Value, String> {
     Ok(request_counted(client, credentials, endpoint, params).await?.0)
 }
+pub(super) async fn set_song_star(client: &Client, credentials: &Credentials, id: &str, enabled: bool, permitted: impl Fn() -> bool) -> Result<(), String> {
+    if !self::id(id) { return Err(INVALID.into()); }
+    request_guarded(client, credentials, if enabled { "star" } else { "unstar" }, &[("id", id.into())], Duration::from_secs(5), permitted).await?;
+    Ok(())
+}
 pub async fn request_counted(client: &Client, credentials: &Credentials, endpoint: &str, params: &[(&str, String)]) -> Result<(Value, Option<usize>), String> {
     request_counted_with_timeout(client, credentials, endpoint, params, Duration::from_secs(15))
         .await
@@ -347,7 +352,14 @@ async fn request_counted_with_timeout(
     params: &[(&str, String)],
     timeout: Duration,
 ) -> Result<(Value, Option<usize>), String> {
+    request_guarded(client, credentials, endpoint, params, timeout, || true).await
+}
+async fn request_guarded(
+    client: &Client, credentials: &Credentials, endpoint: &str, params: &[(&str, String)],
+    timeout: Duration, permitted: impl Fn() -> bool,
+) -> Result<(Value, Option<usize>), String> {
     loop {
+        if !permitted() { return Err(super::CHANGED.into()); }
         let version_index = credentials.api_version_index.load(Ordering::Acquire);
         let response = client
             .get(credentials.url_at(endpoint, params, version_index)?)
@@ -390,6 +402,8 @@ pub struct Album {
     pub id: String,
     pub title: String,
     pub artist: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_id: Option<String>,
     pub year: Option<u32>,
     pub cover_id: Option<String>,
     pub song_count: Option<u32>,
@@ -399,6 +413,7 @@ pub fn album(value: &Value) -> Result<Album, String> {
         id: text(value.get("id"), true)?,
         title: text(value.get("name"), true)?,
         artist: text(value.get("artist"), false)?,
+        artist_id: value["artistId"].as_str().filter(|artist_id| id(artist_id)).map(str::to_owned),
         year: value["year"]
             .as_u64()
             .filter(|n| *n <= 9999)
@@ -419,6 +434,7 @@ pub fn album(value: &Value) -> Result<Album, String> {
 }
 #[derive(Clone, Serialize)]
 pub struct Song {
+    pub starred: bool,
     pub id: String,
     pub title: String,
     pub artist: String,
@@ -441,6 +457,11 @@ pub fn songs(value: &Value) -> Result<Vec<Song>, String> {
         .iter()
         .map(|v| {
             let song = Song {
+                starred: match v.get("starred") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::String(value)) if !value.is_empty() && value.len() <= 48 => true,
+                    _ => return Err(PROTOCOL.into()),
+                },
                 id: text(v.get("id"), true)?,
                 title: text(v.get("title"), true)?,
                 artist: if v["artist"].as_str().is_some_and(|v| !v.trim().is_empty()) {
@@ -594,6 +615,34 @@ mod tests {
         assert!(!id(""));
         assert!(!id("\u{7f}control"));
         assert!(!id(&"x".repeat(193)));
+    }
+    #[tokio::test]
+    async fn remote_song_stars_use_only_a_configured_origin_and_an_encoded_song_id() {
+        let ack = r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#;
+        let (server, requests) = fixture_server(vec![ack.into(),ack.into()]).await;
+        let mut credentials = credentials();
+        credentials.server = server;
+        let http = client().unwrap();
+        for enabled in [true,false] { set_song_star(&http, &credentials, "fake/song?x=1", enabled, || true).await.unwrap(); }
+        let requests = requests.await.unwrap();
+        for (request, action) in requests.iter().zip(["star","unstar"]) {
+            assert!(request.starts_with(&format!("GET /music/rest/{action}.view?")));
+            assert!(request.contains("id=fake%2Fsong%3Fx%3D1"));
+            assert!(!request.contains("secret?token"));
+        }
+        let row = serde_json::json!({"song":[{"id":"1","title":"Example","starred":"2026-01-01T00:00:00Z"},{"id":"2","title":"Other"}]});
+        let parsed = songs(&row).unwrap();
+        assert!(parsed[0].starred && !parsed[1].starred);
+    }
+    #[tokio::test]
+    async fn remote_song_star_stops_negotiation_when_connection_retires() {
+        let reject = r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":30}}}"#;
+        let (server, requests) = fixture_server(vec![reject.into()]).await;
+        let mut c = credentials();
+        c.server = server;
+        let first = std::cell::Cell::new(true);
+        assert_eq!(set_song_star(&client().unwrap(), &c, "s", true, || first.replace(false)).await.unwrap_err(),super::super::CHANGED);
+        assert_eq!(requests.await.unwrap().len(),1);
     }
     #[tokio::test]
     async fn open_subsonic_capabilities_are_public_and_api_key_is_used_only_when_advertised() {

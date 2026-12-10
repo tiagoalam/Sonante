@@ -1,15 +1,17 @@
 {
   "name": "sonante",
   "private": true,
-  "version": "0.7.4",
+  "version": "0.8.2",
   "license": "GPL-3.0-only",
   "type": "module",
   "scripts": {
     "dev": "vite --configLoader runner",
     "build": "tsc && vite build --configLoader runner",
-    "test:frontend": "node --test src/utils/*.test.mjs tests/*.test.mjs",
+    "build:remote": "tsc -p tsconfig.remote.json && vite build --config vite.remote.config.ts",
+    "test:remote": "node --experimental-strip-types --test src-tauri/remote-web-ui/tests/*.test.mjs",
+    "test:frontend": "node --experimental-strip-types --test src/utils/*.test.mjs tests/*.test.mjs src-tauri/remote-web-ui/tests/*.test.mjs",
     "preview": "vite preview",
-    "tauri": "node scripts/tauri-dev.mjs",
+    "tauri": "tauri",
     "build:windows-preview": "tsc -p windows/tsconfig.json && vite build --config windows/vite.config.ts"
   },
   "dependencies": {
@@ -20,7 +22,8 @@
     "lucide-react": "^1.48.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
-    "react-i18next": "^17.0.15"
+    "react-i18next": "^17.0.15",
+    "react-virtuoso": "4.18.24"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",

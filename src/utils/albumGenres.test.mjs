@@ -281,19 +281,22 @@ test("Local genre page reuses the virtual grid and real album identities, isolat
   const album = { id: "opaque/cue", folder_path: "A/Album", genres: ["Jazz"] }, calls = [], cards = [];
   const grid = props => { calls.push(props); return React.createElement("div", null, props.items.map(item => React.cloneElement(props.renderItem(item), { key: props.getItemKey(item) }))); };
   const base = { AlbumCatalog: grid, albumPresentation:{layout:"grid",coverSize:"medium"}, LocalAlbumCard: props => { cards.push(props); return React.createElement("span", null, props.album.id); },
-    activeGenre: "jazz", genreAlbums: [album], activeSourceId: "opaque", albumSearch: "", albumSortMode: "album-asc",
+    activeGenre: "jazz", genreAlbums: [album], activeSourceId: "opaque", albumSearch: "", albumSortMode: "album-asc", isApplianceLibraryRoot: false,
     scrollContainer: {}, favoriteIds: new Set(), handleToggleFavoriteLocal() {}, handleSelectAlbum() {}, handlePlayEntireAlbum() {},
     catalog: { albums: [album], loading: false, loaded: true, error: null, mpdBusy: false, saveBlocked: false },
     artworkBlocked: false, metadataMode: false, sqliteBacked: false, isPlaybackAvailable: true, onlineArtworkEnabled: false, isLibraryUpdating: false, emptyCatalogState: "ready", genreOptions: deriveAlbumGenres([album]), isLocalAlbumFavorite: () => false, setSelectedGenre() {} };
   assert.match(renderToStaticMarkup(renderGenreBranch(localSource, "viewMode", ') : viewMode === "years" ? (', base)), /opaque\/cue/);
   assert.equal(calls[0].items[0], album);
   assert.equal(calls[0].getItemKey(album), album.id);
+  assert.equal(calls[0].applianceGrid, false);
   assert.equal(cards[0].readEnabled, true);
   assert.equal(cards[0].isLibraryUpdating, false);
   const root = renderGenreBranch(localSource, "viewMode", ') : viewMode === "years" ? (', { ...base, activeGenre: null });
   assert.match(renderToStaticMarkup(root), /Jazz/);
   assert.equal(calls.length, 1, "summary cards do not render album cards or request their artwork");
   assert.equal(cards.length, 1);
+  renderToStaticMarkup(renderGenreBranch(localSource, "viewMode", ') : viewMode === "years" ? (', { ...base, isApplianceLibraryRoot: true }));
+  assert.equal(calls.at(-1).applianceGrid, true, "Appliance uses its wider responsive album grid");
   for (const bindings of [
     { ...base, catalog: { ...base.catalog, albums: [], presentationAlbums: [album], loaded: false }, artworkBlocked: true },
     { ...base, metadataMode: true, artworkBlocked: true },

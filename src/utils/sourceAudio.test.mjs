@@ -11,6 +11,7 @@ import i18next from 'i18next';
 import {sourceAudioBadge,albumAudioBadge,PlayerSourceReader} from './sourceAudio.ts';
 import {requiresDeviceVolumeControl} from './signalPath.ts';
 import {currentMediaKey} from './playerNavigation.ts';
+import * as playbackNoticeHelpers from './playbackNoticePresentation.ts';
 const flush=async()=>{for(let i=0;i<40;i++)await Promise.resolve();};
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return{resolve,reject,promise};};
 const pcm=(extra={})=>({provenance:'local',codec:'FLAC',compression:'lossless',sample_type:'integer',sample_rate:96000,bit_depth:24,dsd_level:null,revision:'fixture-r1',...extra});
@@ -52,7 +53,7 @@ test('source unavailable/mismatched results never publish or retry until identit
 });
 
 const i18n=i18next.createInstance();await i18n.init({lng:'en',resources:Object.fromEntries(['en','pt-BR'].map(lng=>[lng,{translation:JSON.parse(readFileSync(new URL(`../locales/${lng}.json`,import.meta.url)))}]))});
-const deps={'./TrackLyrics':{TrackLyrics:()=>null},'./SleepTimerControl':{SleepTimerControl:()=>null},'../utils/nowPlayingLayout':layoutHelpers,'./NowPlayingImmersive':{NowPlayingImmersive:({children})=>React.createElement('main',null,children)},'./NowPlayingLayoutPicker':{NowPlayingLayoutPicker:()=>null},'./visualizer/PsychoVisualizer':{PsychoVisualizer:()=>null},'../utils/signalPath':{...directVolumeHelpers,requiresDeviceVolumeControl},react:{...React,default:React},'react/jsx-runtime':await import('react/jsx-runtime'),'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'lucide-react':icons,'../utils/sourceAudio':{sourceAudioBadge,albumAudioBadge},'../utils/playerNavigation':{currentMediaKey}};
+const deps={'./TrackLyrics':{TrackLyrics:()=>null},'./SleepTimerControl':{SleepTimerControl:()=>null},'../utils/nowPlayingLayout':layoutHelpers,'../utils/playbackNoticePresentation':playbackNoticeHelpers,'./NowPlayingImmersive':{NowPlayingImmersive:({children})=>React.createElement('main',null,children)},'./NowPlayingLayoutPicker':{NowPlayingLayoutPicker:()=>null},'./visualizer/PsychoVisualizer':{PsychoVisualizer:()=>null},'../utils/signalPath':{...directVolumeHelpers,requiresDeviceVolumeControl},react:{...React,default:React},'react/jsx-runtime':await import('react/jsx-runtime'),'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'lucide-react':icons,'../utils/sourceAudio':{sourceAudioBadge,albumAudioBadge},'../utils/playerNavigation':{currentMediaKey}};
 const compile=(path,extra={})=>{const out={};new Function('require','exports',ts.transpileModule(readFileSync(new URL(path,import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2020}}).outputText)(name=>{assert.ok(name in extra||name in deps,name);return extra[name]??deps[name];},out);return out;};
 const {SourceAudioBadges}=compile('../components/SourceAudioBadges.tsx');deps['./SourceAudioBadges']={SourceAudioBadges};
 const hooks={...React,default:React,useEffect(){},useState:v=>[v,()=>{}],useRef:v=>({current:v})};

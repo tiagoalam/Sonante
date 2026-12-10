@@ -388,6 +388,45 @@ fn thumbnail(bytes: &[u8], extension: &str) -> Option<String> {
     Some(format!("data:image/png;base64,{}", STANDARD.encode(png)))
 }
 
+/// Create a bounded JPEG presentation image on the caller's worker thread.
+/// Source artwork is capped at 4096 pixels per edge before GdkPixbuf decodes
+/// it; the output preserves aspect ratio and never exceeds `max_edge`.
+pub(crate) fn thumbnail_jpeg_bytes(bytes: &[u8], max_edge: u32) -> Option<Vec<u8>> {
+    let kind = if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "jpeg"
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "webp"
+    } else {
+        return None;
+    };
+    if max_edge == 0 {
+        return None;
+    }
+    let (width, height) = dimensions(bytes, kind)?;
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return None;
+    }
+    let loader = gdk_pixbuf::PixbufLoader::with_type(kind).ok()?;
+    let valid = std::rc::Rc::new(std::cell::Cell::new(false));
+    let checked = valid.clone();
+    loader.connect_size_prepared(move |loader, w, h| {
+        checked.set(w > 0 && h > 0 && w <= 4096 && h <= 4096);
+        let ratio = f64::from(max_edge) / f64::from(w.max(h).max(1));
+        let scale = ratio.min(1.0);
+        loader.set_size(
+            (f64::from(w) * scale).round().max(1.0) as i32,
+            (f64::from(h) * scale).round().max(1.0) as i32,
+        );
+    });
+    if loader.write(bytes).is_err() || loader.close().is_err() || !valid.get() {
+        return None;
+    }
+    let image = loader.pixbuf()?;
+    image.save_to_bufferv("jpeg", &[("quality", "88")]).ok()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -451,6 +490,22 @@ pub(crate) mod tests {
         let image = gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, 2, 2).unwrap();
         image.fill(0xff0000ff);
         image.save_to_bufferv("png", &[]).unwrap()
+    }
+    #[test]
+    fn persistent_thumbnail_is_jpeg_with_aspect_ratio_and_maximum_edge() {
+        let source =
+            gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, 1200, 600).unwrap();
+        source.fill(0xc04020ff);
+        let png = source.save_to_bufferv("png", &[]).unwrap();
+        let jpeg = thumbnail_jpeg_bytes(&png, 512).unwrap();
+        assert!(jpeg.starts_with(&[0xff, 0xd8, 0xff]));
+        let loader = gdk_pixbuf::PixbufLoader::with_type("jpeg").unwrap();
+        loader.write(&jpeg).unwrap();
+        loader.close().unwrap();
+        let decoded = loader.pixbuf().unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (512, 256));
+        assert!(thumbnail_jpeg_bytes(&png, 0).is_none());
+        assert!(thumbnail_jpeg_bytes(b"not an image", 512).is_none());
     }
     #[test]
     fn preview_artwork_publication_binds_exact_generation_and_prepublication_source_identity() {

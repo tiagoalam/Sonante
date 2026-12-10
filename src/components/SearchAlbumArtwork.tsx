@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Disc3 } from "lucide-react";
 import type { SearchRow } from "../utils/unifiedSearch";
 import { PlexImage } from "./PlexImage";
-import { Artwork as NavidromeArtwork } from "./NavidromeView";
+import { Artwork as NavidromeArtwork } from "./NavidromeArtwork";
 import { localArtworkResolver, localAlbumThumbnails } from "../utils/localArtworkSession";
 import { logError } from "../utils/frontendDiagnostics";
 
@@ -15,13 +15,14 @@ function Placeholder() {
   return <Disc3 size={22} aria-hidden="true" />;
 }
 
-export function LocalSearchAlbumArtwork({ album, active, localReady, sqliteBacked, onlineArtworkEnabled, isLibraryUpdating }: {
+export function LocalSearchAlbumArtwork({ album, active, localReady, sqliteBacked, onlineArtworkEnabled, isLibraryUpdating, className = frame }: {
   album: Extract<AlbumRow, { source: "local" }>['album'];
   active: boolean;
   localReady: boolean;
   sqliteBacked: boolean;
   onlineArtworkEnabled: boolean;
   isLibraryUpdating: boolean;
+  className?: string;
 }) {
   const initialCover = localAlbumThumbnails.get(album) ?? localArtworkResolver.get(album.id);
   const [state, setState] = useState<{ album: typeof album; cover: string | null; failed: boolean }>(() => ({ album, cover: initialCover, failed: false }));
@@ -67,7 +68,7 @@ export function LocalSearchAlbumArtwork({ album, active, localReady, sqliteBacke
     return () => { live = false; };
   }, [album, active, localReady, visible, cover, failed, sqliteBacked, onlineArtworkEnabled, isLibraryUpdating]);
 
-  return <span ref={container} className={frame}>
+  return <span ref={container} className={className}>
     {visible && cover && !failed
       ? <img src={cover} alt="" className={image} onError={() => setState({ album, cover: null, failed: true })} />
       : <Placeholder />}

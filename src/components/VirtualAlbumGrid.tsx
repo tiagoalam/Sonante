@@ -6,10 +6,22 @@ import React, {
   useState,
 } from "react";
 import {
-  isVirtualGridMeasurementReady,
-  virtualGridIndexPosition,
-  virtualGridMetrics,
-} from "../utils/virtualGrid";
+  Virtuoso,
+  VirtuosoGrid,
+  type ListRange,
+  type VirtuosoGridHandle,
+  type VirtuosoHandle,
+} from "react-virtuoso";
+import {
+  recordGridLayoutMeasurement,
+  recordGridRender,
+  recordGridResize,
+  recordGridScroll,
+  recordGridWindowStable,
+  recordGridWindowUpdate,
+  type GridDiagnosticMode,
+} from "../utils/gridDiagnostics";
+import "./discotheque.css";
 
 const MINIMUM_CARD_WIDTH = 170;
 const GRID_GAP = 24;
@@ -25,170 +37,209 @@ export interface VirtualAlbumGridProps<T> {
   renderItem: (item: T) => React.ReactNode;
   scrollContainer: HTMLElement | null;
   resetKey?: string;
+  diagnosticMode?: GridDiagnosticMode;
+  onReachEnd?: () => void;
 }
 
 export interface VirtualAlbumGridHandle {
   scrollToIndex: (index: number) => void;
 }
 
-interface ViewportMeasurement {
-  width: number;
-  height: number;
-  scrollOffset: number;
+interface GridLayout {
+  columns: number;
+  cardWidth: number;
+  cardHeight: number;
 }
 
-function VirtualAlbumGridComponent<T>({
-  items,
-  minimumCardWidth = MINIMUM_CARD_WIDTH,
-  shelf = false,
-  cardExtraHeight = CARD_TEXT_HEIGHT,
-  getItemKey,
-  renderItem,
-  scrollContainer,
-  resetKey,
-}: VirtualAlbumGridProps<T>, ref: React.ForwardedRef<VirtualAlbumGridHandle>) {
-  const gridRef = useRef<HTMLDivElement>(null);
-  const frameRef = useRef<number | null>(null);
+function layoutForWidth(width: number, minimumCardWidth: number, cardExtraHeight: number): GridLayout {
+  const safeWidth = Math.max(0, Number.isFinite(width) ? width : 0);
+  const safeMinimum = Number.isFinite(minimumCardWidth) && minimumCardWidth > 0
+    ? minimumCardWidth : MINIMUM_CARD_WIDTH;
+  const columns = Math.max(1, Math.floor((safeWidth + GRID_GAP) / (safeMinimum + GRID_GAP)));
+  const cardWidth = Math.max(0, (safeWidth - GRID_GAP * (columns - 1)) / columns);
+  return { columns, cardWidth, cardHeight: cardWidth + Math.max(0, cardExtraHeight) };
+}
+
+const sameLayout = (left: GridLayout, right: GridLayout) =>
+  left.columns === right.columns && left.cardWidth === right.cardWidth && left.cardHeight === right.cardHeight;
+
+function VirtualAlbumGridComponent<T>(
+  {
+    items,
+    minimumCardWidth = MINIMUM_CARD_WIDTH,
+    shelf = false,
+    cardExtraHeight = CARD_TEXT_HEIGHT,
+    getItemKey,
+    renderItem,
+    scrollContainer,
+    resetKey,
+    diagnosticMode,
+    onReachEnd,
+  }: VirtualAlbumGridProps<T>,
+  ref: React.ForwardedRef<VirtualAlbumGridHandle>,
+) {
+  if (diagnosticMode !== undefined) recordGridRender();
+
+  const rootRef = useRef<HTMLDivElement>(null);
+  const gridVirtualizerRef = useRef<VirtuosoGridHandle>(null);
+  const rowVirtualizerRef = useRef<VirtuosoHandle>(null);
   const pendingIndexRef = useRef<number | null>(null);
   const previousResetKey = useRef(resetKey);
-  const [viewport, setViewport] = useState<ViewportMeasurement>({
-    width: 0,
-    height: 0,
-    scrollOffset: 0,
-  });
+  const previousRangeRef = useRef<ListRange | null>(null);
+  const [layout, setLayout] = useState<GridLayout>(() => layoutForWidth(minimumCardWidth, minimumCardWidth, cardExtraHeight));
 
-  const measure = useCallback((grid: HTMLElement, container: HTMLElement) => {
-    const gridRect = grid.getBoundingClientRect();
-    const scrollRect = container.getBoundingClientRect();
-    const next = {
-      width: grid.clientWidth,
-      height: container.clientHeight,
-      scrollOffset: Math.max(0, scrollRect.top - gridRect.top),
-    };
-    if (!isVirtualGridMeasurementReady(next.width, next.height)) return;
-
-    setViewport((current) => (
-      current.width === next.width
-      && current.height === next.height
-      && current.scrollOffset === next.scrollOffset
-        ? current
-        : next
-    ));
-  }, []);
+  const measureLayout = useCallback(() => {
+    const width = rootRef.current?.clientWidth ?? 0;
+    if (width <= 0) return;
+    const next = layoutForWidth(width, minimumCardWidth, cardExtraHeight);
+    setLayout((current) => {
+      if (sameLayout(current, next)) return current;
+      recordGridLayoutMeasurement();
+      return next;
+    });
+  }, [cardExtraHeight, minimumCardWidth]);
 
   useLayoutEffect(() => {
-    const grid = gridRef.current;
-    if (!grid || !scrollContainer) return;
+    measureLayout();
+    const root = rootRef.current;
+    if (!root || typeof ResizeObserver === "undefined") return;
+    let previousWidth = root.clientWidth;
+    const observer = new ResizeObserver(() => {
+      const nextWidth = root.clientWidth;
+      if (nextWidth === previousWidth) return;
+      previousWidth = nextWidth;
+      if (diagnosticMode !== undefined) recordGridResize();
+      measureLayout();
+    });
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [diagnosticMode, measureLayout]);
 
-    measure(grid, scrollContainer);
-    const scheduleMeasure = () => {
-      if (frameRef.current !== null) return;
-      frameRef.current = requestAnimationFrame(() => {
-        frameRef.current = null;
-        measure(grid, scrollContainer);
-      });
-    };
-    const resizeObserver = new ResizeObserver(scheduleMeasure);
-    resizeObserver.observe(grid);
-    resizeObserver.observe(scrollContainer);
-    scrollContainer.addEventListener("scroll", scheduleMeasure, { passive: true });
+  useLayoutEffect(() => {
+    if (diagnosticMode === undefined || !scrollContainer) return;
+    const onScroll = () => recordGridScroll();
+    scrollContainer.addEventListener("scroll", onScroll, { passive: true });
+    return () => scrollContainer.removeEventListener("scroll", onScroll);
+  }, [diagnosticMode, scrollContainer]);
 
-    return () => {
-      scrollContainer.removeEventListener("scroll", scheduleMeasure);
-      resizeObserver.disconnect();
-      if (frameRef.current !== null) {
-        cancelAnimationFrame(frameRef.current);
-        frameRef.current = null;
+  const scrollToIndex = useCallback((requestedIndex: number) => {
+    if (items.length === 0 || !Number.isFinite(requestedIndex)) return;
+    const index = Math.max(0, Math.min(items.length - 1, Math.trunc(requestedIndex)));
+    if (shelf) {
+      if (!rowVirtualizerRef.current) {
+        pendingIndexRef.current = index;
+        return;
       }
-    };
-  }, [measure, scrollContainer]);
-
-  useLayoutEffect(() => {
-    if (previousResetKey.current === resetKey) return;
-
-    const grid = gridRef.current;
-    if (!grid || !scrollContainer) return;
-    previousResetKey.current = resetKey;
-    const gridTop = grid.getBoundingClientRect().top;
-    const scrollTop = scrollContainer.getBoundingClientRect().top;
-    scrollContainer.scrollTop = Math.max(0, scrollContainer.scrollTop + gridTop - scrollTop);
-    measure(grid, scrollContainer);
-  }, [measure, resetKey, scrollContainer]);
-
-  const measurementReady = isVirtualGridMeasurementReady(viewport.width, viewport.height);
-  const metrics = virtualGridMetrics({
-    itemCount: items.length,
-    containerWidth: viewport.width,
-    minimumColumnWidth: minimumCardWidth,
-    gap: GRID_GAP,
-    cardExtraHeight,
-    scrollOffset: viewport.scrollOffset,
-    viewportHeight: viewport.height,
-    overscanRows: OVERSCAN_ROWS,
-  });
-
-  const scrollToIndex = useCallback((index: number) => {
-    const grid = gridRef.current;
-    const position = virtualGridIndexPosition(
-      index,
-      items.length,
-      metrics.columnCount,
-      metrics.rowStride,
-    );
-    if (!measurementReady || !grid || !scrollContainer || !position) {
-      pendingIndexRef.current = Number.isFinite(index) && items.length > 0 ? index : null;
+      rowVirtualizerRef.current.scrollToIndex(Math.floor(index / layout.columns));
       return;
     }
-
-    pendingIndexRef.current = null;
-    const gridTop = grid.getBoundingClientRect().top;
-    const scrollTop = scrollContainer.getBoundingClientRect().top;
-    const gridOffset = scrollContainer.scrollTop + gridTop - scrollTop;
-    scrollContainer.scrollTop = Math.max(0, gridOffset + position.rowOffset);
-    measure(grid, scrollContainer);
-  }, [items.length, measure, measurementReady, metrics.columnCount, metrics.rowStride, scrollContainer]);
+    if (!gridVirtualizerRef.current) {
+      pendingIndexRef.current = index;
+      return;
+    }
+    gridVirtualizerRef.current.scrollToIndex({ index, align: "start" });
+  }, [items.length, layout.columns, shelf]);
 
   useImperativeHandle(ref, () => ({ scrollToIndex }), [scrollToIndex]);
 
   useLayoutEffect(() => {
-    if (!measurementReady || pendingIndexRef.current === null) return;
+    if (previousResetKey.current === resetKey) return;
+    previousResetKey.current = resetKey;
+    const root = rootRef.current;
+    if (!scrollContainer || !root) {
+      pendingIndexRef.current = 0;
+      return;
+    }
+    const rootTop = root.getBoundingClientRect().top;
+    const scrollTop = scrollContainer.getBoundingClientRect().top;
+    scrollContainer.scrollTop = Math.max(0, scrollContainer.scrollTop + rootTop - scrollTop);
+    scrollToIndex(0);
+  }, [resetKey, scrollContainer, scrollToIndex]);
+
+  useLayoutEffect(() => {
     const pendingIndex = pendingIndexRef.current;
+    if (pendingIndex === null || !scrollContainer) return;
+    if (shelf ? !rowVirtualizerRef.current : !gridVirtualizerRef.current) return;
     pendingIndexRef.current = null;
     scrollToIndex(pendingIndex);
-  }, [measurementReady, scrollToIndex]);
+  }, [items.length, layout.columns, scrollContainer, scrollToIndex, shelf]);
 
-  if (!measurementReady) {
-    return <div ref={gridRef} className="relative w-full" />;
-  }
+  const rangeChanged = useCallback((range: ListRange) => {
+    const previous = previousRangeRef.current;
+    if (previous?.startIndex === range.startIndex && previous.endIndex === range.endIndex) {
+      recordGridWindowStable();
+      return;
+    }
+    previousRangeRef.current = range;
+    recordGridWindowUpdate();
+  }, []);
 
-  const rows = [];
-  for (let rowIndex = metrics.startRow; rowIndex < metrics.endRow; rowIndex += 1) {
-    const firstItem = rowIndex * metrics.columnCount;
-    const rowItems = items.slice(firstItem, firstItem + metrics.columnCount);
-    rows.push(
-      <div
-        key={rowIndex}
-        className={`absolute left-0 grid w-full gap-6 ${shelf ? "album-shelf-row" : ""}`}
-        style={{
-          top: rowIndex * metrics.rowStride,
-          height: metrics.cardHeight,
-          gridTemplateColumns: `repeat(${metrics.columnCount}, minmax(0, 1fr))`,
-        }}
-      >
-        {rowItems.map((item) => (
-          <React.Fragment key={getItemKey(item)}>{shelf ? <div className="album-shelf-item">{renderItem(item)}</div> : renderItem(item)}</React.Fragment>
-        ))}
-      </div>,
+  const rootStyle = {
+    "--sonante-virtual-grid-columns": String(layout.columns),
+    "--sonante-virtual-grid-item-height": `${layout.cardHeight}px`,
+  } as React.CSSProperties;
+
+  if (!scrollContainer) return <div ref={rootRef} className="relative w-full" style={rootStyle} />;
+
+  if (shelf) {
+    return (
+      <div ref={rootRef} className="relative w-full" style={rootStyle}>
+        <Virtuoso
+          ref={rowVirtualizerRef}
+          customScrollParent={scrollContainer}
+          totalCount={Math.ceil(items.length / layout.columns)}
+          computeItemKey={(rowIndex) => {
+            const item = items[rowIndex * layout.columns];
+            return item === undefined ? rowIndex : getItemKey(item);
+          }}
+          itemContent={(rowIndex) => {
+            const start = rowIndex * layout.columns;
+            return (
+              <div
+                className="album-shelf-row grid w-full gap-6"
+                style={{
+                  height: layout.cardHeight,
+                  gridTemplateColumns: `repeat(${layout.columns}, minmax(0, 1fr))`,
+                }}
+              >
+                {items.slice(start, start + layout.columns).map((item, column) => (
+                  <div
+                    key={getItemKey(item)}
+                    data-grid-item-index={start + column}
+                    className="album-shelf-item"
+                  >
+                    {renderItem(item)}
+                  </div>
+                ))}
+              </div>
+            );
+          }}
+          increaseViewportBy={{ top: layout.cardHeight * OVERSCAN_ROWS, bottom: layout.cardHeight * OVERSCAN_ROWS }}
+          rangeChanged={rangeChanged}
+          endReached={onReachEnd}
+        />
+      </div>
     );
   }
 
   return (
-    <div
-      ref={gridRef}
-      className="relative w-full"
-      style={{ height: metrics.totalHeight }}
-    >
-      {rows}
+    <div ref={rootRef} className="relative w-full" style={rootStyle}>
+      <VirtuosoGrid
+        ref={gridVirtualizerRef}
+        data={items}
+        customScrollParent={scrollContainer}
+        computeItemKey={(_index, item) => getItemKey(item)}
+        itemContent={(_index, item) => (
+          <div data-grid-item-index={_index} className="h-full min-w-0">
+            {renderItem(item)}
+          </div>
+        )}
+        listClassName="sonante-virtual-album-grid-list"
+        itemClassName="sonante-virtual-album-grid-item"
+        increaseViewportBy={{ top: layout.cardHeight * OVERSCAN_ROWS, bottom: layout.cardHeight * OVERSCAN_ROWS }}
+        rangeChanged={rangeChanged}
+        endReached={onReachEnd}
+      />
     </div>
   );
 }

@@ -51,6 +51,13 @@ pub struct DirectVolumeChoice {
 fn is_false(value: &bool) -> bool { !*value }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinatedAudioMode {
+    Direct,
+    Equalizer,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub struct EnabledSources { pub local: bool, pub plex: bool, pub navidrome: bool }
 impl Default for EnabledSources {
     fn default() -> Self { Self { local: true, plex: true, navidrome: true } }
@@ -78,6 +85,13 @@ pub struct AppConfig {
     // Preserve the serialized shape used by legacy durable recovery fingerprints.
     #[serde(default, skip_serializing_if = "is_false")]
     pub direct_muted: bool,
+    // Missing means this profile still follows the historical Desktop restore
+    // rules. Only the coordinated mode operation writes this preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinated_audio_mode: Option<CoordinatedAudioMode>,
+    // Explicit consent for DSD-to-PCM conversion while coordinated EQ is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsd_to_pcm_authorized: Option<bool>,
     
     // Múltiplas pastas locais
     #[serde(default)]
@@ -141,6 +155,8 @@ impl Default for AppConfig {
             experimental_features: false,
             alsa_device: "default".to_string(),
             direct_volume_choice: None, direct_muted:false,
+            coordinated_audio_mode: None,
+            dsd_to_pcm_authorized: None,
             audio_output_type: "pipewire".to_string(),
             local_folders: Vec::new(),
             online_artwork_enabled: true,
@@ -294,6 +310,35 @@ mod tests {
             assert_eq!(decoded, simple);
             let mut restored = decoded; restored.usage_mode = UsageMode::Full;
             assert_eq!(restored, full);
+        }
+    }
+
+    #[test]
+    fn coordinated_audio_preferences_remain_optional_for_legacy_and_persist_when_selected() {
+        let legacy: AppConfig = serde_json::from_str(LEGACY_CONFIG).unwrap();
+        assert_eq!(legacy.coordinated_audio_mode, None);
+        assert_eq!(legacy.dsd_to_pcm_authorized, None);
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("coordinated_audio_mode"));
+        assert!(!legacy_json.contains("dsd_to_pcm_authorized"));
+
+        for (mode, authorized) in [
+            (CoordinatedAudioMode::Direct, Some(false)),
+            (CoordinatedAudioMode::Equalizer, Some(true)),
+        ] {
+            let mut selected = legacy.clone();
+            selected.coordinated_audio_mode = Some(mode);
+            selected.dsd_to_pcm_authorized = authorized;
+            let encoded = serde_json::to_vec(&selected).unwrap();
+            let reopened: AppConfig = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(reopened, selected);
+            let path = test_path();
+            selected.save_to_path(&path).unwrap();
+            let reopened = AppConfig::load_from_path(&path).unwrap();
+            assert_eq!(reopened.coordinated_audio_mode, selected.coordinated_audio_mode);
+            assert_eq!(reopened.dsd_to_pcm_authorized, selected.dsd_to_pcm_authorized);
+            assert_eq!(reopened.audio_output_type, selected.audio_output_type);
+            remove_test_path(&path);
         }
     }
 

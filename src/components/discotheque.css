@@ -23,5 +23,8 @@
 .album-shelf-item { position: relative; z-index: 1; align-self: end; min-width: 0; padding: 6px 7px 10px; }
 .album-shelf-item img { box-shadow: 0 5px 9px #0009; }
 .album-shelf-item .album-card-detail { display: none; }
+.sonante-virtual-album-grid-list { display: grid; grid-template-columns: repeat(var(--sonante-virtual-grid-columns, 1), minmax(0, 1fr)); column-gap: 24px; row-gap: 24px; align-content: start; width: 100%; }
+.sonante-virtual-album-grid-item { display: block; min-width: 0; height: var(--sonante-virtual-grid-item-height); box-sizing: border-box; }
+.sonante-virtual-album-grid-item > div { height: 100%; min-width: 0; }
 @media (max-width: 480px) { .album-carousel-item[data-position="-2"], .album-carousel-item[data-position="2"] { visibility: hidden; } }
 @media (prefers-reduced-motion: reduce) { .album-carousel-item, .album-carousel * { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; } }

@@ -12,12 +12,13 @@ import { artistPortraitInitials } from "../utils/artistInitials";
 import { localArtworkResolver, localAlbumThumbnails } from "../utils/localArtworkSession";
 import { ExploreGenreSlice } from "./ExploreGenreSlice";
 import { AlbumArtworkPlaceholder } from "./AlbumArtworkPlaceholder";
+import { ApplianceExploreToolbar, type ApplianceExploreNavigation } from "./appliance/ApplianceExploreToolbar";
 
 const genreIcons = { guitar: Guitar, piano: Piano, mic: Mic2, radio: Radio, headphones: Headphones, music: Music2, disc: Disc3, audio: AudioLines, playlist: ListMusic };
 
 export const ExploreAlbumCard: React.FC<{ entry: ExploreEntry; current: () => boolean; revision: number; active: boolean;
   onPlay?: (entry: ExploreEntry, current: () => boolean) => Promise<void>; isPlaybackAvailable?: boolean;
-  onlineArtworkEnabled?: boolean; artworkBlocked?: boolean; artworkOnly?: boolean; fallback?: React.ReactNode; sqliteBacked?: boolean; onOpen: () => void }> = ({ entry, current, revision, active, onPlay, isPlaybackAvailable = false, onlineArtworkEnabled = false, artworkBlocked = false, artworkOnly = false, fallback, sqliteBacked = false, onOpen }) => {
+  onlineArtworkEnabled?: boolean; artworkBlocked?: boolean; artworkOnly?: boolean; fallback?: React.ReactNode; sqliteBacked?: boolean; appliance?: boolean; onOpen: () => void }> = ({ entry, current, revision, active, onPlay, isPlaybackAvailable = false, onlineArtworkEnabled = false, artworkBlocked = false, artworkOnly = false, fallback, sqliteBacked = false, appliance = false, onOpen }) => {
   const { t } = useTranslation();
   const [cover, setCover] = useState<string | null>(() => localArtworkResolver.get(entry.album.id));
   const [phase, setPhase] = useState<"idle" | "loading" | "ready" | "missing" | "error">("idle");
@@ -101,7 +102,7 @@ export const ExploreAlbumCard: React.FC<{ entry: ExploreEntry; current: () => bo
       aria-label={`${entry.album.title || t("explore.untitled")} · ${entry.album.artist || t("explore.artistNotProvided")}`}
       className="absolute inset-0 rounded-xl focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:opacity-60" />
     {artwork}{queueActions.menu}{queueActions.notice}<span className="album-queue-trigger">{queueActions.trigger(albumRequest)}</span>
-    {onPlay && <div data-theme-surface="contrast" className="pointer-events-none absolute top-2 left-2 right-2 aspect-square rounded-lg bg-[var(--theme-surface-subtle,rgb(0_0_0_/_0.4))] opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity flex items-center justify-center">
+    {onPlay && <div data-theme-surface="contrast" data-appliance-explore-play={appliance ? "true" : undefined} className={`pointer-events-none absolute top-2 left-2 right-2 aspect-square rounded-lg ${appliance ? "bg-transparent opacity-100" : "bg-[var(--theme-surface-subtle,rgb(0_0_0_/_0.4))] opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"} transition-opacity flex items-center justify-center`}>
       <button type="button" onClick={handlePlay} disabled={!active || !sourcePlaybackAvailable || artworkBlocked || playing}
         aria-label={`${t("common.playAlbum")}: ${entry.album.title}`} title={t("common.playAlbum")}
         className="pointer-events-auto w-12 h-12 rounded-full bg-[#E5A00D] hover:bg-[#F5B01D] text-black flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-[color:var(--theme-border-soft,#ffffff)]">
@@ -213,6 +214,7 @@ interface Props {
   context: ExploreContext;
   active: boolean;
   sourceSelector?: React.ReactNode;
+  applianceNavigation?: ApplianceExploreNavigation;
   ensureLocal: () => void;
   isCurrent: (entry: ExploreEntry) => boolean;
   onOpen: (entry: ExploreEntry) => void;
@@ -227,7 +229,7 @@ interface Props {
   canRetryLocal?: boolean;
   loadingActivity?: "indexing" | "organizing" | null;
 }
-export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isCurrent, onOpen, onPlay, isPlaybackAvailable = false, sqliteBacked = false, sourceSelector, onlineArtworkEnabled = false, artworkBlocked = false, configurationReady = true, onConfigure, retryLocal, canRetryLocal = true, loadingActivity = null }) => {
+export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isCurrent, onOpen, onPlay, isPlaybackAvailable = false, sqliteBacked = false, sourceSelector, applianceNavigation, onlineArtworkEnabled = false, artworkBlocked = false, configurationReady = true, onConfigure, retryLocal, canRetryLocal = true, loadingActivity = null }) => {
   const { t } = useTranslation();
   const session = useMemo(() => createExploreSession(), []);
   session.syncContext(configurationReady ? context : { ...context, local: { ...context.local, state: "loading" } }, active, false);
@@ -260,12 +262,17 @@ export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isC
     const before = session.getSnapshot(); session.renew();
     if (session.getSnapshot() !== before) Object.keys(shelfPositions.current).forEach(id => { shelfPositions.current[id] = 0; });
   };
+  const canShowRenew = !slice && (waiting || selected.length > 0);
+  const applianceToolbar = applianceNavigation && <ApplianceExploreToolbar {...applianceNavigation} librarySelector={sourceSelector}
+    renewAction={canShowRenew && <button type="button" className="appliance-explore-icon-button"
+      aria-label={t("explore.renew")} title={t("explore.renewHint")}
+      disabled={!active || waiting || session.candidateCount() < 2} onClick={renew}><RefreshCw aria-hidden="true" /></button>} />;
   const renewShelf = (id: ExploreShelfId) => {
     const before = session.getSnapshot(); session.renewShelf(id);
     if (session.getSnapshot() !== before) shelfPositions.current[`explore-${id === "albums" ? "album" : id}-shelf`] = 0;
   };
   // Online enrichment is confined to suggested albums; slices may reuse the same cache.
-  const albumCards = selected.map(entry => <ExploreAlbumCard key={entry.key} entry={entry}
+  const albumCards = selected.map(entry => <ExploreAlbumCard key={entry.key} appliance={Boolean(applianceNavigation)} entry={entry}
     revision={state.revision} active={active} onPlay={onPlay} isPlaybackAvailable={isPlaybackAvailable} onlineArtworkEnabled={!slice && onlineArtworkEnabled} artworkBlocked={artworkBlocked} sqliteBacked={sqliteBacked} current={() => (slice ? session.canUseSlice(entry, state.revision) : session.canUse(entry, state.revision)) && isCurrent(entry)}
     onOpen={() => { if ((slice ? session.canUseSlice(entry, state.revision) : session.canUse(entry, state.revision)) && isCurrent(entry)) onOpen(entry); }} />);
   const albumGrid = <div className="mt-3 grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-6">{albumCards}</div>;
@@ -273,18 +280,23 @@ export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isC
   const scope = t("explore.localScope");
   const configureButton = onConfigure && <button id="explore-configure-collection" type="button" disabled={!active} onClick={onConfigure}
     className="mt-6 rounded-lg bg-[#E5A00D] px-5 py-3 text-sm font-semibold text-black hover:bg-[#F5B01D] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-soft,#ffffff)] disabled:opacity-40">{t("explore.configureCollection")}</button>;
-  if (!configurationReady) return <main className="flex min-h-0 flex-1 items-center justify-center bg-[var(--theme-surface-base,#121212)] p-8"><p role="status" className="text-sm text-[color:var(--theme-fg-secondary,#AAAAAA)]">{t("explore.creatingSuggestions")}</p></main>;
-  if (!configured) return <main className="flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-y-auto bg-[var(--theme-surface-base,#121212)] p-8">
-    <div className="max-w-lg text-center">
+  if (!configurationReady) return applianceNavigation ? <main data-appliance-explore="true" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--theme-surface-base,#121212)]">
+    {applianceToolbar}<div className="flex min-h-0 flex-1 items-center justify-center p-8"><p role="status" className="text-sm text-[color:var(--theme-fg-secondary,#AAAAAA)]">{t("explore.creatingSuggestions")}</p></div></main>
+    : <main className="flex min-h-0 flex-1 items-center justify-center bg-[var(--theme-surface-base,#121212)] p-8"><p role="status" className="text-sm text-[color:var(--theme-fg-secondary,#AAAAAA)]">{t("explore.creatingSuggestions")}</p></main>;
+  if (!configured) {
+    const emptyContent = <div className="max-w-lg text-center">
       <div aria-hidden="true" className="mx-auto mb-6 flex h-20 w-20 items-center justify-center rounded-full border border-[color:var(--theme-border-accent,#E5A00D)]/20 bg-[#E5A00D]/10 text-[color:var(--theme-fg-accent,#E5A00D)]"><Compass size={36} strokeWidth={1.5} /></div>
       <h1 className="text-2xl font-bold leading-snug text-[color:var(--theme-fg-primary,#ffffff)]">{t("explore.collectionStartTitle")}</h1>
       <p className="mt-4 text-sm leading-relaxed text-[color:var(--theme-fg-secondary,#AAAAAA)]">{t("explore.collectionStartText")}</p>
       {configureButton}
-    </div>
-  </main>;
+    </div>;
+    return applianceNavigation
+      ? <main data-appliance-explore="true" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-[var(--theme-surface-base,#121212)]">{applianceToolbar}<div className="flex min-h-0 flex-1 items-center justify-center p-8">{emptyContent}</div></main>
+      : <main className="flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-y-auto bg-[var(--theme-surface-base,#121212)] p-8">{emptyContent}</main>;
+  }
   const unavailable = context.local.state === "unavailable";
-  return <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--theme-surface-base,#121212)] select-none">
-    <header className="flex flex-wrap items-center justify-between gap-4 border-b border-[color:var(--theme-border-soft,#222222)] px-8 pt-8 pb-4">
+  return <main data-appliance-explore={applianceNavigation ? "true" : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--theme-surface-base,#121212)] select-none">
+    {applianceToolbar ?? <header className="flex flex-wrap items-center justify-between gap-4 border-b border-[color:var(--theme-border-soft,#222222)] px-8 pt-8 pb-4">
       <div className="min-w-0">
         <h1 className="flex items-center gap-2 text-2xl font-bold tracking-tight text-[color:var(--theme-fg-primary,#ffffff)]"><Compass size={22} className="shrink-0 text-[color:var(--theme-fg-accent,#E5A00D)]" />{t("explore.title")}</h1>
         <p className="mt-1 text-xs text-[color:var(--theme-fg-muted,#888888)]">{scope}</p>
@@ -294,8 +306,8 @@ export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isC
         title={t("explore.renewHint")} className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:text-[color:var(--theme-fg-primary,#ffffff)] focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:opacity-40">
         <RefreshCw size={14} />{t("explore.renew")}
       </button>}
-    </header>
-    <div ref={scrollNode} onScroll={event => { if (active && !waiting) mainPosition.current = event.currentTarget.scrollTop; }} className={`min-h-0 flex-1 px-8 py-5 ${continuousGenre ? "flex flex-col overflow-hidden" : "overflow-y-auto"}`}>
+    </header>}
+    <div data-appliance-explore-content={applianceNavigation ? "true" : undefined} ref={scrollNode} onScroll={event => { if (active && !waiting) mainPosition.current = event.currentTarget.scrollTop; }} className={`min-h-0 flex-1 px-8 ${applianceNavigation ? "pt-2 pb-5" : "py-5"} ${continuousGenre ? "flex flex-col overflow-hidden" : "overflow-y-auto"}`}>
       {context.local.state !== "ready" && context.local.state !== "not_configured" && <p className="text-xs text-[color:var(--theme-fg-secondary,#999999)]"
         role={unavailable ? "alert" : "status"}>{t("explore.sources.local")}: {context.local.state === "loading" && loadingActivity ? t(loadingActivity === "indexing" ? "settings.updatingLibrary" : "localBrowser.organizing") : t(`explore.states.${context.local.state}`)}</p>}
       {context.local.state === "unavailable" && retryLocal && <button type="button" disabled={!active || !canRetryLocal} onClick={retryLocal}
@@ -312,7 +324,7 @@ export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isC
         <p className="mt-1 text-xs text-[color:var(--theme-fg-muted,#888888)]">{slice.group.kind === "artist" ? t(`explore.sources.${slice.group.source}`) : t("explore.genreSlice")}
           {" · "}{t("explore.sliceCount", { count: slice.entries.length })}</p>
         {continuousGenre ? <ExploreGenreSlice id={slice.group.key} label={slice.group.name} entries={slice.entries}
-          active={active} positions={genrePositions.current} renderItem={entry => <ExploreAlbumCard key={entry.key} entry={entry} sqliteBacked={sqliteBacked}
+          active={active} positions={genrePositions.current} renderItem={entry => <ExploreAlbumCard key={entry.key} appliance={Boolean(applianceNavigation)} entry={entry} sqliteBacked={sqliteBacked}
             revision={state.revision} active={active} onPlay={onPlay} isPlaybackAvailable={isPlaybackAvailable} onlineArtworkEnabled={false} artworkBlocked={artworkBlocked}
             current={() => session.canUseSlice(entry, state.revision) && isCurrent(entry)}
             onOpen={() => { if (session.canUseSlice(entry, state.revision) && isCurrent(entry)) onOpen(entry); }} />} /> : albumGrid}
@@ -322,7 +334,7 @@ export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isC
           <span>{t("explore.page", { current: slice.page + 1, total: Math.ceil(slice.entries.length / EXPLORE_PAGE_SIZE) })}</span>
           <button type="button" disabled={!active || (slice.page + 1) * EXPLORE_PAGE_SIZE >= slice.entries.length} onClick={() => session.setPage(slice.page + 1, state.revision)} className="rounded px-2 py-1 hover:text-[color:var(--theme-fg-primary,#ffffff)] focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:opacity-40">{t("explore.nextPage")}</button>
         </nav>}
-      </section> : <div className="space-y-8 pt-4">{[
+      </section> : <div className={`space-y-8 ${applianceNavigation ? "" : "pt-4"}`}>{[
         <ExploreAlbumShelf key="albums" id="explore-album-shelf" title={t("explore.shelf")} cards={albumCards}
           active={active && !slice} waiting={waiting} positions={shelfPositions.current} resetRevision={state.resets.albums ?? 0} onRenew={() => renewShelf("albums")} />,
         state.themes.map(theme => <ExploreAlbumShelf key={theme.id} id={`explore-${theme.id}-shelf`}

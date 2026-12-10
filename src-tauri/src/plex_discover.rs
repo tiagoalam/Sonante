@@ -722,7 +722,7 @@ impl PlexDiscoverFailure {
         }
         self
     }
-    fn public_code(&self) -> String {
+    pub(super) fn public_code(&self) -> String {
         match self.category {
             "authentication" | "permission" => "PLEX_DISCOVER_AUTH",
             "identity" | "membership" | "context" => "PLEX_DISCOVER_CONTEXT",
@@ -808,7 +808,7 @@ fn invalid() -> String {
 fn valid_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 20 && value.bytes().all(|c| c.is_ascii_digit())
 }
-fn text(value: &Value, key: &str, tokens: &[&str]) -> Option<String> {
+pub(super) fn text(value: &Value, key: &str, tokens: &[&str]) -> Option<String> {
     let value = value.get(key)?.as_str()?.trim();
     let decoded = urlencoding::decode(value).ok();
     if value.is_empty()
@@ -1896,7 +1896,7 @@ impl PlexClient {
         log_mix_diagnostic(failure.as_ref(), Some(status), &counts);
         result
     }
-    async fn discover_json(
+    pub(super) async fn discover_json(
         &self,
         server: &str,
         section: &str,
@@ -1989,7 +1989,7 @@ impl PlexClient {
         }
         Err(PlexDiscoverFailure::new(stage, "transport"))
     }
-    fn discover_tokens<'a>(
+    pub(super) fn discover_tokens<'a>(
         &self,
         connection: &'a ResolvedPlexConnection,
     ) -> Result<Vec<String>, String> {

@@ -38,7 +38,7 @@ test('errors never render raw diagnostics and unmount invalidates pending work',
  h.click('analyze');h.pending[1].resolve(observation);await h.settle();h.click('export');h.exports[0].reject(new Error('private path'));await h.settle();assert.ok(h.text().includes(h.i18n.t('libraryRecovery.exportFailed')));h.click('again');const beforeUnmount=h.text();h.cleanup();h.pending[2].resolve({...observation,analysis_id:999,reasons:['intent_invalid']});await h.settle();assert.equal(h.text(),beforeUnmount,'late result cannot replace the retained prior observation');
 });
 test('real App gates diagnosis on bootstrap failure and service uses dedicated IPC',()=>{
- const app=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');assert.match(app,/if \(!config \|\| mediaSource === null\) \{/);assert.match(app,/bootstrapError && <LibraryRecoveryPanel \/>/);
+ const app=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');assert.match(app,/if \(!config \|\| mediaSource === null \|\| awaitingAudioStartup\) \{/);assert.match(app,/bootstrapError && <LibraryRecoveryPanel \/>/);
  const calls=[];const{libraryRecoveryService:s}=compile('../src/services/libraryRecovery.ts',{'@tauri-apps/api/core':{invoke:(...args)=>{calls.push(args);return Promise.resolve()}}});s.analyze('request-id');s.cancel('request-id');s.exportReport(9);assert.deepEqual(calls,[['analyze_library_recovery',{requestId:'request-id'}],['cancel_library_recovery_analysis',{requestId:'request-id'}],['export_library_recovery_report',{analysisId:9}]]);
 });
 

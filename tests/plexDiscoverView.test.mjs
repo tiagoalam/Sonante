@@ -27,7 +27,8 @@ const hooks={
 };
 const dependencies={...passiveQueueInsertion, "../services/plex": { plexService: { getAlbumTracks: async () => { throw new Error("unexpected album read in Discover navigation fixture"); } } },react:{__esModule:true,...React,...hooks,default:React},"react/jsx-runtime":await import("react/jsx-runtime"),"react-i18next":{useTranslation:()=>({t:i18n.t.bind(i18n)})},"lucide-react":icons,
   "../utils/plexDiscover":{PlexDiscoverSession},"../utils/plexDiscoverPresentation":presentation,"./PlexImage":{PlexImage:({alt,...props})=>React.createElement("div",{"data-synthetic-artwork":true,"aria-label":alt,className:props.className})},
-  "./AlbumArtworkPlaceholder":{AlbumArtworkPlaceholder:()=>React.createElement("div",{"data-synthetic-artwork":true,className:"h-full w-full bg-[#303030]"})}};
+  "./AlbumArtworkPlaceholder":{AlbumArtworkPlaceholder:()=>React.createElement("div",{"data-synthetic-artwork":true,className:"h-full w-full bg-[#303030]"})},
+  "./appliance/ApplianceExploreToolbar":{ApplianceExploreToolbar:()=>null}};
 const choiceCompiled=ts.transpileModule(readFileSync(new URL('../src/components/MixChoiceCard.tsx',import.meta.url),'utf8'),{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
 const choiceExports={};new Function('require','exports',choiceCompiled)(name=>dependencies[name],choiceExports);
 dependencies['./MixChoiceCard']=choiceExports;

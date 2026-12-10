@@ -118,6 +118,7 @@ export const audioService = {
   searchOnlineLyrics: (query: OnlineLyricsQuery, refresh = false): Promise<OnlineLyricsLookup> =>
     // Track metadata is intentionally excluded from generic IPC diagnostics.
     nativeInvoke<OnlineLyricsLookup>("search_lrclib", { query, refresh }),
+  retryAudioStartup: (): Promise<void> => invoke("retry_audio_startup"),
   getMpdStatusSnapshot: (): Promise<MpdStatusSnapshot> =>
     invoke<MpdStatusSnapshot>("get_mpd_status_snapshot"),
   changePlaybackOption: (action: PlaybackOptionAction, expected: PlaybackOptions): Promise<PlaybackOptions> =>

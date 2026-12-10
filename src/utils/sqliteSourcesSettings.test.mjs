@@ -8,12 +8,43 @@ import * as icons from "lucide-react";
 const source = readFileSync(new URL("../components/SqliteSourcesSettings.tsx", import.meta.url), "utf8");
 function loadComponent(artworkSnapshot = { active: false, outcome: "idle", total: 0, processed: 0, found: 0, onlineFound: 0, failed: 0 }) {
   let cursor = 0;
-  const slots = [];
-  const react = { useState(initial) { const i = cursor++; slots[i] ??= typeof initial === "function" ? initial() : initial; return [slots[i], value => { slots[i] = typeof value === "function" ? value(slots[i]) : value; }]; }, useSyncExternalStore(_subscribe, getSnapshot) { return getSnapshot(); } };
+  const slots = [], effects = [];
+  let trashReads = 0;
+  const react = {
+    useState(initial) {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = typeof initial === "function" ? initial() : initial;
+      return [slots[i], value => { slots[i] = typeof value === "function" ? value(slots[i]) : value; }];
+    },
+    useCallback(fn) { return fn; },
+    useEffect(effect) {
+      const i = cursor++;
+      if (!(i in slots)) { slots[i] = true; effects.push(effect); }
+    },
+    useSyncExternalStore(_subscribe, getSnapshot) { return getSnapshot(); },
+  };
+  const dependencies = {
+    react: { ...react, default: react }, "react/jsx-runtime": jsx, "lucide-react": icons,
+    "react-i18next": { useTranslation: () => ({ t: key => key }) },
+    "../services/sqliteLibrary": { sqliteLibrary: {
+      async trash() { trashReads++; return { total: 0, sources: [] }; },
+      purgeTrash() { assert.fail("source management and artwork checks must not empty trash"); },
+    } },
+    "../utils/frontendDiagnostics": { logError: assert.fail },
+    "../utils/localArtworkSession": { localArtworkEnrichment: { subscribe: () => () => {}, getSnapshot: () => artworkSnapshot } },
+  };
   const js = ts.transpileModule(source, { compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
   const exports = {};
-  new Function("require", "exports", js)(id => id === "react" ? { ...react, default: react } : id === "react/jsx-runtime" ? jsx : id === "lucide-react" ? icons : id === "react-i18next" ? { useTranslation: () => ({ t: key => key }) } : id === "../utils/localArtworkSession" ? { localArtworkEnrichment: { subscribe: () => () => {}, getSnapshot: () => artworkSnapshot } } : (() => { throw new Error(id); })(), exports);
-  return { render(props) { cursor = 0; return exports.SqliteSourcesSettings(props); } };
+  new Function("require", "exports", js)(id => {
+    assert.ok(Object.hasOwn(dependencies, id), id);
+    return dependencies[id];
+  }, exports);
+  return { get trashReads() { return trashReads; }, render(props) {
+    cursor = 0;
+    const tree = exports.SqliteSourcesSettings(props);
+    effects.splice(0).forEach(effect => effect());
+    return tree;
+  } };
 }
 function all(node) { return !node || typeof node !== "object" ? [] : [node, ...(Array.isArray(node.props?.children) ? node.props.children.flatMap(all) : all(node.props?.children))]; }
 function text(node) { return typeof node === "string" || typeof node === "number" ? String(node) : Array.isArray(node) ? node.map(text).join("") : node?.props ? text(node.props.children) : ""; }
@@ -28,9 +59,13 @@ test("SQLite settings lists the catalog source and delegates all management to S
   let tree = view.render(props);
   assert.match(text(tree), /Fixture NAS/);
   assert.match(text(tree), /26 sqliteLibrary.sourceTrackCount/);
+  await Promise.resolve();
+  tree = view.render(props);
+  assert.equal(view.trashReads, 1);
+  assert.match(text(tree), /sqliteLibrary.trashEmpty/);
   button(tree, "sqliteLibrary.addFolder").props.onClick();
-  button(tree, "sqliteLibrary.verifyChanges").props.onClick();
-  button(tree, "sqliteLibrary.reindexShort").props.onClick();
+  button(tree, "sqliteLibrary.incrementalUpdateAction").props.onClick();
+  button(tree, "sqliteLibrary.fullReindexAction").props.onClick();
   button(tree, "sqliteLibrary.removeShort").props.onClick();
   tree = view.render(props);
   const dialog = all(tree).find(node => node.props?.role === "alertdialog");

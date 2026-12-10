@@ -1,7 +1,8 @@
-import React, { useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { HardDrive, Search, RefreshCw, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import type { Source, SqliteIndexProgress } from "../services/sqliteLibrary";
+import { sqliteLibrary, type Source, type SqliteIndexProgress, type TrashResult, type TrashSource } from "../services/sqliteLibrary";
+import { logError } from "../utils/frontendDiagnostics";
 import { localArtworkEnrichment } from "../utils/localArtworkSession";
 
 interface Props {
@@ -12,22 +13,68 @@ interface Props {
   onVerify: (sourceId: string) => Promise<boolean>;
   onReindex: (sourceId: string) => Promise<void>;
   onRemove: (sourceId: string) => Promise<void>;
+  onCatalogChanged?: () => Promise<void>;
   onlineArtworkEnabled: boolean;
   onOnlineArtworkEnabledChange: (enabled: boolean) => void;
   onSearchMissingArtwork: () => void;
   artworkCatalogReady: boolean;
 }
 
-/** Settings entry point for the same SQLite source operations used by Local. */
+/** Settings entry point for SQLite source maintenance and the unavailable-file trash. */
 export const SqliteSourcesSettings: React.FC<Props> = ({
-  sources, progress, busy, onAddFolder, onVerify, onReindex, onRemove,
+  sources, progress, busy, onAddFolder, onVerify, onReindex, onRemove, onCatalogChanged,
   onlineArtworkEnabled = false, onOnlineArtworkEnabledChange = () => {},
   onSearchMissingArtwork = () => {}, artworkCatalogReady = false,
 }) => {
   const { t } = useTranslation();
   const artworkSearch = useSyncExternalStore(localArtworkEnrichment.subscribe, localArtworkEnrichment.getSnapshot, localArtworkEnrichment.getSnapshot);
   const [confirmRemoval, setConfirmRemoval] = useState<number | null>(null);
+  const [trash, setTrash] = useState<TrashResult | null>(null);
+  const [trashLoading, setTrashLoading] = useState(false);
+  const [trashError, setTrashError] = useState<string | null>(null);
+  const [trashFeedback, setTrashFeedback] = useState<string | null>(null);
+  const [purgingSource, setPurgingSource] = useState<number | null>(null);
   const operationError = progress?.phase === "failed" ? progress.errorMessage : null;
+  const sourceIds = sources.map(source => source.id).join(",");
+
+  const reloadTrash = useCallback(async () => {
+    setTrashLoading(true);
+    setTrashError(null);
+    try {
+      setTrash(await sqliteLibrary.trash());
+    } catch (error) {
+      setTrashError(t("sqliteLibrary.trashLoadFailed"));
+      logError("sqlite-library.trash", error);
+    } finally {
+      setTrashLoading(false);
+    }
+  }, [t]);
+
+  useEffect(() => { void reloadTrash(); }, [reloadTrash, sourceIds]);
+
+  const purgeTrashSource = async (source: TrashSource) => {
+    if (busy || purgingSource !== null) return;
+    const eligible = source.files.filter(file => file.eligible).length;
+    if (!eligible || !window.confirm(t("sqliteLibrary.purgeConfirm", { count: eligible }))) return;
+    setPurgingSource(source.sourceId);
+    setTrashFeedback(null);
+    try {
+      const result = await sqliteLibrary.purgeTrash(source.sourceId);
+      setTrashFeedback(t("sqliteLibrary.purgeResult", result));
+      await reloadTrash();
+      try { await onCatalogChanged?.(); }
+      catch (error) { logError("sqlite-library.trash-refresh", error); }
+    } catch (error) {
+      setTrashFeedback(t("sqliteLibrary.purgeFailed"));
+      logError("sqlite-library.purge-trash", error);
+      await reloadTrash();
+    } finally {
+      setPurgingSource(null);
+    }
+  };
+
+  const operationLabel = progress?.operation === "verify" ? t("sqliteLibrary.incrementalUpdate")
+    : progress?.operation === "reindex" ? t("sqliteLibrary.fullReindex") : null;
 
   return <section data-settings-section="sqlite-sources" className="settings-section" aria-label={t("sqliteLibrary.sources")}>
     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -42,9 +89,11 @@ export const SqliteSourcesSettings: React.FC<Props> = ({
 
     {operationError && <p role="alert" className="text-[11px] text-[color:var(--theme-fg-error,var(--color-red-400))]">{operationError}</p>}
     {progress && progress.phase !== "failed" && progress.phase !== "completed" &&
-      <p role="status" className="text-[11px] text-[color:var(--theme-fg-secondary,#999)]">{progress.sourceName} · {t(`sqliteLibrary.activity.phase.${progress.phase}`)}</p>}
+      <p role="status" className="text-[11px] text-[color:var(--theme-fg-secondary,#999)]">
+        {progress.sourceName}{operationLabel ? ` · ${operationLabel}` : ""} · {t(`sqliteLibrary.activity.phase.${progress.phase}`)}
+      </p>}
 
-    <div className="max-h-56 space-y-2 overflow-y-auto rounded-lg border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-base,#121212)] p-2.5">
+    <div className="max-h-72 space-y-2 overflow-y-auto rounded-lg border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-base,#121212)] p-2.5">
       {sources.length === 0 ? <p className="py-3 text-center text-[11px] text-[color:var(--theme-fg-muted,#777)]">{t("sqliteLibrary.openHint")}</p> : sources.map(source =>
         <article key={source.id} className="rounded-lg border border-[color:var(--theme-border-soft,#242424)] bg-[var(--theme-surface-panel,#181818)] p-3">
           <div className="flex min-w-0 items-start justify-between gap-3">
@@ -54,21 +103,36 @@ export const SqliteSourcesSettings: React.FC<Props> = ({
                 {source.trackCount} {t("sqliteLibrary.sourceTrackCount")} · {t("sqliteLibrary.generation", { generation: source.generation })}
               </p>
             </div>
-            <div className="flex shrink-0 flex-wrap justify-end gap-1">
-              <button type="button" disabled={busy} onClick={() => void onVerify(`sqlite-${source.id}`).catch(() => {})}
-                className="rounded px-2 py-1 text-[11px] text-[color:var(--theme-fg-secondary,#bbb)] hover:bg-[var(--theme-surface-raised,#242424)] disabled:opacity-50">
-                <RefreshCw size={12} className="mr-1 inline" />{t("sqliteLibrary.verifyChanges")}
-              </button>
-              <button type="button" disabled={busy} onClick={() => void onReindex(`sqlite-${source.id}`).catch(() => {})}
-                title={t("sqliteLibrary.reindexSource")} className="rounded px-2 py-1 text-[11px] text-[color:var(--theme-fg-secondary,#bbb)] hover:bg-[var(--theme-surface-raised,#242424)] disabled:opacity-50">
-                {t("sqliteLibrary.reindexShort")}
-              </button>
-              <button type="button" disabled={busy} onClick={() => setConfirmRemoval(source.id)}
-                title={t("sqliteLibrary.removeSource")} className="rounded px-2 py-1 text-[11px] text-[color:var(--theme-fg-error,#f87171)] hover:bg-[var(--theme-surface-raised,#242424)] disabled:opacity-50">
-                <Trash2 size={12} className="mr-1 inline" />{t("sqliteLibrary.removeShort")}
-              </button>
+            <button type="button" disabled={busy} onClick={() => setConfirmRemoval(source.id)}
+              title={t("sqliteLibrary.removeSource")} className="shrink-0 rounded px-2 py-1 text-[11px] text-[color:var(--theme-fg-error,#f87171)] hover:bg-[var(--theme-surface-raised,#242424)] disabled:opacity-50">
+              <Trash2 size={12} className="mr-1 inline" />{t("sqliteLibrary.removeShort")}
+            </button>
+          </div>
+
+          <div className="mt-3 rounded border border-[color:var(--theme-border-soft,#292929)] p-3" role="group" aria-label={t("sqliteLibrary.libraryMaintenance")}>
+            <h5 className="text-[11px] font-semibold text-[color:var(--theme-fg-secondary,#ccc)]">{t("sqliteLibrary.libraryMaintenance")}</h5>
+            <div className="mt-2 grid gap-3 sm:grid-cols-2">
+              <div className="flex items-center justify-between gap-3">
+                <div><p className="text-xs text-[color:var(--theme-fg-primary,#fff)]">{t("sqliteLibrary.incrementalUpdate")}</p>
+                  <p className="text-[10px] text-[color:var(--theme-fg-muted,#888)]">{t("sqliteLibrary.incrementalUpdateDescription")}</p></div>
+                <button type="button" disabled={busy} title={t("sqliteLibrary.incrementalUpdateDescription")}
+                  onClick={() => void onVerify(`sqlite-${source.id}`).catch(() => {})}
+                  className="shrink-0 rounded px-2 py-1 text-[11px] text-[color:var(--theme-fg-secondary,#bbb)] hover:bg-[var(--theme-surface-raised,#242424)] disabled:opacity-50">
+                  <RefreshCw size={12} className="mr-1 inline" />{t("sqliteLibrary.incrementalUpdateAction")}
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <div><p className="text-xs text-[color:var(--theme-fg-primary,#fff)]">{t("sqliteLibrary.fullReindex")}</p>
+                  <p className="text-[10px] text-[color:var(--theme-fg-muted,#888)]">{t("sqliteLibrary.fullReindexDescription")}</p></div>
+                <button type="button" disabled={busy} title={t("sqliteLibrary.fullReindexDescription")}
+                  onClick={() => void onReindex(`sqlite-${source.id}`).catch(() => {})}
+                  className="shrink-0 rounded px-2 py-1 text-[11px] text-[color:var(--theme-fg-secondary,#bbb)] hover:bg-[var(--theme-surface-raised,#242424)] disabled:opacity-50">
+                  <RefreshCw size={12} className="mr-1 inline" />{t("sqliteLibrary.fullReindexAction")}
+                </button>
+              </div>
             </div>
           </div>
+
           {confirmRemoval === source.id && <div role="alertdialog" aria-label={t("sqliteLibrary.removeSource")} className="mt-3 rounded border border-[color:var(--theme-border-soft,#333)] p-3 text-[11px]">
             <p>{t("sqliteLibrary.removeConfirm", { source: source.displayName })}</p>
             <div className="mt-2 flex justify-end gap-2">
@@ -82,6 +146,53 @@ export const SqliteSourcesSettings: React.FC<Props> = ({
       }
     </div>
     <p className="text-[10px] leading-relaxed text-[color:var(--theme-fg-muted,#777)]">{t("sqliteLibrary.sourceRemovalFilesPreserved")}</p>
+
+    <section className="settings-section" data-settings-section="sqlite-trash" aria-label={t("sqliteLibrary.trashTitle")}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div><h3 className="settings-section-title"><Trash2 size={14} />{t("sqliteLibrary.trashTitle")}</h3>
+          <p className="text-[11px] text-[color:var(--theme-fg-secondary,#aaa)]">{t("sqliteLibrary.trashCount", { count: trash?.total ?? 0 })}</p>
+          <p className="mt-1 text-[10px] leading-relaxed text-[color:var(--theme-fg-muted,#888)]">{t("sqliteLibrary.trashNoPhysicalDelete")}</p></div>
+        <button type="button" onClick={() => void reloadTrash()} disabled={busy || trashLoading || purgingSource !== null}
+          className="rounded border border-[color:var(--theme-border-soft,#383838)] px-3 py-1.5 text-[11px] text-[color:var(--theme-fg-secondary,#bbb)] disabled:opacity-50">
+          {trashLoading ? t("sqliteLibrary.trashLoading") : t("sqliteLibrary.refreshTrashList")}
+        </button>
+      </div>
+      {trashError && <p role="alert" className="mt-2 text-[11px] text-[color:var(--theme-fg-error,var(--color-red-400))]">{trashError}</p>}
+      {trashFeedback && <p role="status" className="mt-2 text-[11px] text-[color:var(--theme-fg-secondary,#bbb)]">{trashFeedback}</p>}
+      {trash && trash.total === 0 && <p className="mt-2 text-[11px] text-[color:var(--theme-fg-muted,#888)]">{t("sqliteLibrary.trashEmpty")}</p>}
+      <div className="mt-3 space-y-2">{sources.map(source => {
+        const sourceTrash = trash?.sources.find(item => item.sourceId === source.id);
+        if (!sourceTrash || sourceTrash.total === 0) return null;
+        const eligible = sourceTrash.files.filter(file => file.eligible).length;
+        const originLabel = sourceTrash.originStatus === "confirmed" ? t("sqliteLibrary.origin.confirmed")
+          : sourceTrash.originStatus === "unconfirmed" ? t("sqliteLibrary.origin.unconfirmed")
+            : sourceTrash.originStatus === "changed" ? t("sqliteLibrary.origin.changed")
+              : sourceTrash.originStatus === "network_origin_unverified" ? t("sqliteLibrary.origin.network_origin_unverified")
+                : sourceTrash.originStatus === "unavailable_or_unconfirmed" ? t("sqliteLibrary.origin.unavailable_or_unconfirmed")
+                  : sourceTrash.originStatus === "pending_reconciliation" ? t("sqliteLibrary.origin.pending_reconciliation")
+                    : t("sqliteLibrary.origin.revalidation_failed");
+        return <article key={source.id} className="rounded-lg border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-base,#121212)] p-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div><h4 className="text-xs font-semibold text-[color:var(--theme-fg-primary,#fff)]">{source.displayName}</h4>
+              <p className="mt-1 text-[10px] text-[color:var(--theme-fg-muted,#888)]">{originLabel}</p>
+              <p className="mt-1 text-[11px] text-[color:var(--theme-fg-secondary,#bbb)]">
+                {t("sqliteLibrary.trashSourceCount", { count: sourceTrash.total, eligible })}
+              </p></div>
+            <button type="button" disabled={!eligible || busy || purgingSource !== null || trashLoading}
+              onClick={() => void purgeTrashSource(sourceTrash)}
+              className="shrink-0 rounded border border-[color:var(--theme-border-soft,#383838)] px-3 py-1.5 text-[11px] text-[color:var(--theme-fg-secondary,#bbb)] disabled:cursor-not-allowed disabled:opacity-40">
+              {purgingSource === source.id ? t("sqliteLibrary.purging") : t("sqliteLibrary.purgeSource")}
+            </button>
+          </div>
+          <ul className="mt-2 max-h-36 space-y-1 overflow-y-auto text-[10px] text-[color:var(--theme-fg-muted,#999)]">
+            {sourceTrash.files.map(file => <li key={file.relativePath} className="break-all">
+              <span>{file.relativePath}</span><span> · {t("sqliteLibrary.trashFileImpact", { albums: file.albumIds.length, tracks: file.trackLocators.length })}</span>
+              <span> · {file.recovered ? t("sqliteLibrary.recovered") : file.eligible ? t("sqliteLibrary.eligible") : t("sqliteLibrary.blocked")}</span>
+            </li>)}
+          </ul>
+        </article>;
+      })}</div>
+    </section>
 
     <section className="settings-section" data-settings-section="sqlite-online-artwork" aria-label={t("settings.onlineArtwork")}>
       <h3 className="settings-section-title"><Search size={14} />{t("settings.onlineArtwork")}</h3>

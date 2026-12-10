@@ -1,7 +1,34 @@
 import type { AudioRoute, AudioRouteSnapshot } from "./audioRoute";
 import type { AudioRouteProjection } from "../types/audio";
 import type { DspSnapshot } from "../types/equalizer";
+import type { AppConfig } from "../types/config";
 import type { AudioExperienceMode } from "../components/AudioModeSelector";
+
+export function audioModeConfig(config: AppConfig) {
+  const { audio_output_type, alsa_device, direct_muted, direct_volume_choice,
+    coordinated_audio_mode, dsd_to_pcm_authorized } = config;
+  return { audio_output_type, alsa_device, direct_muted, direct_volume_choice,
+    coordinated_audio_mode, dsd_to_pcm_authorized };
+}
+
+export function audioModeFailureKey(error: unknown): string {
+  switch (error) {
+    case "CONFIG_SAVE_BUSY":
+    case "DSP_REQUEST_PENDING":
+      return "audioExperience.coordinated.busy";
+    case "AUDIO_TRANSITION_DIRECT_DEVICE_NOT_SELECTED":
+      return "audioExperience.coordinated.chooseDevice";
+    case "EQ_DOP_REQUIRES_DIRECT":
+      return "audioExperience.coordinated.dopDirect";
+    case "EQ_MPD_COORDINATED_MODE_UNSUPPORTED":
+    case "EQ_MPD_RUNTIME_UNAVAILABLE":
+      return "audioExperience.coordinated.unavailable";
+    case "EQ_PULSEAUDIO_UNSUPPORTED":
+      return "equalizer.pulseAudioNotice";
+    default:
+      return "audioExperience.coordinated.failed";
+  }
+}
 
 export type AudioRouteStatusKind = "requested" | "transitioning" | "confirmed" | "failed" | "failed_recovered" | "uncertain";
 
@@ -32,6 +59,7 @@ export function equalizerIsActive(
   runtime: DspSnapshot | null | undefined,
   projection?: AudioRouteProjection | null,
 ): boolean {
+  if (projection?.coordinatedMode) return projection.coordinatedMode.confirmed === "equalizer";
   const runtimeActive = runtime?.verified === true && runtime.in_path === true
     && (runtime.phase === "active" || runtime.phase === "ready" && Boolean(runtime.applied || runtime.comparison)
       || runtime.phase === "updating" && Boolean(runtime.applied || runtime.comparison));

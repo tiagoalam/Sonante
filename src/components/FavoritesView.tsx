@@ -31,7 +31,7 @@ import { LibrarySourceTabs } from "./LibrarySourceTabs";
 import type { NewPlaylistItem } from "../types/playlist";
 import type { LocalAlbum } from "../types/local";
 import { FavoriteLocalArtwork } from "./FavoriteLocalArtwork";
-import { localAlbumArtworkIdentity, sqliteFavoriteArtworkIdentity } from "../utils/favoriteArtwork";
+import { localAlbumForFavorite } from "../utils/favoriteArtwork";
 
 
 interface Props {
@@ -201,13 +201,8 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
       (f.title || "").toLowerCase().includes(search.toLowerCase()) ||
       (f.artist || "").toLowerCase().includes(search.toLowerCase())
   );
-  const localAlbumsByArtworkIdentity = useMemo(() => new Map(
-    localAlbums.map(album => [localAlbumArtworkIdentity(album), album] as const),
-  ), [localAlbums]);
-  const sqliteAlbumForFavorite = (favorite: FavoriteAlbum): LocalAlbum | null => {
-    const identity = sqliteFavoriteArtworkIdentity(favorite, sqliteBacked);
-    return identity ? localAlbumsByArtworkIdentity.get(identity) ?? null : null;
-  };
+  const sqliteAlbumForFavorite = (favorite: FavoriteAlbum): LocalAlbum | null =>
+    localAlbumForFavorite(favorite, localAlbums, sqliteBacked);
 
   return (
     <main className="min-h-0 min-w-0 flex-1 flex flex-col overflow-hidden bg-[var(--theme-surface-base,#121212)] select-none">

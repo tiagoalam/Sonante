@@ -3,8 +3,22 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { initialMediaSource, initialSqliteMediaSource, createMainSectionPreference, MAIN_SECTION_STORAGE_KEY, SQLITE_EXPERIMENTAL_MAIN_SECTION_STORAGE_KEY,
   SQLITE_EXPERIMENTAL_PLEX_LIBRARY_STORAGE_KEY, SQLITE_EXPERIMENTAL_LOCAL_SOURCE_STORAGE_KEY,
-  preferredSqlitePlexLibrary, saveSqlitePlexLibraryPreference, readSqliteLocalSourcePreference, saveSqliteLocalSourcePreference } from "./appBootstrap.ts";
+  preferredSqlitePlexLibrary, saveSqlitePlexLibraryPreference, readSqliteLocalSourcePreference, saveSqliteLocalSourcePreference,
+  APPLIANCE_SHORTCUTS_STORAGE_KEY, DEFAULT_APPLIANCE_SHORTCUTS, readApplianceShortcutPreference, saveApplianceShortcutPreference } from "./appBootstrap.ts";
 import { PlayerNavigationRequests, visitPlayerTarget } from "./playerNavigation.ts";
+
+test("Appliance shortcuts persist a unique ordered selection of at most six and restore defaults", () => {
+  const values = new Map();
+  const storage = () => ({ getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) });
+  assert.deepEqual(readApplianceShortcutPreference(storage), DEFAULT_APPLIANCE_SHORTCUTS);
+  saveApplianceShortcutPreference(["history", "albums", "history", "sessions", "player", "genres", "explore", "direct"], storage);
+  assert.deepEqual(readApplianceShortcutPreference(storage), ["history", "albums", "sessions", "player", "genres", "explore"]);
+  assert.ok(values.has(APPLIANCE_SHORTCUTS_STORAGE_KEY));
+  values.set(APPLIANCE_SHORTCUTS_STORAGE_KEY, "not-json");
+  assert.deepEqual(readApplianceShortcutPreference(storage), DEFAULT_APPLIANCE_SHORTCUTS);
+  saveApplianceShortcutPreference(DEFAULT_APPLIANCE_SHORTCUTS, storage);
+  assert.deepEqual(readApplianceShortcutPreference(storage), DEFAULT_APPLIANCE_SHORTCUTS);
+});
 
 const config = { first_run: false, plex_token: "fixture-token" };
 function preference(saved, storageKey = MAIN_SECTION_STORAGE_KEY, initial = initialMediaSource) {
@@ -310,4 +324,19 @@ test("album editions are explicit navigation and never replace the principal sta
   state.controller.restore(config); assert.equal(state.published.at(-1), "local");
   const legacy = preference("editions"); legacy.controller.restore(config);
   assert.equal(legacy.published.at(-1), "plex");
+});
+
+test("startup recovery stays behind the opening screen until ready or persistently blocked", () => {
+  const source = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+  const gate = source.match(/const awaitingAudioStartup = ([\s\S]*?);\n  if \(!config \|\| mediaSource === null \|\| awaitingAudioStartup\)/);
+  assert.ok(gate);
+  const hidesShell = new Function("config", "bootstrapError", "startupRetryRef", "mpdHealth",
+    "return (" + gate[1] + ").valueOf();");
+  const opening = (state, firstRun, retry) =>
+    hidesShell({ first_run: firstRun }, false, { current: retry }, { state });
+  assert.equal(opening("starting", false, false), true);
+  assert.equal(opening("available", false, false), false);
+  assert.equal(opening("unavailable", false, false), false);
+  assert.equal(opening("starting", true, false), false);
+  assert.match(source, /startupPlayback === "recovery_required" && \(\s*<button/);
 });

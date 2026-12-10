@@ -2,17 +2,46 @@
 //! This identifies a build; it does not certify a live audio route.
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+#[cfg(any(test, not(feature = "homologation-package")))]
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
+#[cfg(any(test, not(feature = "homologation-package")))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 
 const PRIVATE_SHA256: &str = "46ea7b1eaa1969f377698155b041589e9475998a3859a4c96f7937565fda7841";
-const INSTALLED_DIRECT_SHA256: &str = "7bf2a6c96fad672ee6a056335c1b8054a71107975c637b76f549751b43d0d4b1";
+#[cfg(target_arch = "x86_64")]
+const INSTALLED_DIRECT_SHA256: &str = "63b9906909ee2781860c2f8acbe29b527351a28d22bed89065ba942447efdacc";
+#[cfg(target_arch = "aarch64")]
+const INSTALLED_DIRECT_SHA256: &str = "44a69f9c5113059d2b5666d872e5f95454746239e4a70268cdb46a3cb77ff731";
+#[cfg(any(test, not(feature = "homologation-package")))]
+#[cfg(target_arch = "x86_64")]
 const INSTALLED_EQ_SHA256: &str = "6b9cb9820c1704175af312377fae6f20ad80486f69ee17cd190bc6390bc1d5ff";
+#[cfg(any(test, not(feature = "homologation-package")))]
+#[cfg(target_arch = "aarch64")]
+const INSTALLED_EQ_SHA256: &str = "d221749bbc295563b06518daace8d9f63f00967cfd4fbdbb7869e2b8234f9a3f";
+#[cfg(not(feature = "homologation-package"))]
 const DEV_EQ_SHA256: &str = "f7157589c34c8c98e8989112e1e53284dee6abdba83c5bf4b894592d134674b0";
+#[cfg(all(feature = "homologation-package", target_arch = "x86_64"))]
+const HOMOLOGATION_EQ_SHA256: &str = "55da6c03c4907261815ed40046a195be5e847e9a068bcdc6ff97d6443b0bac74";
+#[cfg(all(feature = "homologation-package", target_arch = "aarch64"))]
+const HOMOLOGATION_EQ_SHA256: &str = "fa57f29b202a5c17fb967c84b96fda291842c8f2cbdfb609c52df5293ad5c091";
+#[cfg(target_arch = "x86_64")]
+const DISTRIBUTION_DIRECT_SHA256: &str = INSTALLED_DIRECT_SHA256;
+#[cfg(target_arch = "aarch64")]
+const DISTRIBUTION_DIRECT_SHA256: &str = "4a9c83261d16d97823c37cf1dfc5fdac42137e77b18947d9dc410ec2db110c5a";
+#[cfg(target_arch = "x86_64")]
+const DISTRIBUTION_EQ_SHA256: &str = "55da6c03c4907261815ed40046a195be5e847e9a068bcdc6ff97d6443b0bac74";
+#[cfg(target_arch = "aarch64")]
+const DISTRIBUTION_EQ_SHA256: &str = "6dffe4d120833581ff0b5a4ec14019a60c0b43c725a209b6c7bd4e70ad6e6019";
+
+pub(crate) const COORDINATED_MODE_AVAILABLE: bool = cfg!(feature = "homologation-package")
+    || cfg!(all(target_os = "linux", not(debug_assertions), not(feature = "experimental-package")));
+
+#[cfg(all(debug_assertions, target_os = "linux", not(feature = "homologation-package")))]
+const QUALIFIED_DEV_RUNTIME_ROOT: &str = crate::installed_runtimes::QUALIFIED_DEV_RUNTIME_ROOT_ENV;
 const MAX_ENGINE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -57,8 +86,32 @@ impl MpdEngine {
     }
 
     pub(crate) fn resolve() -> Result<Self, String> {
+        #[cfg(feature = "homologation-package")]
+        {
+            let program = crate::installed_runtimes::resolve_homologation(
+                crate::installed_runtimes::Kind::Direct,
+            )?;
+            return Self::from_packaged_identity(program.clone(), hash_file(&program)?);
+        }
+        #[cfg(not(feature = "homologation-package"))]
+        {
         if !cfg!(debug_assertions) {
-            return Ok(Self { program: crate::installed_runtimes::release(crate::installed_runtimes::Kind::Direct,"SONANTE_DEV_MPD_PATH")?, private_sha256: Some(INSTALLED_DIRECT_SHA256.into()) });
+            return Ok(Self { program: crate::installed_runtimes::release(crate::installed_runtimes::Kind::Direct,"SONANTE_DEV_MPD_PATH")?, private_sha256: Some(if cfg!(feature = "experimental-package") {
+                INSTALLED_DIRECT_SHA256
+            } else {
+                DISTRIBUTION_DIRECT_SHA256
+            }.into()) });
+        }
+        // Explicit development-only root for the already-qualified runtime
+        // bundle. Its manifest and every listed resource are checked against
+        // the source-pinned allowlist before the binary can be started.
+        #[cfg(all(debug_assertions, target_os = "linux"))]
+        if let Some(runtime_root) = std::env::var_os(QUALIFIED_DEV_RUNTIME_ROOT) {
+            let program = crate::installed_runtimes::resolve_development_root(
+                crate::installed_runtimes::Kind::Direct,
+                runtime_root.as_os_str(),
+            )?;
+            return Self::from_packaged_identity(program, INSTALLED_DIRECT_SHA256.into());
         }
         if let Some(override_path) = std::env::var_os("SONANTE_DEV_MPD_PATH") {
             return Self::resolve_override(
@@ -76,17 +129,51 @@ impl MpdEngine {
             crate::installed_runtimes::resolve(crate::installed_runtimes::Kind::Direct)?;
         let actual = hash_file(&program)?;
         Self::from_packaged_identity(program, actual)
+        }
     }
 
     /// EQ-only variant: the proven Direct binary and its evidence remain unchanged.
     pub(crate) fn resolve_eq() -> Result<Self,String> {
-        if !cfg!(debug_assertions) {
-            return Ok(Self { program: crate::installed_runtimes::release(crate::installed_runtimes::Kind::Eq,"SONANTE_EQ_MPD_PATH")?, private_sha256: Some(INSTALLED_EQ_SHA256.into()) });
+        #[cfg(feature = "homologation-package")]
+        {
+            let program = crate::installed_runtimes::resolve_homologation(
+                crate::installed_runtimes::Kind::Eq,
+            )?;
+            let actual = hash_file(&program)?;
+            if actual != HOMOLOGATION_EQ_SHA256 {
+                return Err("O motor MPD EQ não corresponde ao pacote de homologação.".into());
+            }
+            return Ok(Self { program, private_sha256: Some(actual) });
         }
-        let value=std::env::var_os("SONANTE_EQ_MPD_PATH").ok_or("EQ_MPD_RUNTIME_MISSING")?;
-        Self::resolve_override(Some(value.as_os_str()),cfg!(all(debug_assertions,target_os="linux")),DEV_EQ_SHA256)
+        #[cfg(not(feature = "homologation-package"))]
+        {
+            if !cfg!(debug_assertions) {
+                return Ok(Self { program: crate::installed_runtimes::release(crate::installed_runtimes::Kind::Eq,"SONANTE_EQ_MPD_PATH")?, private_sha256: Some(if cfg!(feature = "experimental-package") {
+                    INSTALLED_EQ_SHA256
+                } else {
+                    DISTRIBUTION_EQ_SHA256
+                }.into()) });
+            }
+            // A qualified development bundle is a matched Direct/EQ/Camilla set.
+            // Keep mode transitions on that same allowlisted manifest instead of
+            // silently switching to the older standalone EQ-only development build.
+            #[cfg(all(debug_assertions, target_os = "linux"))]
+            if let Some(runtime_root) = std::env::var_os(QUALIFIED_DEV_RUNTIME_ROOT) {
+                let program = crate::installed_runtimes::resolve_development_root(
+                    crate::installed_runtimes::Kind::Eq,
+                    runtime_root.as_os_str(),
+                )?;
+                return Ok(Self {
+                    program,
+                    private_sha256: Some(INSTALLED_EQ_SHA256.into()),
+                });
+            }
+            let value=std::env::var_os("SONANTE_EQ_MPD_PATH").ok_or("EQ_MPD_RUNTIME_MISSING")?;
+            Self::resolve_override(Some(value.as_os_str()),cfg!(all(debug_assertions,target_os="linux")),DEV_EQ_SHA256)
+        }
     }
 
+    #[cfg(any(test, not(feature = "homologation-package")))]
     fn resolve_override(
         value: Option<&OsStr>,
         allowed: bool,
@@ -130,6 +217,7 @@ impl MpdEngine {
         })
     }
 
+    #[cfg(any(test, not(feature = "homologation-package")))]
     fn validated_override_hash(actual: String, expected: &str) -> Result<String, String> {
         // Explicit Linux debug override only. No path fallback or release change.
         let installed_direct = cfg!(all(debug_assertions, target_os = "linux"))
@@ -146,12 +234,23 @@ impl MpdEngine {
         &self.program
     }
 
+    pub(crate) fn supports_coordinated_eq(&self) -> bool {
+        #[cfg(feature = "homologation-package")]
+        { self.private_sha256.as_deref() == Some(HOMOLOGATION_EQ_SHA256) }
+        #[cfg(not(feature = "homologation-package"))]
+        { self.private_sha256.as_deref() == Some(DISTRIBUTION_EQ_SHA256) }
+    }
+
     // Cached only after the owned child's executable has been verified.
     // This is build provenance, never a current-stream bit comparison.
     pub(crate) fn evidence(&self, is_shared: bool) -> Option<EngineEvidence> {
-        (self.private_sha256.as_deref() == Some(PRIVATE_SHA256) || self.private_sha256.as_deref() == Some(INSTALLED_DIRECT_SHA256)).then_some(
+        [PRIVATE_SHA256, INSTALLED_DIRECT_SHA256, DISTRIBUTION_DIRECT_SHA256]
+            .iter().any(|sha| self.private_sha256.as_deref() == Some(*sha)).then_some(
             EngineEvidence::Identified {
-                evidence_id: if self.private_sha256.as_deref() == Some(INSTALLED_DIRECT_SHA256) { "mpd-strict-ubuntu2204-remap-20261018" } else { "mpd-strict-route-20261017" },
+                evidence_id: if self.private_sha256.as_deref() != Some(PRIVATE_SHA256) {
+                    if cfg!(target_arch = "aarch64") { "mpd-strict-arm64-dop-tail-20261205" }
+                    else { "mpd-strict-ubuntu2204-dop-tail-20261203" }
+                } else { "mpd-strict-route-20261017" },
                 scope: "pcm_dsd_route_strict",
                 pcm_eof_flush: !is_shared,
             },
@@ -367,6 +466,12 @@ mod tests {
             PRIVATE_SHA256.into(), PRIVATE_SHA256,
         ).unwrap(), PRIVATE_SHA256);
         assert_eq!(MpdEngine::validated_override_hash(
+            INSTALLED_DIRECT_SHA256.into(), INSTALLED_DIRECT_SHA256,
+        ).unwrap(), INSTALLED_DIRECT_SHA256);
+        assert!(MpdEngine::validated_override_hash(
+            PRIVATE_SHA256.into(), INSTALLED_DIRECT_SHA256,
+        ).is_err());
+        assert_eq!(MpdEngine::validated_override_hash(
             INSTALLED_EQ_SHA256.into(), INSTALLED_EQ_SHA256,
         ).unwrap(), INSTALLED_EQ_SHA256);
         for (actual, expected) in [
@@ -380,6 +485,31 @@ mod tests {
         }
     }
 
+    #[cfg(all(debug_assertions, target_os = "linux", not(feature = "homologation-package")))]
+    #[test]
+    #[ignore = "run with SONANTE_064_QUALIFIED_MPD_RUNTIME_ROOT set to the qualified bundle"]
+    fn explicit_qualified_development_runtime_root_checks_manifest_and_binary_identity() {
+        let root = std::env::var_os(QUALIFIED_DEV_RUNTIME_ROOT)
+            .expect("the qualified DEV runtime root is explicit");
+        let expected = PathBuf::from(root).join("mpd-direct");
+        let engine = MpdEngine::resolve().expect("the complete pinned runtime bundle verifies");
+        assert_eq!(engine.program(), expected);
+        assert_eq!(hash_file(engine.program()).unwrap(), INSTALLED_DIRECT_SHA256);
+    }
+
+    #[cfg(all(debug_assertions, target_os = "linux", not(feature = "homologation-package")))]
+    #[test]
+    #[ignore = "run with SONANTE_064_QUALIFIED_MPD_RUNTIME_ROOT set to the qualified bundle"]
+    fn qualified_development_runtime_root_selects_manifest_admitted_eq_binary() {
+        let root = std::env::var_os(QUALIFIED_DEV_RUNTIME_ROOT)
+            .expect("the qualified DEV runtime root is explicit");
+        let expected = PathBuf::from(root).join("mpd-eq");
+        let engine = MpdEngine::resolve_eq().expect("the matched EQ binary verifies from the pinned manifest");
+        assert_eq!(engine.program(), expected);
+        assert_eq!(hash_file(engine.program()).unwrap(), INSTALLED_EQ_SHA256);
+        assert_eq!(engine.private_sha256.as_deref(), Some(INSTALLED_EQ_SHA256));
+    }
+
     #[test]
     fn explicit_installed_direct_identity_keeps_its_build_evidence_and_output_policy() {
         if !cfg!(all(debug_assertions, target_os = "linux")) { return; }
@@ -391,7 +521,11 @@ mod tests {
             private_sha256: Some(actual),
         };
         let evidence = serde_json::to_value(engine.evidence(false).unwrap()).unwrap();
-        assert_eq!(evidence["evidence_id"], "mpd-strict-ubuntu2204-remap-20261018");
+        assert_eq!(evidence["evidence_id"], if cfg!(target_arch = "aarch64") {
+            "mpd-strict-arm64-dop-tail-20261205"
+        } else {
+            "mpd-strict-ubuntu2204-dop-tail-20261203"
+        });
         assert_eq!(evidence["pcm_eof_flush"], true);
         assert!(evidence.get("bitperfect").is_none());
         let shared = "audio_output {\n type \"alsa\"\n}".to_string();
@@ -462,6 +596,54 @@ mod tests {
         let f = Fixture::new();
         assert!(MpdEngine::resolve_override(Some(f.0.as_os_str()), true, PRIVATE_SHA256).is_err());
     }
+    #[cfg(feature = "homologation-package")]
+    #[test]
+    fn homologation_eq_resolver_uses_the_manifest_verified_candidate() {
+        let root = crate::installed_runtimes::homologation_runtime_root().unwrap();
+        let engine = MpdEngine::resolve_eq().unwrap();
+        assert_eq!(engine.program(), root.join("mpd-eq"));
+        assert!(engine.supports_coordinated_eq());
+        assert_eq!(hash_file(engine.program()).unwrap(), HOMOLOGATION_EQ_SHA256);
+    }
+
+    #[cfg(feature = "homologation-package")]
+    #[test]
+    fn coordinated_eq_capability_requires_exact_homologation_hash() {
+        let candidate = MpdEngine::startup_fixture(PathBuf::from("/unused/mpd-eq"), Some(HOMOLOGATION_EQ_SHA256.into()));
+        let official = MpdEngine::startup_fixture(PathBuf::from("/unused/mpd-eq"), Some(INSTALLED_EQ_SHA256.into()));
+        let unverified = MpdEngine::startup_fixture(PathBuf::from("/unused/mpd-eq"), None);
+        assert!(candidate.supports_coordinated_eq());
+        assert!(!official.supports_coordinated_eq());
+        assert!(!unverified.supports_coordinated_eq());
+    }
+
+    #[cfg(not(feature = "homologation-package"))]
+    #[test]
+    fn distribution_manifests_match_owned_engine_and_capability_pins() {
+        #[cfg(target_arch = "x86_64")]
+        let manifests = [
+            include_str!("../../packaging/distribution-0.8.2/x86_64.runtime.json"),
+            include_str!("../../packaging/distribution-0.8.2/x86_64-arch.runtime.json"),
+        ];
+        #[cfg(target_arch = "aarch64")]
+        let manifests = [
+            include_str!("../../packaging/distribution-0.8.2/aarch64.runtime.json"),
+        ];
+        for manifest in manifests {
+            let value: serde_json::Value = serde_json::from_str(manifest).unwrap();
+            assert_eq!(value["binaries"]["mpd-direct"], DISTRIBUTION_DIRECT_SHA256);
+            assert_eq!(value["binaries"]["mpd-eq"], DISTRIBUTION_EQ_SHA256);
+        }
+        let candidate = MpdEngine::startup_fixture(
+            PathBuf::from("/unused/mpd-eq"), Some(DISTRIBUTION_EQ_SHA256.into()),
+        );
+        let legacy = MpdEngine::startup_fixture(
+            PathBuf::from("/unused/mpd-eq"), Some(INSTALLED_EQ_SHA256.into()),
+        );
+        assert!(candidate.supports_coordinated_eq());
+        assert!(!legacy.supports_coordinated_eq());
+    }
+
     #[test]
     fn exact_candidate_enables_only_direct_output() {
         let f = Fixture::new();

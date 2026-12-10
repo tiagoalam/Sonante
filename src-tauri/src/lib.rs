@@ -1,110 +1,131 @@
 #[cfg(all(feature = "experimental-package", dev))]
 compile_error!("experimental-package must be built with `tauri build` so it embeds the production frontend");
+#[cfg(all(feature = "homologation-package", not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
+compile_error!("homologation-package requires x86_64 or aarch64 Linux");
+#[cfg(all(feature = "arch-runtime-profile", not(all(target_os = "linux", target_arch = "x86_64"))))]
+compile_error!("arch-runtime-profile requires x86_64 Linux");
 
-mod ab_comparison;
 mod ab_commands;
-mod direct_volume;
-mod direct_playback;
-mod alsa_preflight;
+mod ab_comparison;
 mod alsa_observation;
+mod alsa_preflight;
 mod analyzer;
 mod artwork_progress;
 mod audio;
-mod playback_options;
-mod signal_processing;
+#[allow(dead_code)]
+mod audio_transition;
+#[allow(dead_code)]
+mod audio_transition_journal;
 mod catalog_genres;
 mod config;
-mod music_sources;
+mod direct_playback;
+mod direct_volume;
 mod equalizer;
-mod equalizer_portable;
 mod equalizer_autoeq;
+mod equalizer_portable;
+mod music_sources;
+mod playback_options;
+mod signal_processing;
 // The isolated OPRA reader is intentionally not wired to networking or EQ
 // application yet; AUTOEQ-071-03 validates its parsing contract only.
+mod album_file_sizes;
+mod bounded_artwork_io;
+mod config_save_operation;
+mod diagnostics;
+#[cfg(target_os = "linux")]
+mod energy_inhibition;
+#[cfg(feature = "homologation-package")]
+mod homologation_control;
+mod equalizer_commands;
+mod favorites;
+mod first_run_managed;
+mod index_coverage;
+#[cfg(test)]
+mod initial_background_tests;
+mod initial_plex_playback;
+mod installed_runtimes;
+mod library_doctor;
+mod library_recovery;
+mod library_refresh;
+#[cfg(target_os = "linux")]
+mod linux_webkit_policy;
+mod listening_history;
+mod local_changes;
+mod local_diagnostics;
+mod local_file_info;
+mod local_import_artwork;
+mod local_import_preview;
+mod local_media;
+mod local_own_writes;
+mod local_watcher;
+#[allow(dead_code)]
+mod managed_preparation;
+mod managed_save_intent;
+mod manual_check_playback;
+mod mpd_engine;
+mod mpris;
+mod mpris_shutdown;
+mod navidrome;
+mod online_artwork;
+mod online_lyrics;
+mod online_metadata;
 #[allow(dead_code)]
 mod opra_catalog;
 #[allow(dead_code)]
 mod opra_compat;
 mod opra_online;
-mod equalizer_commands;
-mod update_checker;
-mod shared_dsp;
-mod config_save_operation;
-mod diagnostics;
-mod local_diagnostics;
-mod bounded_artwork_io;
-mod favorites;
-mod library_doctor;
-mod library_recovery;
-mod recovery_fs;
-mod source_retirement;
+mod persistence;
+mod player_source_info;
+mod playlists;
+mod plex;
+mod profile_lease;
+mod radio;
 mod recovery_catalog;
+mod recovery_fs;
 mod recovery_sandbox;
 mod recovery_set;
-mod profile_lease;
-mod local_media;
-mod library_refresh;
-mod manual_check_playback;
-mod source_identity;
-mod source_availability;
-mod local_import_preview;
-mod local_import_artwork;
-mod local_watcher;
-mod index_coverage;
-mod initial_plex_playback;
-mod local_changes;
-mod local_own_writes;
-#[allow(dead_code)]
-mod managed_preparation;
-mod managed_save_intent;
-mod first_run_managed;
-#[cfg(test)]
-mod initial_background_tests;
-mod mpris;
-mod upnp;
-mod upnp_protocol;
-mod upnp_bridge;
 mod remote;
-mod remote_http;
 mod remote_bridge;
-mod mpris_shutdown;
-mod online_artwork;
-mod system_tray;
-mod online_metadata;
-mod online_lyrics;
-mod persistence;
-mod playlists;
-mod listening_history;
+mod remote_discovery;
+mod remote_http;
+mod remote_network_policy;
+#[cfg(target_os = "linux")]
+mod remote_network_runtime;
 mod scrobbling;
-mod smart_playlists;
-mod radio;
-mod navidrome;
-mod sleep_timer;
-mod plex;
-mod shared_volume;
+mod shared_dsp;
 mod shared_mute;
-mod supervisor;
-mod mpd_engine;
-mod installed_runtimes;
-mod tags;
-mod local_file_info;
-mod album_file_sizes;
-mod player_source_info;
+mod shared_volume;
+mod sleep_timer;
+mod smart_playlists;
+mod source_availability;
+mod source_identity;
+mod source_retirement;
+#[cfg(target_os = "linux")]
+mod sqlite_artwork;
 mod sqlite_library;
+mod supervisor;
+mod system_tray;
+mod tags;
+mod update_checker;
+mod upnp;
+mod upnp_bridge;
+mod upnp_protocol;
 // SACD is created only for an explicit stereo playback request, never during
 // normal app startup.
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
-mod sacd_media;
+mod sacd_http;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
-mod sacd_http;
+mod sacd_media;
+
+use analyzer::{AnalyzerState, AudioAnalyzer};
 
 use audio::{
     list_audio_devices, AudioDevice, AudioEngine, AudioState, DeviceSwitchSnapshot,
     MediaLocator, MpdPlaybackSnapshot, MpdProbeFailure, MpdRefreshCompletion, PlaybackStatus,
     ResolvedDeviceSwitchQueue, TargetedLibraryUpdateErrorCode, TrackMetadata, VolumeBackend, VolumeStatus,
 };
-use analyzer::{AnalyzerState, AudioAnalyzer};
 use config::{AppConfig, ConfigSaveError};
 use favorites::FavoriteAlbum;
 use local_watcher::LocalWatcherState;
@@ -120,9 +141,12 @@ use sqlite_library::SqliteLibraryState;
 use std::cell::Cell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use supervisor::{MpdHealth, MpdProcessObservation, MpdSupervisor, MpdUnavailableReason};
-use std::sync::{atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering}, Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
+use supervisor::{MpdHealth, MpdProcessObservation, MpdSupervisor, MpdUnavailableReason};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, Window, WindowEvent};
 
 pub struct PlexState(pub Mutex<PlexClient>);
@@ -132,12 +156,29 @@ pub struct ConfigState(pub Mutex<AppConfig>);
 #[derive(Default)]
 struct ProfileServiceRestoreState {
     attempted: AtomicBool,
+    remote_attempted: AtomicBool,
     shutdown_started: AtomicBool,
     lifecycle: Mutex<()>,
 }
 
 impl ProfileServiceRestoreState {
-    fn run_once_if(&self, eligible: bool, shutdown_requested: bool, restore: impl FnOnce()) -> bool {
+    fn run_once_if(&self, eligible: bool, shutdown_requested: bool, restore: impl FnOnce(),
+    ) -> bool {
+        self.run_once_using(&self.attempted, eligible, shutdown_requested, restore)
+    }
+
+    fn run_remote_once_if(&self, eligible: bool, shutdown_requested: bool, restore: impl FnOnce(),
+    ) -> bool {
+        self.run_once_using(&self.remote_attempted, eligible, shutdown_requested, restore)
+    }
+
+    fn run_once_using(
+        &self,
+        attempted: &AtomicBool,
+        eligible: bool,
+        shutdown_requested: bool,
+        restore: impl FnOnce(),
+    ) -> bool {
         if !eligible || shutdown_requested || self.shutdown_started.load(Ordering::Acquire) {
             return false;
         }
@@ -146,8 +187,7 @@ impl ProfileServiceRestoreState {
         };
         if shutdown_requested
             || self.shutdown_started.load(Ordering::Acquire)
-            || self
-                .attempted
+            || attempted
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
         {
@@ -284,7 +324,8 @@ fn should_start_mpd_for_null_test(
 
 const NULL_OUTPUT_TEST_ENV: &str = "SONANTE_064_TEST_NULL_OUTPUT";
 
-fn parse_null_output_test_mode(value: Option<&std::ffi::OsStr>, debug_build: bool) -> Result<bool, String> {
+fn parse_null_output_test_mode(value: Option<&std::ffi::OsStr>, debug_build: bool,
+) -> Result<bool, String> {
     match value {
         None => Ok(false),
         Some(value) if value == "1" && debug_build => Ok(true),
@@ -294,7 +335,8 @@ fn parse_null_output_test_mode(value: Option<&std::ffi::OsStr>, debug_build: boo
 }
 
 fn requested_null_output_test_mode() -> Result<bool, String> {
-    parse_null_output_test_mode(std::env::var_os(NULL_OUTPUT_TEST_ENV).as_deref(), cfg!(debug_assertions))
+    parse_null_output_test_mode(std::env::var_os(NULL_OUTPUT_TEST_ENV).as_deref(), cfg!(debug_assertions),
+    )
 }
 
 pub(crate) fn null_output_test_mode() -> bool {
@@ -330,7 +372,8 @@ mod null_output_test_mode_tests {
 
 fn is_shared_output(config: &AppConfig) -> bool {
     null_output_test_mode()
-        || crate::audio_route::interpret_legacy_route(&config.audio_output_type, &config.alsa_device)
+        || crate::audio_route::interpret_legacy_route(&config.audio_output_type, &config.alsa_device,
+        )
             .route.access
             == crate::audio_route::AudioAccess::Shared
 }
@@ -348,8 +391,7 @@ fn configured_audio_route(
 ) -> Result<crate::audio_route::AudioRoute, String> {
     let mut route = crate::audio_route::interpret_legacy_route(
         &config.audio_output_type,
-        &config.alsa_device,
-    ).route;
+        &config.alsa_device).route;
     route.processing = processing;
     route.validate().map_err(|_| "A rota de áudio solicitada é inválida.".to_string())?;
     Ok(route)
@@ -391,12 +433,18 @@ fn validate_config_change_preflight(
 
 fn alsa_transition_error(stage: &str, reason: alsa_observation::Reason) -> String {
     let (code, message) = match reason {
-        alsa_observation::Reason::Occupied => ("ALSA_DIRECT_DEVICE_BUSY", "o dispositivo continua ocupado por outro cliente"),
-        alsa_observation::Reason::Changed => ("ALSA_DIRECT_DEVICE_CHANGED", "a identidade do dispositivo mudou durante a transição"),
-        alsa_observation::Reason::Unavailable => ("ALSA_DIRECT_DEVICE_UNAVAILABLE", "o dispositivo selecionado não está disponível"),
-        alsa_observation::Reason::NotOwned => ("ALSA_DIRECT_ACQUISITION_UNCONFIRMED", "o MPD não adquiriu o PCM dentro do prazo"),
-        alsa_observation::Reason::Busy => ("ALSA_DIRECT_ACQUISITION_UNCONFIRMED", "a observação do PCM permaneceu ocupada até o prazo"),
-        _ => ("ALSA_DIRECT_STATE_UNCONFIRMED", "não foi possível comprovar com segurança o estado do dispositivo"),
+        alsa_observation::Reason::Occupied => ("ALSA_DIRECT_DEVICE_BUSY", "o dispositivo continua ocupado por outro cliente",
+        ),
+        alsa_observation::Reason::Changed => ("ALSA_DIRECT_DEVICE_CHANGED", "a identidade do dispositivo mudou durante a transição",
+        ),
+        alsa_observation::Reason::Unavailable => ("ALSA_DIRECT_DEVICE_UNAVAILABLE", "o dispositivo selecionado não está disponível",
+        ),
+        alsa_observation::Reason::NotOwned => ("ALSA_DIRECT_ACQUISITION_UNCONFIRMED", "o MPD não adquiriu o PCM dentro do prazo",
+        ),
+        alsa_observation::Reason::Busy => ("ALSA_DIRECT_ACQUISITION_UNCONFIRMED", "a observação do PCM permaneceu ocupada até o prazo",
+        ),
+        _ => ("ALSA_DIRECT_STATE_UNCONFIRMED", "não foi possível comprovar com segurança o estado do dispositivo",
+        ),
     };
     format!("{code}: {message} (etapa {stage}).")
 }
@@ -440,7 +488,8 @@ fn verify_direct_pcm_owned(
         {
             return Err("ALSA_DIRECT_ROUTE_NOT_APPLIED".into());
         }
-        (supervisor.observed_process_pid().ok_or("ALSA_DIRECT_SUPERVISOR_UNAVAILABLE")?, route.generation)
+        (supervisor.observed_process_pid().ok_or("ALSA_DIRECT_SUPERVISOR_UNAVAILABLE")?, route.generation,
+        )
     };
     if identity.endpoint() != config.alsa_device {
         return Err("ALSA_DIRECT_DEVICE_CHANGED: identidade do endpoint divergiu da configuração solicitada.".into());
@@ -455,7 +504,8 @@ fn verify_direct_pcm_owned(
         || route.applied.as_ref() != Some(&expected_route)
         || route.null_output_test || route.eq_pipe_configured
     {
-        return Err("ALSA_DIRECT_DEVICE_CHANGED: a instância ou a rota mudou durante a confirmação.".into());
+        return Err("ALSA_DIRECT_DEVICE_CHANGED: a instância ou a rota mudou durante a confirmação.".into(),
+        );
     }
     Ok(())
 }
@@ -469,7 +519,8 @@ struct ProvisionalDirectChoice {
 impl ProvisionalDirectChoice {
     fn stage(gate: Arc<direct_playback::Gate>, previous: &AppConfig, next: &AppConfig) -> Self {
         gate.commit_choice(next);
-        Self { gate, previous: previous.clone(), finalized: false }
+        Self { gate, previous: previous.clone(), finalized: false ,
+        }
     }
     fn finalize(&mut self) { self.finalized = true; }
 }
@@ -860,7 +911,8 @@ fn request_rescan_and_wait_traced(
     let started = Instant::now();
     let job = AudioEngine::request_mpd_rescan_job(socket_path);
     if let Some(diagnostics) = diagnostics {
-        diagnostics.stage("refresh_request", started, if job.is_ok() { "ok" } else { "error" });
+        diagnostics.stage("refresh_request", started, if job.is_ok() { "ok" } else { "error" },
+        );
     }
     let job_id = job?;
     let started = Instant::now();
@@ -871,7 +923,8 @@ fn request_rescan_and_wait_traced(
         MANUAL_RESCAN_POLL_INTERVAL,
     );
     if let Some(diagnostics) = diagnostics {
-        diagnostics.stage("refresh_wait", started, refresh_completion_code(&completion));
+        diagnostics.stage("refresh_wait", started, refresh_completion_code(&completion),
+        );
     }
     match completion {
         MpdRefreshCompletion::Completed => {}
@@ -1035,14 +1088,16 @@ fn request_refresh_and_inspect(
                 let job_id = AudioEngine::request_mpd_rescan_job(socket_path);
                 refresh_duration += started.elapsed();
                 if let Some(diagnostics) = diagnostics {
-                    diagnostics.stage("refresh_request", started, if job_id.is_ok() { "ok" } else { "error" });
+                    diagnostics.stage("refresh_request", started, if job_id.is_ok() { "ok" } else { "error" },
+                    );
                 }
                 let job_id = job_id?;
                 let started = Instant::now();
                 let completion = wait_saved_folders_job(socket_path, job_id, operation)?;
                 wait_duration += started.elapsed();
                 if let Some(diagnostics) = diagnostics {
-                    diagnostics.stage("refresh_wait", started, refresh_completion_code(&completion));
+                    diagnostics.stage("refresh_wait", started, refresh_completion_code(&completion),
+                    );
                 }
                 if completion != MpdRefreshCompletion::Completed {
                     return Err(format!(
@@ -1062,7 +1117,8 @@ fn request_refresh_and_inspect(
                     let job_id = AudioEngine::update_library_path(socket_path, directory);
                     refresh_duration += started.elapsed();
                     if let Some(diagnostics) = diagnostics {
-                        diagnostics.stage("refresh_request", started, if job_id.is_ok() { "ok" } else { "error" });
+                        diagnostics.stage("refresh_request", started, if job_id.is_ok() { "ok" } else { "error" },
+                        );
                     }
                     let job_id = job_id.map_err(|error| {
                         format!("Falha ao solicitar update MPD direcionado: {error:?}")
@@ -1071,7 +1127,8 @@ fn request_refresh_and_inspect(
                     let completion = wait_saved_folders_job(socket_path, job_id, operation)?;
                     wait_duration += started.elapsed();
                     if let Some(diagnostics) = diagnostics {
-                        diagnostics.stage("refresh_wait", started, refresh_completion_code(&completion));
+                        diagnostics.stage("refresh_wait", started, refresh_completion_code(&completion),
+                        );
                     }
                     if completion != MpdRefreshCompletion::Completed {
                         return Err(format!(
@@ -1154,7 +1211,8 @@ fn finish_unchanged_managed_generation(
     match mode {
         ManagedMirrorRefreshMode::Manual => {
             library_refresh::finish(
-                library_refresh::refresh(socket_path, &local_media::mirror::ManagedRefreshPlan::Full, true, || false),
+                library_refresh::refresh(socket_path, &local_media::mirror::ManagedRefreshPlan::Full, true, || false,
+                ),
                 |result| result,
             )?;
             Ok(true)
@@ -1313,6 +1371,7 @@ fn restore_previous_after_manual_rescan(
     supervisor: &Mutex<MpdSupervisor>,
     config: &AppConfig,
     socket_path: &str,
+    playback_gate: &direct_playback::Gate,
     snapshot: Result<MpdPlaybackSnapshot, String>,
     previous_kind: local_media::mirror::ManagedMirrorPreviousKind,
     diagnostics: Option<&SettingsSaveDiagnostics>,
@@ -1338,7 +1397,8 @@ fn restore_previous_after_manual_rescan(
             )
         });
     if let Some(diagnostics) = diagnostics {
-        diagnostics.stage("restart", started, if restart.is_ok() { "ok" } else { "error" });
+        diagnostics.stage("restart", started, if restart.is_ok() { "ok" } else { "error" },
+        );
         diagnostics.mpd_last_confirmed.set(if restart.is_ok() {
             "available_at_restart"
         } else {
@@ -1357,7 +1417,8 @@ fn restore_previous_after_manual_rescan(
         return Ok(RestorePreviousOutcome::CancelledDuringRecovery);
     }
     if let Some(diagnostics) = diagnostics {
-        diagnostics.stage("recovery_rescan", started, if refresh.is_ok() { "ok" } else { "error" });
+        diagnostics.stage("recovery_rescan", started, if refresh.is_ok() { "ok" } else { "error" },
+        );
         if refresh.is_ok() {
             diagnostics.mpd_last_confirmed.set("available_at_recovery_rescan");
         }
@@ -1366,7 +1427,8 @@ fn restore_previous_after_manual_rescan(
         let started = Instant::now();
         let stop_result = stop_supervisor(supervisor);
         if let Some(diagnostics) = diagnostics {
-            diagnostics.stage("recovery_stop", started, if stop_result.is_ok() { "ok" } else { "error" });
+            diagnostics.stage("recovery_stop", started, if stop_result.is_ok() { "ok" } else { "error" },
+            );
             diagnostics.mpd_last_confirmed.set(if stop_result.is_ok() {
                 "stopped"
             } else {
@@ -1375,8 +1437,7 @@ fn restore_previous_after_manual_rescan(
         }
         return Err(report_failed_previous_catalog_refresh(
             error,
-            stop_result,
-        ));
+            stop_result));
     }
     if transaction_state.shutdown_requested() {
         return Ok(RestorePreviousOutcome::CancelledDuringRecovery);
@@ -1384,9 +1445,14 @@ fn restore_previous_after_manual_rescan(
     match snapshot {
         Ok(snapshot) => {
             let started = Instant::now();
-            let restored = AudioEngine::restore_mpd_playback_snapshot(socket_path, &snapshot);
+            let restored = AudioEngine::restore_mpd_playback_snapshot_with_gate(
+                socket_path,
+                &snapshot,
+                Some(playback_gate),
+            );
             if let Some(diagnostics) = diagnostics {
-                diagnostics.stage("playback_restore", started, if restored.is_ok() { "ok" } else { "error" });
+                diagnostics.stage("playback_restore", started, if restored.is_ok() { "ok" } else { "error" },
+                );
                 diagnostics.mpd_last_confirmed.set(if restored.is_ok() {
                     "available_at_playback_restore"
                 } else {
@@ -1420,7 +1486,8 @@ fn explicit_incremental_check_plan(
             // Same virtual paths may have changed tags/mtime while closed.
             directories.extend(sources.keys().cloned());
         }
-        local_media::mirror::ManagedRefreshPlan::Full => return Err("LOCAL_INCREMENTAL_CHECK_UNCONFIRMED".into()),
+        local_media::mirror::ManagedRefreshPlan::Full => {
+            return Err("LOCAL_INCREMENTAL_CHECK_UNCONFIRMED".into())}
         _ => {}
     }
     Ok(plan)
@@ -1436,8 +1503,9 @@ fn scoped_incremental_check_plan(
     let selected = [(id.to_owned(), root.clone())].into();
     let plan = explicit_incremental_check_plan(plan, &selected)?;
     if let local_media::mirror::ManagedRefreshPlan::Targeted { directories, .. } = &plan {
-        if directories.iter().any(|path| Path::new(path).components().next()
-            .and_then(|part| part.as_os_str().to_str()) != Some(id)) {
+        if directories.iter().any(|path| {
+            Path::new(path).components().next()
+            .and_then(|part| part.as_os_str().to_str()) != Some(id)}) {
             return Err("LOCAL_INCREMENTAL_CHECK_SCOPE_CHANGED".into());
         }
     }
@@ -1460,10 +1528,12 @@ fn run_managed_mirror_refresh(
     // Revoke startup/check read ownership BEFORE releasing transaction admission.
     let mut config_read_guard = config_read_guard;
     let prepared_watch = if mode == ManagedMirrorRefreshMode::Manual {
-        let roots = app.state::<ConfigState>().0.lock().map_err(|_| "LOCAL_WATCH_CONFIG_UNAVAILABLE")?.local_folders.iter().map(PathBuf::from).collect();
+        let roots = app.state::<ConfigState>().0
+            .lock().map_err(|_| "LOCAL_WATCH_CONFIG_UNAVAILABLE")?.local_folders.iter().map(PathBuf::from).collect();
         Some(app.state::<LocalWatcherState>().prepare(roots)?)
     } else { None };
-    let result = run_managed_mirror_refresh_admitted(app, mode, None, source_id, expected_folders, &mut config_read_guard, Some(&transaction_guard));
+    let result = run_managed_mirror_refresh_admitted(app, mode, None, source_id, expected_folders, &mut config_read_guard, Some(&transaction_guard),
+    );
     if mode != ManagedMirrorRefreshMode::Check && matches!(result, Ok(true)) {
         install_committed_local_watcher(app, prepared_watch);
     }
@@ -1505,15 +1575,16 @@ fn run_managed_mirror_refresh_admitted(
     // initial phase album reads keep their ordinary confirmed-database path.
     let check_session = if mode == ManagedMirrorRefreshMode::Check {
         Some(transaction_state.manual_check_playback.begin_preparing(
-            transaction_guard.ok_or(manual_check_playback::BLOCKED)?, transaction_state.operations.as_ref())?)
+            transaction_guard.ok_or(manual_check_playback::BLOCKED)?, transaction_state.operations.as_ref(),
+        )?)
     } else { None };
     // Capture the same pre-update catalog used by coverage, before preparation.
     // Only this real Check owner can expose it while MPD updates in the background.
     let previous_catalog = if mode == ManagedMirrorRefreshMode::Check {
         match AudioEngine::wait_for_managed_mpd_update(&socket_path, None, MANUAL_RESCAN_POLL_INTERVAL,
-            || transaction_state.shutdown_requested()) {
-            Ok(MpdRefreshCompletion::Completed) => {},
-            _ => return Err("LOCAL_INDEX_PREVIOUS_UNAVAILABLE".into()),
+            || transaction_state.shutdown_requested(),
+        ) {
+            Ok(MpdRefreshCompletion::Completed) => {}_ => return Err("LOCAL_INDEX_PREVIOUS_UNAVAILABLE".into()),
         }
         Some(AudioEngine::read_validated_local_catalog_at(&socket_path)?)
     } else { None };
@@ -1537,10 +1608,12 @@ fn run_managed_mirror_refresh_admitted(
     );
     let preparation = if let Some(id) = source_id {
         if mode != ManagedMirrorRefreshMode::Check { return Err("LOCAL_INCREMENTAL_CHECK_SCOPE_CHANGED".into()); }
-        local_media::mirror::prepare_managed_generation_for_source_check(&live_path, &staging_path, &roots, &generation_id, id)?
+        local_media::mirror::prepare_managed_generation_for_source_check(&live_path, &staging_path, &roots, &generation_id, id,
+        )?
     } else {
         local_media::mirror::prepare_managed_generation_for_refresh(&live_path, &staging_path, &roots,
-            &generation_id, mode != ManagedMirrorRefreshMode::Startup || dirty_plan.is_some())?
+            &generation_id, mode != ManagedMirrorRefreshMode::Startup || dirty_plan.is_some(),
+        )?
     };
     let local_media::mirror::ManagedGenerationPreparation::Prepared(prepared) = preparation else {
         return match dirty_plan {
@@ -1558,14 +1631,21 @@ fn run_managed_mirror_refresh_admitted(
     let structural_plan = if dirty_plan.is_some() || mode != ManagedMirrorRefreshMode::Startup {
         match local_media::mirror::plan_filesystem_refresh(&live_path, &prepared) {
             Ok(plan) => plan,
-            Err(error) => return Err(error_with_rollback(error, local_media::mirror::cleanup_prepared_managed_generation(&prepared))),
+            Err(error) => {
+                return Err(error_with_rollback(error, local_media::mirror::cleanup_prepared_managed_generation(&prepared),
+                ))
+            }
         }
     } else { prepared.refresh_plan.clone() };
-    let combined_plan = dirty_plan.map_or_else(|| structural_plan.clone(), |dirty| local_changes::merge(&structural_plan, dirty));
+    let combined_plan = dirty_plan.map_or_else(|| structural_plan.clone(), |dirty| local_changes::merge(&structural_plan, dirty),
+    );
     let combined_plan = if mode != ManagedMirrorRefreshMode::Startup {
         scoped_incremental_check_plan(combined_plan, &prepared.manifest.sources, source_id)
-            .map_err(|error|error_with_rollback(error,
-                local_media::mirror::cleanup_prepared_managed_generation(&prepared)))?
+            .map_err(|error|{
+                error_with_rollback(error,
+                local_media::mirror::cleanup_prepared_managed_generation(&prepared),
+                )
+            })?
     } else { combined_plan };
     if mode != ManagedMirrorRefreshMode::Manual
         && combined_plan != local_media::mirror::ManagedRefreshPlan::MetadataOnly
@@ -1577,7 +1657,8 @@ fn run_managed_mirror_refresh_admitted(
             Ok(MpdRefreshCompletion::Completed) => {}
             Err(()) => {
                 return Err(error_with_rollback(library_refresh::CANCELLED.into(),
-                    local_media::mirror::cleanup_prepared_managed_generation(&prepared)));
+                    local_media::mirror::cleanup_prepared_managed_generation(&prepared),
+                ));
             }
             Ok(completion) => {
                 return Err(error_with_rollback(
@@ -1596,8 +1677,13 @@ fn run_managed_mirror_refresh_admitted(
             Ok(manifest) => manifest.sources.keys().cloned().collect(),
             Err(_) => local_media::resolve_local_sources(&live_path, &config.local_folders).map_err(|e|e.to_string())?.sources().keys().cloned().collect(),
         };
-        Some(prepare_index_check(&socket_path, prepared.coverage.clone(), previous_ids, ||transaction_state.shutdown_requested(), previous_catalog)
-            .map_err(|error|error_with_rollback(error,local_media::mirror::cleanup_prepared_managed_generation(&prepared)))?)
+        Some(prepare_index_check(&socket_path, prepared.coverage.clone(), previous_ids, ||transaction_state.shutdown_requested(), previous_catalog,
+            )
+            .map_err(|error|{
+                error_with_rollback(error,local_media::mirror::cleanup_prepared_managed_generation(&prepared),
+                )
+            })?,
+        )
     };
     let coverage_report = std::cell::RefCell::new(None);
     let refresh_plan = prepared.refresh_plan.clone();
@@ -1606,16 +1692,19 @@ fn run_managed_mirror_refresh_admitted(
             let guard = check_session.as_ref().map(|session| session.publication()).transpose()?;
             if transaction_state.shutdown_requested() { return Err(library_refresh::CANCELLED.into()); }
             Ok(guard)
-        });
+        },
+    );
     let publication = match publication_result {
         Ok(publication) => publication,
-        Err(error) if error.starts_with(local_media::mirror::PUBLICATION_UNCONFIRMED) => return Err(error),
+        Err(error) if error.starts_with(local_media::mirror::PUBLICATION_UNCONFIRMED) => {
+            return Err(error)}
         Err(error) => {
             if let Some(session) = &check_session { session.confirm(); }
             return Err(error_with_rollback(
                 format!("Falha ao publicar o mirror preparado: {error}"),
                 local_media::mirror::cleanup_managed_generation(&prepared.staging_path),
             ))
+        ;
         }
     };
     if transaction_state.shutdown_requested() {
@@ -1636,14 +1725,17 @@ fn run_managed_mirror_refresh_admitted(
     let result = library_refresh::refresh_inspected(&socket_path, effective_plan, true, || transaction_state.shutdown_requested(), dirty_plan.is_some(), || {
         let (report, _) = coverage_check.as_ref().ok_or(index_coverage::INVALID)?.finish_at(&socket_path, &live_path)?;
         *coverage_report.borrow_mut() = Some(report); Ok(())
-    });
+    },
+    );
     if result != Ok(library_refresh::Outcome::Completed) {
         if let Some(session) = &check_session {
             session.revoke();
-            app.state::<AudioState>().0.lock().map_err(|_| manual_check_playback::BLOCKED)?.invalidate_playback_intents();
+            app.state::<AudioState>().0
+                .lock().map_err(|_| manual_check_playback::BLOCKED)?.invalidate_playback_intents();
         }
     }
-    let completion = library_refresh::finish(result, |refresh_result| complete_published_mirror_refresh(
+    let completion = library_refresh::finish(result, |refresh_result| {
+        complete_published_mirror_refresh(
         || refresh_result.clone(),
         || AudioEngine::capture_mpd_playback_snapshot(&socket_path),
         || stop_supervisor(&supervisor_state.0),
@@ -1655,6 +1747,7 @@ fn run_managed_mirror_refresh_admitted(
                     &supervisor_state.0,
                     &config,
                     &socket_path,
+                    app.state::<Arc<direct_playback::Gate>>().inner().as_ref(),
                     snapshot,
                     previous_kind,
                     None,
@@ -1672,10 +1765,12 @@ fn run_managed_mirror_refresh_admitted(
             Ok(())
         },
         || Ok(()),
-        || if refresh_plan == local_media::mirror::ManagedRefreshPlan::MetadataOnly {
+        || {
+                if refresh_plan == local_media::mirror::ManagedRefreshPlan::MetadataOnly {
             publication.cleanup_previous_durable()
-        } else { publication.cleanup_previous() },
-    ));
+        } else { publication.cleanup_previous() }},
+        )
+    });
     if completion.is_ok() {
         if let Some(session) = &check_session { session.confirm(); }
         if let Some(report) = coverage_report.into_inner() { publish_index_coverage(app, coverage_token, &config.local_folders, report); } else { inherit_index_coverage(app,coverage_token,&config.local_folders); }
@@ -1718,7 +1813,8 @@ fn persist_experimental_local_folders_config(
     *config_guard = new_config.clone();
     drop(plex_guard);
     drop(config_guard);
-    remote_bridge::beta_preference_changed(app, expected_current.experimental_features, new_config.experimental_features);
+    remote_bridge::beta_preference_changed(app, expected_current.experimental_features, new_config.experimental_features,
+    );
     if expected_current.full_mode() != new_config.full_mode() && !null_output_test_mode() {
         remote_bridge::usage_mode_changed(app);
         upnp_bridge::usage_mode_changed(app);
@@ -1855,7 +1951,8 @@ fn queue_references_removed_sources(
     queue_references_removed_ids(&plan.removed_ids, logical, queue)
 }
 
-fn queue_references_removed_ids(removed_ids: &[String], logical: &[TrackMetadata], queue: &audio::MpdQueueStructure) -> bool {
+fn queue_references_removed_ids(removed_ids: &[String], logical: &[TrackMetadata], queue: &audio::MpdQueueStructure,
+) -> bool {
     let affected = |uri: &str| {
         uri.split_once('/')
             .is_some_and(|(id, _)| removed_ids.iter().any(|removed| removed == id))
@@ -1873,10 +1970,12 @@ fn queue_clear_binding(
     plan: &local_media::mirror::PureSourceRemoval,
     backup: &managed_save_intent::QueueBackup,
 ) -> Result<String, String> {
-    queue_clear_binding_ids(previous, next, &plan.removed_ids, &plan.remaining_ids, backup)
+    queue_clear_binding_ids(previous, next, &plan.removed_ids, &plan.remaining_ids, backup,
+    )
 }
 
-fn queue_clear_binding_ids(previous: &AppConfig, next: &AppConfig, removed: &[String], remaining: &[String], backup: &managed_save_intent::QueueBackup) -> Result<String, String> {
+fn queue_clear_binding_ids(previous: &AppConfig, next: &AppConfig, removed: &[String], remaining: &[String], backup: &managed_save_intent::QueueBackup,
+) -> Result<String, String> {
     // Playback may advance naturally during confirmation. Bind structural state,
     // occurrences/IDs and exact configs/sources, not wall-clock elapsed/cursor.
     let bytes = serde_json::to_vec(&(
@@ -1901,7 +2000,8 @@ fn audio_socket_for_removal_consent(audio: &Mutex<AudioEngine>) -> Result<String
 }
 
 fn early_removal_queue_consent(audio: &Mutex<AudioEngine>, socket: &str, previous: &AppConfig, next: &AppConfig,
-    sources: &local_media::mirror::RemovalConsentSources) -> Result<(), String> {
+    sources: &local_media::mirror::RemovalConsentSources,
+) -> Result<(), String> {
     let (_owner, tracks) = {
         let mut audio = audio.lock().map_err(|_| "LOCAL_SOURCE_REMOVAL_QUEUE_CONFIRMATION_UNAVAILABLE")?;
         // Preserve the established logical-resume policy; no new confirmation
@@ -1912,13 +2012,15 @@ fn early_removal_queue_consent(audio: &Mutex<AudioEngine>, socket: &str, previou
     };
     early_removal_queue_consent_with(previous, next, sources, &tracks,
         || AudioEngine::capture_mpd_queue_structure(socket).map_err(|e| e.to_string()),
-        || AudioEngine::capture_mpd_playback_snapshot(socket))
+        || AudioEngine::capture_mpd_playback_snapshot(socket),
+    )
 }
 
 fn early_removal_queue_consent_with(previous: &AppConfig, next: &AppConfig,
     sources: &local_media::mirror::RemovalConsentSources, tracks: &[TrackMetadata],
     capture_queue: impl FnOnce() -> Result<audio::MpdQueueStructure, String>,
-    capture_playback: impl FnOnce() -> Result<audio::MpdPlaybackSnapshot, String>) -> Result<(), String> {
+    capture_playback: impl FnOnce() -> Result<audio::MpdPlaybackSnapshot, String>,
+) -> Result<(), String> {
     let queue = capture_queue()?;
     if !queue_references_removed_ids(&sources.removed_ids, tracks, &queue) { return Ok(()); }
     let playback = capture_playback()?;
@@ -1927,7 +2029,8 @@ fn early_removal_queue_consent_with(previous: &AppConfig, next: &AppConfig,
         return Err("LOCAL_SOURCE_REMOVAL_QUEUE_BACKUP_UNSUPPORTED".into());
     }
     let backup = managed_save_intent::QueueBackup::new(tracks, &playback.uris, &queue, &playback)?;
-    let binding = queue_clear_binding_ids(previous, next, &sources.removed_ids, &sources.remaining_ids, &backup)?;
+    let binding = queue_clear_binding_ids(previous, next, &sources.removed_ids, &sources.remaining_ids, &backup,
+    )?;
     Err(format!("LOCAL_SOURCE_REMOVAL_QUEUE_CONFIRMATION_REQUIRED:{binding}"))
 }
 
@@ -2071,6 +2174,10 @@ fn clear_confirmed_removal_queue(
     intent: &mut managed_save_intent::SaveIntent,
     operation: &config_save_operation::Operation,
 ) -> Result<(), String> {
+    let playback_gate = audio
+        .lock()
+        .map_err(|_| "Estado de áudio indisponível na recuperação.")?
+        .direct_playback_gate();
     let (effect, socket) = {
         let mut audio = audio
             .lock()
@@ -2120,7 +2227,11 @@ fn clear_confirmed_removal_queue(
             if AudioEngine::read_validated_local_catalog_at(&socket)? != confirmed.catalog_before {
                 return Err("LOCAL_SOURCE_REMOVAL_PREVIOUS_CATALOG_MISMATCH".into());
             }
-            AudioEngine::restore_mpd_playback_snapshot(&socket, &confirmed.playback)?;
+            AudioEngine::restore_mpd_playback_snapshot_with_gate(
+                &socket,
+                &confirmed.playback,
+                playback_gate.as_deref(),
+            )?;
             // No output changed: use the original configuration's classification.
             confirm_removed_queue_recovery(confirmed, audio, &socket, intent, confirmed.is_shared)?;
             intent.before_exchange()
@@ -2214,7 +2325,8 @@ fn removal_queue_before_publish(
 ) -> Result<bool, String> {
     match AudioEngine::capture_mpd_queue_structure(socket_path) {
         Ok(actual) => Ok(actual == *expected),
-        Err(audio::MpdQueueStructureError::Invalid | audio::MpdQueueStructureError::Changed) => Ok(false),
+        Err(audio::MpdQueueStructureError::Invalid | audio::MpdQueueStructureError::Changed) => {
+            Ok(false)}
         Err(error) => Err(error.to_string()),
     }
 }
@@ -2226,23 +2338,28 @@ fn admit_removal_refresh(
 ) -> Result<Option<(audio::QueueStructureReservation, RemovalRefreshExpectation)>, String> {
     let (reservation, logical) = {
         let mut guard = audio.lock().map_err(|_| "Estado de áudio indisponível na remoção local.".to_string())?;
-        let Some(reservation) = guard.reserve_queue_structure() else { return Ok(None) };
+        let Some(reservation) = guard.reserve_queue_structure() else { return Ok(None) ;
+        };
         (reservation, guard.get_queue())
     };
     let queue = match AudioEngine::capture_mpd_queue_structure(socket_path) {
         Ok(queue) => queue,
-        Err(audio::MpdQueueStructureError::Invalid | audio::MpdQueueStructureError::Changed) => return Ok(None),
+        Err(audio::MpdQueueStructureError::Invalid | audio::MpdQueueStructureError::Changed) => {
+            return Ok(None)}
         Err(error) => return Err(error.to_string()),
     };
     if logical.len() != queue.entries.len() { return Ok(None); }
     let before = AudioEngine::read_validated_local_catalog_at(socket_path)?;
-    let Some(catalog) = RemovalCatalogExpectation::from_before(plan, before.clone()) else { return Ok(None) };
+    let Some(catalog) = RemovalCatalogExpectation::from_before(plan, before.clone()) else { return Ok(None) ;
+    };
     if !removal_queue_matches_remaining_sources(plan, &logical, &queue, &catalog)
         || !removal_queue_before_publish(socket_path, &queue)?
     {
         return Ok(None);
     }
-    Ok(Some((reservation, RemovalRefreshExpectation { before_catalog: before, catalog, queue })))
+    Ok(Some((reservation, RemovalRefreshExpectation { before_catalog: before, catalog, queue ,
+        },
+    )))
 }
 
 #[cfg(test)]
@@ -2263,7 +2380,8 @@ fn request_removal_refresh_and_validate(
         Ok(())
     });
     if let Some(diagnostics) = diagnostics {
-        diagnostics.stage("removal_validation", started, if result.is_ok() { "ok" } else { "error" });
+        diagnostics.stage("removal_validation", started, if result.is_ok() { "ok" } else { "error" },
+        );
     }
     result
 }
@@ -2271,7 +2389,9 @@ fn request_removal_refresh_and_validate(
 fn plan_saved_folders_refresh(
     live_path: &Path, prepared: &local_media::mirror::MirrorBuildResult,
     diagnostics: &SettingsSaveDiagnostics,
-) -> Result<(local_media::mirror::ManagedRefreshPlan, Option<local_media::mirror::PureSourceRemoval>), String> {
+) -> Result<(local_media::mirror::ManagedRefreshPlan, Option<local_media::mirror::PureSourceRemoval>,
+    ), String,
+> {
     if prepared.refresh_plan == local_media::mirror::ManagedRefreshPlan::MetadataOnly {
         diagnostics.rejection.set("metadata_only");
         return Ok((local_media::mirror::ManagedRefreshPlan::MetadataOnly, None));
@@ -2292,9 +2412,12 @@ fn plan_saved_folders_refresh(
                     refresh
                 }
                 Ok(None) => local_media::mirror::ManagedRefreshPlan::Full,
-                Err(error) => return Err(error_with_rollback(error,
-                    local_media::mirror::cleanup_prepared_managed_generation(prepared))),
-            }
+                Err(error) => {
+                        return Err(error_with_rollback(error,
+                    local_media::mirror::cleanup_prepared_managed_generation(prepared),
+                        ))
+                    }
+                }
         }
         Err(error) => {
             diagnostics.rejection.set("planning_error");
@@ -2302,12 +2425,14 @@ fn plan_saved_folders_refresh(
                 format!("Falha ao planejar refresh das novas fontes: {error}"),
                 local_media::mirror::cleanup_prepared_managed_generation(prepared),
             ))
-        }
+        ;
+            }
     };
     Ok((refresh_plan, removal_plan))
 }
 
-fn after_confirmed_local_folders_save<T>(result: Result<T, String>, uncertain: bool, install: impl FnOnce()) -> Result<T, String> {
+fn after_confirmed_local_folders_save<T>(result: Result<T, String>, uncertain: bool, install: impl FnOnce(),
+) -> Result<T, String> {
     if result.is_ok() && !uncertain { install(); }
     result
 }
@@ -2323,8 +2448,7 @@ fn prepare_initial_preferences(
             let owner = app.state::<profile_lease::State>().lease()?;
             owner.validate()?;
             Ok::<_, String>(owner)
-        },
-    )?;
+        })?;
     let startup_started = Instant::now();
     let startup = transactions.startup_config_read_gate.try_lock()
         .map_err(|_| "SOURCE_AVAILABILITY_BUSY".to_string());
@@ -2350,8 +2474,7 @@ fn prepare_initial_preferences(
                 .lock()
                 .map(|config| config.clone())
                 .map_err(|_| "Config unavailable".to_string())
-        },
-    )?;
+        })?;
     local_diagnostics::wizard_step(
         local_diagnostics::Stage::WizardPreparationValidation,
         || {
@@ -2363,18 +2486,25 @@ fn prepare_initial_preferences(
         },
     )?;
     let watch = local_diagnostics::wizard_step(local_diagnostics::Stage::WizardWatch, ||
-        app.state::<LocalWatcherState>().prepare(next.local_folders.iter().map(PathBuf::from).collect()))?;
+        {
+        app.state::<LocalWatcherState>().prepare(next.local_folders.iter().map(PathBuf::from).collect())})?;
     let generation = format!("first-run-{}-{}", std::process::id(), MIRROR_GENERATION_SEQUENCE.fetch_add(1, Ordering::Relaxed));
     let mut initial = local_diagnostics::wizard_step(local_diagnostics::Stage::WizardLibraryPrepare, ||
-        first_run_managed::InitialPublication::prepare(&owner, &current, next, &generation, &cancelled))?;
-    local_diagnostics::wizard_step(local_diagnostics::Stage::WizardLibraryPublish, || initial.publish(&cancelled))?;
+        {
+            first_run_managed::InitialPublication::prepare(&owner, &current, next, &generation, &cancelled,
+            )
+        })?;
+    local_diagnostics::wizard_step(local_diagnostics::Stage::WizardLibraryPublish, || {
+        initial.publish(&cancelled)})?;
     // Preserve the historical output admission: the owned MPD must accept its
     // configuration before preferences are confirmed. Its auto-index can run;
     // neither first DB completion nor a rescan idle is required for navigation.
     let supervisor = app.state::<SupervisorState>();
     let started = local_diagnostics::wizard_step(local_diagnostics::Stage::WizardEngine, ||
-        supervisor.0.lock().map_err(|_| "MPD unavailable".to_string())?.start(next)
-            .and_then(|_| initial.validate_published()));
+        {
+        supervisor.0
+            .lock().map_err(|_| "MPD unavailable".to_string())?.start(next)
+            .and_then(|_| initial.validate_published())});
     if let Err(error) = started {
         let cleanup = local_diagnostics::wizard_step(
             local_diagnostics::Stage::WizardPreparationCleanup,
@@ -2396,7 +2526,8 @@ fn prepare_initial_preferences(
         let saved = next.save();
         let save_error = saved.as_ref().err().map(ToString::to_string);
         local_diagnostics::record(local_diagnostics::Stage::WizardPreferences, save_started.elapsed(),
-            save_error.as_deref());
+            save_error.as_deref(),
+        );
         match saved {
             Ok(()) => preferences_committed.set(true),
             Err(ConfigSaveError::BeforeRename(error)) => return Err(error),
@@ -2405,7 +2536,8 @@ fn prepare_initial_preferences(
                 return Err(uncertain_config_save_message(&error));
             }
         }
-        local_diagnostics::wizard_step(local_diagnostics::Stage::WizardBackground, || initial.prepare_background())?;
+        local_diagnostics::wizard_step(local_diagnostics::Stage::WizardBackground, || {
+            initial.prepare_background()})?;
         owner.validate()?;
         plex.update_config(next);
     music_sources::install(next);
@@ -2534,8 +2666,7 @@ fn prepare_initial_sqlite_preferences(
                     started_here.set(true);
                 }
                 Ok(())
-            },
-        )?;
+            })?;
         confirm_sqlite_initial_preferences(&current, next, &library, || {
             owner.validate()?;
             recovery_fs::check(&cancelled)?;
@@ -2571,7 +2702,8 @@ fn prepare_initial_sqlite_preferences(
     (result, uncertain)
 }
 
-fn run_initial_catalog(app: &AppHandle, operation: &config_save_operation::Operation, start_mpd: bool, prepared_watch: Option<local_watcher::PreparedWatch>) -> Result<(), String> {
+fn run_initial_catalog(app: &AppHandle, operation: &config_save_operation::Operation, start_mpd: bool, prepared_watch: Option<local_watcher::PreparedWatch>,
+) -> Result<(), String> {
     let transactions = app.state::<ConfigTransactionState>();
     let owner = app.state::<profile_lease::State>().lease()?;
     let pending = first_run_managed::PendingPreparation::open(&owner)?;
@@ -2582,7 +2714,8 @@ fn run_initial_catalog(app: &AppHandle, operation: &config_save_operation::Opera
     let mut inventory = snapshot.coverage_inventory()?;
     pending.restore_policy_counts(&mut inventory)?;
     let check = index_coverage::Check::from_catalog(inventory,
-        index_coverage::Catalog::from_records(std::collections::HashSet::new())?, std::collections::BTreeSet::new())?;
+        index_coverage::Catalog::from_records(std::collections::HashSet::new())?, std::collections::BTreeSet::new(),
+    )?;
     let watch = match prepared_watch {
         Some(watch) => watch,
         None => app.state::<LocalWatcherState>().prepare(config.local_folders.iter().map(PathBuf::from).collect())?,
@@ -2590,12 +2723,15 @@ fn run_initial_catalog(app: &AppHandle, operation: &config_save_operation::Opera
     let coverage_token = app.state::<index_coverage::State>().begin()?;
     let supervisor = app.state::<SupervisorState>();
     let result: Result<(), String> = (|| {
-        if start_mpd { supervisor.0.lock().map_err(|_| "MPD unavailable")?.start(&config)?; }
+        if start_mpd { supervisor.0
+                .lock().map_err(|_| "MPD unavailable")?.start(&config)?; }
         owner.validate()?;
         pending.snapshot()?;
-        let socket = app.state::<AudioState>().0.lock().map_err(|_| "Playback unavailable")?.local_album_socket_path();
+        let socket = app.state::<AudioState>().0
+            .lock().map_err(|_| "Playback unavailable")?.local_album_socket_path();
         if is_shared_output(&config) {
-            let pid = supervisor.0.lock().map_err(|_| "MPD unavailable")?.observed_process_pid().ok_or("MPD unavailable")?;
+            let pid = supervisor.0
+                .lock().map_err(|_| "MPD unavailable")?.observed_process_pid().ok_or("MPD unavailable")?;
             AudioEngine::send_owned_command_to_socket(&socket, pid, "status")?;
             let id = transactions.operations.initial_catalog_id()?.ok_or(initial_plex_playback::WAIT)?;
             if transactions.initial_plex.publish(id, socket.clone(), pid).is_err() {
@@ -2608,7 +2744,8 @@ fn run_initial_catalog(app: &AppHandle, operation: &config_save_operation::Opera
             let sources = snapshot.manifest.sources.keys().cloned().collect::<Vec<_>>();
             operation.enable_initial_preview(&socket, &sources).map_err(|_| "FIRST_RUN_PREVIEW_UNAVAILABLE")?;
             operation.enable_preview_artwork(local_import_artwork::ArtworkScope::new(
-                &MpdSupervisor::library_dir(), &snapshot.manifest, &sources));
+                &MpdSupervisor::library_dir(), &snapshot.manifest, &sources,
+            ));
         }
         request_refresh_and_inspect(&socket, &local_media::mirror::ManagedRefreshPlan::Full, None, Some(operation), || {
             let (report, _) = check.finish_at(&socket, &MpdSupervisor::library_dir())?;
@@ -2617,7 +2754,8 @@ fn run_initial_catalog(app: &AppHandle, operation: &config_save_operation::Opera
             pending.finish(&owner)?;
             publish_index_coverage(app, coverage_token, &config.local_folders, report);
             Ok(())
-        })?;
+        },
+        )?;
         install_committed_local_watcher(app, Some(watch));
         Ok(())
     })();
@@ -2639,11 +2777,13 @@ fn spawn_initial_catalog(
             let transactions = app.state::<ConfigTransactionState>();
             let cleanup = transactions.initial_plex.revoke_and_stop(|| {
                 let audio_state = app.state::<AudioState>();
-                let mut audio = audio_state.0.lock().map_err(|_| "Playback unavailable".to_string())?;
+                let mut audio = audio_state.0
+                        .lock().map_err(|_| "Playback unavailable".to_string())?;
                 audio.invalidate_playback_intents();
                 audio.mark_queue_uncertain();
                 Ok(())
-            }, || stop_supervisor(&app.state::<SupervisorState>().0));
+            }, || stop_supervisor(&app.state::<SupervisorState>().0),
+            );
             format!("FIRST_RUN_CATALOG_PENDING: {}", error_with_rollback(error, cleanup))
         });
         let failed = result.is_err();
@@ -3009,11 +3149,13 @@ fn run_experimental_local_folders_save_inner(
         );
     }
     if !is_local_folders_only_change(&current_config, new_config) {
-        return Err("A transação experimental aceita somente alteração de pastas locais.".to_string());
+        return Err("A transação experimental aceita somente alteração de pastas locais.".to_string(),
+        );
     }
 
     if let Some(sources)=retirement_consent_for_profile(&MpdSupervisor::library_dir(),&current_config,new_config)?{
-        return run_source_retirement_save(app,&current_config,new_config,&sources,diagnostics,operation,uncertain,queue_clear_authorization);
+        return run_source_retirement_save(app,&current_config,new_config,&sources,diagnostics,operation,uncertain,queue_clear_authorization,
+        );
     }
 
     let live_path = MpdSupervisor::library_dir();
@@ -3032,7 +3174,8 @@ fn run_experimental_local_folders_save_inner(
     if queue_clear_authorization.is_none() {
         if let Some(sources) = &removal_sources {
             let socket = audio_socket_for_removal_consent(&app.state::<AudioState>().0)?;
-            early_removal_queue_consent(&app.state::<AudioState>().0, &socket, &current_config, new_config, sources)?;
+            early_removal_queue_consent(&app.state::<AudioState>().0, &socket, &current_config, new_config, sources,
+            )?;
         }
     }
     // A source removal retires existing watches after commit; it neither
@@ -3060,7 +3203,8 @@ fn run_experimental_local_folders_save_inner(
         if result.is_ok() && !uncertain.get() {
             if let Ok(token)=app.state::<index_coverage::State>().begin(){inherit_index_coverage(app,token,&new_config.local_folders);}
         }
-        return after_confirmed_local_folders_save(result, uncertain.get(), || install_saved_folders_watcher(app, prepared_watch, removal_sources.is_some()));
+        return after_confirmed_local_folders_save(result, uncertain.get(), || {
+            install_saved_folders_watcher(app, prepared_watch, removal_sources.is_some())});
     };
 
     if operation.shutdown_requested() {
@@ -3076,14 +3220,13 @@ fn run_experimental_local_folders_save_inner(
     let added_sources = match added_source_save_needs_targeted_refresh(
         &previous_sources,
         &prepared,
-        &refresh_plan,
-    ) {
+        &refresh_plan) {
         Ok(added) => added,
         Err(_) => {
             diagnostics.strategy.set("rejected_before_publish");
-            return Err(reject_added_source_save_with_cleanup(ADDED_SOURCE_FULL_RESCAN_REQUIRED, || {
-                local_media::mirror::cleanup_prepared_managed_generation(&prepared)
-            }));
+            return Err(reject_added_source_save_with_cleanup(ADDED_SOURCE_FULL_RESCAN_REQUIRED, || local_media::mirror::cleanup_prepared_managed_generation(&prepared)
+            ,
+                ));
         }
     };
     diagnostics.strategy.set(match refresh_plan {
@@ -3105,12 +3248,14 @@ fn run_experimental_local_folders_save_inner(
             &socket_path, None, MANUAL_RESCAN_POLL_INTERVAL, || operation.shutdown_requested(),
         ) {
             Ok(completion) => completion,
-            Err(()) => return Err(error_with_rollback(
+            Err(()) => {
+                return Err(error_with_rollback(
                 config_save_operation::INTERRUPTED.to_string(),
                 local_media::mirror::cleanup_prepared_managed_generation(&prepared),
-            )),
+            ))}
         };
-        diagnostics.stage("pre_update_idle_wait", started, refresh_completion_code(&completion));
+        diagnostics.stage("pre_update_idle_wait", started, refresh_completion_code(&completion),
+        );
         match completion {
             MpdRefreshCompletion::Completed => {}
             completion => {
@@ -3162,8 +3307,11 @@ fn run_experimental_local_folders_save_inner(
                 }
                 None
             }
-            Err(error) => return Err(error_with_rollback(error,
-                local_media::mirror::cleanup_prepared_managed_generation(&prepared))),
+            Err(error) => {
+                return Err(error_with_rollback(error,
+                local_media::mirror::cleanup_prepared_managed_generation(&prepared),
+                ))
+            }
         },
         None => None,
     };
@@ -3176,18 +3324,29 @@ fn run_experimental_local_folders_save_inner(
     let coverage_token = app.state::<index_coverage::State>().begin()?;
     let coverage_check = if refresh_plan == local_media::mirror::ManagedRefreshPlan::MetadataOnly { None } else {
         let before = confirmed_removal.as_ref().map(|c| c.catalog_before.clone())
-            .or_else(|| removal_guard.as_ref().map(|(_,proof)|proof.before_catalog.clone()));
+            .or_else(|| {
+                removal_guard.as_ref().map(|(_,proof)|proof.before_catalog.clone())});
         Some(prepare_index_check(&socket_path, prepared.coverage.clone(), previous_sources.sources().keys().cloned().collect(),
-            || operation.shutdown_requested(), before).map_err(|error|error_with_rollback(error, local_media::mirror::cleanup_prepared_managed_generation(&prepared)))?)
+            || operation.shutdown_requested(), before,
+            ).map_err(|error|{
+                error_with_rollback(error, local_media::mirror::cleanup_prepared_managed_generation(&prepared),
+                )
+            })?,
+        )
     };
     let coverage_report = std::cell::RefCell::new(None);
     let coverage_catalog = std::cell::RefCell::new(None);
     let queue_capture = (|| -> Result<(), String> {
-        let queue_tracks = audio_state.0.lock().map_err(|_|"LIBRARY_RECOVERY_QUEUE_UNPROVEN")?.durable_queue_tracks();
-        let queue_cache = profile_owner.root().read("queue_cache.json",16*1024*1024,&||operation.shutdown_requested())?;
+        let queue_tracks = audio_state.0
+            .lock().map_err(|_|"LIBRARY_RECOVERY_QUEUE_UNPROVEN")?.durable_queue_tracks();
+        let queue_cache = profile_owner.root().read("queue_cache.json",16*1024*1024,&||{
+                    operation.shutdown_requested()})?;
         recovery_set::validate_queue_capture(queue_cache.as_deref(),&queue_tracks)
     })();
-    queue_capture.map_err(|error|error_with_rollback(error,local_media::mirror::cleanup_prepared_managed_generation(&prepared)))?;
+    queue_capture.map_err(|error|{
+        error_with_rollback(error,local_media::mirror::cleanup_prepared_managed_generation(&prepared),
+        )
+    })?;
     let mut intent = match &confirmed_removal {
         Some(confirmed) => managed_save_intent::SaveIntent::create_with_queue_backup(
             &MpdSupervisor::sonante_config_dir(),
@@ -3204,12 +3363,19 @@ fn run_experimental_local_folders_save_inner(
         ),
     }?;
     let prior_catalog = coverage_check.as_ref().map(|check|check.previous_records());
-    if let Err(error)=recovery_set::capture_before(&profile_owner,prior_catalog.as_ref(),&||operation.shutdown_requested(),&recovery_catalog::inspect){
-        return Err(error_with_rollback(error,intent.abort_unpublished(&prepared)));
+    if let Err(error)=recovery_set::capture_before(&profile_owner,prior_catalog.as_ref(),&||operation.shutdown_requested(),&recovery_catalog::inspect,
+    ){
+        return Err(error_with_rollback(error,intent.abort_unpublished(&prepared),
+        ));
     }
     if let Some(confirmed) = confirmed_removal.as_mut() {
         // Arm before any destructive effect; panic/early return keeps the fence.
-        clear_confirmed_removal_queue(confirmed, &audio_state.0, &mut intent, operation)?;
+        clear_confirmed_removal_queue(
+            confirmed,
+            &audio_state.0,
+            &mut intent,
+            operation,
+        )?;
     }
     // Capture only descriptors/metadata before publication. No image bytes are
     // read until the exact generation and its source identities are revalidated.
@@ -3218,7 +3384,8 @@ fn run_experimental_local_folders_save_inner(
     {
         match &refresh_plan {
             local_media::mirror::ManagedRefreshPlan::Targeted { directories, .. } => {
-                local_import_artwork::ArtworkScope::new(&staging_path, &prepared.manifest, directories)
+                local_import_artwork::ArtworkScope::new(&staging_path, &prepared.manifest, directories,
+                )
             }
             _ => None,
         }
@@ -3290,11 +3457,13 @@ fn run_experimental_local_folders_save_inner(
             }
         }
     }
-    let mut playback_window = AdditionPlaybackWindow::new(&transaction_state.addition_playback, &audio_state.0, operation);
+    let mut playback_window = AdditionPlaybackWindow::new(&transaction_state.addition_playback, &audio_state.0, operation,
+    );
     if added_sources && removal_plan.is_none()
         && previous_kind != local_media::mirror::ManagedMirrorPreviousKind::Legacy
         && matches!(managed_plan, local_media::mirror::ManagedRefreshPlan::Targeted { .. }) {
-        if playback_window.open(&previous_sources, coverage_check.as_ref(), &live_path, &socket_path, &supervisor_state.0).is_err() {
+        if playback_window.open(&previous_sources, coverage_check.as_ref(), &live_path, &socket_path, &supervisor_state.0,
+            ).is_err() {
             // Optional concurrency must not change Save admission or recovery.
             playback_window.close()?;
             eprintln!("[Audio] Confirmed playback unavailable during addition; waiting for completion.");
@@ -3315,7 +3484,8 @@ fn run_experimental_local_folders_save_inner(
         *coverage_catalog.borrow_mut() = Some(catalog.records.clone());
         *coverage_report.borrow_mut() = Some(report);
         Ok(())
-    });
+    },
+    );
     // Failure to drain is a hard fence: preserve intent/generations, never stop,
     // roll back or commit while an admitted effect could still run.
     if let Err(primary) = &refresh_result {
@@ -3345,7 +3515,8 @@ fn run_experimental_local_folders_save_inner(
             // previous library before changing config, rather than declaring
             // config persistence uncertain solely because a validator failed.
             let proof = recovery_set::prepare_database(&profile_owner, coverage_catalog.borrow().as_ref(),
-                &||operation.shutdown_requested(), &recovery_catalog::inspect)?;
+                &||operation.shutdown_requested(), &recovery_catalog::inspect,
+            )?;
             *prepared_database.borrow_mut() = Some(proof);
             Ok(())
         },
@@ -3387,6 +3558,7 @@ fn run_experimental_local_folders_save_inner(
                 &supervisor_state.0,
                 &current_config,
                 &socket_path,
+                app.state::<Arc<direct_playback::Gate>>().inner().as_ref(),
                 snapshot,
                 previous_kind,
                 Some(diagnostics),
@@ -3425,13 +3597,16 @@ fn run_experimental_local_folders_save_inner(
         || {
             let result = (|| {
                 let proof = prepared_database.borrow();
-                let proof = proof.as_ref().ok_or_else(|| ConfigSaveError::BeforeRename("LIBRARY_RECOVERY_DATABASE_UNCONFIRMED".into()))?;
+                let proof = proof.as_ref().ok_or_else(|| {
+                    ConfigSaveError::BeforeRename("LIBRARY_RECOVERY_DATABASE_UNCONFIRMED".into())})?;
                 proof.validate_current(&profile_owner, &||operation.shutdown_requested()).map_err(ConfigSaveError::BeforeRename)?;
                 persist_experimental_local_folders_config(app, &current_config, new_config)?;
                 // Keep confirm_next's complete profile/config/generation/scope
                 // checks; reuse only the exact already validated DB contents.
                 recovery_set::confirm_next(&profile_owner, coverage_catalog.borrow().as_ref(), &||operation.shutdown_requested(),
-                    &|bytes, cancel|proof.validate_bytes(&profile_owner.root().id(), bytes, cancel))
+                    &|bytes, cancel|{
+                        proof.validate_bytes(&profile_owner.root().id(), bytes, cancel)},
+                )
                     .map_err(ConfigSaveError::AfterRenameUnconfirmed)
             })();
             if result.is_err() {
@@ -3457,7 +3632,8 @@ fn run_experimental_local_folders_save_inner(
                 recovery_catalog::inspect(bytes, cancel)
             }
         };
-        if let Err(error)=recovery_set::finish_save(&profile_owner,&||operation.shutdown_requested(),&validate){
+        if let Err(error)=recovery_set::finish_save(&profile_owner,&||operation.shutdown_requested(),&validate,
+        ){
             result=Err(format!("{error}; {}: conclusão do conjunto de recuperação pendente.",managed_save_intent::BLOCKED));unconfirmed=true;
         }
     }
@@ -3478,7 +3654,8 @@ fn run_experimental_local_folders_save_inner(
             publish_index_coverage(app, coverage_token, &new_config.local_folders, report);
         } else { inherit_index_coverage(app,coverage_token,&new_config.local_folders); }
     }
-    after_confirmed_local_folders_save(result, unconfirmed, || install_saved_folders_watcher(app, prepared_watch, removal_sources.is_some()))
+    after_confirmed_local_folders_save(result, unconfirmed, || {
+        install_saved_folders_watcher(app, prepared_watch, removal_sources.is_some())})
 }
 
 /// Owns the addition-only permission; every return/panic revokes it. No
@@ -3490,12 +3667,16 @@ struct AdditionPlaybackWindow<'a> {
     opened: bool,
 }
 impl<'a> AdditionPlaybackWindow<'a> {
-    fn new(gate: &'a initial_plex_playback::Gate, audio: &'a Mutex<AudioEngine>, operation: &'a config_save_operation::Operation) -> Self {
-        Self { gate, audio, operation, opened: false }
+    fn new(gate: &'a initial_plex_playback::Gate, audio: &'a Mutex<AudioEngine>, operation: &'a config_save_operation::Operation,
+    ) -> Self {
+        Self { gate, audio, operation, opened: false ,
+        }
     }
     fn open(&mut self, previous: &local_media::ResolvedLocalSources, check: Option<&index_coverage::Check>,
-        library: &Path, socket: &str, supervisor: &Mutex<MpdSupervisor>) -> Result<(), String> {
-        let scope = initial_plex_playback::Addition::capture(library, previous.sources(), check.ok_or(index_coverage::INVALID)?.previous_records())?;
+        library: &Path, socket: &str, supervisor: &Mutex<MpdSupervisor>,
+    ) -> Result<(), String> {
+        let scope = initial_plex_playback::Addition::capture(library, previous.sources(), check.ok_or(index_coverage::INVALID)?.previous_records(),
+        )?;
         let pid = supervisor.lock().map_err(|_| "MPD unavailable")?.observed_process_pid().ok_or("MPD unavailable")?;
         let mut audio = self.audio.lock().map_err(|_| "Playback unavailable")?;
         audio.ensure_queue_coherent()?;
@@ -3600,7 +3781,8 @@ fn start_audio_analyzer(
         return Err("Host do analyzer não autorizado ou fechado.".into());
     }
     let config_state = app.state::<ConfigState>();
-    let config = config_state.0.lock().map_err(|_| "ANALYZER_MODE_UNAVAILABLE")?;
+    let config = config_state.0
+        .lock().map_err(|_| "ANALYZER_MODE_UNAVAILABLE")?;
     if !config.full_mode() { return Err("ANALYZER_MODE_DISABLED".into()); }
     drop(config);
     let mut analyzer = analyzer_state
@@ -3636,6 +3818,7 @@ fn stop_audio_analyzer(
 pub struct MpdStatusSnapshot {
     pub manual_check_playback: bool,
     pub manual_check_artwork: bool,
+    pub(crate) startup_playback: direct_playback::StartupPlayback,
     pub health: MpdHealth,
     pub playback: Option<PlaybackStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3678,16 +3861,17 @@ impl ConfigTransactionState {
     ) -> Result<(
         config_save_operation::Transaction<'_>,
         config_save_operation::AudioTransitionHandle,
-    ), String> {
+    ), String,
+    > {
         let mut transaction = self.operations.begin()?;
         before()?;
         let generation = transaction.begin_audio_transition(requested, kind)?;
-        Ok((transaction, self.operations.audio_transition_handle(generation)))
+        Ok((transaction, self.operations.audio_transition_handle(generation),
+        ))
     }
 
     fn audio_transition_snapshot(
-        &self,
-    ) -> Option<config_save_operation::AudioTransitionSnapshot> {
+        &self) -> Option<config_save_operation::AudioTransitionSnapshot> {
         self.operations.audio_transition_snapshot().ok().flatten()
     }
 
@@ -3739,7 +3923,8 @@ impl ConfigTransactionState {
 
     #[cfg(test)]
     fn start_shutdown_worker(&self)->bool {
-        self.shutdown_attempt.start(shutdown_attempt::Intent{code:0,restart:false}).is_some()
+        self.shutdown_attempt.start(shutdown_attempt::Intent{code:0,restart:false,
+            }).is_some()
     }
     fn wait_for_active_transaction(&self) -> config_save_operation::Transaction<'_> {
         self.operations.wait_for_idle()
@@ -3762,29 +3947,35 @@ impl ConfigTransactionState {
 }
 
 #[tauri::command]
-async fn get_playback_status(app: AppHandle, diagnostic_id: Option<u64>) -> Result<PlaybackStatus, String> {
+async fn get_playback_status(app: AppHandle, diagnostic_id: Option<u64>,
+) -> Result<PlaybackStatus, String> {
     let diagnostic = diagnostics::DevSpan::ipc("health.legacy", diagnostic_id);
     diagnostic.phase("executor.queued");
     tauri::async_runtime::spawn_blocking(move || {
         let mut diagnostic = diagnostic;
         let result = (|| {
-            let shared_before = app.state::<SupervisorState>().0.lock().map_err(|_| "Controle de volume indisponível.")?.shared_mute_context();
-            let before = app.state::<SupervisorState>().0.lock().map_err(|_| "Controle de volume indisponível.")?.volume_context();
+            let shared_before = app.state::<SupervisorState>().0
+                .lock().map_err(|_| "Controle de volume indisponível.")?.shared_mute_context();
+            let before = app.state::<SupervisorState>().0
+                .lock().map_err(|_| "Controle de volume indisponível.")?.volume_context();
             diagnostic.phase("wait.audio");
             let audio = app.state::<AudioState>();
-            let audio = audio.0.lock().map_err(|_| "Estado de reprodução indisponível.".to_string())?;
+            let audio = audio.0
+                .lock().map_err(|_| "Estado de reprodução indisponível.".to_string())?;
             diagnostic.phase("mpd.status");
             let mut playback = audio.get_telemetry_status()?;
             drop(audio);
             diagnostic.phase("wait.supervisor");
             let supervisor = app.state::<SupervisorState>();
-            let supervisor = supervisor.0.lock().map_err(|_| "Controle de volume indisponível.".to_string())?;
+            let supervisor = supervisor.0
+                .lock().map_err(|_| "Controle de volume indisponível.".to_string())?;
             diagnostic.phase("volume.backend");
             let after = supervisor.volume_context();
             drop(supervisor);
             diagnostic.phase("volume.read");
             apply_volume_context(&mut playback, &before, &after);
-            attach_shared_mute(&mut playback,&app.state::<SupervisorState>().0,shared_before)?;
+            attach_shared_mute(&mut playback,&app.state::<SupervisorState>().0,shared_before,
+            )?;
             listening_history::observe(&app, &playback);
             upnp_bridge::publish(&app, &playback, true);
             Ok(playback)
@@ -3795,36 +3986,55 @@ async fn get_playback_status(app: AppHandle, diagnostic_id: Option<u64>) -> Resu
 }
 
 #[tauri::command]
-async fn get_mpd_status_snapshot(app: AppHandle, diagnostic_id: Option<u64>) -> Result<MpdStatusSnapshot, String> {
+async fn get_mpd_status_snapshot(app: AppHandle, diagnostic_id: Option<u64>,
+) -> Result<MpdStatusSnapshot, String> {
     let diagnostic = diagnostics::DevSpan::ipc("health.snapshot", diagnostic_id);
     diagnostic.phase("executor.queued");
     let route_snapshot_generation = next_audio_route_snapshot_generation();
     tauri::async_runtime::spawn_blocking(move || {
         let mut diagnostic = diagnostic;
+        use direct_playback::StartupPlayback;
+        let gate = app.state::<Arc<direct_playback::Gate>>();
+        let startup = gate.startup();
+        if startup != StartupPlayback::Ready {
+            let mut snapshot = unavailable_snapshot(if startup == StartupPlayback::Restoring {
+                MpdHealth::Starting
+            } else {
+                MpdHealth::Unavailable(MpdUnavailableReason::StartupFailed)
+            });
+            snapshot.startup_playback = startup;
+            return Ok(snapshot);
+        }
         let before = output_observation_context(&app);
         let result = collect_mpd_status_snapshot_with_diagnostic(
-            &app.state::<SupervisorState>().0, &app.state::<AudioState>().0, &diagnostic)
+            &app.state::<SupervisorState>().0, &app.state::<AudioState>().0, &diagnostic,
+        )
             .map(|mut snapshot| {
                 snapshot.manual_check_playback = app.state::<ConfigTransactionState>().manual_check_playback.active();
                 snapshot.manual_check_artwork = app.state::<ConfigTransactionState>().manual_check_playback.artwork_ready();
                 let playing = snapshot.health == MpdHealth::Available
                     && snapshot.playback.as_ref().is_some_and(|p| p.state == "play" && p.snapshot_consistent);
                 snapshot.output_observation = Some(alsa_observation::sample(playing, before.clone(),
-                    || output_observation_context(&app), alsa_observation::observe));
+                    || output_observation_context(&app), alsa_observation::observe,
+            ));
                 if playing && matches!(snapshot.output_observation, Some(alsa_observation::Observation::Observed { .. })) {
                     if let Some(context) = before.as_ref().filter(|c| !c.shared) {
                         let socket = {
                             let audio = app.state::<AudioState>();
-                            audio.0.try_lock().ok().map(|audio| audio.local_album_socket_path())
+                            audio.0
+                            .try_lock().ok().map(|audio| audio.local_album_socket_path())
                         };
                         let context_valid = output_observation_context(&app).as_ref() == Some(context);
                         // Only DSD needs an additional negotiated-transport query. It is
                         // read-only, bounded and uses this snapshot, without another timer.
-                        let transport = if context_valid && snapshot.playback.as_ref().is_some_and(|p| p.audio_format.starts_with("dsd") || p.audio_format.contains(":dsd:")) {
-                            socket.as_ref().and_then(|socket| signal_processing::read_output_transport(Path::new(socket), context.pid))
+                        let transport = if context_valid && snapshot.playback.as_ref().is_some_and(|p| {
+                            p.audio_format.starts_with("dsd") || p.audio_format.contains(":dsd:")}) {
+                            socket.as_ref().and_then(|socket| {
+                            signal_processing::read_output_transport(Path::new(socket), context.pid)})
                         } else { None };
                         if !context_valid || output_observation_context(&app).as_ref() != Some(context) {
-                            snapshot.output_observation = Some(alsa_observation::Observation::unverified(alsa_observation::Reason::Changed));
+                            snapshot.output_observation = Some(alsa_observation::Observation::unverified(alsa_observation::Reason::Changed,
+                            ));
                             if let Some(playback) = snapshot.playback.as_mut() { playback.processing = None; }
                         } else if let Some(processing) = snapshot.playback.as_mut().and_then(|p| p.processing.as_mut()) {
                             processing.transport = transport;
@@ -3832,12 +4042,14 @@ async fn get_mpd_status_snapshot(app: AppHandle, diagnostic_id: Option<u64>) -> 
                     }
                 }
                 if snapshot.playback.as_ref().is_some_and(|p| !p.snapshot_consistent) {
-                    snapshot.output_observation = Some(alsa_observation::Observation::unverified(alsa_observation::Reason::Changed));
+                    snapshot.output_observation = Some(alsa_observation::Observation::unverified(alsa_observation::Reason::Changed,
+                ));
                 }
                 if let Some(dsp) = app.try_state::<shared_dsp::State>() {
                     dsp.observe_playing(playing);
                     let mut state=dsp.snapshot();
-                    state.in_path=app.state::<SupervisorState>().0.try_lock().ok().map(|s|s.shared_eq_pipe().is_some());
+                    state.in_path=app.state::<SupervisorState>().0
+                    .try_lock().ok().map(|s|s.shared_eq_pipe().is_some());
                     if state.in_path==Some(true)&&state.phase==shared_dsp::Phase::Off {state.phase=if state.error.is_some(){shared_dsp::Phase::Error}else{shared_dsp::Phase::Stopping};}
                     snapshot.shared_dsp = Some(state);
                 }
@@ -3849,7 +4061,8 @@ async fn get_mpd_status_snapshot(app: AppHandle, diagnostic_id: Option<u64>) -> 
                     || output_observation_context(&app),
                     |context| {
                         let supervisor = app.state::<SupervisorState>();
-                        let evidence = supervisor.0.try_lock().ok().and_then(|s| s.engine_evidence_for_pid(context.pid));
+                        let evidence = supervisor.0
+                        .try_lock().ok().and_then(|s| s.engine_evidence_for_pid(context.pid));
                         evidence
                     },
                 );
@@ -3861,6 +4074,18 @@ async fn get_mpd_status_snapshot(app: AppHandle, diagnostic_id: Option<u64>) -> 
                 ));
                 snapshot
             });
+        if let Some(inhibition) = app.try_state::<energy_inhibition::EnergyInhibitionState>() {
+            let (health_available, playback) = result.as_ref().map_or((false, None), |snapshot| {
+                (
+                    snapshot.health == MpdHealth::Available,
+                    snapshot
+                        .playback
+                        .as_ref()
+                        .map(|playback| (playback.state.as_str(), playback.snapshot_consistent)),
+                )
+            });
+            inhibition.observe_mpd_status(health_available, playback);
+        }
         diagnostic.result(&result);
         result
     }).await.map_err(|_| "Consulta de saúde indisponível.".to_string())?
@@ -3891,10 +4116,12 @@ fn output_observation_context(app: &AppHandle) -> Option<alsa_observation::Conte
         let supervisor = supervisor.0.try_lock().ok()?;
         supervisor.observed_process_pid()?
     };
-    Some(alsa_observation::Context { pid, endpoint, shared })
+    Some(alsa_observation::Context { pid, endpoint, shared ,
+    })
 }
 
-fn observe_mpd_process(supervisor: &Mutex<MpdSupervisor>, diagnostic: &diagnostics::DevSpan) -> Result<MpdProcessObservation, String> {
+fn observe_mpd_process(supervisor: &Mutex<MpdSupervisor>, diagnostic: &diagnostics::DevSpan,
+) -> Result<MpdProcessObservation, String> {
     diagnostic.phase("wait.supervisor");
     let mut supervisor = supervisor.lock().map_err(|e| format!("Falha ao acessar a saúde do MPD: {}", e))?;
     diagnostic.phase("health.process");
@@ -3905,6 +4132,7 @@ fn unavailable_snapshot(health: MpdHealth) -> MpdStatusSnapshot {
     MpdStatusSnapshot {
         manual_check_playback: false,
         manual_check_artwork: false,
+        startup_playback: direct_playback::StartupPlayback::Ready,
         health,
         playback: None,
         output_observation: None,
@@ -3947,10 +4175,11 @@ fn project_linux_audio_route(
         .try_lock()
         .ok()
         .filter(|config| !config.first_run)
-        .map(|config| crate::audio_route::interpret_legacy_route(
+        .map(|config| {
+            crate::audio_route::interpret_legacy_route(
             &config.audio_output_type,
             &config.alsa_device,
-        ));
+        )});
     let runtime = app
         .state::<SupervisorState>()
         .0
@@ -3962,7 +4191,8 @@ fn project_linux_audio_route(
         (MpdHealth::Available, true) => RouteSupervisorState::Available,
         (MpdHealth::Starting, true) => RouteSupervisorState::Starting,
         (MpdHealth::Stopping, true) => RouteSupervisorState::Stopping,
-        (MpdHealth::Unavailable(MpdUnavailableReason::StartupFailed), true) => RouteSupervisorState::Failed,
+        (MpdHealth::Unavailable(MpdUnavailableReason::StartupFailed), true) => {
+            RouteSupervisorState::Failed}
         (MpdHealth::Unavailable(_), true) => RouteSupervisorState::Unavailable,
     };
     let dsp_state = snapshot
@@ -4004,9 +4234,11 @@ fn project_linux_audio_route(
         config_save_operation::Phase::Completed => RouteOperationState::Stable,
     });
     let operation_diagnostic = config_operation.as_ref().and_then(|operation| match operation.phase {
-        config_save_operation::Phase::Failed => Some(crate::audio_route::RouteDiagnostic::ConfigurationFailed),
-        config_save_operation::Phase::Uncertain => Some(crate::audio_route::RouteDiagnostic::ConfigurationUncertain),
-        _ => None,
+        config_save_operation::Phase::Failed => {
+                    Some(crate::audio_route::RouteDiagnostic::ConfigurationFailed)}
+                config_save_operation::Phase::Uncertain => {
+                    Some(crate::audio_route::RouteDiagnostic::ConfigurationUncertain)}
+                _ => None,
     });
     let mut operation = runtime
         .as_ref()
@@ -4066,7 +4298,30 @@ fn project_linux_audio_route(
     // The route coordinator is backed by the same admission guard used by
     // Config Save and EQ. Overlay only its current generation; stale worker
     // completions are discarded by the coordinator before reaching here.
-    if let Some(transition) = app.state::<ConfigTransactionState>().audio_transition_snapshot() {
+    let transition = app.state::<ConfigTransactionState>().audio_transition_snapshot();
+    if mpd_engine::COORDINATED_MODE_AVAILABLE && !runtime.as_ref().is_some_and(|value| value.null_output_test) {
+        use crate::audio_route::{AudioAccess, AudioProcessing, EffectiveAudioMode};
+        let may_confirm = projection.operation == RouteOperationState::Stable
+            && !transition.as_ref().is_some_and(|value| matches!(
+                value.state, RouteOperationState::Transitioning | RouteOperationState::Uncertain
+            ));
+        let eq_confirmed = projection.route.as_ref()
+            .and_then(|route| route.confirmed.as_ref())
+            .is_some_and(|route| route.processing == AudioProcessing::Equalizer);
+        let confirmed = if may_confirm && eq_confirmed {
+            Some(EffectiveAudioMode::Equalizer)
+        } else if may_confirm {
+            runtime.as_ref().zip(snapshot.shared_dsp.as_ref())
+                .and_then(|(output, dsp)| audio_transition::confirmed_effective_route(output, dsp).ok())
+                .and_then(|route| match (route.access, route.processing) {
+                    (AudioAccess::Exclusive, AudioProcessing::Off) => Some(EffectiveAudioMode::Direct),
+                    (AudioAccess::Shared, AudioProcessing::Off) => Some(EffectiveAudioMode::Shared),
+                    _ => None,
+                })
+        } else { None };
+        projection.coordinated_mode = Some(crate::audio_route::CoordinatedModeObservation { confirmed });
+    }
+    if let Some(transition) = transition {
         match transition.state {
             RouteOperationState::Transitioning => {
                 projection.operation = RouteOperationState::Transitioning;
@@ -4081,10 +4336,14 @@ fn project_linux_audio_route(
                 projection.operation = transition.state;
                 projection.operation_id = Some(format!("route:{}", transition.generation));
                 projection.diagnostic = Some(match (transition.kind, transition.state) {
-                    (config_save_operation::AudioTransitionKind::Configuration, RouteOperationState::Failed) => crate::audio_route::RouteDiagnostic::ConfigurationFailed,
-                    (config_save_operation::AudioTransitionKind::Configuration, RouteOperationState::Uncertain) => crate::audio_route::RouteDiagnostic::ConfigurationUncertain,
-                    (config_save_operation::AudioTransitionKind::Equalizer, RouteOperationState::Failed) => crate::audio_route::RouteDiagnostic::DspFailed,
-                    (config_save_operation::AudioTransitionKind::Equalizer, RouteOperationState::Uncertain) => crate::audio_route::RouteDiagnostic::DspNotVerified,
+                    (config_save_operation::AudioTransitionKind::Configuration, RouteOperationState::Failed,
+                    ) => crate::audio_route::RouteDiagnostic::ConfigurationFailed,
+                    (config_save_operation::AudioTransitionKind::Configuration, RouteOperationState::Uncertain,
+                    ) => crate::audio_route::RouteDiagnostic::ConfigurationUncertain,
+                    (config_save_operation::AudioTransitionKind::Equalizer, RouteOperationState::Failed,
+                    ) => crate::audio_route::RouteDiagnostic::DspFailed,
+                    (config_save_operation::AudioTransitionKind::Equalizer, RouteOperationState::Uncertain,
+                    ) => crate::audio_route::RouteDiagnostic::DspNotVerified,
                     _ => unreachable!(),
                 });
                 projection.route = crate::audio_route::AudioRouteSnapshot::uncertain(transition.requested).ok();
@@ -4102,9 +4361,11 @@ fn route_dsp_state_from_snapshot(dsp: &shared_dsp::Snapshot) -> crate::audio_rou
         shared_dsp::Phase::Preparing => RouteDspState::Preparing,
         // Ready is a stable no-playback state after a successful commit. Before
         // commit it remains unverified and is still reported as transitioning.
-        shared_dsp::Phase::Ready if dsp.verified && dsp.in_path == Some(true) => RouteDspState::ActiveVerified,
+        shared_dsp::Phase::Ready if dsp.verified && dsp.in_path == Some(true) => {
+            RouteDspState::ActiveVerified}
         shared_dsp::Phase::Ready => RouteDspState::Ready,
-        shared_dsp::Phase::Active if dsp.verified && dsp.in_path == Some(true) => RouteDspState::ActiveVerified,
+        shared_dsp::Phase::Active if dsp.verified && dsp.in_path == Some(true) => {
+            RouteDspState::ActiveVerified}
         shared_dsp::Phase::Active => RouteDspState::ActiveUnverified,
         shared_dsp::Phase::Updating => RouteDspState::Updating,
         shared_dsp::Phase::Stopping => RouteDspState::Stopping,
@@ -4129,8 +4390,10 @@ mod route_dsp_projection_tests {
         config.first_run = false;
         config.audio_output_type = "pipewire".into();
         let route = configured_audio_route(&config, crate::audio_route::AudioProcessing::Off).unwrap();
-        let project = |dsp| crate::audio_route::project_audio_route(crate::audio_route::RouteProjectionInput {
-            persisted: Some(crate::audio_route::interpret_legacy_route(&config.audio_output_type, &config.alsa_device)),
+        let project = |dsp| {
+            crate::audio_route::project_audio_route(crate::audio_route::RouteProjectionInput {
+            persisted: Some(crate::audio_route::interpret_legacy_route(&config.audio_output_type, &config.alsa_device,
+                )),
             applied: Some(route.clone()),
             supervisor: crate::audio_route::RouteSupervisorState::Available,
             playback_consistent: true,
@@ -4143,7 +4406,7 @@ mod route_dsp_projection_tests {
             generation: 42,
             platform: crate::audio_route::RoutePlatform::Linux,
             null_output_test: false,
-        });
+        })};
         let projection = project(route_dsp_state_from_snapshot(&confirmed));
         assert_eq!(projection.operation, crate::audio_route::RouteOperationState::Stable);
         assert_eq!(projection.route.unwrap().confirmed.unwrap().processing, crate::audio_route::AudioProcessing::Equalizer);
@@ -4155,7 +4418,8 @@ mod route_dsp_projection_tests {
     }
 }
 
-fn apply_volume_context(playback: &mut PlaybackStatus, before: &direct_volume::Context, after: &direct_volume::Context) {
+fn apply_volume_context(playback: &mut PlaybackStatus, before: &direct_volume::Context, after: &direct_volume::Context,
+) {
     if before.backend != after.backend {
         playback.snapshot_consistent = false;
         playback.volume = VolumeStatus::pipewire_unavailable();
@@ -4167,12 +4431,12 @@ fn apply_volume_context(playback: &mut PlaybackStatus, before: &direct_volume::C
 fn apply_volume_backend(playback: &mut PlaybackStatus, backend: VolumeBackend) {
     if backend==VolumeBackend::PipeWire {
         playback.volume=match shared_volume::read_target().and_then(|target|shared_volume::read_target_volume(&target).map(|v|(target,v))) {
-            Ok((target,v))=>{let mut volume=VolumeStatus::pipewire(v.value,v.muted);volume.shared_token=Some(target.token());volume},
-            Err(_)=>VolumeStatus::pipewire_unavailable(),
+            Ok((target,v))=>{let mut volume=VolumeStatus::pipewire(v.value,v.muted);volume.shared_token=Some(target.token());volume}Err(_)=>VolumeStatus::pipewire_unavailable(),
         };
     } else { apply_volume_backend_with(playback,backend,shared_volume::read_pipewire_volume); }
 }
-fn attach_shared_mute(playback:&mut PlaybackStatus,supervisor:&Mutex<MpdSupervisor>,before:Option<String>)->Result<(),String>{
+fn attach_shared_mute(playback:&mut PlaybackStatus,supervisor:&Mutex<MpdSupervisor>,before:Option<String>,
+)->Result<(),String>{
     if !matches!(playback.volume.backend,VolumeBackend::PipeWire|VolumeBackend::MpdSoftware) {return Ok(());}
     let sup=supervisor.lock().map_err(|_|"SHARED_MUTE_CONTEXT_CHANGED")?;
     let after=sup.shared_mute_context();
@@ -4203,8 +4467,10 @@ fn apply_volume_backend_with<F>(
 }
 
 #[cfg(test)]
-fn collect_mpd_status_snapshot(supervisor: &Mutex<MpdSupervisor>, audio: &Mutex<AudioEngine>) -> Result<MpdStatusSnapshot, String> {
-    collect_mpd_status_snapshot_with_diagnostic(supervisor, audio, &diagnostics::DevSpan::new("health.test"))
+fn collect_mpd_status_snapshot(supervisor: &Mutex<MpdSupervisor>, audio: &Mutex<AudioEngine>,
+) -> Result<MpdStatusSnapshot, String> {
+    collect_mpd_status_snapshot_with_diagnostic(supervisor, audio, &diagnostics::DevSpan::new("health.test"),
+    )
 }
 
 fn collect_mpd_status_snapshot_with_diagnostic(
@@ -4249,6 +4515,7 @@ fn collect_mpd_status_snapshot_with_diagnostic(
             Ok(MpdStatusSnapshot {
                 manual_check_playback: false,
         manual_check_artwork: false,
+                startup_playback: direct_playback::StartupPlayback::Ready,
                 health,
                 playback: Some(playback),
                 output_observation: None,
@@ -4269,9 +4536,8 @@ fn collect_mpd_status_snapshot_with_diagnostic(
                 audio.probe_mpd()
             };
             let reason = match probe {
-                Err(MpdProbeFailure::SocketUnavailable) => {
-                    MpdUnavailableReason::SocketUnavailable
-                }
+                Err(MpdProbeFailure::SocketUnavailable) => MpdUnavailableReason::SocketUnavailable
+                ,
                 Ok(()) | Err(MpdProbeFailure::ProtocolUnavailable) => {
                     MpdUnavailableReason::ProtocolUnavailable
                 }
@@ -4300,7 +4566,8 @@ fn change_playback_option(
     action: playback_options::PlaybackOptionAction,
     expected: playback_options::PlaybackOptions,
 ) -> Result<playback_options::PlaybackOptions, String> {
-    with_playback_control(&audio_state.0, &transactions, |audio| audio.change_playback_option(action, expected))
+    with_playback_control(&audio_state.0, &transactions, |audio| {
+        audio.change_playback_option(action, expected)})
 }
 
 #[tauri::command]
@@ -4317,7 +4584,9 @@ fn toggle_playback(
         is_shared_output(&config)
     };
     let token=admit_or_validate_playback(&audio_state.0,&transactions,intent)?;
-    finish_playback_intent(&audio_state.0,&transactions,&token,|audio|match want_play{Some(true)=>audio.play(is_shared),Some(false)=>audio.pause(),None=>audio.toggle_play_pause(is_shared)})
+    finish_playback_intent(&audio_state.0,&transactions,&token,|audio|match want_play{Some(true)=>audio.play(is_shared),Some(false)=>audio.pause(),None=>audio.toggle_play_pause(is_shared),
+        },
+    )
 }
 
 #[tauri::command]
@@ -4334,7 +4603,8 @@ fn next_track(
         is_shared_output(&config)
     };
     let token=admit_or_validate_playback(&audio_state.0,&transactions,intent)?;
-    finish_playback_intent(&audio_state.0,&transactions,&token,|audio|audio.next(is_shared))
+    finish_playback_intent(&audio_state.0,&transactions,&token,|audio|{
+        audio.next(is_shared)})
 }
 
 #[tauri::command]
@@ -4351,7 +4621,8 @@ fn previous_track(
         is_shared_output(&config)
     };
     let token=admit_or_validate_playback(&audio_state.0,&transactions,intent)?;
-    finish_playback_intent(&audio_state.0,&transactions,&token,|audio|audio.previous(is_shared))
+    finish_playback_intent(&audio_state.0,&transactions,&token,|audio|{
+        audio.previous(is_shared)})
 }
 
 #[tauri::command]
@@ -4371,25 +4642,32 @@ fn seek_playback(
         is_shared_output(&config)
     };
     let observation = diagnostics::now_playing_seek_begin(window.label(), seconds, is_shared);
-    let result = with_playback_control(&audio_state.0, &transactions, |audio| audio.seek(seconds, is_shared));
+    let result = with_playback_control(&audio_state.0, &transactions, |audio| {
+        audio.seek(seconds, is_shared)});
     diagnostics::now_playing_seek_finish(observation, &result);
     result
 }
 
 // Audio -> short Coordinator snapshot -> session lease. Never a Plex await.
-fn initial_playback_context(transactions: &ConfigTransactionState, token: Option<&str>) -> Result<Option<Arc<initial_plex_playback::Session>>, String> {
+fn initial_playback_context(transactions: &ConfigTransactionState, token: Option<&str>,
+) -> Result<Option<Arc<initial_plex_playback::Session>>, String> {
     if transactions.shutdown_requested() || transactions.shutdown_started() { return Err("PLAYBACK_SUPERSEDED".into()); }
     transactions.manual_check_playback.admit()?;
-    let bound = match token { Some(token) => transactions.addition_playback.bound(token)?.or(transactions.initial_plex.bound(token)?), None => None };
+    let bound = match token { Some(token) => transactions.addition_playback.bound(token)?.or(transactions.initial_plex.bound(token)?), None => None ,
+    };
     match transactions.operations.reject_playback() {
         Ok(()) => Ok(bound),
         Err(error) if error == config_save_operation::ADDITION_INDEXING => {
-            let session = match bound { Some(session) => Some(session), None if token.is_none() => transactions.addition_playback.current()?, None => None };
-            let id = transactions.operations.snapshot()?.filter(|op| op.confirmed_playback && op.phase == config_save_operation::Phase::Indexing).map(|op| op.id);
-            session.filter(|session| session.is_addition() && id.as_deref() == Some(session.operation.as_str())).map(Some).ok_or(error)
+            let session = match bound { Some(session) => Some(session), None if token.is_none() => transactions.addition_playback.current()?, None => None ,
+            };
+            let id = transactions.operations.snapshot()?.filter(|op| {
+                    op.confirmed_playback && op.phase == config_save_operation::Phase::Indexing}).map(|op| op.id);
+            session.filter(|session| {
+                    session.is_addition() && id.as_deref() == Some(session.operation.as_str())}).map(Some).ok_or(error)
         }
         Err(error) if error == initial_plex_playback::WAIT => {
-            let session = match bound { Some(session) => Some(session), None if token.is_none() => transactions.initial_plex.current()?, None => None };
+            let session = match bound { Some(session) => Some(session), None if token.is_none() => transactions.initial_plex.current()?, None => None ,
+            };
             let id = transactions.operations.initial_catalog_id()?;
             session.filter(|session| id.as_deref() == Some(session.operation.as_str())).map(Some).ok_or(error)
         }
@@ -4421,13 +4699,16 @@ fn admit_or_validate_playback_checked(
     }
 }
 
-enum InitialPlaybackEffect { Queue, Clear, VerifiedMedia(Vec<String>) }
-fn initial_queue_uris(audio: &AudioEngine, context: &initial_plex_playback::Session, allow_empty: bool) -> Result<Vec<String>, String> {
+enum InitialPlaybackEffect { Queue, Clear, VerifiedMedia(Vec<String>) ,
+}
+fn initial_queue_uris(audio: &AudioEngine, context: &initial_plex_playback::Session, allow_empty: bool,
+) -> Result<Vec<String>, String> {
     audio.ensure_queue_coherent()?;
     let queue = audio.get_queue();
     if (!allow_empty && queue.is_empty()) || audio.startup_queue_pending()
         || queue.iter().any(|track| match &track.media_locator {
-            Some(MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. }) => true,
+            Some(MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. },
+            ) => true,
             Some(MediaLocator::Plex { server_id, part_key, .. }) => server_id.is_empty() || part_key.is_empty(),
             Some(MediaLocator::Local { uri }) => !context.accepts_local(uri),
             None => !context.accepts_local(&track.uri),
@@ -4451,7 +4732,8 @@ fn finish_playback_effect<T>(
     audio.validate_playback_intent(token)?;
     if let Some(context) = context {
         let _lease = context.enter()?;
-        let before = initial_queue_uris(&audio, &context, !matches!(effect, InitialPlaybackEffect::Queue));
+        let before = initial_queue_uris(&audio, &context, !matches!(effect, InitialPlaybackEffect::Queue),
+        );
         let verified = before.and_then(|before| context.accepts_queue(&before));
         if let Err(error) = verified {
             if error == "PLAYBACK_QUEUE_UNCERTAIN" { audio.mark_queue_uncertain(); }
@@ -4465,15 +4747,18 @@ fn finish_playback_effect<T>(
         let after = initial_plex_playback::check_effect().and_then(|_| initial_queue_uris(&audio, &context, true)).and_then(|after| {
             if !accepted { return context.accepts_queue(&after); }
             match &effect {
-                InitialPlaybackEffect::VerifiedMedia(expected) if expected == &after => context.confirm_queue(after),
-                InitialPlaybackEffect::Clear if after.is_empty() => context.confirm_queue(after),
-                InitialPlaybackEffect::Queue => context.accepts_queue(&after),
+                InitialPlaybackEffect::VerifiedMedia(expected) if expected == &after => {
+                        context.confirm_queue(after)}
+                    InitialPlaybackEffect::Clear if after.is_empty() => {
+                        context.confirm_queue(after)}
+                    InitialPlaybackEffect::Queue => context.accepts_queue(&after),
                 _ => Err("PLAYBACK_QUEUE_UNCERTAIN".into()),
             }
         });
         if after.is_err() {
             audio.mark_queue_uncertain();
-            return match result { Err(error) => Err(error), Ok(_) => Err("PLAYBACK_QUEUE_UNCERTAIN".into()) };
+            return match result { Err(error) => Err(error), Ok(_) => Err("PLAYBACK_QUEUE_UNCERTAIN".into()) ,
+            };
         }
         result
     } else { apply(&mut audio) }
@@ -4482,10 +4767,12 @@ fn finish_playback_intent<T>(
     audio: &Mutex<AudioEngine>, transactions: &ConfigTransactionState, token: &str,
     apply: impl FnOnce(&mut AudioEngine) -> Result<T, String>,
 ) -> Result<T, String> {
-    finish_playback_effect(audio, transactions, token, InitialPlaybackEffect::Queue, apply)
+    finish_playback_effect(audio, transactions, token, InitialPlaybackEffect::Queue, apply,
+    )
 }
 pub(crate) fn with_playback_control<T>(audio: &Mutex<AudioEngine>, transactions: &ConfigTransactionState,
-    apply: impl FnOnce(&mut AudioEngine) -> Result<T, String>) -> Result<T, String> {
+    apply: impl FnOnce(&mut AudioEngine) -> Result<T, String>,
+) -> Result<T, String> {
     let token = admit_or_validate_playback(audio, transactions, None)?;
     finish_playback_intent(audio, transactions, &token, apply)
 }
@@ -4502,28 +4789,34 @@ async fn resolve_and_apply_playback_intent<P, T>(
 }
 
 #[tauri::command]
-fn admit_playback_intent(audio: State<AudioState>, transactions: State<ConfigTransactionState>) -> Result<String, String> {
+fn admit_playback_intent(audio: State<AudioState>, transactions: State<ConfigTransactionState>,
+) -> Result<String, String> {
     audio.note_transport_intervention();
     admit_or_validate_playback(&audio.0, &transactions, None)
 }
 
 #[tauri::command]
-fn playback_intent_current(token: String, audio: State<AudioState>, transactions: State<ConfigTransactionState>) -> bool {
-    audio.0.lock().is_ok_and(|audio| initial_playback_context(&transactions, Some(&token)).is_ok()
-        && audio.validate_playback_intent(&token).is_ok())
+fn playback_intent_current(token: String, audio: State<AudioState>, transactions: State<ConfigTransactionState>,
+) -> bool {
+    audio.0.lock().is_ok_and(|audio| {
+        initial_playback_context(&transactions, Some(&token)).is_ok()
+        && audio.validate_playback_intent(&token).is_ok()})
 }
 
 #[tauri::command]
 fn cancel_playback_intent(token: String, audio: State<AudioState>) -> Result<(), String> {
-    audio.0.lock().map_err(|_| "Playback unavailable".to_string())?.cancel_playback_intent(&token);
+    audio.0
+        .lock().map_err(|_| "Playback unavailable".to_string())?.cancel_playback_intent(&token);
     Ok(())
 }
 
 #[tauri::command]
-fn play_uris(uris: Vec<String>, start_index: usize, intent: Option<String>, state: State<AudioState>, transactions: State<ConfigTransactionState>) -> Result<(), String> {
+fn play_uris(uris: Vec<String>, start_index: usize, intent: Option<String>, state: State<AudioState>, transactions: State<ConfigTransactionState>,
+) -> Result<(), String> {
     let token = admit_or_validate_playback(&state.0, &transactions, intent)?;
     if initial_playback_context(&transactions, Some(&token))?.is_some() { return Err(initial_plex_playback::WAIT.into()); }
-    finish_playback_intent(&state.0, &transactions, &token, |audio| audio.play_uris(uris, start_index))
+    finish_playback_intent(&state.0, &transactions, &token, |audio| {
+        audio.play_uris(uris, start_index)})
 }
 
 async fn resolve_playback_uris(
@@ -4535,7 +4828,8 @@ async fn resolve_playback_uris(
     let mut uris = Vec::with_capacity(tracks.len());
     for track in tracks {
         let sqlite_locator = match &track.media_locator {
-            Some(MediaLocator::Local { uri }) if uri.starts_with("sqlite-track://") || uri.starts_with("sqlite-cue://") => Some(uri),
+            Some(MediaLocator::Local { uri }) if uri.starts_with("sqlite-track://") || uri.starts_with("sqlite-cue://") => {
+                Some(uri)}
             _ => None,
         };
         let sacd_locator = match &track.media_locator {
@@ -4604,7 +4898,8 @@ fn emit_sacd_playback_progress(
         sectors_total: progress.as_ref().map_or(0, |value| value.sectors_total),
         source_bytes_read: progress.as_ref().map_or(0, |value| value.source_bytes_read),
         restored_from_cache: progress.as_ref().is_some_and(|value| value.restored_from_cache),
-    });
+    },
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -4619,7 +4914,8 @@ async fn prepare_sacd_playback_session(
     let mut seen = std::collections::HashSet::new();
     let mut locators = Vec::new();
     for track in tracks {
-        let Some(MediaLocator::Local { uri }) = &track.media_locator else { continue };
+        let Some(MediaLocator::Local { uri }) = &track.media_locator else { continue ;
+        };
         if !uri.starts_with("sqlite-sacd://") { continue; }
         let valid_stereo = sonante_sqlite_catalog::SacdTrackLocator::parse(uri)
             .is_ok_and(|locator| locator.area_slot == sonante_sqlite_catalog::SacdAreaSlot::Stereo);
@@ -4745,7 +5041,8 @@ async fn prepare_sacd_playback_session(
 fn sacd_playback_intent_current(app: &AppHandle, intent: &str) -> bool {
     let transactions = app.state::<ConfigTransactionState>();
     if transactions.shutdown_requested() || transactions.shutdown_started() { return false; }
-    app.state::<AudioState>().0.lock()
+    app.state::<AudioState>().0
+        .lock()
         .is_ok_and(|audio| audio.validate_playback_intent(intent).is_ok())
 }
 
@@ -4755,7 +5052,8 @@ fn install_sacd_transport_uris(
     session: Option<&Arc<sacd_http::SacdPlaybackSession>>,
 ) -> Result<(), String> {
     for track in tracks {
-        let Some(MediaLocator::Local { uri }) = &track.media_locator else { continue };
+        let Some(MediaLocator::Local { uri }) = &track.media_locator else { continue ;
+        };
         if !uri.starts_with("sqlite-sacd://") { continue; }
         let url = session.and_then(|session| session.url_for(uri))
             .ok_or_else(|| "SACD_PLAYBACK_SESSION_UNAVAILABLE".to_owned())?;
@@ -4773,9 +5071,28 @@ fn publish_sacd_queue_resource<T>(
     let Some(session) = session else { return };
     match result {
         Ok(_) => audio.adopt_queue_media_resource(session.clone()),
-        Err(error) if error == "PLAYBACK_PERSISTENCE_FAILED" => audio.adopt_queue_media_resource(session.clone()),
-        Err(error) if error == "PLAYBACK_QUEUE_UNCERTAIN" => audio.retain_uncertain_queue_media_resource(session.clone()),
+        Err(error) if error == "PLAYBACK_PERSISTENCE_FAILED" => {
+            audio.adopt_queue_media_resource(session.clone())}
+        Err(error) if error == "PLAYBACK_QUEUE_UNCERTAIN" => {
+            audio.retain_uncertain_queue_media_resource(session.clone())}
         _ => {}
+    }
+}
+
+fn validate_resolved_queue_length(track_count: usize, uri_count: usize) -> Result<(), String> {
+    if track_count != uri_count { return Err("SQLITE_TRACK_RESOLUTION_UNCONFIRMED".into()); }
+    Ok(())
+}
+
+#[cfg(test)]
+mod queue_resolution_contract_tests {
+    use super::validate_resolved_queue_length;
+
+    #[test]
+    fn uri_pairing_check_remains_after_removing_the_intermediate_binding_pass() {
+        assert!(validate_resolved_queue_length(0,0).is_ok());
+        assert!(validate_resolved_queue_length(3,3).is_ok());
+        assert_eq!(validate_resolved_queue_length(3,2).unwrap_err(),"SQLITE_TRACK_RESOLUTION_UNCONFIRMED");
     }
 }
 
@@ -4785,9 +5102,10 @@ fn revalidate_sqlite_playback_bindings(
     sqlite_library: &SqliteLibraryState,
     configured_roots: &[String],
 ) -> Result<(), String> {
-    if tracks.len() != uris.len() { return Err("SQLITE_TRACK_RESOLUTION_UNCONFIRMED".into()); }
+    validate_resolved_queue_length(tracks.len(),uris.len())?;
     for (track, uri) in tracks.iter().zip(uris) {
-        let Some(MediaLocator::Local { uri: locator }) = &track.media_locator else { continue };
+        let Some(MediaLocator::Local { uri: locator }) = &track.media_locator else { continue ;
+        };
         if locator.starts_with("sqlite-sacd://") {
             if !SqliteLibraryState::is_sqlite_sacd_locator(locator)
                 || track.uri != *uri
@@ -4824,19 +5142,27 @@ async fn resolve_device_switch_queue(
         .lock()
         .map_err(|e| format!("Falha ao acessar a fila antes da troca de saída: {}", e))?
         .capture_device_switch_queue()?;
-    let uris = resolve_playback_uris(captured.tracks(), plex_client, sqlite_library, configured_roots).await?;
+    let uris = resolve_playback_uris(captured.tracks(), plex_client, sqlite_library, configured_roots,
+    ).await?;
     if let Some(library) = sqlite_library { revalidate_sqlite_playback_bindings(captured.tracks(), &uris, library, configured_roots)?; }
     captured.bind_resolved_uris(uris)
 }
 
-async fn restore_cached_queue_after_ready(app: AppHandle) {
+async fn restore_cached_queue_after_ready(app: AppHandle, retry: bool) -> &'static str {
+    let supervisor_state = app.state::<SupervisorState>();
+    let engine = |supervisor: &MpdSupervisor| {
+        supervisor.observed_process_pid().map(|pid| (pid, supervisor.audio_route_observation().generation))
+    };
+    let expected = supervisor_state.0.lock().ok().and_then(|supervisor| engine(&supervisor));
+    let Some((pid, _)) = expected else { return "failed" };
     let audio_state = app.state::<AudioState>();
     let (queue, restore_intent) = match audio_state.0.lock() {
-        Ok(audio) if audio.startup_queue_pending() => (audio.get_queue(), audio.current_playback_intent()),
-        Ok(_) => return,
+        Ok(audio) if audio.startup_queue_pending() => {
+            (audio.startup_queue_references(), audio.current_playback_intent())}
+        Ok(_) => return "not_pending",
         Err(_) => {
             eprintln!("[Audio] Failed to access queue for startup restoration.");
-            return;
+            return "failed";
         }
     };
     let plex_client = match app.state::<PlexState>().0.lock() {
@@ -4846,19 +5172,24 @@ async fn restore_cached_queue_after_ready(app: AppHandle) {
             if let Ok(mut audio) = audio_state.0.lock() {
                 audio.fail_startup_queue_restore();
             }
-            return;
+            return "failed";
         }
     };
     let resolve_clock = Instant::now();
     let sqlite_library = app.state::<SqliteLibraryState>().clone();
+    let context_clock=Instant::now();
     let configured_roots = match app.state::<ConfigState>().0.lock() {
         Ok(config) => config.local_folders.clone(),
         Err(_) => {
+            local_diagnostics::record_unparented_result(local_diagnostics::Stage::QueueResolveContext,
+                context_clock.elapsed(),Some("QUEUE_CONTEXT_UNAVAILABLE"),None);
             eprintln!("[Audio] Failed to access local source configuration for queue restoration.");
             if let Ok(mut audio) = audio_state.0.lock() { audio.fail_startup_queue_restore(); }
-            return;
+            return "failed";
         }
     };
+    local_diagnostics::record_unparented_result(local_diagnostics::Stage::QueueResolveContext,
+        context_clock.elapsed(),None,None);
     #[cfg(target_os = "linux")]
     let mut sacd_session: Option<Arc<sacd_http::SacdPlaybackSession>> = None;
     let resolved = async {
@@ -4867,63 +5198,107 @@ async fn restore_cached_queue_after_ready(app: AppHandle) {
             music_sources::require_tracks(&rebound)?;
             // Local credential load/proxy binding only; do not scan the catalog
             // or fetch every song just to reconstruct a stopped queue.
-            navidrome::navidrome_status(app.clone()).await?;
-            navidrome::bind_tracks(&mut rebound)?;
+            let started=Instant::now();
+            let status=navidrome::navidrome_status(app.clone()).await;
+            local_diagnostics::record_unparented_result(local_diagnostics::Stage::QueueResolveNavidromeStatus,
+                started.elapsed(),status.as_ref().err().map(String::as_str),None);
+            status?;
+            local_diagnostics::timed(local_diagnostics::Stage::QueueResolveNavidromeBinding,||
+                navidrome::bind_tracks(&mut rebound))?;
         }
         #[cfg(target_os = "linux")]
         {
-            sacd_session = prepare_sacd_playback_session(
+            let started=Instant::now();
+            let prepared=prepare_sacd_playback_session(
                 &app, &rebound, &sqlite_library, &restore_intent, None,
-            ).await?;
+            ).await;
+            local_diagnostics::record_unparented_result(local_diagnostics::Stage::QueueResolveSacdPreparation,
+                started.elapsed(),prepared.as_ref().err().map(String::as_str),None);
+            sacd_session = prepared?;
             install_sacd_transport_uris(&mut rebound, sacd_session.as_ref())?;
         }
         #[cfg(not(target_os = "linux"))]
         if rebound.iter().any(|track| matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if uri.starts_with("sqlite-sacd://"))) {
             return Err("SACD_PLAYBACK_REQUIRES_LINUX".into());
         }
-        let uris = resolve_playback_uris(&rebound, &plex_client, Some(&sqlite_library), &configured_roots).await?;
-        revalidate_sqlite_playback_bindings(&rebound, &uris, &sqlite_library, &configured_roots)?;
+        let started=Instant::now();
+        let resolved_uris=resolve_playback_uris(&rebound, &plex_client, Some(&sqlite_library), &configured_roots).await;
+        local_diagnostics::record_unparented_result(local_diagnostics::Stage::QueueResolvePlaybackUris,
+            started.elapsed(),resolved_uris.as_ref().err().map(String::as_str),None);
+        let uris=resolved_uris?;
+        // Resolution already verifies each local locator. Keep the authoritative
+        // per-track revalidation under the catalog generation guard below,
+        // immediately before applying the queue, instead of repeating the same
+        // filesystem/SQLite checks in this gap. Preserve the pairing invariant.
+        validate_resolved_queue_length(rebound.len(),uris.len())?;
         for (track, uri) in rebound.iter_mut().zip(&uris) {
             if matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if SqliteLibraryState::is_sqlite_track_locator(uri) || SqliteLibraryState::is_sqlite_sacd_locator(uri)) {
                 track.uri = uri.clone();
             }
         }
-        let source_generations = sqlite_library.playback_source_generations(&rebound)?;
+        let source_generations = local_diagnostics::timed(local_diagnostics::Stage::QueueResolveSourceGenerations,||
+            sqlite_library.playback_source_generations(&rebound))?;
         Ok::<_, String>((rebound, uris, source_generations))
     }.await;
-    local_diagnostics::record(local_diagnostics::Stage::QueueResolve, resolve_clock.elapsed(), resolved.as_ref().err().map(String::as_str));
+    local_diagnostics::record(local_diagnostics::Stage::QueueResolve, resolve_clock.elapsed(), resolved.as_ref().err().map(String::as_str),
+    );
     match resolved {
-        Ok((rebound, uris, source_generations)) => match audio_state.0.lock() {
-            Ok(mut audio) => {
-                if let Err(error) = local_diagnostics::timed(local_diagnostics::Stage::QueueApply, || {
-                    // Audio -> Navidrome lease matches explicit playback. A
-                    // reconnect cannot retire the proxy during the MPD effect.
-                    let result = sqlite_library.with_playback_generation_guard(&source_generations, || {
-                        revalidate_sqlite_playback_bindings(&rebound, &uris, &sqlite_library, &configured_roots)?;
-                        navidrome::with_bound_tracks(rebound, |tracks| audio.restore_startup_queue_references(&queue, tracks, &uris))
-                    });
-                    #[cfg(target_os = "linux")]
-                    if result.is_err() {
-                        if let Some(session) = sacd_session.as_ref() { audio.retain_uncertain_queue_media_resource(session.clone()); }
-                    } else {
-                        publish_sacd_queue_resource(&mut audio, sacd_session.as_ref(), &result);
+        Ok((rebound, uris, source_generations)) => {
+            let transactions = app.state::<ConfigTransactionState>();
+            let Ok(_operation) = transactions.operations.try_begin_background() else {
+                eprintln!("[Audio] startup_queue_apply_deferred cause=lifecycle_busy_or_blocked");
+                return "failed";
+            };
+            // Pin the supervisor generation while AudioEngine opens each socket
+            // with the owned PID, including every reconciliation query.
+            let Ok(supervisor) = supervisor_state.0.lock() else { return "failed" };
+            if engine(&supervisor) != expected {
+                eprintln!("[Audio] startup_queue_apply_failed cause=mpd_generation_changed");
+                return "failed";
+            }
+            match audio_state.0.lock() {
+                Ok(mut audio) => {
+                    match local_diagnostics::timed(local_diagnostics::Stage::QueueApply, || {
+                        // Audio -> Navidrome lease matches explicit playback. A
+                        // reconnect cannot retire the proxy during the MPD effect.
+                        let result = sqlite_library.with_playback_generation_guard(&source_generations, || {
+                            local_diagnostics::timed(local_diagnostics::Stage::QueueApplySqliteValidation,||
+                                revalidate_sqlite_playback_bindings(&rebound, &uris, &sqlite_library, &configured_roots))?;
+                            navidrome::with_bound_tracks(rebound, |tracks| {
+                                        audio.restore_startup_queue_references(&queue, tracks, &uris, pid, retry)})
+                                },
+                            );
+                        #[cfg(target_os = "linux")]
+                        if result.is_err() {
+                            if let Some(session) = sacd_session.as_ref() { audio.retain_uncertain_queue_media_resource(session.clone()); }
+                        } else {
+                            publish_sacd_queue_resource(&mut audio, sacd_session.as_ref(), &result);
+                        }
+                        result
+                    }) {
+                        Ok(()) => "restored",
+                        Err(error) => {
+                            audio.fail_startup_queue_restore();
+                            eprintln!(
+                                "[Audio] Failed to restore MPD queue: {}",
+                                crate::diagnostics::error_summary(&error)
+                            );
+                            "failed"
+                        }
                     }
-                    result
-                }) {
-                    audio.fail_startup_queue_restore();
-                    eprintln!(
-                        "[Audio] Failed to restore MPD queue: {}",
-                        crate::diagnostics::error_summary(&error)
-                    );
+                }
+                Err(_) => {
+                    eprintln!("[Audio] Failed to access MPD for startup restoration.");
+                    "failed"
                 }
             }
-            Err(_) => eprintln!("[Audio] Failed to access MPD for startup restoration."),
-        },
+        }
         Err(_) => {
             eprintln!("[Audio] Failed to resolve media for startup restoration.");
             if let Ok(mut audio) = audio_state.0.lock() {
                 audio.fail_startup_queue_restore();
             }
+            "failed"
         }
     }
 }
@@ -4931,10 +5306,12 @@ async fn restore_cached_queue_after_ready(app: AppHandle) {
 const INDEX_COVERAGE_EVENT: &str = "local-library-index-coverage";
 #[tauri::command]
 fn get_local_index_coverage(app: AppHandle) -> index_coverage::Snapshot {
-    let folders = app.state::<ConfigState>().0.lock().map(|c| c.local_folders.clone()).unwrap_or_default();
+    let folders = app.state::<ConfigState>().0
+        .lock().map(|c| c.local_folders.clone()).unwrap_or_default();
     app.state::<index_coverage::State>().snapshot(&folders)
 }
-fn publish_index_coverage(app: &AppHandle, token:u64, folders:&[String], report:index_coverage::Report) {
+fn publish_index_coverage(app: &AppHandle, token:u64, folders:&[String], report:index_coverage::Report,
+) {
     if let Some(snapshot) = app.state::<index_coverage::State>().publish(token, folders, report) {
         if app.emit(INDEX_COVERAGE_EVENT, snapshot).is_err() { eprintln!("[Mirror] coverage_notification=unavailable"); }
     }
@@ -4942,18 +5319,22 @@ fn publish_index_coverage(app: &AppHandle, token:u64, folders:&[String], report:
 fn inherit_index_coverage(app:&AppHandle,token:u64,folders:&[String]) {
     if let Some(snapshot)=app.state::<index_coverage::State>().inherit(token,folders){if app.emit(INDEX_COVERAGE_EVENT,snapshot).is_err(){eprintln!("[Mirror] coverage_notification=unavailable");}}
 }
-fn covered_index_recovery(outcome:RestorePreviousOutcome, check:Option<&index_coverage::Check>,socket:&str)->Result<RestorePreviousOutcome,String>{
+fn covered_index_recovery(outcome:RestorePreviousOutcome, check:Option<&index_coverage::Check>,socket:&str,
+)->Result<RestorePreviousOutcome,String>{
     match outcome {
-        RestorePreviousOutcome::SkippedForShutdown|RestorePreviousOutcome::CancelledDuringRecovery=>Ok(RestorePreviousOutcome::CancelledDuringRecovery),
+        RestorePreviousOutcome::SkippedForShutdown|RestorePreviousOutcome::CancelledDuringRecovery=>{
+            Ok(RestorePreviousOutcome::CancelledDuringRecovery)}
         outcome=>{if let Some(check)=check{check.verify_recovered(socket)?;}Ok(outcome)}
     }
 }
-fn prepare_index_check(socket:&str, inventory:index_coverage::Inventory, ids:std::collections::BTreeSet<String>, mut shutdown:impl FnMut()->bool, before:Option<std::collections::HashSet<String>>) -> Result<index_coverage::Check,String> {
+fn prepare_index_check(socket:&str, inventory:index_coverage::Inventory, ids:std::collections::BTreeSet<String>, mut shutdown:impl FnMut()->bool, before:Option<std::collections::HashSet<String>>,
+) -> Result<index_coverage::Check,String> {
     if shutdown() { return Err(library_refresh::CANCELLED.into()); }
-    if let Some(before) = before { return index_coverage::Check::from_catalog(inventory, index_coverage::Catalog::from_records(before)?, ids); }
-    match AudioEngine::wait_for_managed_mpd_update(socket, None, MANUAL_RESCAN_POLL_INTERVAL, &mut shutdown) {
-        Ok(MpdRefreshCompletion::Completed) => {},
-        Err(()) => return Err(library_refresh::CANCELLED.into()),
+    if let Some(before) = before { return index_coverage::Check::from_catalog(inventory, index_coverage::Catalog::from_records(before)?, ids,
+        ); }
+    match AudioEngine::wait_for_managed_mpd_update(socket, None, MANUAL_RESCAN_POLL_INTERVAL, &mut shutdown,
+    ) {
+        Ok(MpdRefreshCompletion::Completed) => {}Err(()) => return Err(library_refresh::CANCELLED.into()),
         Ok(_) => return Err("LOCAL_INDEX_PREVIOUS_UNAVAILABLE".into()),
     }
     index_coverage::Check::prepare(inventory, socket, ids)
@@ -4977,11 +5358,13 @@ fn local_watch_needs_check(app: &AppHandle, reason: &'static str) {
 }
 
 fn current_local_watch_context(app: &AppHandle) -> Result<local_changes::Context, String> {
-    let folders = app.state::<ConfigState>().0.lock().map_err(|_| "LOCAL_WATCH_CONFIG_UNAVAILABLE")?.local_folders.clone();
+    let folders = app.state::<ConfigState>().0
+        .lock().map_err(|_| "LOCAL_WATCH_CONFIG_UNAVAILABLE")?.local_folders.clone();
     local_changes::Context::capture(&MpdSupervisor::library_dir(), &folders)
 }
 
-fn install_saved_folders_watcher(app: &AppHandle, prepared: Option<local_watcher::PreparedWatch>, removal: bool) {
+fn install_saved_folders_watcher(app: &AppHandle, prepared: Option<local_watcher::PreparedWatch>, removal: bool,
+) {
     if !removal { install_committed_local_watcher(app, prepared); return; }
     // Match manual-only startup: do not start a recursive reader merely to
     // remove a source. A reader already present keeps its survivor watches.
@@ -4993,7 +5376,8 @@ fn install_saved_folders_watcher(app: &AppHandle, prepared: Option<local_watcher
     }
 }
 
-fn install_committed_local_watcher(app: &AppHandle, prepared: Option<local_watcher::PreparedWatch>) {
+fn install_committed_local_watcher(app: &AppHandle, prepared: Option<local_watcher::PreparedWatch>,
+) {
     if !music_sources::local() { return; }
     let result = current_local_watch_context(app).and_then(|context| app.state::<LocalWatcherState>().install(context, prepared));
     if result.is_err() && !app.state::<ConfigTransactionState>().shutdown_requested() {
@@ -5004,7 +5388,8 @@ fn install_committed_local_watcher(app: &AppHandle, prepared: Option<local_watch
 }
 
 #[cfg(test)]
-fn run_local_content_coverage(socket:&str,plan:&local_media::mirror::ManagedRefreshPlan,inventory:index_coverage::Inventory,library:&Path,shutdown:impl Fn()->bool)->Result<index_coverage::Report,String>{
+fn run_local_content_coverage(socket:&str,plan:&local_media::mirror::ManagedRefreshPlan,inventory:index_coverage::Inventory,library:&Path,shutdown:impl Fn()->bool,
+)->Result<index_coverage::Report,String>{
     let ids=inventory.source_ids();
     let check=prepare_index_check(socket,inventory,ids,&shutdown,None)?;
     let report=std::cell::RefCell::new(None);
@@ -5012,14 +5397,16 @@ fn run_local_content_coverage(socket:&str,plan:&local_media::mirror::ManagedRefr
         let(result,_)=check.finish_at(socket,library)?;*report.borrow_mut()=Some(result);Ok(())
     })? {
         library_refresh::Outcome::Cancelled=>Err(library_refresh::CANCELLED.into()),
-        library_refresh::Outcome::Completed=>report.into_inner().ok_or(index_coverage::INVALID.into()),
+        library_refresh::Outcome::Completed=>{
+            report.into_inner().ok_or(index_coverage::INVALID.into())}
     }
 }
 fn start_local_watcher(app: &AppHandle) {
     if !music_sources::local() { return; }
     let notice_app = app.clone();
     let watcher_app = app.clone();
-    let result = current_local_watch_context(app).and_then(|context| app.state::<LocalWatcherState>().start_context(context,
+    let result = current_local_watch_context(app).and_then(|context| {
+        app.state::<LocalWatcherState>().start_context(context,
         // Normal external changes are informational. Source/context failures
         // remain actionable alarms. Neither path publishes a generation or
         // updates the MPD database without a user action.
@@ -5033,34 +5420,121 @@ fn start_local_watcher(app: &AppHandle) {
                 &watcher_app.state::<LocalWatcherState>().own_writes, batch,
             )
         },
-        move |reason| local_watch_needs_check(&notice_app, reason)));
+        move |reason| local_watch_needs_check(&notice_app, reason),
+        )
+    });
     if result.is_err() { local_watch_needs_check(app, "start_failed"); }
 }
 
-async fn complete_startup_after_ready(app: AppHandle) {
+#[tauri::command]
+async fn retry_audio_startup(app: AppHandle) -> Result<(), String> {
+    let gate = app.state::<Arc<direct_playback::Gate>>();
+    if !gate.begin_startup_retry() { return Err("PLAYBACK_STARTUP_PENDING".into()); }
+    if complete_startup_after_ready(app, true).await { Ok(()) }
+    else { Err("PLAYBACK_STARTUP_RECOVERY_REQUIRED".into()) }
+}
+
+async fn with_startup_recovery<F: std::future::Future<Output = bool>>(
+    manual: bool, mut attempt: impl FnMut(bool) -> F,
+) -> bool {
+    if attempt(manual).await {
+        return true;
+    }
+    if manual {
+        return false;
+    }
+    eprintln!("[Audio] startup_recovery=automatic_attempt");
+    attempt(true).await
+}
+
+async fn complete_startup_after_ready(app: AppHandle, manual: bool) -> bool {
+    let ready = with_startup_recovery(manual, |retry| run_audio_startup_attempt(app.clone(), retry)).await;
+
+    use direct_playback::StartupPlayback;
+    app.state::<Arc<direct_playback::Gate>>().set_startup(
+        if ready { StartupPlayback::Ready } else { StartupPlayback::RecoveryRequired }
+    );
+    local_diagnostics::set_startup_playback_control(if ready { "available" } else { "recovery_required" });
+    ready
+}
+
+async fn run_audio_startup_attempt(app: AppHandle, retry: bool) -> bool {
+    let transactions = app.state::<ConfigTransactionState>();
+    if transactions.shutdown_requested() { return false; }
+    if retry {
+        let audio_state = app.state::<AudioState>();
+        let Ok(mut audio) = audio_state.0.lock() else { return false };
+        audio.retry_startup_queue_restore();
+    }
+    attempt_audio_startup(app, retry).await
+}
+
+async fn attempt_audio_startup(app: AppHandle, retry: bool) -> bool {
     // An indexed library opens from its saved database. Restoring the logical
     // queue must not register a recursive watcher, enumerate source contents,
     // rebuild the mirror or schedule an MPD update/rescan.
     let started = std::time::Instant::now();
-    restore_cached_queue_after_ready(app.clone()).await;
-    // Startup is one-shot and only reaches this function after the existing
-    // supervisor reports MPD started. EQ restoration reuses that owned route.
-    equalizer_commands::restore_desired_on_startup(app.clone()).await;
-    // Duration describes completion of the existing restoration attempt, not proof of playback.
-    local_diagnostics::record(local_diagnostics::Stage::QueueRestoreAttempt, started.elapsed(), None);
+    let queue_result = restore_cached_queue_after_ready(app.clone(), retry).await;
+    let queue_ready = if let Ok(mut audio) = app.state::<AudioState>().0.lock() {
+        if queue_result == "failed" { audio.fail_startup_queue_restore(); }
+        queue_result != "failed" && audio.ensure_startup_queue_ready().is_ok()
+    } else { false };
+    // A pending or failed queue is not a failed EQ transition. Attempt the
+    // desired route only after queue proof, including on an explicit retry.
+    let ready = queue_ready && (null_output_test_mode()
+        || equalizer_commands::restore_desired_on_startup(app.clone()).await);
+    local_diagnostics::record_result(
+        local_diagnostics::Stage::QueueRestoreAttempt,
+        started.elapsed(),
+        None,
+        Some(queue_result),
+    );
+    local_diagnostics::set_startup_queue_restore(queue_result);
+    eprintln!("[Audio] startup_attempt retry={retry} queue={queue_result} route_ready={ready}");
+    ready
+}
+
+#[test]
+fn startup_recovery_is_automatic_and_bounded() {
+    tauri::async_runtime::block_on(async {
+        for (manual, first_ok, retry_ok, expected, calls) in [
+            (false, true, false, true, vec![false]),
+            (false, false, true, true, vec![false, true]),
+            (false, false, false, false, vec![false, true]),
+            (true, false, false, false, vec![true]),
+        ] {
+            let mut attempted = Vec::new();
+            let ready = with_startup_recovery(manual, |retry| {
+                attempted.push(retry);
+                std::future::ready(if retry { retry_ok } else { first_ok })
+            }).await;
+            assert_eq!(ready, expected);
+            assert_eq!(attempted, calls);
+        }
+    });
 }
 
 // Queue edits prepare media outside locks, then enter the existing nonblocking
 // lifecycle reservation. They never authorize initial/addition playback or gain.
 #[tauri::command]
-async fn enqueue_tracks(app: AppHandle, mut tracks: Vec<TrackMetadata>, placement: audio::QueueInsertPlacement, intent: Option<String>) -> Result<usize, String> {
+async fn enqueue_tracks(app: AppHandle, tracks: Vec<TrackMetadata>, placement: audio::QueueInsertPlacement, intent: Option<String>,
+) -> Result<usize, String> {
+    enqueue_tracks_impl(app, tracks, placement, intent, None).await
+}
+
+async fn enqueue_tracks_impl(app: AppHandle, mut tracks: Vec<TrackMetadata>, placement: audio::QueueInsertPlacement,
+    intent: Option<String>, remote_request: Option<(String, remote::Guard)>,
+) -> Result<usize, String> {
     AudioEngine::validate_queue_insert_tracks(&tracks)?;
-    let token = admit_or_validate_playback(&app.state::<AudioState>().0, &app.state::<ConfigTransactionState>(), intent)?;
+    let token = admit_or_validate_playback(&app.state::<AudioState>().0, &app.state::<ConfigTransactionState>(), intent,
+    )?;
     if initial_playback_context(&app.state::<ConfigTransactionState>(), Some(&token))?.is_some() { return Err(initial_plex_playback::WAIT.into()); }
     if music_sources::navidrome() && tracks.iter().any(|t|matches!(t.media_locator,Some(MediaLocator::Navidrome{..}))) { navidrome::navidrome_status(app.clone()).await?; navidrome::bind_tracks(&mut tracks)?; }
-    let client = app.state::<PlexState>().0.lock().map_err(|_| "QUEUE_INSERT_UNAVAILABLE")?.clone();
+    let client = app.state::<PlexState>().0
+        .lock().map_err(|_| "QUEUE_INSERT_UNAVAILABLE")?.clone();
     let sqlite_library = app.state::<SqliteLibraryState>().inner().clone();
-    let configured_roots = app.state::<ConfigState>().0.lock().map_err(|_| "QUEUE_INSERT_UNAVAILABLE")?.local_folders.clone();
+    let configured_roots = app.state::<ConfigState>().0
+        .lock().map_err(|_| "QUEUE_INSERT_UNAVAILABLE")?.local_folders.clone();
     #[cfg(target_os = "linux")]
     let sacd_session = prepare_sacd_playback_session(&app, &tracks, &sqlite_library, &token, None).await?;
     #[cfg(target_os = "linux")]
@@ -5093,7 +5567,14 @@ async fn enqueue_tracks(app: AppHandle, mut tracks: Vec<TrackMetadata>, placemen
         if sacd_session.is_some() { audio.ensure_queue_media_capacity(false)?; }
         let result = sqlite_library.with_playback_generation_guard(&source_generations, || {
             revalidate_sqlite_playback_bindings(&tracks, &uris, &sqlite_library, &configured_roots)?;
-            navidrome::with_bound_tracks(tracks, |tracks| audio.enqueue_tracks(tracks, uris, placement))
+            navidrome::with_bound_tracks(tracks, |tracks| {
+                if let Some((revision, current)) = remote_request.as_ref() {
+                    let snapshot = audio.queue_edit_snapshot()?;
+                    if remote_bridge::queue_wire_revision(&snapshot.revision) != *revision { return Err("QUEUE_EDIT_CHANGED".into()); }
+                    return remote::authorized_effect(current, || audio.enqueue_tracks(tracks, uris, placement));
+                }
+                audio.enqueue_tracks(tracks, uris, placement)
+            })
         });
         #[cfg(target_os = "linux")]
         publish_sacd_queue_resource(&mut audio, sacd_session.as_ref(), &result);
@@ -5104,7 +5585,8 @@ async fn enqueue_tracks(app: AppHandle, mut tracks: Vec<TrackMetadata>, placemen
 #[tauri::command]
 async fn search_radio(app: AppHandle, search: radio::Search) -> Result<radio::Page, String> {
     let state=app.state::<radio::State>();
-    tokio::time::timeout(std::time::Duration::from_secs(14), radio::search(&state, search)).await.map_err(|_| "RADIO_DIRECTORY_UNAVAILABLE".to_string())?
+    tokio::time::timeout(std::time::Duration::from_secs(14), radio::search(&state, search),
+    ).await.map_err(|_| "RADIO_DIRECTORY_UNAVAILABLE".to_string())?
 }
 #[tauri::command]
 async fn radio_filters(app: AppHandle) -> Result<radio::Filters, String> {
@@ -5112,7 +5594,8 @@ async fn radio_filters(app: AppHandle) -> Result<radio::Filters, String> {
     tokio::time::timeout(std::time::Duration::from_secs(14), radio::filters(&state)).await.map_err(|_| "RADIO_DIRECTORY_UNAVAILABLE".to_string())?
 }
 #[tauri::command]
-async fn radio_favorites(app: AppHandle, id: Option<String>, enabled: Option<bool>, name: Option<String>, url: Option<String>) -> Result<Vec<radio::Station>, String> {
+async fn radio_favorites(app: AppHandle, id: Option<String>, enabled: Option<bool>, name: Option<String>, url: Option<String>,
+) -> Result<Vec<radio::Station>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<radio::State>(); let mut store = state.store.lock().map_err(|_| "RADIO_FAVORITES_UNAVAILABLE")?;
         match (id,enabled,name,url) {
@@ -5125,27 +5608,33 @@ async fn radio_favorites(app: AppHandle, id: Option<String>, enabled: Option<boo
 }
 #[tauri::command]
 async fn stop_radio(app: AppHandle, id: String, intent: Option<String>) -> Result<(), String> {
-    let token = admit_or_validate_playback(&app.state::<AudioState>().0, &app.state::<ConfigTransactionState>(), intent)?;
+    let token = admit_or_validate_playback(&app.state::<AudioState>().0, &app.state::<ConfigTransactionState>(), intent,
+    )?;
     tauri::async_runtime::spawn_blocking(move || {
-        finish_playback_intent(&app.state::<AudioState>().0, &app.state::<ConfigTransactionState>(), &token, |audio| audio.stop_radio(&id))
+        finish_playback_intent(&app.state::<AudioState>().0, &app.state::<ConfigTransactionState>(), &token, |audio| audio.stop_radio(&id),
+        )
     }).await.map_err(|_| "RADIO_PLAYBACK_UNAVAILABLE".to_string())?
 }
 #[tauri::command]
 async fn play_radio(app: AppHandle, id: String, intent: Option<String>) -> Result<(), String> {
-    let token = admit_or_validate_playback(&app.state::<AudioState>().0, &app.state::<ConfigTransactionState>(), intent)?;
+    let token = admit_or_validate_playback(&app.state::<AudioState>().0, &app.state::<ConfigTransactionState>(), intent,
+    )?;
     if initial_playback_context(&app.state::<ConfigTransactionState>(), Some(&token))?.is_some() { return Err(initial_plex_playback::WAIT.into()); }
     let notify = app.clone(); let clicked = id.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let track = { let state = app.state::<radio::State>(); let mut store = state.store.lock().map_err(|_| "RADIO_FAVORITES_UNAVAILABLE")?; store.station(&id)?.track()? };
         let uri = track.uri.clone();
-        finish_playback_intent(&app.state::<AudioState>().0, &app.state::<ConfigTransactionState>(), &token, |audio| audio.play_tracks(vec![track], vec![uri], 0))
+        finish_playback_intent(&app.state::<AudioState>().0, &app.state::<ConfigTransactionState>(), &token, |audio| audio.play_tracks(vec![track], vec![uri], 0),
+        )
     }).await.map_err(|_| "RADIO_PLAYBACK_UNAVAILABLE".to_string())??;
-    tauri::async_runtime::spawn(async move { let state=notify.state::<radio::State>(); let _=tokio::time::timeout(std::time::Duration::from_secs(5), radio::count_click(&state,&clicked)).await; });
+    tauri::async_runtime::spawn(async move { let state=notify.state::<radio::State>(); let _=tokio::time::timeout(std::time::Duration::from_secs(5), radio::count_click(&state,&clicked),
+        ).await; });
     Ok(())
 }
 
 #[tauri::command]
-async fn listening_history(app: AppHandle, enabled: Option<bool>, clear: Option<bool>) -> Result<listening_history::HistoryFile, String> {
+async fn listening_history(app: AppHandle, enabled: Option<bool>, clear: Option<bool>,
+) -> Result<listening_history::HistoryFile, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<listening_history::HistoryState>();
         let mut store = state.0.lock().map_err(|_| "HISTORY_UNAVAILABLE")?;
@@ -5153,17 +5642,20 @@ async fn listening_history(app: AppHandle, enabled: Option<bool>, clear: Option<
     }).await.map_err(|_| "HISTORY_UNAVAILABLE".to_string())?
 }
 #[tauri::command]
-async fn history_plex_navigation(app: AppHandle, id: String) -> Result<plex::PlexTrackNavigation, String> {
+async fn history_plex_navigation(app: AppHandle, id: String,
+) -> Result<plex::PlexTrackNavigation, String> {
     let locator = {
         let state = app.state::<listening_history::HistoryState>(); let mut store = state.0.lock().map_err(|_| "HISTORY_UNAVAILABLE")?;
         store.list()?.entries.into_iter().find(|entry| entry.id == id).and_then(|entry| entry.track.media_locator).ok_or("HISTORY_UNAVAILABLE")?
     };
-    let client = app.state::<PlexState>().0.lock().map_err(|_| "HISTORY_UNAVAILABLE")?.clone();
+    let client = app.state::<PlexState>().0
+        .lock().map_err(|_| "HISTORY_UNAVAILABLE")?.clone();
     let navigation = client.resolve_track_navigation(&locator).await?;
     { let state = app.state::<listening_history::HistoryState>(); let mut store = state.0.lock().map_err(|_| "HISTORY_UNAVAILABLE")?;
       if !store.list()?.entries.iter().any(|entry| entry.id == id && entry.track.media_locator.as_ref() == Some(&locator)) { return Err("HISTORY_UNAVAILABLE".into()); } }
     let MediaLocator::Plex { server_id, .. } = &locator else { return Err("HISTORY_UNAVAILABLE".into()); };
-    if !app.state::<PlexState>().0.lock().map_err(|_| "HISTORY_UNAVAILABLE")?.navigation_server_is_selected(server_id) { return Err("HISTORY_UNAVAILABLE".into()); }
+    if !app.state::<PlexState>().0
+        .lock().map_err(|_| "HISTORY_UNAVAILABLE")?.navigation_server_is_selected(server_id) { return Err("HISTORY_UNAVAILABLE".into()); }
     Ok(navigation)
 }
 
@@ -5180,8 +5672,10 @@ async fn get_queue_edit_snapshot(app: AppHandle) -> Result<audio::QueueEditSnaps
     }).await.map_err(|_| "QUEUE_EDIT_UNAVAILABLE".to_string())?
 }
 #[tauri::command]
-async fn edit_queue(app: AppHandle, revision: String, action: audio::QueueEditAction, intent: Option<String>) -> Result<(), String> {
-    let token = admit_or_validate_playback(&app.state::<AudioState>().0, &app.state::<ConfigTransactionState>(), intent)?;
+async fn edit_queue(app: AppHandle, revision: String, action: audio::QueueEditAction, intent: Option<String>,
+) -> Result<(), String> {
+    let token = admit_or_validate_playback(&app.state::<AudioState>().0, &app.state::<ConfigTransactionState>(), intent,
+    )?;
     if initial_playback_context(&app.state::<ConfigTransactionState>(), Some(&token))?.is_some() { return Err(initial_plex_playback::WAIT.into()); }
     tauri::async_runtime::spawn_blocking(move || {
         let transactions = app.state::<ConfigTransactionState>(); let _permit = begin_volume_transaction(&transactions)?;
@@ -5211,7 +5705,7 @@ async fn play_tracks(
     let has_sacd = false;
     let mut diagnostic = has_sacd.then(|| diagnostics::DevSpan::ipc("sacd.play_tracks", diagnostic_id));
     let result = play_tracks_impl(
-        app, tracks, start_index, intent, transactions, audio_state, plex_state, diagnostic.as_ref(),
+        app, tracks, start_index, intent, transactions, audio_state, plex_state, diagnostic.as_ref(), None,
     ).await;
     if let Some(diagnostic) = diagnostic.as_mut() { diagnostic.result(&result); }
     result
@@ -5226,7 +5720,9 @@ async fn play_tracks_impl<'a>(
     audio_state: State<'a, AudioState>,
     plex_state: State<'a, PlexState>,
     diagnostic: Option<&diagnostics::DevSpan>,
+    remote_guard: Option<remote::Guard>,
 ) -> Result<(), String> {
+    if remote_guard.as_ref().is_some_and(|current| !current()) { return Err("REMOTE_CHANGED".into()); }
     sacd_diagnostic_phase(diagnostic, "intent.admission");
     let token = admit_or_validate_playback(&audio_state.0, &transactions, intent)?;
     sacd_diagnostic_phase(diagnostic, "playback.context");
@@ -5240,7 +5736,8 @@ async fn play_tracks_impl<'a>(
     if context.as_ref().is_some_and(|scope| !scope.accepts_tracks(&tracks, &plex_client)) { return Err(initial_plex_playback::WAIT.into()); }
     if music_sources::navidrome() && tracks.iter().any(|t|matches!(t.media_locator,Some(MediaLocator::Navidrome{..}))) { navidrome::navidrome_status(app.clone()).await?; navidrome::bind_tracks(&mut tracks)?; }
     let sqlite_library = app.state::<SqliteLibraryState>().clone();
-    let configured_roots = app.state::<ConfigState>().0.lock().map_err(|_| "LOCAL_PLAYBACK_UNAVAILABLE")?.local_folders.clone();
+    let configured_roots = app.state::<ConfigState>().0
+        .lock().map_err(|_| "LOCAL_PLAYBACK_UNAVAILABLE")?.local_folders.clone();
     #[cfg(target_os = "linux")]
     let sacd_session = prepare_sacd_playback_session(&app, &tracks, &sqlite_library, &token, diagnostic).await?;
     #[cfg(target_os = "linux")]
@@ -5252,9 +5749,11 @@ async fn play_tracks_impl<'a>(
         return Err("SACD_PLAYBACK_REQUIRES_LINUX".into());
     }
     sacd_diagnostic_phase(diagnostic, "media.resolve");
-    let resolved = resolve_playback_uris(&tracks, &plex_client, Some(&sqlite_library), &configured_roots).await;
+    let resolved = resolve_playback_uris(&tracks, &plex_client, Some(&sqlite_library), &configured_roots,
+    ).await;
     // Supersession/revocation wins even over a resolver error.
     { let audio = audio_state.0.lock().map_err(|_| "Playback unavailable")?;
+      if remote_guard.as_ref().is_some_and(|current| !current()) { return Err("REMOTE_CHANGED".into()); }
       initial_playback_context(&transactions, Some(&token))?; audio.validate_playback_intent(&token)?; }
     let uris = resolved?;
     sacd_diagnostic_phase(diagnostic, "media.revalidate");
@@ -5274,14 +5773,70 @@ async fn play_tracks_impl<'a>(
     sacd_diagnostic_phase(diagnostic, "mpd.queue_submit");
     finish_playback_effect(&audio_state.0, &transactions, &token, effect,
         |audio| {
+            if remote_guard.as_ref().is_some_and(|current| !current()) { return Err("REMOTE_CHANGED".into()); }
             let result = sqlite_library.with_playback_generation_guard(&source_generations, || {
-                revalidate_sqlite_playback_bindings(&tracks, &uris, &sqlite_library, &configured_roots)?;
-                navidrome::with_bound_tracks(tracks, |tracks| audio.play_tracks(tracks, uris, start_index))
+                if remote_guard.as_ref().is_some_and(|current| !current()) { return Err("REMOTE_CHANGED".into()); }
+                revalidate_sqlite_playback_bindings(&tracks, &uris, &sqlite_library, &configured_roots,
+            )?;
+                navidrome::with_bound_tracks(tracks, |tracks| {
+                audio.play_tracks(tracks, uris, start_index)})
             });
             #[cfg(target_os = "linux")]
             publish_sacd_queue_resource(audio, sacd_session.as_ref(), &result);
             result
         })
+}
+
+/// Resolve the album through the same SQLite catalog for play, queue and playlist selection.
+pub(crate) async fn remote_local_album_tracks(
+    app: AppHandle, album_id: String,
+) -> Result<Vec<TrackMetadata>, String> {
+    let library = app.state::<SqliteLibraryState>().inner().clone();
+    let items = tauri::async_runtime::spawn_blocking(move || {
+        library.local_browser_album_tracks(&album_id).map(|discs| {
+            discs.into_iter().flat_map(|disc| disc.tracks).collect::<Vec<_>>()
+        })
+    }).await.map_err(|_| "REMOTE_UNAVAILABLE".to_string())??;
+    if items.is_empty() || items.len() > 500 { return Err("REMOTE_UNAVAILABLE".into()); }
+    let tracks = items.into_iter().map(|item| {
+        let uri = item.path;
+        TrackMetadata {
+            title: item.title.unwrap_or(item.name),
+            artist: item.artist.unwrap_or_default(),
+            album: item.album.unwrap_or_default(),
+            thumb: None,
+            plex_image: None,
+            media_locator: Some(MediaLocator::Local { uri: uri.clone() }),
+            uri,
+            duration: item.duration,
+        }
+    }).collect::<Vec<_>>();
+    Ok(tracks)
+}
+
+pub(crate) async fn remote_play_tracks(
+    app: AppHandle,
+    tracks: Vec<TrackMetadata>,
+    index: usize,
+    current: remote::Guard,
+) -> Result<(), String> {
+    if tracks.is_empty() || tracks.len() > 500 || index >= tracks.len() || !current() {
+        return Err("REMOTE_INVALID".into());
+    }
+    let transactions = app.state::<ConfigTransactionState>();
+    let audio_state = app.state::<AudioState>();
+    let plex_state = app.state::<PlexState>();
+    play_tracks_impl(
+        app.clone(),
+        tracks,
+        index,
+        None,
+        transactions,
+        audio_state,
+        plex_state,
+        None,
+        Some(current),
+    ).await
 }
 
 #[tauri::command]
@@ -5294,55 +5849,68 @@ fn set_volume(
     audio_state.note_transport_intervention();
     let admission = begin_volume_transaction(&transactions);
     if admission.is_err() {
-        let supervisor = sup_state.0.lock().map_err(|_| "Controle de volume indisponível.")?;
+        let supervisor = sup_state.0
+            .lock().map_err(|_| "Controle de volume indisponível.")?;
         require_gradual_volume(supervisor.volume_backend())?;
         let backend = supervisor.shared_volume_backend();
         drop(supervisor);
         return with_initial_volume(&audio_state.0, &transactions, |audio| {
-            set_volume_with_backend(backend, volume, shared_volume::set_pipewire_volume, |value| audio.set_volume(value))
+            set_volume_with_backend(backend, volume, shared_volume::set_pipewire_volume, |value| audio.set_volume(value),
+            )
         });
     }
     let _transaction = admission?;
-    let supervisor = sup_state.0.lock().map_err(|_| "Controle de volume indisponível.")?;
+    let supervisor = sup_state.0
+        .lock().map_err(|_| "Controle de volume indisponível.")?;
     require_gradual_volume(supervisor.volume_backend())?;
     let backend = supervisor.shared_volume_backend();
     drop(supervisor);
     set_volume_with_backend(backend, volume, shared_volume::set_pipewire_volume, |value| {
-        audio_state.0.lock().map_err(|_| "Volume do MPD indisponível.")?.set_volume(value)
-    })
+        audio_state.0
+                .lock().map_err(|_| "Volume do MPD indisponível.")?.set_volume(value)
+    },
+    )
 }
 
 // One idempotent request shared by shortcuts, PlayerBar and both Now Playing hosts.
 #[tauri::command]
-fn set_shared_mute(muted:bool,token:String,sup_state:State<SupervisorState>,audio_state:State<AudioState>,transactions:State<ConfigTransactionState>)->Result<(),String>{
+fn set_shared_mute(muted:bool,token:String,sup_state:State<SupervisorState>,audio_state:State<AudioState>,transactions:State<ConfigTransactionState>,
+)->Result<(),String>{
     audio_state.note_transport_intervention();
     let admission = begin_volume_transaction(&transactions);
-    let mut supervisor = sup_state.0.lock().map_err(|_| "SHARED_MUTE_CONTEXT_CHANGED")?;
+    let mut supervisor = sup_state.0
+        .lock().map_err(|_| "SHARED_MUTE_CONTEXT_CHANGED")?;
     match admission {
         Ok(_permit) => {
-            let audio = audio_state.0.lock().map_err(|_| "SHARED_MUTE_CONTEXT_CHANGED")?;
+            let audio = audio_state.0
+                .lock().map_err(|_| "SHARED_MUTE_CONTEXT_CHANGED")?;
             apply_shared_mute(&mut supervisor, &audio, muted, &token)
         }
         Err(_) => with_initial_volume(&audio_state.0, &transactions,
-            |audio| apply_shared_mute(&mut supervisor, audio, muted, &token)),
+            |audio| {
+            apply_shared_mute(&mut supervisor, audio, muted, &token)}),
     }
 }
-fn apply_shared_mute(supervisor: &mut MpdSupervisor, audio: &AudioEngine, muted: bool, token: &str) -> Result<(), String> {
+fn apply_shared_mute(supervisor: &mut MpdSupervisor, audio: &AudioEngine, muted: bool, token: &str,
+) -> Result<(), String> {
     let base=supervisor.shared_mute_context().ok_or("SHARED_MUTE_CONTEXT_CHANGED")?;
     if supervisor.volume_backend()==VolumeBackend::PipeWire {
         let target=shared_volume::read_target()?;
         let context=format!("{}:{}",base,target.token());
         let actual=shared_volume::read_target_volume(&target)?;
-        let action=supervisor.shared_mute.plan(token,&context,actual.value,actual.muted,true,muted)?;
+        let action=supervisor.shared_mute.plan(token,&context,actual.value,actual.muted,true,muted,
+        )?;
         shared_volume::apply_mute_action(&target,action)
     } else {
         let value=audio.observed_software_volume()?;
         let action=supervisor.shared_mute.plan(token,&base,value,value==0,false,muted)?;
-        match action {shared_mute::Action::None=>Ok(()),shared_mute::Action::Volume(value)=>audio.set_volume(value),_=>Err("SHARED_MUTE_CONTEXT_CHANGED".into())}
+        match action {shared_mute::Action::None=>Ok(()),shared_mute::Action::Volume(value)=>audio.set_volume(value),_=>Err("SHARED_MUTE_CONTEXT_CHANGED".into()),
+        }
     }
 }
 fn with_initial_volume<T>(audio: &Mutex<AudioEngine>, transactions: &ConfigTransactionState,
-    apply: impl FnOnce(&mut AudioEngine) -> Result<T, String>) -> Result<T, String> {
+    apply: impl FnOnce(&mut AudioEngine) -> Result<T, String>,
+) -> Result<T, String> {
     let mut audio = audio.lock().map_err(|_| "Playback unavailable")?;
     let context = initial_playback_context(transactions, None)?.ok_or(config_save_operation::BUSY)?;
     let _lease = context.enter()?;
@@ -5366,22 +5934,27 @@ fn require_gradual_volume(backend: VolumeBackend) -> Result<(), String> {
 // First ordinary playback may migrate a legacy Direct choice. This writes
 // policy only, under the normal lifecycle and durable config writer; never gain.
 #[tauri::command]
-async fn confirm_direct_volume_choice(app:AppHandle,expected_config:AppConfig,intent:String)->Result<(),String>{
+async fn confirm_direct_volume_choice(app:AppHandle,expected_config:AppConfig,intent:String,
+)->Result<(),String>{
     tauri::async_runtime::spawn_blocking(move||{
         let transactions=app.state::<ConfigTransactionState>();
         let _permit=begin_volume_transaction(&transactions)?;
-        let mut config=app.state::<ConfigState>().0.lock().map_err(|_|direct_volume::STALE)?.clone();
+        let mut config=app.state::<ConfigState>().0
+            .lock().map_err(|_|direct_volume::STALE)?.clone();
         managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
         if config.first_run || config!=expected_config || AppConfig::load()?!=config{return Err(direct_volume::STALE.into());}
-        app.state::<AudioState>().0.lock().map_err(|_|direct_volume::STALE)?.validate_playback_intent(&intent)?;
+        app.state::<AudioState>().0
+            .lock().map_err(|_|direct_volume::STALE)?.validate_playback_intent(&intent)?;
         config.direct_volume_choice=config.direct_context();
         if config.direct_volume_choice.is_none(){return Err(direct_volume::STALE.into());}
         if transactions.shutdown_requested(){return Err(config_save_operation::INTERRUPTED.into());}
         if let Err(error)=config.save(){app.state::<Arc<direct_playback::Gate>>().forget_choice();return Err(error.to_string());}
-        *app.state::<ConfigState>().0.lock().map_err(|_|direct_volume::STALE)?=config.clone();
+        *app.state::<ConfigState>().0
+            .lock().map_err(|_|direct_volume::STALE)?=config.clone();
         app.state::<Arc<direct_playback::Gate>>().commit_choice(&config);
         if transactions.shutdown_requested(){return Err(config_save_operation::INTERRUPTED.into());}
-        app.state::<AudioState>().0.lock().map_err(|_|direct_volume::STALE)?.validate_playback_intent(&intent)?;
+        app.state::<AudioState>().0
+            .lock().map_err(|_|direct_volume::STALE)?.validate_playback_intent(&intent)?;
         Ok(())
     }).await.map_err(|_|direct_volume::STALE.to_string())?
 }
@@ -5393,33 +5966,40 @@ async fn set_direct_mute(app: AppHandle, muted: bool, token: String) -> Result<(
         let transactions = app.state::<ConfigTransactionState>();
         let _transaction = begin_volume_transaction(&transactions)?;
         let state = app.state::<SupervisorState>();
-        let context = state.0.lock().map_err(|_| "Controle de volume indisponível.")?.volume_context();
+        let context = state.0
+            .lock().map_err(|_| "Controle de volume indisponível.")?.volume_context();
         admit_direct_volume_playback(&context, &token, &app.state::<AudioState>().0)?;
-        let supervisor = state.0.lock().map_err(|_| "Controle de volume indisponível.")?;
+        let supervisor = state.0
+            .lock().map_err(|_| "Controle de volume indisponível.")?;
         if !muted {
-            let current=app.state::<ConfigState>().0.lock().map_err(|_|direct_volume::STALE)?.clone();
+            let current=app.state::<ConfigState>().0
+                .lock().map_err(|_|direct_volume::STALE)?.clone();
             managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
             if AppConfig::load()?!=current{return Err(direct_volume::STALE.into());}
         }
         supervisor.set_direct_mute(muted, &token, || transactions.shutdown_requested())?;
         drop(supervisor);
-        let mut config=app.state::<ConfigState>().0.lock().map_err(|_|direct_volume::STALE)?.clone();
+        let mut config=app.state::<ConfigState>().0
+            .lock().map_err(|_|direct_volume::STALE)?.clone();
         config.direct_muted=muted;
         if let Err(error)=config.save(){app.state::<Arc<direct_playback::Gate>>().forget_choice();return Err(error.to_string());}
-        *app.state::<ConfigState>().0.lock().map_err(|_|direct_volume::STALE)?=config;
+        *app.state::<ConfigState>().0
+            .lock().map_err(|_|direct_volume::STALE)?=config;
         Ok(())
     }).await.map_err(|_| "Controle de volume indisponível.".to_string())?
 }
 
 // A volume gesture must never wait behind a Save and execute minutes later.
 // Reuse the existing nonblocking lifecycle reservation, including shutdown.
-fn begin_volume_transaction(transactions: &ConfigTransactionState) -> Result<config_save_operation::Transaction<'_>, String> {
+fn begin_volume_transaction(transactions: &ConfigTransactionState,
+) -> Result<config_save_operation::Transaction<'_>, String> {
     transactions.operations.try_begin_background().map_err(|_| {
         transactions.operations.reject_active().err().unwrap_or_else(|| config_save_operation::BUSY.into())
     })
 }
 
-fn admit_direct_volume_playback(context: &direct_volume::Context, token: &str, audio: &Mutex<AudioEngine>) -> Result<(), String> {
+fn admit_direct_volume_playback(context: &direct_volume::Context, token: &str, audio: &Mutex<AudioEngine>,
+) -> Result<(), String> {
     context.validate_token(token)?;
     invalidate_direct_volume_playback(audio)
 }
@@ -5448,7 +6028,8 @@ where
 }
 
 #[tauri::command]
-async fn get_queue(app: AppHandle, diagnostic_id: Option<u64>) -> Result<Vec<audio::TrackMetadata>, String> {
+async fn get_queue(app: AppHandle, diagnostic_id: Option<u64>,
+) -> Result<Vec<audio::TrackMetadata>, String> {
     let diagnostic = diagnostics::DevSpan::ipc("queue.read", diagnostic_id);
     diagnostic.phase("executor.queued");
     tauri::async_runtime::spawn_blocking(move || {
@@ -5459,7 +6040,8 @@ async fn get_queue(app: AppHandle, diagnostic_id: Option<u64>) -> Result<Vec<aud
     }).await.map_err(|_| "Consulta da fila indisponível.".to_string())?
 }
 
-fn read_queue_from_audio(audio: &Mutex<AudioEngine>, diagnostic: &diagnostics::DevSpan) -> Result<Vec<TrackMetadata>, String> {
+fn read_queue_from_audio(audio: &Mutex<AudioEngine>, diagnostic: &diagnostics::DevSpan,
+) -> Result<Vec<TrackMetadata>, String> {
     diagnostic.phase("wait.audio");
     let audio = audio.lock().map_err(|_| "Estado de reprodução indisponível.".to_string())?;
     diagnostic.phase("queue.read");
@@ -5494,7 +6076,8 @@ mod sacd_transport_redaction_tests {
         let mut tracks = vec![TrackMetadata {
             title: "Track".into(), artist: "Artist".into(), album: "Album".into(),
             thumb: None, plex_image: None,
-            media_locator: Some(MediaLocator::Local { uri: locator.clone() }),
+            media_locator: Some(MediaLocator::Local { uri: locator.clone() ,
+            }),
             uri: capability.clone(), duration: Some(1.0),
         }];
         redact_sacd_transport_uris(&mut tracks);
@@ -5525,7 +6108,8 @@ async fn play_queue_index(
         _ => None,
     };
     let sacd_locator = match &queued_track.media_locator {
-        Some(MediaLocator::Local { uri }) if SqliteLibraryState::is_sqlite_sacd_locator(uri) => Some(uri.clone()),
+        Some(MediaLocator::Local { uri }) if SqliteLibraryState::is_sqlite_sacd_locator(uri) => {
+            Some(uri.clone())}
         _ => None,
     };
     if sacd_locator.is_some() {
@@ -5535,21 +6119,25 @@ async fn play_queue_index(
     let sqlite_uri = if let Some(locator) = &sqlite_locator {
         let library = app.state::<SqliteLibraryState>().inner().clone();
         let locator = locator.clone();
-        let configured_roots = app.state::<ConfigState>().0.lock().map_err(|_| "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED")?.local_folders.clone();
+        let configured_roots = app.state::<ConfigState>().0
+            .lock().map_err(|_| "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED")?.local_folders.clone();
         Some(tauri::async_runtime::spawn_blocking(move || {
             library.resolve_playback_locator_with_roots(&locator, &configured_roots)
-        }).await.map_err(|_| "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED")??)
+        }).await.map_err(|_| "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED")??,
+        )
     } else {
         None
     };
     let is_shared = {
         let config = app.state::<ConfigState>();
-        let config = config.0.lock().map_err(|e| format!("Falha ao acessar configuração durante seleção da fila: {e}"))?;
+        let config = config.0
+            .lock().map_err(|e| format!("Falha ao acessar configuração durante seleção da fila: {e}"))?;
         is_shared_output(&config)
     };
     tauri::async_runtime::spawn_blocking(move || {
         let sqlite_library = app.state::<SqliteLibraryState>().inner().clone();
-        let configured_roots = app.state::<ConfigState>().0.lock().map_err(|_| "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED")?.local_folders.clone();
+        let configured_roots = app.state::<ConfigState>().0
+            .lock().map_err(|_| "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED")?.local_folders.clone();
         let sacd_generations = if sacd_locator.is_some() {
             let track = queued_track.clone();
             Some(sqlite_library.playback_source_generations(std::slice::from_ref(&track))?)
@@ -5582,13 +6170,16 @@ async fn play_queue_index(
 }
 
 #[tauri::command]
-fn clear_queue(intent: Option<String>, state: State<AudioState>, transactions: State<ConfigTransactionState>) -> Result<(), String> {
+fn clear_queue(intent: Option<String>, state: State<AudioState>, transactions: State<ConfigTransactionState>,
+) -> Result<(), String> {
     let token = admit_or_validate_playback(&state.0, &transactions, intent)?;
-    finish_playback_effect(&state.0, &transactions, &token, InitialPlaybackEffect::Clear, |audio| audio.clear_queue())
+    finish_playback_effect(&state.0, &transactions, &token, InitialPlaybackEffect::Clear, |audio| audio.clear_queue(),
+    )
 }
 
 #[tauri::command]
-fn set_window_title(title: String, window: Window, diagnostic_id: Option<u64>) -> Result<(), String> {
+fn set_window_title(title: String, window: Window, diagnostic_id: Option<u64>,
+) -> Result<(), String> {
     let mut diagnostic = diagnostics::DevSpan::ipc("window.title", diagnostic_id);
     diagnostic.phase("window.native");
     let result = window.set_title(&title).map_err(|e| e.to_string());
@@ -5597,7 +6188,8 @@ fn set_window_title(title: String, window: Window, diagnostic_id: Option<u64>) -
 }
 
 #[tauri::command]
-async fn list_local_directory(path: String, app: AppHandle, diagnostic_id: Option<u64>) -> Result<Vec<audio::LocalItem>, String> {
+async fn list_local_directory(path: String, app: AppHandle, diagnostic_id: Option<u64>,
+) -> Result<Vec<audio::LocalItem>, String> {
     music_sources::require_local()?;
     let diagnostic = diagnostics::DevSpan::ipc("directory.local", diagnostic_id);
     diagnostic.phase("executor.queued");
@@ -5607,10 +6199,12 @@ async fn list_local_directory(path: String, app: AppHandle, diagnostic_id: Optio
 }
 
 #[cfg(test)]
-async fn list_local_directory_from_audio(path: String, audio: &Mutex<AudioEngine>) -> Result<Vec<audio::LocalItem>, String> {
+async fn list_local_directory_from_audio(path: String, audio: &Mutex<AudioEngine>,
+) -> Result<Vec<audio::LocalItem>, String> {
     list_local_directory_blocking(path, audio, diagnostics::DevSpan::new("directory.test"))
 }
-fn list_local_directory_blocking(path: String, audio: &Mutex<AudioEngine>, mut diagnostic: diagnostics::DevSpan) -> Result<Vec<audio::LocalItem>, String> {
+fn list_local_directory_blocking(path: String, audio: &Mutex<AudioEngine>, mut diagnostic: diagnostics::DevSpan,
+) -> Result<Vec<audio::LocalItem>, String> {
     let result = (|| {
         diagnostic.phase("wait.audio");
         let socket_path = audio.lock().map_err(|_| "Conexão da biblioteca local indisponível.".to_string())?.local_album_socket_path();
@@ -5622,7 +6216,8 @@ fn list_local_directory_blocking(path: String, audio: &Mutex<AudioEngine>, mut d
 }
 
 #[tauri::command]
-async fn get_local_album_tracks(album_id: String, app: AppHandle, diagnostic_id: Option<u64>) -> Result<Vec<audio::LocalAlbumDiscTracks>, String> {
+async fn get_local_album_tracks(album_id: String, app: AppHandle, diagnostic_id: Option<u64>,
+) -> Result<Vec<audio::LocalAlbumDiscTracks>, String> {
     music_sources::require_local()?;
     let diagnostic = diagnostics::DevSpan::ipc("tracks.local", diagnostic_id);
     diagnostic.phase("executor.queued");
@@ -5630,7 +6225,8 @@ async fn get_local_album_tracks(album_id: String, app: AppHandle, diagnostic_id:
         let mut diagnostic = diagnostic;
         let result = (|| {
             diagnostic.phase("wait.audio");
-            let socket_path = app.state::<AudioState>().0.lock()
+            let socket_path = app.state::<AudioState>().0
+                .lock()
                 .map_err(|_| "Conexão da biblioteca local indisponível.".to_string())?.local_album_socket_path();
             diagnostic.phase("mpd.tracks");
             let transactions = app.state::<ConfigTransactionState>();
@@ -5648,7 +6244,8 @@ async fn get_local_album_tracks(album_id: String, app: AppHandle, diagnostic_id:
             transactions.manual_check_playback.album(|files| {
                 if transactions.shutdown_requested() { return Err(library_refresh::CANCELLED.into()); }
                 let groups = match files {
-                    Some(files) => AudioEngine::get_checked_album_tracks_at(&socket_path, &album_id, files)?,
+                    Some(files) => {
+                        AudioEngine::get_checked_album_tracks_at(&socket_path, &album_id, files)?}
                     None => AudioEngine::get_local_album_tracks_at(&socket_path, &album_id)?,
                 };
                 if transactions.shutdown_requested() { return Err(library_refresh::CANCELLED.into()); }
@@ -5675,26 +6272,28 @@ fn require_experimental_features(app: &AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn get_edition_profile(source: album_file_sizes::Request, app: AppHandle) -> Result<Option<album_file_sizes::Profile>, String> {
+async fn get_edition_profile(source: album_file_sizes::Request, app: AppHandle,
+) -> Result<Option<album_file_sizes::Profile>, String> {
     use album_file_sizes::Request;
     require_experimental_features(&app)?;
     match source {
-        Request::Plex {server_id,library_id,album_id} => {
+        Request::Plex {server_id,library_id,album_id,
+        } => {
             if !music_sources::plex() {return Err("SOURCE_DISABLED".into());}
-            let client=app.state::<PlexState>().0.lock().map_err(|_|"EDITIONS_SOURCE")?.clone();
+            let client=app.state::<PlexState>().0
+                .lock().map_err(|_|"EDITIONS_SOURCE")?.clone();
             client.edition_profile(&server_id,&library_id,&album_id).await
-        },
-        Request::Navidrome {connection_id,account_id,album_id} => navidrome::edition_profile(&connection_id,&account_id,&album_id).await,
+        }Request::Navidrome {connection_id,account_id,album_id,
+        } => navidrome::edition_profile(&connection_id,&account_id,&album_id).await,
         Request::Local {album_id} if album_id.starts_with("sqlite:") => {
             let state = app.state::<SqliteLibraryState>().inner().clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                state.local_edition_profile(&album_id)
-            }).await.map_err(|_| "EDITIONS_SOURCE".to_string())?
-        },
-        Request::Local {album_id} => tauri::async_runtime::spawn_blocking(move || {
+            tauri::async_runtime::spawn_blocking(move || state.local_edition_profile(&album_id)
+            ).await.map_err(|_| "EDITIONS_SOURCE".to_string())?
+        }Request::Local {album_id} => tauri::async_runtime::spawn_blocking(move || {
             let (result,_)=with_local_source_context(&app,|before,recheck,context| {
                 if before.observed_conflict {return Err("LOCAL_CATALOG_IDENTITY_CONFLICT".into());}
-                let socket=app.state::<AudioState>().0.try_lock().map_err(|_|"EDITIONS_SOURCE")?.local_album_socket_path();
+                let socket=app.state::<AudioState>().0
+                    .try_lock().map_err(|_|"EDITIONS_SOURCE")?.local_album_socket_path();
                 let expected=MpdSupervisor::socket_path();
                 if Path::new(&socket)!=expected.as_path(){return Err("LOCAL_CATALOG_CONTEXT_CHANGED".into());}
                 let groups=AudioEngine::get_local_album_tracks_at(&socket,&album_id)?.ok_or("EDITIONS_SOURCE")?;
@@ -5702,9 +6301,11 @@ async fn get_edition_profile(source: album_file_sizes::Request, app: AppHandle) 
                 let uris=tracks.iter().map(|t|t.path.clone()).collect::<Vec<_>>();
                 let sizes=album_file_sizes::inspect(context.library,context.configured,&uris);
                 let after=recheck()?;
-                let actual=app.state::<AudioState>().0.try_lock().map_err(|_|"EDITIONS_SOURCE")?.local_album_socket_path();
+                let actual=app.state::<AudioState>().0
+                    .try_lock().map_err(|_|"EDITIONS_SOURCE")?.local_album_socket_path();
                 if after.observed_conflict||before.sources!=after.sources||actual!=socket||MpdSupervisor::socket_path()!=expected{return Err("LOCAL_CATALOG_CONTEXT_CHANGED".into());}
-                Ok(Some(album_file_sizes::Profile::new(sizes,tracks.into_iter().map(|t|t.title))))
+                Ok(Some(album_file_sizes::Profile::new(sizes,tracks.into_iter().map(|t|t.title),
+                )))
             })?;
             Ok(result)
         }).await.map_err(|_|"EDITIONS_SOURCE".to_string())?,
@@ -5804,7 +6405,8 @@ async fn get_local_track_tags(
     path: String,
     config_state: State<'_, ConfigState>,
 ) -> Result<tags::LocalTrackTags, tags::LocalTrackTagsError> {
-    music_sources::require_local().map_err(|message| tags::LocalTrackTagsError {code:tags::LocalTrackTagsErrorCode::InvalidLocalPath,message,format:None,editable:false,unsupported_reason:None,committed:false})?;
+    music_sources::require_local().map_err(|message| tags::LocalTrackTagsError {code:tags::LocalTrackTagsErrorCode::InvalidLocalPath,message,format:None,editable:false,unsupported_reason:None,committed:false,
+    })?;
     let local_folders = config_state
         .0
         .lock()
@@ -5879,9 +6481,8 @@ async fn sqlite_library_tag_album_preflight(
     require_experimental_features(&app)
         .map_err(|_| tags::LocalAlbumTagBatchPreflightError::experimental_features_disabled())?;
     let library = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        library.preflight_sqlite_tag_batch(request)
-    })
+    tauri::async_runtime::spawn_blocking(move || library.preflight_sqlite_tag_batch(request)
+    )
     .await
     .map_err(|_| tags::LocalAlbumTagBatchPreflightError::task_failed())?
 }
@@ -5895,9 +6496,8 @@ async fn sqlite_library_tag_album_apply(
     require_experimental_features(&app)
         .map_err(|_| tags::LocalAlbumTagBatchPreflightError::experimental_features_disabled())?;
     let library = state.inner().clone();
-    let (write_result, catalog_reconciled, refresh_paths) = tauri::async_runtime::spawn_blocking(move || {
-        library.apply_sqlite_tag_batch(request)
-    })
+    let (write_result, catalog_reconciled, refresh_paths) = tauri::async_runtime::spawn_blocking(move || library.apply_sqlite_tag_batch(request)
+    )
     .await
     .map_err(|_| tags::LocalAlbumTagBatchPreflightError::task_failed())??;
     let socket_path = MpdSupervisor::socket_path().to_string_lossy().into_owned();
@@ -5952,8 +6552,7 @@ async fn preflight_local_album_tag_batch(
     tauri::async_runtime::spawn_blocking(move || {
         let track_uris = AudioEngine::get_local_album_track_uris_at(
             &socket_path,
-            &request.album_id,
-        )
+            &request.album_id)
         .map_err(|error| {
             eprintln!(
                 "[Tags] Failed to resolve local catalog for album metadata preflight: {}",
@@ -5966,8 +6565,7 @@ async fn preflight_local_album_tag_batch(
             &library_dir,
             request,
             track_uris,
-            &local_folders,
-        )
+            &local_folders)
     })
     .await
     .map_err(|_| tags::LocalAlbumTagBatchPreflightError::task_failed())?
@@ -5991,8 +6589,7 @@ async fn apply_local_album_tag_batch(
     let (write_result, lease) = tauri::async_runtime::spawn_blocking(move || {
         let track_uris = AudioEngine::get_local_album_track_uris_at(
             &socket_path,
-            &request.album_id,
-        )
+            &request.album_id)
         .map_err(|error| {
             eprintln!(
                 "[Tags] Failed to resolve local catalog for album metadata application: {}",
@@ -6011,8 +6608,7 @@ async fn apply_local_album_tag_batch(
             &library_dir,
             request,
             track_uris,
-            &local_folders,
-        )?;
+            &local_folders)?;
         Ok::<_, tags::LocalAlbumTagBatchPreflightError>((result, leases))
     })
     .await
@@ -6046,7 +6642,8 @@ async fn apply_local_album_tag_batch(
         for (uri, lease) in lease {
             if let Some(track) = result.tracks.iter().find(|track| track.write.uri == uri) {
                 let revision = track.write.tags.as_ref().map(|tags| tags.revision.as_str()).unwrap_or("");
-                lease.complete(track.mpd_refresh.state == LocalAlbumTagMpdRefreshState::Accepted, revision);
+                lease.complete(track.mpd_refresh.state == LocalAlbumTagMpdRefreshState::Accepted, revision,
+                );
             }
         }
     }
@@ -6109,7 +6706,8 @@ static FAVORITES_READS: bounded_artwork_io::Reads = bounded_artwork_io::Reads::n
 
 #[tauri::command]
 async fn get_favorites(diagnostic_id: Option<u64>) -> Result<Vec<FavoriteAlbum>, String> {
-    run_favorites_io(&FAVORITES_READS, "favorites.read", diagnostic_id, load_favorites).await
+    run_favorites_io(&FAVORITES_READS, "favorites.read", diagnostic_id, load_favorites,
+    ).await
 }
 
 async fn run_favorites_io<T: Send + 'static>(
@@ -6145,7 +6743,8 @@ fn load_favorites() -> Result<Vec<FavoriteAlbum>, String> {
         }
     };
     let mut albums=FavoriteAlbum::load_all(config.as_ref())?;
-    albums.retain(|album| match album.source.as_str() { "local" => music_sources::local(), "plex" => music_sources::plex(), _ => true });
+    albums.retain(|album| match album.source.as_str() { "local" => music_sources::local(), "plex" => music_sources::plex(), _ => true ,
+    });
     Ok(albums)
 }
 
@@ -6155,7 +6754,8 @@ async fn toggle_favorite(album: FavoriteAlbum, diagnostic_id: Option<u64>) -> Re
         let config = AppConfig::load()?;
         if (album.source == "local" && !music_sources::local()) || (album.source == "plex" && !music_sources::plex()) { return Err("SOURCE_DISABLED".into()); }
         FavoriteAlbum::toggle(album, &config)
-    }).await
+    },
+    ).await
 }
 
 #[tauri::command]
@@ -6333,7 +6933,8 @@ async fn resolve_playlist_items(
     plex_state: State<'_, PlexState>,
     sqlite_library: State<'_, SqliteLibraryState>,
 ) -> Result<Vec<PlaylistItemAvailability>, String> {
-    let configured_roots = app.state::<ConfigState>().0.lock()
+    let configured_roots = app.state::<ConfigState>().0
+        .lock()
         .map_err(|_| "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED")?.local_folders.clone();
     let playlist = playlist_state
         .0
@@ -6350,8 +6951,10 @@ async fn resolve_playlist_items(
     for item in playlist.items {
         if music_sources::require_locator(&item.media_locator).is_err() { continue; }
         let status = match &item.media_locator {
-            MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } => local_playlist_item_availability(item.id, Err("UPNP_SESSION_EXPIRED".into())),
-            MediaLocator::Navidrome { .. } => local_playlist_item_availability(item.id, navidrome::available(&item.media_locator).await),
+            MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } => {
+                local_playlist_item_availability(item.id, Err("UPNP_SESSION_EXPIRED".into()))}
+            MediaLocator::Navidrome { .. } => local_playlist_item_availability(item.id, navidrome::available(&item.media_locator).await,
+            ),
             MediaLocator::Local { uri } => {
                 let result = if SqliteLibraryState::is_sqlite_track_locator(uri) {
                     sqlite_library.resolve_playback_locator_with_roots(uri, &configured_roots).map(|_| true)
@@ -6488,7 +7091,8 @@ async fn play_playlist(
     plex_state: State<'_, PlexState>,
     sqlite_library: State<'_, SqliteLibraryState>,
 ) -> Result<PlaylistPlaybackResult, String> {
-    let configured_roots = app.state::<ConfigState>().0.lock()
+    let configured_roots = app.state::<ConfigState>().0
+        .lock()
         .map_err(|_| "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED")?.local_folders.clone();
     let token = admit_or_validate_playback(&audio_state.0, &transactions, intent)?;
     if shuffle == Some(true) && start_item_id.is_some() {
@@ -6509,7 +7113,8 @@ async fn play_playlist(
     let reference_tracks = playlist.items.iter().map(|item| TrackMetadata {
         title: item.metadata.title.clone(), artist: item.metadata.artist.clone(), album: item.metadata.album.clone(),
         thumb: None, plex_image: None, media_locator: Some(item.media_locator.clone()), uri: String::new(), duration: item.metadata.duration
-    }).collect::<Vec<_>>();
+    ,
+        }).collect::<Vec<_>>();
     if context.as_ref().is_some_and(|scope| !scope.accepts_tracks(&reference_tracks, &plex_client)) { return Err(initial_plex_playback::WAIT.into()); }
     if music_sources::navidrome() && playlist.items.iter().any(|t|matches!(t.media_locator,MediaLocator::Navidrome{..})) { let _ = navidrome::navidrome_status(app.clone()).await; }
     let mut resolved_uris = Vec::with_capacity(playlist.items.len());
@@ -6517,11 +7122,15 @@ async fn play_playlist(
         if music_sources::require_locator(&item.media_locator).is_err() { resolved_uris.push(None); continue; }
         let uri = match &item.media_locator {
             MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } => None,
-            MediaLocator::Navidrome { .. } => match navidrome::resolve_saved(&item.media_locator).await { Ok((uri, locator)) => { item.media_locator=locator; Some((uri,None)) }, Err(_) => None },
+            MediaLocator::Navidrome { .. } => {
+                match navidrome::resolve_saved(&item.media_locator).await { Ok((uri, locator)) => { item.media_locator=locator; Some((uri,None)) }Err(_) => None ,
+                }
+            }
             MediaLocator::Local { uri } => {
                 if SqliteLibraryState::is_sqlite_sacd_locator(uri) {
                     let stereo = sonante_sqlite_catalog::SacdTrackLocator::parse(uri)
-                        .is_ok_and(|locator| locator.area_slot == sonante_sqlite_catalog::SacdAreaSlot::Stereo);
+                        .is_ok_and(|locator| {
+                            locator.area_slot == sonante_sqlite_catalog::SacdAreaSlot::Stereo});
                     match stereo && sqlite_library.verify_sacd_playback_locator(uri).is_ok() {
                         true => Some((String::new(), None)),
                         false => {
@@ -6557,14 +7166,15 @@ async fn play_playlist(
                 let (availability, artwork) = plex_client
                     .media_availability_with_artwork(&item.media_locator).await;
                 match availability {
-                    PlexMediaAvailability::Available => match plex_client
+                    PlexMediaAvailability::Available => {
+                        match plex_client
                         .resolve_media_locator(&item.media_locator).await {
                         Ok(uri) => Some((uri, artwork)),
                         Err(_) => {
                             eprintln!("[Playlist] Failed to resolve Plex item {}.", item.id);
                             None
                         }
-                    },
+                    }}
                     PlexMediaAvailability::Missing => None,
                     PlexMediaAvailability::Unavailable(_) => {
                         eprintln!(
@@ -6584,7 +7194,8 @@ async fn play_playlist(
     if shuffle == Some(true) && prepared.tracks.len() > 1 {
         let mut source = std::fs::File::open("/dev/urandom")
             .map_err(|error| format!("Falha ao obter aleatoriedade para a playlist: {error}"))?;
-        shuffle_prepared_playlist_playback(&mut prepared, |upper| random_playlist_index(upper, &mut source))?;
+        shuffle_prepared_playlist_playback(&mut prepared, |upper| {
+            random_playlist_index(upper, &mut source)})?;
     }
     #[cfg(target_os = "linux")]
     let sacd_session = {
@@ -6612,8 +7223,10 @@ async fn play_playlist(
             #[cfg(target_os = "linux")]
             if sacd_session.is_some() { audio.ensure_queue_media_capacity(true)?; }
             sqlite_library.with_playback_generation_guard(&source_generations, || {
-                revalidate_sqlite_playback_bindings(&prepared.tracks, &prepared.playback_uris, &sqlite_library, &configured_roots)?;
-                let result = navidrome::with_bound_tracks(prepared.tracks, |tracks| audio.play_tracks(tracks, prepared.playback_uris, prepared.start_index));
+                revalidate_sqlite_playback_bindings(&prepared.tracks, &prepared.playback_uris, &sqlite_library, &configured_roots,
+            )?;
+                let result = navidrome::with_bound_tracks(prepared.tracks, |tracks| {
+                audio.play_tracks(tracks, prepared.playback_uris, prepared.start_index)});
                 #[cfg(target_os = "linux")]
                 publish_sacd_queue_resource(audio, sacd_session.as_ref(), &result);
                 result
@@ -6625,7 +7238,8 @@ async fn play_playlist(
 }
 
 #[tauri::command]
-async fn get_local_cover(path: String, app: AppHandle, diagnostic_id: Option<u64>) -> Result<Option<String>, String> {
+async fn get_local_cover(path: String, app: AppHandle, diagnostic_id: Option<u64>,
+) -> Result<Option<String>, String> {
     music_sources::require_local()?;
     let mut diagnostic = diagnostics::DevSpan::ipc("cover.local", diagnostic_id);
     diagnostic.phase("admission.try");
@@ -6654,7 +7268,8 @@ async fn get_local_cover(path: String, app: AppHandle, diagnostic_id: Option<u64
             diagnostic.phase("filesystem");
             let cover = local_media::with_source_cover_target(
                 context.owner, context.cover_owner, context.coordinator, context.library, context.configured, &path,
-                |target| AudioEngine::get_local_cover_from_source(&socket_path, &path, target, &verify),
+                |target| {
+                    AudioEngine::get_local_cover_from_source(&socket_path, &path, target, &verify)},
             )?;
             verify()?;
             let after = recheck()?;
@@ -6669,7 +7284,8 @@ async fn get_local_cover(path: String, app: AppHandle, diagnostic_id: Option<u64
 }
 
 #[tauri::command]
-async fn get_local_covers(paths: Vec<String>, app: AppHandle) -> Result<Vec<Result<Option<String>,String>>,String> {
+async fn get_local_covers(paths: Vec<String>, app: AppHandle,
+) -> Result<Vec<Result<Option<String>,String>>,String> {
     music_sources::require_local()?;
     if paths.is_empty() || paths.len()>2 || paths.iter().any(|path|path.len()>4096) {
         return Err("LOCAL_COVER_BATCH_BOUND".into());
@@ -6690,7 +7306,9 @@ async fn get_local_covers(paths: Vec<String>, app: AppHandle) -> Result<Vec<Resu
             verify()?;
             let covers=context.inventory.read_cover_pair_in_context(context.owner,context.cover_owner,context.coordinator,
                 context.library,context.configured,&paths,|path,target|
-                    AudioEngine::get_local_cover_from_source(&socket,path,target,&verify))?;
+                    {
+                    AudioEngine::get_local_cover_from_source(&socket,path,target,&verify)},
+            )?;
             verify()?;
             let after=recheck()?;
             if after.observed_conflict {return Err("LOCAL_COVER_IDENTITY_CONFLICT".into());}
@@ -6762,10 +7380,12 @@ async fn pick_directory() -> Option<String> {
 }
 
 #[tauri::command]
-async fn check_local_library(app: AppHandle, source_id: Option<String>, expected_folders: Option<Vec<String>>) -> Result<bool, String> {
+async fn check_local_library(app: AppHandle, source_id: Option<String>, expected_folders: Option<Vec<String>>,
+) -> Result<bool, String> {
     music_sources::require_local()?;
     tauri::async_runtime::spawn_blocking(move || {
-        run_managed_mirror_refresh(&app, ManagedMirrorRefreshMode::Check, source_id.as_deref(), expected_folders.as_deref())
+        run_managed_mirror_refresh(&app, ManagedMirrorRefreshMode::Check, source_id.as_deref(), expected_folders.as_deref(),
+        )
     })
     .await
     .map_err(|error| format!("Falha na tarefa de verificação da biblioteca: {error}"))?
@@ -6820,8 +7440,7 @@ fn read_local_source_config_with_startup_guard(
         .is_some_and(|op| op.phase == config_save_operation::Phase::Uncertain)
     {
         return Err(
-            "CONFIG_PERSISTENCE_UNCERTAIN: conclusão do Save não confirmada.".to_string(),
-        );
+            "CONFIG_PERSISTENCE_UNCERTAIN: conclusão do Save não confirmada.".to_string());
     }
     if !transactions.operations.active() {
         if **startup_owned {
@@ -6884,20 +7503,21 @@ fn with_local_source_context_mode<T>(
     let check_lease = if allow_check_covers { Some(transactions.manual_check_playback.control()?) } else { None };
     let in_check = check_lease.as_ref().is_some_and(|lease| lease.is_check());
     if in_check && !check_lease.as_ref().is_some_and(|lease| lease.cover_ready()) { return Err(BUSY.into()); }
-    let startup_owned = if in_check { None } else { Some(transactions.startup_config_read_gate.try_lock().map_err(|error| {
-        match error {
+    let startup_owned = if in_check { None } else { Some(transactions.startup_config_read_gate.try_lock().map_err(|error| match error {
             std::sync::TryLockError::WouldBlock => BUSY,
             std::sync::TryLockError::Poisoned(_) => BLOCKED,
         }
-    })?) };
-    let transaction = if in_check { None } else { Some(transactions.operations.try_begin_background().map_err(|error| {
-        match error {
+    )?,
+        ) };
+    let transaction = if in_check { None } else { Some(transactions.operations.try_begin_background().map_err(|error| match error {
             config_save_operation::BackgroundAdmission::Busy => BUSY,
             config_save_operation::BackgroundAdmission::Blocked => BLOCKED,
         }
-    })?) };
-    let shutdown = || transactions.shutdown_requested() || transactions.shutdown_started()
-        || transactions.operations.shutdown_requested();
+    )?,
+        ) };
+    let shutdown = || {
+        transactions.shutdown_requested()
+            || transactions.shutdown_started() || transactions.operations.shutdown_requested()};
     if shutdown() { return Err(BLOCKED.into()); }
     let config_dir = MpdSupervisor::sonante_config_dir();
     let library_dir = MpdSupervisor::library_dir();
@@ -6920,7 +7540,8 @@ fn with_local_source_context_mode<T>(
     let state = app.state::<ConfigState>();
     let read_config = || -> Result<AppConfig,String> {
         if let Some(startup) = &startup_owned {
-            return read_local_source_config_with_startup_guard(&state, &transactions, &config_dir, startup).map_err(|_|BLOCKED.into());
+            return read_local_source_config_with_startup_guard(&state, &transactions, &config_dir, startup,
+            ).map_err(|_|BLOCKED.into());
         }
         if !in_check || !check_lease.as_ref().is_some_and(|lease| lease.cover_ready())
             || transactions.operations.snapshot()?.is_some_and(|op| op.phase == config_save_operation::Phase::Uncertain) {
@@ -6963,11 +7584,13 @@ fn with_local_source_context_mode<T>(
             else { local_media::CoverReadOwner::Check(check_lease.as_ref().ok_or(BLOCKED)?) };
         let context=LocalSourceReadContext {owner:&owner,cover_owner,
             coordinator:transactions.operations.as_ref(),library:&library_dir,configured:&config.local_folders,
-            validate_config:&validate_config,inventory};
+            validate_config:&validate_config,inventory,
+            };
         let value=read(before,&recheck,&context)?;
         validate_config()?;
         Ok(value)
-    })?;
+    },
+    )?;
     // This runs AFTER the read scope's final full original topology check.
     // The ordinary startup/transaction guards or actual Check read fence remain
     // owned through this final config/Lease validation.
@@ -6989,7 +7612,8 @@ async fn get_local_source_availability(
 // These commands are available before config/bootstrap. Analysis is read-only,
 // and the State rejects calls after a normal admitted startup.
 #[tauri::command]
-async fn analyze_library_recovery(app: AppHandle, request_id: String) -> Result<library_recovery::Observation, String> {
+async fn analyze_library_recovery(app: AppHandle, request_id: String,
+) -> Result<library_recovery::Observation, String> {
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<library_recovery::State>().analyze(
             &MpdSupervisor::sonante_config_dir(), &request_id,
@@ -7020,7 +7644,8 @@ async fn export_library_recovery_report(app: AppHandle, analysis_id: u64) -> Res
 }
 
 #[tauri::command]
-fn get_library_recovery_attempt_diagnostic(app:AppHandle,analysis_key:String)->library_recovery::AttemptDiagnosticDto {
+fn get_library_recovery_attempt_diagnostic(app:AppHandle,analysis_key:String,
+)->library_recovery::AttemptDiagnosticDto {
     // ConfigTransactionState::shutdown_requested is an atomic lifecycle read.
     // No Coordinator guard is held across State request->last acquisition.
     let Some(transactions)=app.try_state::<ConfigTransactionState>() else {
@@ -7032,21 +7657,25 @@ fn get_library_recovery_attempt_diagnostic(app:AppHandle,analysis_key:String)->l
 }
 
 #[tauri::command]
-async fn execute_library_recovery(app:AppHandle,analysis_id:u64,plan_id:String,progress:Option<tauri::ipc::JavaScriptChannelId>,webview:tauri::Webview)->Result<recovery_set::ResultDto,String>{
+async fn execute_library_recovery(app:AppHandle,analysis_id:u64,plan_id:String,progress:Option<tauri::ipc::JavaScriptChannelId>,webview:tauri::Webview,
+)->Result<recovery_set::ResultDto,String>{
     let owner=app.state::<profile_lease::State>().lease()?;owner.validate()?;
     let admission=app.state::<library_recovery::State>().admission(analysis_id,&plan_id)?;
     let(_,operation)=app.state::<ConfigTransactionState>().operations.reserve_recovery(admission)?;
     let progress=progress.map(|id|id.channel_on::<_,library_recovery::Progress>(webview));
     tauri::async_runtime::spawn_blocking(move||{
-        let result=app.state::<library_recovery::State>().execute_with_progress(&owner,analysis_id,&plan_id,||operation.shutdown_requested(),&|stage|{if let Some(channel)=&progress{let _=channel.send(stage);}});
+        let result=app.state::<library_recovery::State>().execute_with_progress(&owner,analysis_id,&plan_id,||operation.shutdown_requested(),&|stage|{if let Some(channel)=&progress{let _=channel.send(stage);}},
+            );
         drop(owner);
-        operation.finish(result.as_ref().map(|_|()).map_err(|e|e.clone()),result.is_err());result
+        operation.finish(result.as_ref().map(|_|()).map_err(|e|e.clone()),result.is_err(),
+        );result
     }).await.map_err(|_|library_recovery::UNAVAILABLE.to_string())?
 }
 #[tauri::command]
 fn reopen_library_after_recovery(app:AppHandle,plan_id:String)->Result<(),String>{
     app.state::<profile_lease::State>().lease()?.validate()?;
-    if app.state::<ConfigTransactionState>().shutdown_requested(){return Err(library_recovery::UNAVAILABLE.into())}
+    if app.state::<ConfigTransactionState>().shutdown_requested(){return Err(library_recovery::UNAVAILABLE.into());
+    }
     app.state::<library_recovery::State>().allow_reopen(&plan_id,&MpdSupervisor::sonante_config_dir())?;
     app.state::<profile_lease::State>().request_reopen();start_coordinated_shutdown(&app,0);Ok(())
 }
@@ -7078,8 +7707,7 @@ fn read_config_with_startup_guard(
         .is_some_and(|op| op.phase == config_save_operation::Phase::Uncertain)
     {
         return Err(
-            "CONFIG_PERSISTENCE_UNCERTAIN: conclusão do Save não confirmada.".to_string(),
-        );
+            "CONFIG_PERSISTENCE_UNCERTAIN: conclusão do Save não confirmada.".to_string());
     }
     if !transactions.operations.active() {
         if **startup_owned {
@@ -7111,9 +7739,8 @@ async fn get_local_import_preview(
     // No source IDs or socket supplied by the caller. Admission also prevents
     // overlapping reads, including queued spawn_blocking tasks.
     let lease = state.operations.reserve_preview(&operation_id)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        local_import_preview::read(&operation_id, &lease)
-    }).await.map_err(|_| local_import_preview::PreviewError::ReadFailed)?
+    tauri::async_runtime::spawn_blocking(move || local_import_preview::read(&operation_id, &lease)
+    ).await.map_err(|_| local_import_preview::PreviewError::ReadFailed)?
 }
 
 #[tauri::command]
@@ -7277,8 +7904,10 @@ async fn save_config(
 ) -> Result<config_save_operation::SaveResponse, String> {
     let started = Instant::now();
     let result = save_config_inner(new_config, queue_clear_authorization, app, config_state,
-        transaction_state, plex_state, sup_state, audio_state, analyzer_state).await;
-    local_diagnostics::observe(local_diagnostics::Stage::PreferencesSave, started.elapsed(), &result);
+        transaction_state, plex_state, sup_state, audio_state, analyzer_state,
+    ).await;
+    local_diagnostics::observe(local_diagnostics::Stage::PreferencesSave, started.elapsed(), &result,
+    );
     result
 }
 
@@ -7297,9 +7926,11 @@ async fn save_config_inner(
     // Keep the actual lease alive across awaits and the synchronous Save branches.
     let profile_owner = app.state::<profile_lease::State>().lease()?;
     profile_owner.validate()?;
-    audio_state.0.lock().map_err(|_|"Playback unavailable")?.note_eq_intervention();
+    audio_state.0
+        .lock().map_err(|_|"Playback unavailable")?.note_eq_intervention();
     transaction_state.operations.reject_active()?;
-    audio_state.0.lock().map_err(|_| "Playback unavailable".to_string())?.invalidate_playback_intents();
+    audio_state.0
+        .lock().map_err(|_| "Playback unavailable".to_string())?.invalidate_playback_intents();
     managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
     AppConfig::load()?;
     let observed_cfg = config_state
@@ -7307,6 +7938,20 @@ async fn save_config_inner(
         .lock()
         .map_err(|e| format!("Falha ao acessar a configuração atual: {}", e))?
         .clone();
+
+    // Older Desktop serializers may omit fields unknown to them. Preserve the
+    // private audio-mode preferences on ordinary Saves; an explicit output or
+    // device change supersedes the coordinated selection.
+    let output_choice_changed = new_config.audio_output_type != observed_cfg.audio_output_type
+        || new_config.alsa_device != observed_cfg.alsa_device;
+    new_config.coordinated_audio_mode = if output_choice_changed {
+        None
+    } else {
+        observed_cfg.coordinated_audio_mode
+    };
+    if new_config.dsd_to_pcm_authorized.is_none() {
+        new_config.dsd_to_pcm_authorized = observed_cfg.dsd_to_pcm_authorized;
+    }
 
     new_config.validate_direct_choice()?;
     new_config.direct_muted=observed_cfg.direct_muted;
@@ -7320,7 +7965,8 @@ async fn save_config_inner(
         tauri::async_runtime::spawn_blocking(move || {
             if admission_current.first_run {
                 local_diagnostics::wizard_step(local_diagnostics::Stage::WizardSourceAdmission, ||
-                    validate_local_folder_admission(&admission_current, &admission_next))
+                    validate_local_folder_admission(&admission_current, &admission_next),
+                )
             } else { validate_local_folder_admission(&admission_current, &admission_next) }
         })
         .await
@@ -7359,7 +8005,8 @@ async fn save_config_inner(
             let ((result, uncertain), operation) = prepared;
             operation.finish(result.clone(), uncertain);
             result?;
-            return Ok(config_save_operation::SaveResponse::completed(audio::DeviceSwitchRestoreOutcome::Complete));
+            return Ok(config_save_operation::SaveResponse::completed(audio::DeviceSwitchRestoreOutcome::Complete,
+            ));
         }
         local_diagnostics::record(
             local_diagnostics::Stage::WizardPreparationManagedMode,
@@ -7370,7 +8017,8 @@ async fn save_config_inner(
         let (_, operation) = transaction_state.operations.reserve()?;
         let prepared = tauri::async_runtime::spawn_blocking(move || {
             let result = local_diagnostics::wizard_step(local_diagnostics::Stage::WizardPreparation, ||
-                prepare_initial_preferences(&worker_app, &observed_cfg, &new_config, &operation));
+                {
+                    prepare_initial_preferences(&worker_app, &observed_cfg, &new_config, &operation)});
             (result, operation)
         }).await.map_err(|_| "FIRST_RUN_PREPARATION_INCOMPLETE".to_string())?;
         let (result, operation) = prepared;
@@ -7383,7 +8031,8 @@ async fn save_config_inner(
             }
         };
         spawn_initial_catalog(app.clone(), operation, false, Some(watch), false);
-        return Ok(config_save_operation::SaveResponse::completed(audio::DeviceSwitchRestoreOutcome::Complete));
+        return Ok(config_save_operation::SaveResponse::completed(audio::DeviceSwitchRestoreOutcome::Complete,
+        ));
     }
 
     if !observed_cfg.first_run
@@ -7407,7 +8056,8 @@ async fn save_config_inner(
                 eprintln!("[MirrorSave] worker=interrupted outcome=uncertain");
             }
         });
-        return Ok(config_save_operation::SaveResponse::Accepted { operation: accepted });
+        return Ok(config_save_operation::SaveResponse::Accepted { operation: accepted ,
+        });
     }
 
     if queue_clear_authorization.is_some() {
@@ -7416,7 +8066,8 @@ async fn save_config_inner(
 
     let mut _transaction_guard = transaction_state.begin()?;
     {
-        let mut audio=audio_state.0.lock().map_err(|_| "Playback unavailable".to_string())?;
+        let mut audio=audio_state.0
+            .lock().map_err(|_| "Playback unavailable".to_string())?;
         if observed_cfg.sources.unwrap_or_default() != new_config.sources.unwrap_or_default() {
             audio.ensure_queue_persisted()?;
             music_sources::validate_disable(&observed_cfg, &new_config, &audio.get_queue())?;
@@ -7434,7 +8085,8 @@ async fn save_config_inner(
     // Only explicit device/mode Save may resume; buffer/ReplayGain/DoP-only,
     // folders and startup retain their existing contract.
     let route_save_resume = route_save_resume_requested(&observed_cfg,&new_config);
-    let route_save_watch = audio_state.0.lock().map_err(|_|"Playback unavailable")?.watch_eq_transition();
+    let route_save_watch = audio_state.0
+        .lock().map_err(|_|"Playback unavailable")?.watch_eq_transition();
     let switch_queue = if output_change_expected {
         let plex_client = plex_state
             .0
@@ -7442,10 +8094,19 @@ async fn save_config_inner(
             .map_err(|_| "O estado da conexão Plex está indisponível.".to_string())?
             .clone();
         let sqlite_library = app.state::<SqliteLibraryState>().clone();
-        Some(resolve_device_switch_queue(&audio_state.0, &plex_client, Some(&sqlite_library), &observed_cfg.local_folders).await?)
+        Some(resolve_device_switch_queue(&audio_state.0, &plex_client, Some(&sqlite_library), &observed_cfg.local_folders,
+            ).await?,
+        )
     } else {
         None
     };
+    let mut switch_playback = switch_queue.map(|queue| {
+        audio::AudioTransitionPlayback::new(
+            queue,
+            audio::TransitionPlaybackContract::ConfigurationSave,
+            Some(route_save_watch.clone()),
+        )
+    });
 
     let current_cfg = config_state
         .0
@@ -7468,7 +8129,8 @@ async fn save_config_inner(
         && !is_shared_output(&new_config)
     {
         Some(alsa_observation::capture_device_identity(&new_config.alsa_device)
-            .map_err(|reason| alsa_transition_error("identity_preflight", reason))?)
+            .map_err(|reason| alsa_transition_error("identity_preflight", reason))?,
+        )
     } else { None };
     let release_shared_before_direct = direct_device_identity.is_some()
         && is_shared_to_direct_transition(&current_cfg, &new_config)
@@ -7500,11 +8162,13 @@ async fn save_config_inner(
     let mut provisional_direct_choice: Option<ProvisionalDirectChoice> = None;
     let source_muted = if route_save_resume {
         if is_shared_output(&current_cfg) {
-            let backend=sup_state.0.lock().map_err(|_|"OUTPUT_SAVE_VOLUME_UNAVAILABLE")?.shared_volume_backend();
+            let backend=sup_state.0
+                .lock().map_err(|_|"OUTPUT_SAVE_VOLUME_UNAVAILABLE")?.shared_volume_backend();
             if backend==Some(shared_volume::SharedVolumeBackend::PipeWire) {
                 let value=shared_volume::read_pipewire_volume()?; value.muted||value.value==0
             } else {
-                audio_state.0.lock().map_err(|_|"OUTPUT_SAVE_VOLUME_UNAVAILABLE")?.observed_software_volume()?==0
+                audio_state.0
+                    .lock().map_err(|_|"OUTPUT_SAVE_VOLUME_UNAVAILABLE")?.observed_software_volume()?==0
             }
         } else { current_cfg.direct_muted }
     } else { false };
@@ -7547,10 +8211,11 @@ async fn save_config_inner(
     } else if should_prepare_device_switch(audio_hw_changed, finishing_first_run) {
         // 1. Captura o estado e segundo atual da música sem destruir a fila
         let preparation = {
-            let mut audio=audio_state.0.lock().map_err(|e|format!("Falha ao preparar troca de saída: {e}"))?;
-            let queue=switch_queue.as_ref().ok_or("Fila da troca de saída indisponível.")?;
+            let mut audio=audio_state.0
+                .lock().map_err(|e|format!("Falha ao preparar troca de saída: {e}"))?;
+            let playback=switch_playback.as_mut().ok_or("Fila da troca de saída indisponível.")?;
             // All output Saves retain an existing logical cursor without starting MPD.
-            audio.prepare_reserved_route_save(queue)
+            playback.capture(&mut audio)
         };
         playback_snapshot = match preparation {
             Ok(snapshot) => snapshot,
@@ -7558,7 +8223,7 @@ async fn save_config_inner(
                 if error.snapshot.is_some() {
                     let rollback = restore_prepared_playback(
                         error.snapshot,
-                        switch_queue.as_ref(),
+                        switch_playback.as_ref().map(|playback| playback.queue()),
                         &audio_state,
                     );
                     return Err(error_with_rollback(
@@ -7593,24 +8258,31 @@ async fn save_config_inner(
         // explicitly uncertain instead of inferring success from saved config.
         _transaction_guard.mark_audio_transition_uncertain();
         if let Err(error) = equalizer_commands::stop_for_output_switch(&app) {
-            return Err(error_with_rollback(error, resume_analyzer.after_rollback(restore_prepared_playback(playback_snapshot, switch_queue.as_ref(), &audio_state))));
+            return Err(error_with_rollback(error, resume_analyzer.after_rollback(restore_prepared_playback(playback_snapshot, switch_playback.as_ref().map(|playback| playback.queue()), &audio_state,
+                )),
+            ));
         }
         // 2. For Shared -> Direct, reap only our owned MPD, observe natural
         // PipeWire/ALSA release for a bounded interval, then start Direct.
         // No second PCM open is used; MPD remains the sole acquisition owner.
         let start_direct = || -> Result<_, String> {
-            sup_state.0.lock()
+            sup_state.0
+                .lock()
                 .map_err(|e| format!("Falha ao acessar o supervisor do MPD: {e}"))?
                 .start(&new_config)
         };
         let switch_result = if release_shared_before_direct {
             let identity = direct_device_identity.as_ref().ok_or("ALSA_DIRECT_ENDPOINT_IDENTITY_MISSING")?;
             start_direct_after_shared_release(
-                || sup_state.0.lock()
-                    .map_err(|e| format!("Falha ao acessar o supervisor para liberar a rota: {e}"))?
-                    .stop(),
-                || alsa_observation::wait_for_pcm_release(identity, Duration::from_secs(10))
-                    .map_err(|reason| alsa_transition_error("shared_release", reason)),
+                || {
+                    sup_state.0
+                        .lock()
+                    .map_err(|e| {
+                            format!("Falha ao acessar o supervisor para liberar a rota: {e}")})?
+                    .stop()},
+                || {
+                    alsa_observation::wait_for_pcm_release(identity, Duration::from_secs(10))
+                    .map_err(|reason| alsa_transition_error("shared_release", reason))},
                 start_direct,
             )
         } else {
@@ -7621,7 +8293,7 @@ async fn save_config_inner(
                 resume_analyzer.after_rollback(rollback_audio_switch(
                     &current_cfg,
                     playback_snapshot,
-                    switch_queue.as_ref(),
+                    switch_playback.as_ref().map(|playback| playback.queue()),
                     &sup_state,
                     &audio_state,
                 Some(&_transaction_guard),
@@ -7631,17 +8303,16 @@ async fn save_config_inner(
         // 3. Restaura fila/faixa/posição quando possível; Playing/Paused terminam pausados e Stopped permanece parado
         let restore_result = match audio_state.0.lock() {
             Ok(mut audio) => {
-                let queue=switch_queue.as_ref().ok_or("Fila da troca de saída indisponível.")?;
+                let playback=switch_playback.as_mut().ok_or("Fila da troca de saída indisponível.")?;
                 // No Play/Seek before commit, including buffer/ReplayGain/DoP-only Saves.
-                audio.restore_for_route_save(playback_snapshot,queue)
-            },
-            Err(e) => Err(format!("não foi possível acessar a fila após trocar a saída: {e}")),
+                playback.restore_destination_paused(&mut audio)
+            }Err(e) => Err(format!("não foi possível acessar a fila após trocar a saída: {e}")),
         };
         restore_outcome = finish_device_switch_restore(restore_result, || {
             let rollback = resume_analyzer.after_rollback(rollback_audio_switch(
                 &current_cfg,
                 playback_snapshot,
-                switch_queue.as_ref(),
+                switch_playback.as_ref().map(|playback| playback.queue()),
                 &sup_state,
                 &audio_state,
                 Some(&_transaction_guard),
@@ -7658,26 +8329,23 @@ async fn save_config_inner(
         verify_direct_before_commit,
         || {
             let gate = Arc::clone(app.state::<Arc<direct_playback::Gate>>().inner());
-            provisional_direct_choice = Some(ProvisionalDirectChoice::stage(gate, &current_cfg, &new_config));
+            provisional_direct_choice = Some(ProvisionalDirectChoice::stage(gate, &current_cfg, &new_config,
+            ));
             let _restart = transaction_state.try_begin_restart().ok_or("ALSA_DIRECT_TRANSITION_CANCELLED")?;
-            let mut audio = audio_state.0.lock().map_err(|_| "ALSA_DIRECT_PLAYBACK_UNAVAILABLE")?;
-            let queue = switch_queue.as_ref().ok_or("OUTPUT_SAVE_QUEUE_UNAVAILABLE")?;
-            match audio.resume_saved_route(
-                playback_snapshot,
-                queue,
-                &route_save_watch,
-                &_transaction_guard,
-                |_| Ok(()),
-            )? {
+            let mut audio = audio_state.0
+                .lock().map_err(|_| "ALSA_DIRECT_PLAYBACK_UNAVAILABLE")?;
+            let playback = switch_playback.as_mut().ok_or("OUTPUT_SAVE_QUEUE_UNAVAILABLE")?;
+            match playback.resume_saved_route(&mut audio, &_transaction_guard, |_| Ok(()))? {
                 "resumed" => Ok(()),
                 _ => Err("ALSA_DIRECT_PLAYBACK_NOT_RESUMED".into()),
             }
         },
-        || verify_direct_pcm_owned(
+        || {
+            verify_direct_pcm_owned(
             &sup_state.0,
             &new_config,
             direct_device_identity.as_ref().ok_or("ALSA_DIRECT_ENDPOINT_IDENTITY_MISSING")?,
-        ),
+        )},
     );
     let direct_acquisition_confirmed = match direct_result {
         Ok(confirmed) => confirmed,
@@ -7688,7 +8356,7 @@ async fn save_config_inner(
                 folders_changed,
                 &current_cfg,
                 playback_snapshot,
-                switch_queue.as_ref(),
+                switch_playback.as_ref().map(|playback| playback.queue()),
                 &sup_state,
                 &audio_state,
                 &_transaction_guard,
@@ -7732,7 +8400,7 @@ async fn save_config_inner(
                 folders_changed,
                 &current_cfg,
                 playback_snapshot,
-                switch_queue.as_ref(),
+                switch_playback.as_ref().map(|playback| playback.queue()),
                 &sup_state,
                 &audio_state,
                 &_transaction_guard,
@@ -7749,12 +8417,15 @@ async fn save_config_inner(
         // An owned software mixer can preserve silence; a PW sink must already
         // be observed muted, otherwise refuse and roll back without any Play.
         let preserved=(||->Result<(),String>{
-            let backend=sup_state.0.lock().map_err(|_|"OUTPUT_SAVE_MUTE_UNCONFIRMED")?.shared_volume_backend();
+            let backend=sup_state.0
+                .lock().map_err(|_|"OUTPUT_SAVE_MUTE_UNCONFIRMED")?.shared_volume_backend();
             if backend==Some(shared_volume::SharedVolumeBackend::PipeWire) {
                 let value=shared_volume::read_pipewire_volume()?;
-                if !value.muted&&value.value!=0{return Err("OUTPUT_SAVE_CANNOT_PRESERVE_MUTE_WITHOUT_CHANGING_SYSTEM_VOLUME".into());}
+                if !value.muted&&value.value!=0{return Err("OUTPUT_SAVE_CANNOT_PRESERVE_MUTE_WITHOUT_CHANGING_SYSTEM_VOLUME".into(),
+                    );}
             } else {
-                let audio=audio_state.0.lock().map_err(|_|"OUTPUT_SAVE_MUTE_UNCONFIRMED")?;
+                let audio=audio_state.0
+                    .lock().map_err(|_|"OUTPUT_SAVE_MUTE_UNCONFIRMED")?;
                 audio.set_volume(0)?;
                 if audio.observed_software_volume()?!=0{return Err("OUTPUT_SAVE_MUTE_UNCONFIRMED".into());}
             }
@@ -7762,8 +8433,9 @@ async fn save_config_inner(
         })();
         if let Err(error)=preserved {
             return Err(error_with_rollback(error,resume_analyzer.after_rollback(rollback_applied_config_change(
-                finishing_first_run,audio_hw_changed,folders_changed,&current_cfg,playback_snapshot,switch_queue.as_ref(),&sup_state,&audio_state,&_transaction_guard,
-            ))));
+                finishing_first_run,audio_hw_changed,folders_changed,&current_cfg,playback_snapshot,switch_playback.as_ref().map(|playback| playback.queue()),&sup_state,&audio_state,&_transaction_guard,
+            )),
+            ));
         }
     }
 
@@ -7777,7 +8449,7 @@ async fn save_config_inner(
                 folders_changed,
                 &current_cfg,
                 playback_snapshot,
-                switch_queue.as_ref(),
+                switch_playback.as_ref().map(|playback| playback.queue()),
                 &sup_state,
                 &audio_state,
                 &_transaction_guard,
@@ -7796,7 +8468,7 @@ async fn save_config_inner(
                 folders_changed,
                 &current_cfg,
                 playback_snapshot,
-                switch_queue.as_ref(),
+                switch_playback.as_ref().map(|playback| playback.queue()),
                 &sup_state,
                 &audio_state,
                 &_transaction_guard,
@@ -7817,7 +8489,7 @@ async fn save_config_inner(
                     folders_changed,
                     &current_cfg,
                     playback_snapshot,
-                    switch_queue.as_ref(),
+                    switch_playback.as_ref().map(|playback| playback.queue()),
                     &sup_state,
                     &audio_state,
                     &_transaction_guard,
@@ -7838,7 +8510,8 @@ async fn save_config_inner(
     *config_guard = new_config;
     drop(plex_guard);
     drop(config_guard);
-    remote_bridge::beta_preference_changed(&app, current_cfg.experimental_features, experimental_enabled);
+    remote_bridge::beta_preference_changed(&app, current_cfg.experimental_features, experimental_enabled,
+    );
     if usage_mode_changed && !null_output_test_mode() {
         remote_bridge::usage_mode_changed(&app);
         upnp_bridge::usage_mode_changed(&app);
@@ -7856,9 +8529,12 @@ async fn save_config_inner(
         && !direct_acquisition_confirmed
     {
         if let Some(_restart)=transaction_state.try_begin_restart() {
-            let backend=sup_state.0.lock().map_err(|_|"OUTPUT_SAVE_COMMITTED_PLAYBACK_UNAVAILABLE")?.shared_volume_backend();
-            let mut audio=audio_state.0.lock().map_err(|_|"OUTPUT_SAVE_COMMITTED_PLAYBACK_UNAVAILABLE")?;
-            audio.resume_saved_route(playback_snapshot,switch_queue.as_ref().ok_or("OUTPUT_SAVE_QUEUE_UNAVAILABLE")?,&route_save_watch,&_transaction_guard,|audio|{
+            let backend=sup_state.0
+                .lock().map_err(|_|"OUTPUT_SAVE_COMMITTED_PLAYBACK_UNAVAILABLE")?.shared_volume_backend();
+            let mut audio=audio_state.0
+                .lock().map_err(|_|"OUTPUT_SAVE_COMMITTED_PLAYBACK_UNAVAILABLE")?;
+            switch_playback.as_mut().ok_or("OUTPUT_SAVE_QUEUE_UNAVAILABLE")?
+                .resume_saved_route(&mut audio,&_transaction_guard,|audio|{
                 if source_muted&&target_shared {
                     if backend==Some(shared_volume::SharedVolumeBackend::PipeWire) {
                         let value=shared_volume::read_pipewire_volume()?;
@@ -7870,7 +8546,8 @@ async fn save_config_inner(
                 .map_err(|error|format!("OUTPUT_SAVE_COMMITTED_RESUME_FAILED: saída salva; reprodução não confirmada. {error}"))?;
         }
     }
-    Ok(config_save_operation::SaveResponse::completed(restore_outcome))
+    Ok(config_save_operation::SaveResponse::completed(restore_outcome,
+    ))
 }
 
 fn uncertain_config_save_message(error: &ConfigSaveError) -> String {
@@ -7915,7 +8592,10 @@ fn finish_device_switch_restore(
     result: Result<audio::DeviceSwitchRestoreOutcome, String>,
     rollback: impl FnOnce() -> Result<(), String>,
 ) -> Result<audio::DeviceSwitchRestoreOutcome, String> {
-    result.map_err(|error| error_with_rollback(format!("Falha ao restaurar reprodução: {}", error), rollback()))
+    result.map_err(|error| {
+        error_with_rollback(format!("Falha ao restaurar reprodução: {}", error), rollback(),
+        )
+    })
 }
 
 fn error_with_rollback(original_error: String, rollback: Result<(), String>) -> String {
@@ -7933,7 +8613,8 @@ fn confirm_device_switch_start(
     rollback: impl FnOnce() -> Result<(), String>,
 ) -> Result<bool, String> {
     start_result.map_err(|error| {
-        error_with_rollback(format!("Falha ao iniciar nova saída: {}", error), rollback())
+        error_with_rollback(format!("Falha ao iniciar nova saída: {}", error), rollback(),
+        )
     })
 }
 
@@ -7944,7 +8625,8 @@ fn restore_prepared_playback(
 ) -> Result<(), String> {
     rollback_audio_switch_with(playback_snapshot,
         switch_queue.ok_or("Fila da troca de saída indisponível no rollback.")?,
-        &audio_state.0, || Ok(()))
+        &audio_state.0, || Ok(()),
+    )
 }
 
 fn rollback_audio_switch(
@@ -7994,7 +8676,8 @@ fn rollback_audio_switch_with(
             .restore_for_route_save(playback_snapshot, switch_queue)?;
         match outcome {
             audio::DeviceSwitchRestoreOutcome::Complete => Ok(()),
-            audio::DeviceSwitchRestoreOutcome::PositionNotRestored => Err("Fila restaurada e pausada, mas a posição anterior não foi restaurada.".into()),
+            audio::DeviceSwitchRestoreOutcome::PositionNotRestored => {
+                Err("Fila restaurada e pausada, mas a posição anterior não foi restaurada.".into())}
         }
     })();
     if result.is_err() {
@@ -8095,7 +8778,8 @@ fn rollback_first_run_completion(
 
 // Names come from the same configured/validated virtual roots exposed by the browser.
 // An unresolved source remains unnamed; never fall back to a physical folder path.
-fn label_local_album_sources(albums: &mut [audio::LocalAlbum], sources: &[supervisor::LocalLibrarySource]) {
+fn label_local_album_sources(albums: &mut [audio::LocalAlbum], sources: &[supervisor::LocalLibrarySource],
+) {
     for album in albums {
         album.source_label = album.source_id.as_ref().and_then(|id| {
             sources.iter().find(|source| &source.id == id).map(|source| source.label.clone())
@@ -8104,7 +8788,8 @@ fn label_local_album_sources(albums: &mut [audio::LocalAlbum], sources: &[superv
 }
 
 #[tauri::command]
-async fn get_local_albums(app: AppHandle, diagnostic_id: Option<u64>) -> Result<Vec<audio::LocalAlbum>, String> {
+async fn get_local_albums(app: AppHandle, diagnostic_id: Option<u64>,
+) -> Result<Vec<audio::LocalAlbum>, String> {
     music_sources::require_local()?;
     let diagnostic = diagnostics::DevSpan::ipc("catalog.local", diagnostic_id);
     diagnostic.phase("executor.queued");
@@ -8131,7 +8816,8 @@ async fn get_local_albums(app: AppHandle, diagnostic_id: Option<u64>) -> Result<
                 // and transaction admission; never hold it during MPD I/O.
                 let read_socket = || -> Result<String, String> {
                     let state = app.state::<AudioState>();
-                    let audio = state.0.try_lock()
+                    let audio = state.0
+                        .try_lock()
                         .map_err(|_| "Conexão da biblioteca local indisponível.".to_string())?;
                     Ok(audio.local_album_socket_path())
                 };
@@ -8168,7 +8854,8 @@ async fn get_local_albums(app: AppHandle, diagnostic_id: Option<u64>) -> Result<
 }
 
 #[tauri::command]
-async fn search_local_tracks(query: String, app: AppHandle) -> Result<audio::LocalSearchTracks, String> {
+async fn search_local_tracks(query: String, app: AppHandle,
+) -> Result<audio::LocalSearchTracks, String> {
     music_sources::require_local()?;
     AudioEngine::validate_local_search_query(&query)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -8178,7 +8865,8 @@ async fn search_local_tracks(query: String, app: AppHandle) -> Result<audio::Loc
             if before.observed_conflict { return Err("LOCAL_CATALOG_IDENTITY_CONFLICT".into()); }
             let source_ids = before.sources.iter().map(|row| row.source_id.clone()).collect();
             let read_socket = || -> Result<String, String> {
-                Ok(app.state::<AudioState>().0.try_lock()
+                Ok(app.state::<AudioState>().0
+                    .try_lock()
                     .map_err(|_| "LOCAL_SEARCH_UNAVAILABLE")?.local_album_socket_path())
             };
             let socket = read_socket()?;
@@ -8346,40 +9034,58 @@ async fn get_plex_albums(
 }
 
 #[tauri::command]
-async fn get_plex_discover(server_id: String, section_key: String, language: String, state: State<'_, PlexState>) -> Result<plex::PlexDiscoverPage, String> {
-    let client = state.0.lock().map_err(|_| "PLEX_DISCOVER_UNAVAILABLE")?.clone();
+async fn get_plex_discover(server_id: String, section_key: String, language: String, state: State<'_, PlexState>,
+) -> Result<plex::PlexDiscoverPage, String> {
+    let client = state.0
+        .lock().map_err(|_| "PLEX_DISCOVER_UNAVAILABLE")?.clone();
     client.get_discover(&server_id, &section_key, &language).await
 }
 #[tauri::command]
-async fn get_plex_library_mix(server_id: String, section_key: String, language: String, limit: usize, decade: Option<u32>, style: Option<plex::PlexStyleSelection>, state: State<'_, PlexState>) -> Result<plex::PlexLibraryMixPage, String> {
-    let client = state.0.lock().map_err(|_| "PLEX_DISCOVER_UNAVAILABLE")?.clone();
+async fn get_plex_library_mix(server_id: String, section_key: String, language: String, limit: usize, decade: Option<u32>, style: Option<plex::PlexStyleSelection>, state: State<'_, PlexState>,
+) -> Result<plex::PlexLibraryMixPage, String> {
+    let client = state.0
+        .lock().map_err(|_| "PLEX_DISCOVER_UNAVAILABLE")?.clone();
     if let Some(selection) = style { if decade.is_some() { return Err("PLEX_DISCOVER_INVALID".into()); } return client.get_library_style_mix(&server_id,&section_key,&language,limit,&selection).await; }
-    match decade { Some(value) => client.get_library_decade_mix(&server_id, &section_key, &language, limit, value).await, None => client.get_library_mix(&server_id, &section_key, &language, limit).await }
+    match decade { Some(value) => {
+            client.get_library_decade_mix(&server_id, &section_key, &language, limit, value).await}
+        None => {
+            client.get_library_mix(&server_id, &section_key, &language, limit).await }
+    }
 }
 #[tauri::command]
-async fn get_plex_library_mix_styles(server_id: String, section_key: String, language: String, state: State<'_, PlexState>) -> Result<plex::PlexMixStyles, String> {
-    let client = state.0.lock().map_err(|_| "PLEX_DISCOVER_UNAVAILABLE")?.clone();
+async fn get_plex_library_mix_styles(server_id: String, section_key: String, language: String, state: State<'_, PlexState>,
+) -> Result<plex::PlexMixStyles, String> {
+    let client = state.0
+        .lock().map_err(|_| "PLEX_DISCOVER_UNAVAILABLE")?.clone();
     client.get_library_mix_styles(&server_id,&section_key,&language).await
 }
 #[tauri::command]
-async fn get_plex_library_mix_years(server_id: String, section_key: String, language: String, state: State<'_, PlexState>) -> Result<plex::PlexMixYears, String> {
-    let client = state.0.lock().map_err(|_| "PLEX_DISCOVER_UNAVAILABLE")?.clone();
+async fn get_plex_library_mix_years(server_id: String, section_key: String, language: String, state: State<'_, PlexState>,
+) -> Result<plex::PlexMixYears, String> {
+    let client = state.0
+        .lock().map_err(|_| "PLEX_DISCOVER_UNAVAILABLE")?.clone();
     client.get_library_mix_years(&server_id, &section_key, &language).await
 }
 #[tauri::command]
-async fn get_plex_discover_recent(server_id: String, section_key: String, language: String, window_size: usize, state: State<'_, PlexState>) -> Result<plex::PlexDiscoverRecent, String> {
-    let client = state.0.lock().map_err(|_| "PLEX_DISCOVER_UNAVAILABLE")?.clone();
+async fn get_plex_discover_recent(server_id: String, section_key: String, language: String, window_size: usize, state: State<'_, PlexState>,
+) -> Result<plex::PlexDiscoverRecent, String> {
+    let client = state.0
+        .lock().map_err(|_| "PLEX_DISCOVER_UNAVAILABLE")?.clone();
     client.get_discover_recent(&server_id, &section_key, &language, window_size).await
 }
 #[tauri::command]
-async fn get_plex_discover_children(server_id: String, section_key: String, kind: String, rating_key: String, language: String, state: State<'_, PlexState>) -> Result<plex::PlexDiscoverHub, String> {
-    let client = state.0.lock().map_err(|_| "PLEX_DISCOVER_UNAVAILABLE")?.clone();
+async fn get_plex_discover_children(server_id: String, section_key: String, kind: String, rating_key: String, language: String, state: State<'_, PlexState>,
+) -> Result<plex::PlexDiscoverHub, String> {
+    let client = state.0
+        .lock().map_err(|_| "PLEX_DISCOVER_UNAVAILABLE")?.clone();
     client.get_discover_children(&server_id, &section_key, &kind, &rating_key, &language).await
 }
 
 #[tauri::command]
-async fn get_plex_discover_artist(server_id: String, section_key: String, rating_key: String, language: String, state: State<'_, PlexState>) -> Result<plex::PlexDiscoverArtistContent, String> {
-    let client = state.0.lock().map_err(|_| "PLEX_DISCOVER_UNAVAILABLE")?.clone();
+async fn get_plex_discover_artist(server_id: String, section_key: String, rating_key: String, language: String, state: State<'_, PlexState>,
+) -> Result<plex::PlexDiscoverArtistContent, String> {
+    let client = state.0
+        .lock().map_err(|_| "PLEX_DISCOVER_UNAVAILABLE")?.clone();
     client.get_discover_artist(&server_id,&section_key,&rating_key,&language).await
 }
 
@@ -8488,8 +9194,7 @@ fn shutdown_controlled_resources(app_handle: &AppHandle) -> shutdown_attempt::Ev
                     );
                 }
             }
-            Err(_) => {eprintln!("[Audio] Failed to access position during shutdown.");},
-        }
+            Err(_) => {eprintln!("[Audio] Failed to access position during shutdown.");}}
     }
     }
     progress.confirmed(2); // Resume persistence keeps its existing warning-only contract.
@@ -8537,7 +9242,8 @@ fn start_coordinated_shutdown(app_handle: &AppHandle, exit_code: i32) {
         .begin_shutdown();
     scrobbling::shutdown(app_handle);
     app_handle.state::<shared_dsp::State>().begin_shutdown();
-    let intent=shutdown_attempt::Intent{code:exit_code,restart:app_handle.state::<profile_lease::State>().reopen_requested()};
+    let intent=shutdown_attempt::Intent{code:exit_code,restart:app_handle.state::<profile_lease::State>().reopen_requested(),
+    };
     let Some(attempt)=transaction_state.shutdown_attempt.admit(intent) else{return;};
     let shutdown_app=app_handle.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -8547,7 +9253,8 @@ fn start_coordinated_shutdown(app_handle: &AppHandle, exit_code: i32) {
                 let transactions=shutdown_app.state::<ConfigTransactionState>();
                 transactions.begin_effective_shutdown();
                 let _guard=transactions.wait_for_active_transaction();
-                if transactions.initial_plex.drain().is_err()||transactions.addition_playback.drain().is_err(){return Err("SHUTDOWN_DRAIN_UNCONFIRMED")}
+                if transactions.initial_plex.drain().is_err()||transactions.addition_playback.drain().is_err(){return Err("SHUTDOWN_DRAIN_UNCONFIRMED");
+                }
                 sleep_timer::shutdown(&shutdown_app);
                 let dsp=shutdown_app.state::<shared_dsp::State>();
                 let evidence=shutdown_attempt::coordinate(
@@ -8560,11 +9267,13 @@ fn start_coordinated_shutdown(app_handle: &AppHandle, exit_code: i32) {
                             return Err("SHUTDOWN_DSP_CLEANUP_UNCONFIRMED");
                         }
                         let outcome=dsp.cleanup_observation().ok_or("SHUTDOWN_DSP_CLEANUP_UNCONFIRMED")?;
-                        Ok((outcome.process_stopped,outcome.artifacts_removed,outcome.error.is_some()))
+                        Ok((outcome.process_stopped,outcome.artifacts_removed,outcome.error.is_some(),
+                        ))
                     },
                     ||{dsp.join();dsp.snapshot().phase==shared_dsp::Phase::Off},
                 )?;
-                if !transactions.operations.reconcile_dsp_shutdown(&_guard,evidence){return Err("SHUTDOWN_PENDING_UNCONFIRMED")}
+                if !transactions.operations.reconcile_dsp_shutdown(&_guard,evidence){return Err("SHUTDOWN_PENDING_UNCONFIRMED");
+                }
                 Ok(evidence)
             })();
             if let Ok(evidence)=result{
@@ -8610,30 +9319,46 @@ struct InitialManagedGeneration<'a> {
 }
 impl InitialManagedGeneration<'_> {
     const ERROR: &'static str="SOURCE_STARTUP_UNCONFIRMED";
-    fn observe_origins(&self)->Result<Vec<(String,source_identity::ReadonlyOriginObservation)>,String> {
+    fn observe_origins(
+        &self,
+        ledger_reads:&mut local_diagnostics::LedgerReadMeter,
+        origin_meter:Option<&mut local_diagnostics::OriginObservationMeter>,
+    )->Result<Vec<(String,source_identity::ReadonlyOriginObservation)>,String> {
         use source_identity::{ReadonlyIdentitySnapshot,ReadonlyOriginObservation as O};
-        let identity=ReadonlyIdentitySnapshot::open(&self.library_dir).map_err(|_|Self::ERROR)?;
-        if !identity.matches_manifest(self.mirror.manifest.registry_id.as_deref().ok_or(Self::ERROR)?,&self.mirror.manifest.sources) {
+        let mut origin_meter=origin_meter;
+        let identity=ReadonlyIdentitySnapshot::open_for_startup(&self.library_dir,ledger_reads).map_err(|_|Self::ERROR)?;
+        if !identity.matches_manifest(self.mirror.manifest.registry_id.as_deref().ok_or(Self::ERROR)?,&self.mirror.manifest.sources,
+        ) {
             return Err(Self::ERROR.into());
         }
         let mut rows=Vec::new();
         for (id,root) in &self.mirror.manifest.sources {
             if self.transactions.shutdown_requested() || self.transactions.operations.shutdown_requested(){return Err(Self::ERROR.into());}
-            let observation=identity.observe(id).map_err(|_|Self::ERROR)?;
+            if let Some(meter)=origin_meter.as_deref_mut(){meter.source_observed();}
+            let observation=identity.observe_for_startup(id,ledger_reads,origin_meter.as_deref_mut()).map_err(|_|Self::ERROR)?;
             match observation {
-                O::Available if std::fs::canonicalize(root).map_err(|_|Self::ERROR)?.as_os_str()==root.as_os_str()=>{},
-                O::NotFound=>{}, // Known bound identity stays reserved, not removed.
+                O::Available => {
+                    let started=Instant::now();
+                    let canonical=std::fs::canonicalize(root);
+                    if let Some(meter)=origin_meter.as_deref_mut(){
+                        meter.record(local_diagnostics::OriginObservationOperation::CanonicalPath,started.elapsed());
+                    }
+                    if canonical.map_err(|_|Self::ERROR)?.as_os_str()!=root.as_os_str(){return Err(Self::ERROR.into());}
+                }
+                O::NotFound=>{}// Known bound identity stays reserved, not removed.
                 _=>return Err(Self::ERROR.into()), // Conflict/permission/IO unknowns do not admit startup.
             }
             rows.push((id.clone(),observation));
         }
-        identity.revalidate().map_err(|_|Self::ERROR)?;
+        identity.revalidate_for_startup(ledger_reads).map_err(|_|Self::ERROR)?;
         Ok(rows)
     }
     fn validate(&self,config:&AppConfig)->Result<(),String> {
-        local_diagnostics::timed(local_diagnostics::Stage::StartupSourceAdmission, || self.validate_inner(config))
+        local_diagnostics::timed(local_diagnostics::Stage::StartupSourceAdmission, || {
+            self.validate_inner(config)})
     }
     fn validate_inner(&self,config:&AppConfig)->Result<(),String> {
+        let mut ledger_reads=local_diagnostics::LedgerReadMeter::new();
         let error=Self::ERROR;
         if config!=self.config || !self.transaction.belongs_to(self.transactions.operations.as_ref())
             || self.transactions.shutdown_requested() || self.transactions.shutdown_started()
@@ -8642,11 +9367,20 @@ impl InitialManagedGeneration<'_> {
         if self.profile.id()!=self.owner.root().id() || MpdSupervisor::sonante_config_dir()!=self.config_dir
             || MpdSupervisor::library_dir()!=self.library_dir || self.library_dir!=self.config_dir.join("library") {return Err(error.into());}
         managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir()).map_err(|_|error)?;
-        let cancelled=||self.transactions.shutdown_requested() || self.transactions.operations.shutdown_requested();
+        let cancelled=||{
+            self.transactions.shutdown_requested() || self.transactions.operations.shutdown_requested()};
         for (name,id,bytes) in &self.pins {
             let limit=if *name=="local-source-identities.lock" {32} else {16*1024*1024};
-            if self.profile.file_identity(name).map_err(|_|error)?.as_ref()!=Some(id)
-                || self.profile.read(name,limit,&cancelled).map_err(|_|error)?.as_deref()!=Some(bytes.as_slice())
+            if self.profile.file_identity(name).map_err(|_|error)?.as_ref()!=Some(id) {
+                return Err(error.into());
+            }
+            let read_started=Instant::now();
+            let read_result=self.profile.read(name,limit,&cancelled);
+            if *name=="local-source-identities.json" {
+                ledger_reads.record(read_started.elapsed(),read_result.as_ref().ok()
+                    .and_then(|value|value.as_ref().map(Vec::len)));
+            }
+            if read_result.map_err(|_|error)?.as_deref()!=Some(bytes.as_slice())
                 || self.profile.file_identity(name).map_err(|_|error)?.as_ref()!=Some(id) {return Err(error.into());}
         }
         if self.profile.file_identity("mpd-v2.db").map_err(|_|error)?.as_ref()!=Some(&self.database) {return Err(error.into());}
@@ -8655,7 +9389,7 @@ impl InitialManagedGeneration<'_> {
         // may legitimately change when Supervisor creates mpd.conf; ledger and
         // config identities/bytes remain pinned, and D03 is rechecked afresh.
         self.mirror.revalidate().map_err(|_|error)?;
-        if self.observe_origins()?!=self.origins {return Err(error.into());}
+        if self.observe_origins(&mut ledger_reads,None)?!=self.origins {return Err(error.into());}
         self.mirror.revalidate().map_err(|_|error)?;
         self.owner.validate().map_err(|_|error)?;
         Ok(())
@@ -8683,7 +9417,8 @@ fn start_initial_mpd(
     // converted into a new generation or silently rescanned here.
     if !marker_present || database.is_none(){return supervisor.start(config);}
     let library=recovery_fs::Dir::open(&library_dir)?;
-    let marker_bytes=library.read(local_media::mirror::MANIFEST_NAME,16*1024*1024,&||transactions.shutdown_requested())?
+    let marker_bytes=library.read(local_media::mirror::MANIFEST_NAME,16*1024*1024,&||transactions.shutdown_requested(),
+        )?
         .ok_or(InitialManagedGeneration::ERROR)?;
     let header:local_media::mirror::MirrorManifest=source_identity::readonly_unique_json(&marker_bytes)
         .map_err(|_|InitialManagedGeneration::ERROR)?;
@@ -8691,10 +9426,19 @@ fn start_initial_mpd(
     // acquire this new D03 existing-generation startup admission.
     if header.schema_version!=2 || header.registry_id.is_none(){return supervisor.start(config);}
     let mut pins=Vec::new();
-    for name in ["config.json","local-source-identities.json","local-source-identities.lock"] {
+    let mut ledger_reads=local_diagnostics::LedgerReadMeter::new();
+    for name in ["config.json","local-source-identities.json","local-source-identities.lock",
+    ] {
         let id=profile.file_identity(name)?.ok_or(InitialManagedGeneration::ERROR)?;
         let limit=if name=="local-source-identities.lock" {32} else {16*1024*1024};
-        let bytes=profile.read(name,limit,&||transactions.shutdown_requested() || transactions.operations.shutdown_requested())?.ok_or(InitialManagedGeneration::ERROR)?;
+        let read_started=Instant::now();
+        let read_result=profile.read(name,limit,&||{
+                transactions.shutdown_requested() || transactions.operations.shutdown_requested()});
+        if name=="local-source-identities.json" {
+            ledger_reads.record(read_started.elapsed(),read_result.as_ref().ok()
+                .and_then(|value|value.as_ref().map(Vec::len)));
+        }
+        let bytes=read_result?.ok_or(InitialManagedGeneration::ERROR)?;
         if profile.file_identity(name)?.as_ref()!=Some(&id){return Err(InitialManagedGeneration::ERROR.into());}
         pins.push((name,id,bytes));
     }
@@ -8705,32 +9449,39 @@ fn start_initial_mpd(
     // to avoid rereading every link at all five admission boundaries. Startup
     // captures once and validates after registration; unsupported notifications
     // retain full revalidation. Origins/config/Lease are still checked afresh.
-    let mirror=local_diagnostics::timed(local_diagnostics::Stage::StartupSourceSnapshot, || local_media::mirror::ReadonlyMirrorSnapshot::open_for_startup(&library_dir).map_err(|_|InitialManagedGeneration::ERROR.to_string()))?;
-    if !local_media::configured_source_binding_matches(&config.local_folders,&mirror.manifest.sources) {
+    let mirror=local_diagnostics::timed(local_diagnostics::Stage::StartupSourceSnapshot, || {
+        local_media::mirror::ReadonlyMirrorSnapshot::open_for_startup(&library_dir).map_err(|_|InitialManagedGeneration::ERROR.to_string())})?;
+    if !local_media::configured_source_binding_matches(&config.local_folders,&mirror.manifest.sources,
+    ) {
         return Err(InitialManagedGeneration::ERROR.into());
     }
     let mut admission=InitialManagedGeneration{owner:&owner,transactions,transaction:&transaction,_startup_owned:&startup_owned,
-        config,profile,library,mirror,pins,database:database.unwrap(),config_dir,library_dir,origins:Vec::new()};
+        config,profile,library,mirror,pins,database:database.unwrap(),config_dir,library_dir,origins:Vec::new(),
+    };
     let origins_clock=Instant::now();
-    admission.origins=admission.observe_origins()?;
-    local_diagnostics::record(local_diagnostics::Stage::StartupSourceOrigins, origins_clock.elapsed(), None);
+    let mut origin_meter=local_diagnostics::OriginObservationMeter::new();
+    admission.origins=admission.observe_origins(&mut ledger_reads,Some(&mut origin_meter))?;
+    drop(origin_meter);
+    local_diagnostics::record(local_diagnostics::Stage::StartupSourceOrigins, origins_clock.elapsed(), None,
+    );
     admission.validate(config)?;
     supervisor.start_initial_existing(config,&admission)
 }
 
 
-fn prepare_application_profile(null_output_test: bool) -> Result<PathBuf, String> {
+fn prepare_application_profile(null_output_test: bool) -> Result<(PathBuf, profile_lease::State), String> {
     use std::os::unix::fs::PermissionsExt;
     let home = dirs::home_dir().ok_or_else(|| "HOME_UNAVAILABLE".to_string())?;
     let data_home = dirs::data_local_dir().ok_or_else(|| "DATA_DIRECTORY_UNAVAILABLE".to_string())?;
-    let (root, isolated_profile) = application_profile_root(
-        &home,
-        &data_home,
-        cfg!(debug_assertions),
-        cfg!(feature = "experimental-package"),
-        null_output_test,
-        std::env::var_os("SONANTE_EXPERIMENTAL_PROFILE_ROOT").as_deref(),
-    )?;
+    let (root, isolated_profile) = application_profile_root(&home, &data_home, null_output_test)?;
+    let acquire_profile = || -> Result<profile_lease::State, String> {
+        let owner = profile_lease::State::new(&MpdSupervisor::sonante_config_dir());
+        owner.lease()?.validate()?;
+        Ok(owner)
+    };
+    // Admit the normal profile before touching its data or recovering audio state.
+    // The automated null-output profile needs its private XDG paths set up first.
+    let profile_owner = (!isolated_profile).then(acquire_profile).transpose()?;
     if !root.parent().is_some_and(|parent| parent.is_dir()) {
         std::fs::create_dir_all(root.parent().ok_or("PROFILE_PARENT_UNAVAILABLE")?)
             .map_err(|_| "PROFILE_PARENT_CREATE_FAILED")?;
@@ -8765,51 +9516,42 @@ fn prepare_application_profile(null_output_test: bool) -> Result<PathBuf, String
             std::env::set_var(name, path);
         }
     }
+    let profile_owner = match profile_owner {
+        Some(owner) => owner,
+        None => acquire_profile()?,
+    };
     // XDG_RUNTIME_DIR belongs to the desktop session. PipeWire's ALSA plugin
     // and clients such as pw-cli use it to find the user's session socket.
     // Keep it inherited, and put Sonante's own MPD socket/FIFO in a separate
     // private child directory instead of replacing the session runtime.
-    let app_runtime = prepare_064_runtime_dir(
+    let app_runtime = prepare_application_runtime_dir(
         &root,
         null_output_test,
         std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
     )?;
     std::env::set_var("SONANTE_064_RUNTIME_DIR", app_runtime);
-    std::env::set_var("SONANTE_064_PROFILE_ROOT", &root);
-    std::env::set_var("SONANTE_064_PROFILE", "1");
-    // Keep the explicit EQ development override supplied by scripts/dev-eq.sh.
-    // MpdEngine and CamillaDSP independently require a private executable and
-    // the pinned SHA-256 before using either path. The ordinary MPD override is
-    // still cleared so ambient development settings cannot change Shared/Direct.
+    // Clear ambient engine/socket activation variables so they cannot redirect
+    // the verified runtime or attach this instance to an external MPD.
     for key in [
         "MPD_HOST", "MPD_PORT", "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES",
-        "SONANTE_DEV_MPD_PATH",
+        "SONANTE_DEV_MPD_PATH", "SONANTE_EQ_MPD_PATH", "SONANTE_EQ_CAMILLA_PATH",
     ] {
         std::env::remove_var(key);
     }
-    if null_output_test {
-        for key in ["SONANTE_EQ_MPD_PATH", "SONANTE_EQ_CAMILLA_PATH"] {
-            std::env::remove_var(key);
-        }
+    if let Err(error) = audio_transition_journal::AudioTransitionJournal::recover_startup() {
+        eprintln!("[Persistence] Audio transition recovery blocked startup: {error}");
+        return Err(error);
     }
     initialize_sqlite_config_if_missing()?;
-    Ok(root)
+    Ok((root, profile_owner))
 }
 
 fn application_profile_root(
     home: &Path,
     data_home: &Path,
-    development_build: bool,
-    experimental_package: bool,
     null_output_test: bool,
-    experimental_root: Option<&std::ffi::OsStr>,
 ) -> Result<(PathBuf, bool), String> {
-    if experimental_package {
-        let root = PathBuf::from(experimental_root.ok_or("EXPERIMENTAL_PROFILE_ROOT_REQUIRED")?);
-        validate_experimental_profile_root(&root)?;
-        return Ok((if null_output_test { root.join("null-output-test") } else { root }, true));
-    }
-    if null_output_test || development_build {
+    if null_output_test {
         let local = home.join(".local");
         let share = local.join("share");
         for parent in [&local, &share] {
@@ -8819,84 +9561,19 @@ fn application_profile_root(
                 return Err("PROFILE_PARENT_UNSAFE".into());
             }
         }
-        let name = if null_output_test {
-            "sonante-0.6.4-sqlite-null-test"
-        } else {
-            "sonante-0.6.4-sqlite"
-        };
-        return Ok((share.join(name), true));
+        return Ok((share.join("sonante-null-output-test"), true));
     }
     Ok((data_home.join("sonante"), false))
 }
 
-/// The experimental launcher selects one absolute user-owned profile root.
-/// Reject symlinked path components and unsafe writable ancestors before any
-/// XDG directory is redirected into it. The ordinary build never calls this.
-fn validate_experimental_profile_root(root: &std::path::Path) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-    if !root.is_absolute()
-        || root.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::ParentDir | std::path::Component::CurDir
-            )
-        })
-    {
-        return Err("EXPERIMENTAL_PROFILE_ROOT_INVALID".into());
-    }
-    let home = dirs::home_dir().ok_or_else(|| "HOME_UNAVAILABLE".to_string())?;
-    let stable_root = home.join(".local/share/sonante-0.6.4-sqlite");
-    if root.starts_with(&stable_root) || stable_root.starts_with(root) {
-        return Err("EXPERIMENTAL_PROFILE_ROOT_OVERLAPS_STABLE".into());
-    }
-    let uid = unsafe { libc::geteuid() };
-    let mut missing_parent = false;
-    for ancestor in root.ancestors().take_while(|path| !path.as_os_str().is_empty()) {
-        match std::fs::symlink_metadata(ancestor) {
-            Ok(metadata) => {
-                if !metadata.is_dir()
-                    || metadata.file_type().is_symlink()
-                    || (metadata.uid() != uid && metadata.uid() != 0)
-                    || (metadata.mode() & 0o022 != 0
-                        && !(metadata.uid() == 0 && metadata.mode() & 0o1000 != 0))
-                {
-                    return Err("EXPERIMENTAL_PROFILE_ROOT_UNSAFE".into());
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if ancestor == root {
-                    missing_parent = true;
-                } else {
-                    return Err("EXPERIMENTAL_PROFILE_PARENT_UNAVAILABLE".into());
-                }
-            }
-            Err(_) => return Err("EXPERIMENTAL_PROFILE_ROOT_UNAVAILABLE".into()),
-        }
-    }
-    if !missing_parent {
-        let metadata = std::fs::symlink_metadata(root)
-            .map_err(|_| "EXPERIMENTAL_PROFILE_ROOT_UNAVAILABLE")?;
-        if metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
-            return Err("EXPERIMENTAL_PROFILE_ROOT_UNSAFE".into());
-        }
-    }
-    Ok(())
-}
-
-fn prepare_064_runtime_dir(
+fn prepare_application_runtime_dir(
     profile_root: &std::path::Path,
     null_output_test: bool,
     session_runtime: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let suffix = if cfg!(feature = "experimental-package") && null_output_test {
-        "sonante-exp065-null"
-    } else if cfg!(feature = "experimental-package") {
-        "sonante-experimental-065"
-    } else if null_output_test {
-        "sonante-0.6.4-sqlite-null-test"
-    } else if cfg!(debug_assertions) {
-        "sonante-0.6.4-sqlite"
+    let suffix = if null_output_test {
+        "sonante-null-output-test"
     } else {
         "sonante"
     };
@@ -9013,74 +9690,36 @@ mod sqlite_profile_initialization_tests {
     }
 
     #[test]
-    fn release_profile_uses_public_data_location_without_importing_development_profile() {
+    fn every_interactive_build_uses_the_same_user_data_profile() {
         let (_unused, home) = temp_config();
         let data_home = home.join("xdg-data");
-        let share = home.join(".local/share");
-        std::fs::create_dir_all(&share).unwrap();
-        let (release, isolated) = application_profile_root(&home, &data_home, false, false, false, None).unwrap();
-        assert_eq!(release, data_home.join("sonante"));
+        let (profile, isolated) = application_profile_root(&home, &data_home, false).unwrap();
+        assert_eq!(profile, data_home.join("sonante"));
         assert!(!isolated);
-        assert_ne!(release, share.join("sonante-0.6.4-sqlite"));
-        assert_ne!(release, share.join("sonante-0.6.4-sqlite-null-test"));
         std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
-    fn development_and_null_profiles_remain_separate_from_public_data() {
+    fn null_output_automation_keeps_an_isolated_test_profile() {
         let (_unused, home) = temp_config();
         let data_home = home.join("xdg-data");
         let share = home.join(".local/share");
         std::fs::create_dir_all(&share).unwrap();
-        let (development, development_isolated) = application_profile_root(&home, &data_home, true, false, false, None).unwrap();
-        let (null_test, null_isolated) = application_profile_root(&home, &data_home, true, false, true, None).unwrap();
-        assert_eq!(development, share.join("sonante-0.6.4-sqlite"));
-        assert_eq!(null_test, share.join("sonante-0.6.4-sqlite-null-test"));
-        assert!(development_isolated && null_isolated);
-        assert_ne!(development, data_home.join("sonante"));
+        let (profile, isolated) = application_profile_root(&home, &data_home, true).unwrap();
+        assert_eq!(profile, share.join("sonante-null-output-test"));
+        assert!(isolated);
+        assert_ne!(profile, data_home.join("sonante"));
         std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
-    fn experimental_profile_root_requires_absolute_non_symlink_private_location() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-        let (_unused, root) = temp_config();
-        let candidate = root.join("candidate-profile");
-        validate_experimental_profile_root(&candidate).unwrap();
-        std::fs::create_dir(&candidate).unwrap();
-        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700)).unwrap();
-        validate_experimental_profile_root(&candidate).unwrap();
-        assert_eq!(
-            validate_experimental_profile_root(std::path::Path::new("relative/profile"))
-                .unwrap_err(),
-            "EXPERIMENTAL_PROFILE_ROOT_INVALID"
-        );
-        assert_eq!(
-            validate_experimental_profile_root(&candidate.join("../outside")).unwrap_err(),
-            "EXPERIMENTAL_PROFILE_ROOT_INVALID"
-        );
-        let link = root.join("profile-link");
-        symlink(&candidate, &link).unwrap();
-        assert_eq!(
-            validate_experimental_profile_root(&link).unwrap_err(),
-            "EXPERIMENTAL_PROFILE_ROOT_UNSAFE"
-        );
-        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            validate_experimental_profile_root(&candidate).unwrap_err(),
-            "EXPERIMENTAL_PROFILE_ROOT_UNSAFE"
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn experimental_runtime_preserves_session_pipewire_runtime_and_separates_profiles() {
+    fn application_runtime_preserves_session_pipewire_runtime_and_isolates_null_tests() {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
         let (_unused, root) = temp_config();
         let session = root.join("session-runtime");
         std::fs::DirBuilder::new().mode(0o700).create(&session).unwrap();
-        let regular = prepare_064_runtime_dir(&root, false, Some(session.as_os_str())).unwrap();
-        let null_test = prepare_064_runtime_dir(&root, true, Some(session.as_os_str())).unwrap();
+        let regular = prepare_application_runtime_dir(&root, false, Some(session.as_os_str())).unwrap();
+        let null_test = prepare_application_runtime_dir(&root, true, Some(session.as_os_str())).unwrap();
         assert_eq!(regular.parent(), Some(session.as_path()));
         assert_eq!(null_test.parent(), Some(session.as_path()));
         assert_ne!(regular, null_test);
@@ -9093,7 +9732,7 @@ mod sqlite_profile_initialization_tests {
     }
 
     #[test]
-    fn experimental_runtime_rejects_unsafe_session_runtime_without_fallback() {
+    fn application_runtime_rejects_unsafe_session_runtime_without_fallback() {
         const UMASK: &str = "SONANTE_TEST_UNSAFE_RUNTIME_UMASK";
         if let Ok(mask) = std::env::var(UMASK) {
             use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -9107,7 +9746,7 @@ mod sqlite_profile_initialization_tests {
             std::fs::set_permissions(&unsafe_session, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(std::fs::metadata(&unsafe_session).unwrap().mode() & 0o777, 0o755);
             assert_eq!(
-                prepare_064_runtime_dir(&profile_root, false, Some(unsafe_session.as_os_str())).unwrap_err(),
+                prepare_application_runtime_dir(&profile_root, false, Some(unsafe_session.as_os_str())).unwrap_err(),
                 "SESSION_RUNTIME_UNSAFE"
             );
 
@@ -9115,7 +9754,7 @@ mod sqlite_profile_initialization_tests {
             std::fs::DirBuilder::new().mode(0o700).create(&safe_session).unwrap();
             std::fs::set_permissions(&safe_session, std::fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(std::fs::metadata(&safe_session).unwrap().mode() & 0o777, 0o700);
-            assert!(prepare_064_runtime_dir(&profile_root, false, Some(safe_session.as_os_str())).is_ok());
+            assert!(prepare_application_runtime_dir(&profile_root, false, Some(safe_session.as_os_str())).is_ok());
             std::fs::remove_dir_all(root).unwrap();
             return;
         }
@@ -9124,7 +9763,7 @@ mod sqlite_profile_initialization_tests {
             let result = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "sqlite_profile_initialization_tests::experimental_runtime_rejects_unsafe_session_runtime_without_fallback",
+                    "sqlite_profile_initialization_tests::application_runtime_rejects_unsafe_session_runtime_without_fallback",
                     "--test-threads=1",
                 ])
                 .env(UMASK, mask)
@@ -9136,12 +9775,42 @@ mod sqlite_profile_initialization_tests {
     }
 }
 
+/// Starts the native startup timeline before entering the application setup.
+#[doc(hidden)]
+pub fn initialize_process_diagnostics() {
+    local_diagnostics::initialize_process_clock();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    local_diagnostics::initialize_process_clock();
+    // Keep this first: the selective policy updates the process environment,
+    // which must happen before this entrypoint starts any worker threads and
+    // before Tauri can initialize WebKitGTK.
+    #[cfg(target_os = "linux")]
+    linux_webkit_policy::apply_before_webkit_startup();
     let null_output_test = requested_null_output_test_mode()
         .expect("invalid Sonante null-output test mode");
-    let profile_root = prepare_application_profile(null_output_test)
-        .expect("could not prepare Sonante application profile");
+    let (profile_root, profile_owner) = match local_diagnostics::timed(
+        local_diagnostics::Stage::StartupProfilePreparation,
+        || prepare_application_profile(null_output_test),
+    ) {
+        Ok(profile) => profile,
+        Err(error) if error == profile_lease::BUSY => {
+            eprintln!("[Startup] {}", profile_lease::BUSY);
+            if !null_output_test {
+                rfd::MessageDialog::new()
+                    .set_title("Sonante")
+                    .set_description(
+                        "Outra instância do Sonante ainda está usando este perfil. Feche-a antes de abrir o Sonante novamente.\n\nAnother Sonante instance is still using this profile. Close it before opening Sonante again.",
+                    )
+                    .set_level(rfd::MessageLevel::Warning)
+                    .show();
+            }
+            std::process::exit(1);
+        }
+        Err(error) => panic!("could not prepare Sonante application profile: {error}"),
+    };
     if cfg!(feature = "experimental-package") {
         shared_dsp::diagnostics::set_experimental_profile_root(&profile_root);
     }
@@ -9171,13 +9840,45 @@ pub fn run() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => panic!("could not inspect isolated SQLite database path"),
     }
-    let sqlite_library = SqliteLibraryState::open(&sqlite_database)
+    let sqlite_library = local_diagnostics::timed(local_diagnostics::Stage::StartupCatalogOpen,
+        || SqliteLibraryState::open(&sqlite_database))
         .expect("could not open isolated SQLite catalog");
+    #[cfg(target_os = "linux")]
+    let artwork_store_path = profile_root
+        .join("data")
+        .join("artwork")
+        .join("artwork.sqlite3");
+    #[cfg(target_os = "linux")]
+    let artwork_started = Instant::now();
+    let sqlite_artwork = sqlite_artwork::SqliteArtworkState::open(&artwork_store_path);
+    let artwork_available = sqlite_artwork.is_available();
+    local_diagnostics::record_result(
+        local_diagnostics::Stage::StartupArtworkStore,
+        artwork_started.elapsed(),
+        (!artwork_available).then_some("ARTWORK_STORE_UNAVAILABLE"),
+        Some(if artwork_available { "available" } else { "unavailable" }),
+    );
+    #[cfg(target_os = "linux")]
+    if !artwork_available {
+        eprintln!("[Artwork] Persistent thumbnail cache is unavailable; album cards will use placeholders.");
+    }
+    #[cfg(target_os = "linux")]
+    let artwork_worker_library = sqlite_library.clone();
+    #[cfg(target_os = "linux")]
+    let energy_inhibition = energy_inhibition::EnergyInhibitionState::new();
     let lyrics_root = profile_root.join("data").join("lyrics");
     // Lyrics persistence is optional storage. A full or read-only disk must
     // not prevent playback or application startup; commands return a sanitized
     // store error while the current fetched lyric remains available in-session.
-    let lyrics_store = online_lyrics::LyricsStore::open(lyrics_root.clone())
+    let lyrics_started = Instant::now();
+    let lyrics_result = online_lyrics::LyricsStore::open(lyrics_root.clone());
+    local_diagnostics::record_result(
+        local_diagnostics::Stage::StartupLyricsStore,
+        lyrics_started.elapsed(),
+        lyrics_result.as_ref().err().map(|_| "LYRICS_STORE_UNAVAILABLE"),
+        Some(if lyrics_result.is_ok() { "available" } else { "unavailable" }),
+    );
+    let lyrics_store = lyrics_result
         .unwrap_or_else(|_| online_lyrics::LyricsStore::unavailable(lyrics_root));
     std::fs::set_permissions(
         &sqlite_database,
@@ -9190,7 +9891,6 @@ pub fn run() {
     // Read the stop marker before loading configuration or starting the supervisor.
     // A pending/invalid record must never trigger rescan, reconcile or rollback.
     let mut managed_startup_allowed = false;
-    let profile_owner = profile_lease::State::new(&MpdSupervisor::sonante_config_dir());
     let pending_config = profile_owner.lease().and_then(|owner| {
         owner.validate()?;
         let config = first_run_managed::PendingPreparation::config(&MpdSupervisor::sonante_config_dir())?;
@@ -9206,12 +9906,12 @@ pub fn run() {
             profile_owner.lease()?.validate()?;
             managed_startup_allowed = true;
             AppConfig::load()
-        },
-    ),
+        }),
     }) {
         Ok(config) => (config, true),
         Err(error) => {
-            local_diagnostics::record(local_diagnostics::Stage::StartupConfig, config_clock.elapsed(), Some(&error));
+            local_diagnostics::record(local_diagnostics::Stage::StartupConfig, config_clock.elapsed(), Some(&error),
+            );
             eprintln!(
                 "[Persistence] Failed to load configuration: {}",
                 crate::diagnostics::error_summary(&error)
@@ -9221,7 +9921,8 @@ pub fn run() {
     };
 
     music_sources::install(&initial_config);
-    if config_valid { local_diagnostics::record(local_diagnostics::Stage::StartupConfig, config_clock.elapsed(), None); }
+    if config_valid { local_diagnostics::record(local_diagnostics::Stage::StartupConfig, config_clock.elapsed(), None,
+        ); }
     let should_start_mpd = !resume_initial
         && should_start_mpd_for_null_test(config_valid, &initial_config, null_output_test);
     let startup_rescan = if should_start_mpd && !null_output_test {
@@ -9243,10 +9944,16 @@ pub fn run() {
 
     let transactions=ConfigTransactionState::new();
     let mut initial_catalog_operation = if resume_initial {
-        Some(transactions.operations.reserve().expect("fresh initial catalogue reservation").1)
+        Some(transactions.operations.reserve().expect("fresh initial catalogue reservation").1,
+        )
     } else { None };
     let playback_gate=Arc::new(direct_playback::Gate::new(transactions.operations.clone()));
     playback_gate.commit_choice(&initial_config);
+    if mpd_engine::COORDINATED_MODE_AVAILABLE
+        && initial_config.coordinated_audio_mode == Some(config::CoordinatedAudioMode::Equalizer)
+    {
+        playback_gate.set_eq_restore_required(true);
+    }
     let mut supervisor = MpdSupervisor::new(&socket_path);
     supervisor.attach_playback_gate(playback_gate.clone());
     let mpd_started = if should_start_mpd {
@@ -9254,7 +9961,8 @@ pub fn run() {
             if null_output_test {
                 supervisor.start(&initial_config)
             } else {
-                start_initial_mpd(&mut supervisor,&initial_config,&profile_owner,&transactions)
+                start_initial_mpd(&mut supervisor,&initial_config,&profile_owner,&transactions,
+                )
             }
         }) {
             Ok(_) => true,
@@ -9270,6 +9978,21 @@ pub fn run() {
         supervisor.mark_unavailable(MpdUnavailableReason::StartupFailed);
         false
     };
+    let playback_control_result = if mpd_started {
+        playback_gate.set_startup(direct_playback::StartupPlayback::Restoring);
+        "restoring"
+    } else if should_start_mpd {
+        "failed"
+    } else {
+        "not_started"
+    };
+    local_diagnostics::set_startup_playback_control(playback_control_result);
+    local_diagnostics::record_result(
+        local_diagnostics::Stage::StartupPlaybackControl,
+        Duration::ZERO,
+        None,
+        Some(playback_control_result),
+    );
     let start_scrobbling = should_start_scrobbling_for_profile(
         sqlite_mode,
         config_valid,
@@ -9284,8 +10007,7 @@ pub fn run() {
     audio_engine.attach_direct_playback(playback_gate.clone());
     let audio_analyzer = AudioAnalyzer::new(
         socket_path.clone(),
-        MpdSupervisor::analyzer_fifo_path(),
-    );
+        MpdSupervisor::analyzer_fifo_path());
     if mpd_started && startup_rescan {
         if let Err(e) = audio_engine.rescan_library() {
             eprintln!(
@@ -9305,15 +10027,46 @@ pub fn run() {
     let update_checker = update_checker::UpdateChecker::new(
         MpdSupervisor::sonante_config_dir().join("update-check.json"),
     );
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
+    let tauri_build_span = local_diagnostics::begin_span(local_diagnostics::Stage::StartupTauriBuild);
+    let app_result = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build(),
+        )
         .setup(move |app| {
+            let setup_span = local_diagnostics::begin_span(local_diagnostics::Stage::StartupTauriSetup);
+            #[cfg(feature = "homologation-package")]
+            if let Err(error) = homologation_control::start(app.handle().clone()) {
+                eprintln!("[Homologation] Local mode control is unavailable: {error}");
+            }
+            if app.get_webview_window("main").is_some() {
+                local_diagnostics::record(
+                    local_diagnostics::Stage::StartupWindowAvailable,
+                    Duration::ZERO,
+                    None,
+                );
+            }
+            #[cfg(target_os = "linux")]
+            if !app
+                .state::<energy_inhibition::EnergyInhibitionState>()
+                .start_worker()
+            {
+                eprintln!("[Power] Automatic-idle inhibition worker is unavailable.");
+            }
+            #[cfg(target_os = "linux")]
+            if !app
+                .state::<sqlite_artwork::SqliteArtworkState>()
+                .start_worker(app.handle().clone(), artwork_worker_library.clone())
+            {
+                eprintln!(
+                    "[Artwork] Thumbnail worker is unavailable; album cards will use placeholders."
+                );
+            }
             if start_scrobbling {
                 scrobbling::start(app.handle());
             }
             if let Err(reason) = system_tray::install(app.handle()) {
                 eprintln!("[Tray] Optional system tray disabled: {reason}.");
             }
+            setup_span.finish(None, None);
             Ok(())
         })
         .manage(AudioState::new(audio_engine))
@@ -9330,7 +10083,8 @@ pub fn run() {
         .manage(LocalWatcherState::new())
         .manage(index_coverage::State::default())
         .manage(shared_dsp::State::new())
-        .manage(listening_history::HistoryState(std::sync::Mutex::new(listening_history::HistoryStore::default())))
+        .manage(listening_history::HistoryState(std::sync::Mutex::new(listening_history::HistoryStore::default(),
+        )))
         .manage(radio::State::default())
         .manage(sleep_timer::State::default())
         .manage(scrobbling::State::default())
@@ -9341,9 +10095,12 @@ pub fn run() {
         .manage(remote_state)
         .manage(remote_bridge::MediaState::default())
         .manage(sqlite_library)
+        .manage(sqlite_artwork)
+        .manage(energy_inhibition)
         .manage(lyrics_store)
         .invoke_handler(tauri::generate_handler![
             local_diagnostics::get_local_diagnostics,
+            retry_audio_startup,
             analyze_library_recovery,
             cancel_library_recovery_analysis,
             get_library_recovery_attempt_diagnostic,
@@ -9366,6 +10123,7 @@ pub fn run() {
             remote_bridge::set_remote_control,
             remote_bridge::pair_remote_control,
             remote_bridge::revoke_remote_control,
+            remote_bridge::revoke_remote_client,
             remote_bridge::remote_control_qr,
             upnp_bridge::get_upnp_receiver,
             upnp_bridge::set_upnp_receiver,
@@ -9485,6 +10243,7 @@ pub fn run() {
             equalizer_commands::export_equalizer_preset,
             equalizer_commands::edit_equalizer,
             equalizer_commands::apply_equalizer,
+            equalizer_commands::coordinate_audio_mode,
             equalizer_commands::compare_equalizer,
             save_config,
             get_config_save_operation,
@@ -9536,9 +10295,16 @@ pub fn run() {
             sqlite_library::sqlite_library_local_album_tracks,
             sqlite_library::sqlite_library_search_tracks,
             sqlite_library::sqlite_library_album_cover,
+            sqlite_artwork::sqlite_library_artwork_thumbnail,
+            sqlite_artwork::sqlite_library_artwork_thumbnail_cached,
+            sqlite_artwork::sqlite_library_artwork_cancel,
+            sqlite_artwork::sqlite_library_store_online_artwork_thumbnail,
+            sqlite_artwork::sqlite_library_artwork_diagnostics,
             sqlite_library::sqlite_library_album_for_track,
             sqlite_library::sqlite_library_add_and_index,
             sqlite_library::sqlite_library_verify_source,
+            sqlite_library::sqlite_library_trash,
+            sqlite_library::sqlite_library_purge_trash,
             sqlite_library::sqlite_library_reindex_source,
             sqlite_library::sqlite_library_remove_source,
             sqlite_library::sqlite_library_open_view,
@@ -9570,23 +10336,23 @@ pub fn run() {
                 }
             }
         })
-        .build(tauri::generate_context!())
-        .expect("Erro ao compilar o contexto do Tauri");
+        .build(tauri::generate_context!());
+    tauri_build_span.finish(app_result.as_ref().err().map(|_| "TAURI_BUILD_FAILED"), None);
+    let app = app_result.expect("Erro ao compilar o contexto do Tauri");
 
     diagnostics::install_main_thread_probe(app.handle().clone());
     let restore_started = AtomicBool::new(false);
-    app.run(move |app_handle, event| {
-        match event {
+    app.run(move |app_handle, event| match event {
             RunEvent::Ready => {
-                local_diagnostics::record(local_diagnostics::Stage::StartupReady, startup_clock.elapsed(), None);
+                local_diagnostics::record(local_diagnostics::Stage::StartupReady, startup_clock.elapsed(), None,
+            );
                 if let Some(operation) = initial_catalog_operation.take() {
                     spawn_initial_catalog(
                         app_handle.clone(),
                         operation,
                         true,
                         None,
-                        resume_initial,
-                    );
+                        resume_initial);
                 }
                 if should_start_mpris_for_profile(
                     sqlite_mode,
@@ -9604,6 +10370,13 @@ pub fn run() {
                     null_output_test,
                     managed_startup_allowed || resume_initial,
                 );
+                let restore_remote = should_restore_remote_profile_services(
+                    sqlite_mode,
+                    config_valid,
+                    null_output_test,
+                    managed_startup_allowed || resume_initial,
+                    resume_initial,
+                );
                 let transactions = app_handle.state::<ConfigTransactionState>();
                 let restore_state = app_handle.state::<ProfileServiceRestoreState>();
                 restore_state.run_once_if(
@@ -9615,6 +10388,12 @@ pub fn run() {
                         {
                             upnp_bridge::restore(app_handle);
                         }
+                    },
+                );
+                restore_state.run_remote_once_if(
+                    restore_remote,
+                    transactions.shutdown_requested() || transactions.shutdown_started(),
+                    || {
                         if !transactions.shutdown_requested()
                             && !transactions.shutdown_started()
                         {
@@ -9624,7 +10403,7 @@ pub fn run() {
                 );
                 if mpd_started && !restore_started.swap(true, Ordering::SeqCst) {
                     let app = app_handle.clone();
-                    tauri::async_runtime::spawn(complete_startup_after_ready(app));
+                    tauri::async_runtime::spawn(complete_startup_after_ready(app, false));
                 }
             }
             RunEvent::ExitRequested { api, code, .. } => {
@@ -9635,8 +10414,18 @@ pub fn run() {
                     start_coordinated_shutdown(app_handle, code.unwrap_or(0));
                 }
             }
-            _ => {}
+            #[cfg(target_os = "linux")]
+        RunEvent::Exit => {
+            #[cfg(feature = "homologation-package")]
+            homologation_control::remove_socket();
+            app_handle
+                .state::<energy_inhibition::EnergyInhibitionState>()
+                .shutdown();
+            app_handle
+                .state::<sqlite_artwork::SqliteArtworkState>()
+                .shutdown();
         }
+        _ => {}
     });
 }
 
@@ -9678,6 +10467,25 @@ fn should_restore_profile_services(
     }
     if sqlite_mode {
         config_admitted && mpd_started && startup_admitted
+    } else {
+        startup_admitted
+    }
+}
+
+fn should_restore_remote_profile_services(
+    sqlite_mode: bool,
+    config_admitted: bool,
+    null_output_test: bool,
+    startup_admitted: bool,
+    resume_pending: bool,
+) -> bool {
+    if null_output_test {
+        return false;
+    }
+    if sqlite_mode {
+        // Remote HTTP binds local interfaces and does not need a live MPD.
+        // A pending profile-resume transaction still waits for its own gate.
+        config_admitted && startup_admitted && !resume_pending
     } else {
         startup_admitted
     }
@@ -9731,9 +10539,8 @@ fn restore_profile_services_after_resume(app: &AppHandle) {
     let Some(_restart_permit) = transactions.try_begin_restart() else {
         return;
     };
-    let shutting_down = || {
-        transactions.shutdown_requested() || transactions.shutdown_started()
-    };
+    let shutting_down = || transactions.shutdown_requested() || transactions.shutdown_started()
+    ;
     if shutting_down() {
         return;
     }
@@ -9758,9 +10565,6 @@ fn restore_profile_services_after_resume(app: &AppHandle) {
         if !shutting_down() {
             upnp_bridge::restore(app);
         }
-        if !shutting_down() {
-            remote_bridge::restore(app);
-        }
         if !shutting_down()
             && should_start_scrobbling_for_profile(
                 true,
@@ -9770,6 +10574,11 @@ fn restore_profile_services_after_resume(app: &AppHandle) {
             )
         {
             scrobbling::start(app);
+        }
+    });
+    state.run_remote_once_if(eligible, shutting_down(), || {
+        if !shutting_down() {
+            remote_bridge::restore(app);
         }
     });
 }
@@ -9796,7 +10605,10 @@ mod profile_mpris_startup_tests {
 
 #[cfg(test)]
 mod profile_service_startup_tests {
-    use super::{should_restore_profile_services, should_start_scrobbling_for_profile};
+    use super::{
+        should_restore_profile_services, should_restore_remote_profile_services,
+        should_start_scrobbling_for_profile,
+    };
 
     #[test]
     fn sqlite_scrobbling_waits_for_valid_profile_and_private_mpd_and_never_starts_in_null_mode() {
@@ -9810,7 +10622,7 @@ mod profile_service_startup_tests {
     }
 
     #[test]
-    fn network_services_restore_only_after_admitted_non_null_mpd_startup() {
+    fn upnp_services_restore_only_after_admitted_non_null_mpd_startup() {
         assert!(should_restore_profile_services(true, true, true, false, true));
         assert!(!should_restore_profile_services(true, false, true, false, true));
         assert!(!should_restore_profile_services(true, true, false, false, true));
@@ -9818,6 +10630,17 @@ mod profile_service_startup_tests {
         assert!(!should_restore_profile_services(true, true, true, false, false));
         // Preserve the original admission rule outside this SQLite profile.
         assert!(should_restore_profile_services(false, false, false, false, true));
+    }
+
+    #[test]
+    fn remote_restore_needs_an_admitted_profile_but_not_a_running_mpd() {
+        assert!(should_restore_remote_profile_services(true, true, false, true, false));
+        assert!(!should_restore_remote_profile_services(true, false, false, true, false));
+        assert!(!should_restore_remote_profile_services(true, true, true, true, false));
+        assert!(!should_restore_remote_profile_services(true, true, false, false, false));
+        assert!(!should_restore_remote_profile_services(true, true, false, true, true));
+        // Preserve the standard-profile gate.
+        assert!(should_restore_remote_profile_services(false, false, false, true, false));
     }
 }
 
@@ -9885,7 +10708,8 @@ mod resume_profile_service_restore_tests {
         let eligible = should_restore_after_resume(true, true, true, true, false, true, false);
         let mut current = [true, true, true];
         current[1] = false; // Remote control was disabled while preparation ran.
-        let started = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+        let started = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+        ];
 
         assert!(state.run_once_if(eligible, false, || {
             for (enabled, counter) in current.into_iter().zip(&started) {
@@ -9911,6 +10735,30 @@ mod resume_profile_service_restore_tests {
             restores.fetch_add(1, Ordering::SeqCst);
         }));
         assert_eq!(restores.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn remote_and_upnp_restore_gates_are_independent() {
+        let state = ProfileServiceRestoreState::default();
+        let remote_restores = AtomicUsize::new(0);
+        let upnp_restores = AtomicUsize::new(0);
+
+        assert!(state.run_remote_once_if(true, false, || {
+            remote_restores.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert!(!state.run_once_if(false, false, || {
+            upnp_restores.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // MPD later becoming ready can restore UPnP without duplicating Remote.
+        assert!(state.run_once_if(true, false, || {
+            upnp_restores.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert!(!state.run_remote_once_if(true, false, || {
+            remote_restores.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(remote_restores.load(Ordering::SeqCst), 1);
+        assert_eq!(upnp_restores.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -9951,7 +10799,8 @@ mod playback_intent_regressions {
                 finish_playback_intent(&audio,&transactions,&new, |_| {effects.set(effects.get()+1);Ok(())}).unwrap();
                 if resolver_failed {Err("old Plex resolver failure".into())} else {Ok(())}
             };
-            let result=tauri::async_runtime::block_on(resolve_and_apply_playback_intent(&audio,&transactions,&old,prepare,|_,_|{effects.set(99);Ok(())}));
+            let result=tauri::async_runtime::block_on(resolve_and_apply_playback_intent(&audio,&transactions,&old,prepare,|_,_|{effects.set(99);Ok(())},
+            ));
             assert_eq!(result.unwrap_err(),"PLAYBACK_SUPERSEDED");assert_eq!(effects.get(),1);
         }
     }
@@ -9968,7 +10817,8 @@ mod playback_intent_regressions {
                 if resolver_failed { Err("old resolver failed".into()) } else { Ok(()) }
             };
             let result = tauri::async_runtime::block_on(resolve_and_apply_playback_intent(&audio, &transactions, &token, prepare,
-                |_, _| -> Result<(), String> { panic!("late playback must never run at prepared unity gain") }));
+                |_, _| -> Result<(), String> { panic!("late playback must never run at prepared unity gain") },
+            ));
             assert_eq!(result.unwrap_err(), "PLAYBACK_SUPERSEDED");
             assert_eq!(audio.lock().unwrap().get_queue(), queue);
         }
@@ -9990,7 +10840,8 @@ mod playback_intent_regressions {
         let audio = Mutex::new(audio::reliability_tests::fixture());
         let transactions = ConfigTransactionState::new();
         let play = admit_or_validate_playback(&audio, &transactions, None).unwrap();
-        let session = direct_volume::Session::initialize(|command| Ok(if command=="status" {vec!["state: stop".into(), "volume: 0".into()]} else {vec![]})).unwrap();
+        let session = direct_volume::Session::initialize(|command| {
+            Ok(if command=="status" {vec!["state: stop".into(), "volume: 0".into()]} else {vec![]})}).unwrap();
         let context = direct_volume::Context::new(VolumeBackend::DirectEquipment, Some(session.clone()));
         assert!(admit_direct_volume_playback(&context, "stale:token", &audio).is_err());
         assert!(audio.lock().unwrap().validate_playback_intent(&play).is_ok());
@@ -10017,7 +10868,8 @@ fn accepted_intent_keeps_error_feedback_current_after_mpd_failure() {
     let transactions=ConfigTransactionState::new();
     let token=admit_or_validate_playback(&audio,&transactions,None).unwrap();
     let tracks=audio.lock().unwrap().get_queue();
-    let result=finish_playback_intent(&audio,&transactions,&token, |audio| audio.play_tracks(tracks,vec!["fixture.flac".into()],0));
+    let result=finish_playback_intent(&audio,&transactions,&token, |audio| {
+        audio.play_tracks(tracks,vec!["fixture.flac".into()],0)});
     assert_eq!(result.unwrap_err(),"PLAYBACK_QUEUE_UNCERTAIN");
     assert!(audio.lock().unwrap().validate_playback_intent(&token).is_ok(),"own failure must remain visible until a new intent/context");
 }
@@ -10038,21 +10890,26 @@ mod explicit_incremental_check_tests {
     use super::*;
     use local_media::mirror::ManagedRefreshPlan as Plan;
     fn sources() -> std::collections::BTreeMap<String,PathBuf> {
-        [("Music".into(),PathBuf::from("/fixture/music")),("Other".into(),PathBuf::from("/fixture/other"))].into()
+        [("Music".into(),PathBuf::from("/fixture/music")),("Other".into(),PathBuf::from("/fixture/other")),
+        ].into()
     }
     #[test]
     fn scoped_incremental_check_same_path_update_never_expands_to_other_sources() {
         assert_eq!(scoped_incremental_check_plan(Plan::Targeted {directories:vec![],changed_files:0},&sources(),Some("Music")).unwrap(),
             Plan::Targeted {directories:vec!["Music".into()],changed_files:0});
-        for plan in [Plan::Full,Plan::Targeted {directories:vec!["Other/Album".into()],changed_files:1},
-            Plan::Targeted {directories:vec!["Musicology".into()],changed_files:1}] {
+        for plan in [Plan::Full,Plan::Targeted {directories:vec!["Other/Album".into()],changed_files:1,
+            },
+            Plan::Targeted {directories:vec!["Musicology".into()],changed_files:1,
+            },
+        ] {
             assert!(scoped_incremental_check_plan(plan,&sources(),Some("Music")).is_err());
         }
         assert!(scoped_incremental_check_plan(Plan::MetadataOnly,&sources(),Some("missing")).is_err());
     }
     #[test]
     fn explicit_incremental_check_preserves_scoped_large_and_cue_updates() {
-        let plan=Plan::Targeted {directories:vec!["Music/Album".into()],changed_files:40};
+        let plan=Plan::Targeted {directories:vec!["Music/Album".into()],changed_files:40,
+        };
         assert_eq!(explicit_incremental_check_plan(plan.clone(),&sources()).unwrap(),plan);
     }
     #[test]

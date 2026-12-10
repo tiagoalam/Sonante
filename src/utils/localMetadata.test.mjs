@@ -24,7 +24,7 @@ const audioUrl = dataModule('export const audioService = new Proxy({}, { get: (_
 const favoritesUrl = dataModule('export const favoritesService = { getFavorites: () => Promise.resolve([]) };');
 const artworkUrl = dataModule(`const status = {onlineActivity: null}; export const localArtworkEnrichment = {
  subscribe: () => () => {}, getSnapshot: () => status, getOnlineActivitySnapshot: () => status.onlineActivity, setCatalog: () => globalThis.__metadataSpaceReads.push("artwork.setCatalog") };
- export const localArtworkResolver = {get: () => null, subscribe: () => () => {}, resolve: async () => { globalThis.__metadataSpaceReads.push("artwork.resolve"); return null; }};
+ export const localArtworkResolver = {get: () => null, subscribe: () => () => {}, resolve: () => { globalThis.__metadataSpaceReads.push("artwork.resolve"); return Object.assign(Promise.resolve(null), {cancel() {}}); }};
  export const localAlbumThumbnails = {get: () => null, setOpeningOrder() {}, observeInitialCard() {}, capture() {}, forget() {}};`);
 const virtualUrl = dataModule(`import React from ${JSON.stringify(import.meta.resolve("react"))};
  export const VirtualList = props => React.createElement("div", {"data-virtual-list": true}, props.items.map(item => React.createElement(React.Fragment, {key: props.getItemKey(item)}, props.renderItem(item))));
@@ -227,7 +227,7 @@ test("Local sidebar omits Metadata and preserves Local/player subview context an
     const item = SidebarNavItem({ icon: () => null, label: "Local", active: true, onClick: new Function("sourceEnabled", "config", "configureSource", "navigateLocalSubview", `return (${localSidebarClick()});`)(sourceEnabled, {}, () => assert.fail("enabled source must navigate"), navigate) });
     item.props.onClick(); assert.deepEqual(calls, expected); assert.deepEqual(player, before);
   }
-  const app = source("../App.tsx"); assert.match(app, /<LocalBrowserEntry catalogContext=\{localBrowserCatalogContext\}\s+subview=\{localSubview\}/); assert.match(app, /subview=\{playerSubview\} onSubviewChange=\{changePlayerLocalSubview\}/);
+  const app = source("../App.tsx"); assert.match(app, /<LocalBrowserEntry\b[^>]*catalogContext=\{localBrowserCatalogContext\}[^>]*subview=\{localSubview\}/); assert.match(app, /subview=\{playerSubview\} onSubviewChange=\{changePlayerLocalSubview\}/);
   assert.ok(app.includes('onClick={() => navigateLocalSubview("browser")}'));
   assert.doesNotMatch(app, /label=\{t\("localMetadata\.title"\)\}/);
   assert.ok(source("../components/LocalBrowserView.tsx").includes('title={t("localMetadata.review")}'));

@@ -12,6 +12,7 @@ import * as icons from "lucide-react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createDeviceAvailabilityQuery, shouldCheckContextualDevice } from "./deviceAvailability.ts";
 import { interpretLegacyAudioRoute } from "./audioRoute.ts";
+import * as audioDeviceNames from "./audioDeviceNames.ts";
 import { wizardPlexConnectionReady, wizardSaveErrorKey } from "./welcomeWizard.ts";
 import { createAppearance, APPEARANCE_KEY } from "./appearance.ts";
 
@@ -66,6 +67,7 @@ function wizard(overrides = {}) {
     react: { ...hooks, default: hooks, __esModule: true }, "react/jsx-runtime": jsx,
     "../utils/frontendDiagnostics": frontendDiagnostics, "lucide-react": icons,
     "../utils/audioRoute.ts": { interpretLegacyAudioRoute },
+    "../utils/audioDeviceNames": audioDeviceNames,
     "../utils/platform": { isWindowsPreview: () => Boolean(overrides.windowsPreview) },
     "react-i18next": { useTranslation: () => ({ t, i18n: { language: "en", changeLanguage() {} } }) },
     "./AudioModeSelector": modeExports,
@@ -152,7 +154,7 @@ test("opening preserves saved/default/missing DACs without probes, enumeration o
 test("Wizard shares Audio terminology, maps legacy alsa/default to Shared and never enables EQ", async () => {
   const f = audioWizard({ config: { ...base, audio_output_type: "alsa", alsa_device: "default" } });
   const modes = () => nodes(f.tree).filter(node => node.props["data-audio-mode"]).map(node => node.props["data-audio-mode"]);
-  assert.deepEqual(modes(), ["shared", "direct"]);
+  assert.deepEqual(modes(), ["direct", "shared"]);
   assert.equal(mode(f, "shared").props["aria-pressed"], true);
   assert.equal(nodes(f.tree).some(node => node.type?.name === "AudioSignalDiagram"), false);
   assert.match(text(f.tree), /wizard.equalizerNotice/);
@@ -164,7 +166,7 @@ test("Wizard shares Audio terminology, maps legacy alsa/default to Shared and ne
   assert.match(text(f.tree), /audioExperience.directNeedsDevice/);
   choose(f, devices[0].id);
   assert.equal(mode(f, "direct").props["aria-pressed"], true);
-  assert.deepEqual(modes(), ["shared", "direct"]);
+  assert.deepEqual(modes(), ["direct", "shared"]);
   f.dispose();
 
   const shared = audioWizard({ config: { ...base, audio_output_type: "alsa", alsa_device: "default" } });
@@ -180,12 +182,12 @@ test("Wizard shares Audio terminology, maps legacy alsa/default to Shared and ne
 test("Windows Wizard keeps Shared/Direct and endpoint selection without Linux route diagrams", () => {
   const f = audioWizard({ windowsPreview: true });
   const modes = nodes(f.tree).filter(node => node.props["data-audio-mode"]).map(node => node.props["data-audio-mode"]);
-  assert.deepEqual(modes, ["shared", "direct"]);
+  assert.deepEqual(modes, ["direct", "shared"]);
   assert.equal(nodes(f.tree).some(node => node.type?.name === "AudioSignalDiagram"), false);
   assert.match(text(f.tree), /wizard.equalizerNotice/);
   mode(f, "direct").props.onClick(); f.render(); choose(f, devices[0].id);
   assert.equal(selector(f, "-device").props.value, devices[0].id);
-  assert.deepEqual(nodes(f.tree).filter(node => node.props["data-audio-mode"]).map(node => node.props["data-audio-mode"]), ["shared", "direct"]);
+  assert.deepEqual(nodes(f.tree).filter(node => node.props["data-audio-mode"]).map(node => node.props["data-audio-mode"]), ["direct", "shared"]);
   f.dispose();
 });
 

@@ -5,7 +5,7 @@ import { localAlbumCatalog } from "../utils/localAlbumCatalogSession";
 import { localArtworkResolver } from "../utils/localArtworkSession";
 import { createCollectionArtworkFallback } from "../utils/collectionArtworkFallback.mjs";
 import { PlexImage } from "./PlexImage";
-import { Artwork as SubsonicArtwork } from "./NavidromeView";
+import { Artwork as SubsonicArtwork } from "./NavidromeArtwork";
 import { resolvePersonalCollectionArtwork, type CollectionCover } from "../utils/personalCollectionArtwork.mjs";
 // Opaque, bounded scope objects isolate Plex artwork across connection generations.
 const plexScopes = new Map<string, object>();

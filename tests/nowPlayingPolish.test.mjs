@@ -1,3 +1,4 @@
+import * as instrumentMotion from "../src/utils/instrumentMotion.ts";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -44,6 +45,7 @@ function fixture(embedded=true){
  globalThis.window={crypto:{randomUUID:()=>`lease-${Math.random()}`},localStorage:{getItem:key=>stored.get(key)??null,setItem:(key,value)=>stored.set(key,value)},setTimeout,clearTimeout,addEventListener:(name,fn)=>{if(!listeners.has(name))listeners.set(name,new Set());listeners.get(name).add(fn)},removeEventListener:(name,fn)=>{listeners.get(name)?.delete(fn);if(!listeners.get(name)?.size)listeners.delete(name)}};
  const hooks={...React,default:React,useState:initial=>{const index=cursor++;if(!(index in slots))slots[index]=typeof initial==='function'?initial():initial;return[slots[index],value=>{slots[index]=typeof value==='function'?value(slots[index]):value}]},useRef:initial=>{const index=cursor++;return slots[index]??={current:initial}},useEffect:(fn,deps)=>{const index=cursor++,old=slots[index];if(!old||deps.some((value,i)=>!Object.is(value,old.deps[i])))pending.push(()=>{old?.cleanup?.();slots[index]={deps,cleanup:fn()}})}};
  const {NowPlayingHost}=compile('components/NowPlayingHost.tsx',{
+    "../utils/instrumentMotion": instrumentMotion,
   react:hooks,'react/jsx-runtime':jsx,'react-i18next':{useTranslation:()=>({t:key=>key})},'../utils/nowPlayingFullscreen':{NowPlayingFullscreen},'../utils/nowPlayingLayout':layouts,
   '../utils/signalPath':{canToggleMute:()=>false},'./PlaybackOptionsControls':{PlaybackOptionsControls:()=>null},'./NowPlayingPresentation':{NowPlayingPresentation:()=>null},'./NowPlayingQueue':{NowPlayingQueue:()=>null},
   '../utils/frontendDiagnostics':{logError:()=>assert.fail('unexpected diagnostic')},'../services/audio':{audioService:new Proxy({},{get(){assert.fail('visual shortcut must not access audio controls')}})},

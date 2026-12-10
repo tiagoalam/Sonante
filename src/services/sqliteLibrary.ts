@@ -7,6 +7,7 @@ export type Source = {
   displayName: string;
   generation: number;
   trackCount: number;
+  unavailableFileCount: number;
 };
 
 export type RemoveSourceResult = { sourceId: number; displayName: string; removedTrackCount: number; queueStopped: boolean };
@@ -119,6 +120,11 @@ export type SqliteIndexProgress = {
   errorMessage?: string;
 };
 
+export type TrashFile = { relativePath: string; albumIds: string[]; trackLocators: string[]; eligible: boolean; recovered: boolean };
+export type TrashSource = { sourceId: number; originStatus: "confirmed" | "unconfirmed" | "changed" | "network_origin_unverified" | "unavailable_or_unconfirmed" | "pending_reconciliation" | "revalidation_failed"; total: number; files: TrashFile[] };
+export type TrashResult = { total: number; sources: TrashSource[] };
+export type PurgeTrashResult = { eligible: number; removed: number; recovered: number; blocked: number };
+
 export const sqliteLibrary = {
   chooseFolder: () => invoke<FolderSelection | null>("sqlite_library_choose_folder"),
   cancelFolderSelection: (selectedFolderToken: string) =>
@@ -131,6 +137,10 @@ export const sqliteLibrary = {
     invoke<IndexResult>("sqlite_library_add_and_index", { selectedFolderToken, operationId }),
   verify: (sourceId: number, operationId: string) =>
     invoke<IndexResult>("sqlite_library_verify_source", { sourceId, operationId }),
+  trash: (sourceId?: number) =>
+    invoke<TrashResult>("sqlite_library_trash", sourceId === undefined ? {} : { sourceId }),
+  purgeTrash: (sourceId: number) =>
+    invoke<PurgeTrashResult>("sqlite_library_purge_trash", { sourceId }),
   reindex: (sourceId: number, operationId: string) =>
     invoke<IndexResult>("sqlite_library_reindex_source", { sourceId, operationId }),
   remove: (sourceId: number) =>
@@ -160,6 +170,12 @@ export const sqliteLibrary = {
     if (!validAlbumId) return Promise.resolve(null);
     return invoke<string | null>("sqlite_library_album_cover", { albumId });
   },
+  storeOnlineArtworkThumbnail: (albumId: string, dataUri: string) => {
+    if (!/^(?:sqlite):[1-9]\d*:[A-Za-z0-9_-]+$/.test(albumId)
+      || typeof dataUri !== "string" || dataUri.length > 24 * 1024 * 1024) return Promise.reject(new Error("ARTWORK_IMAGE_INVALID"));
+    return invoke<void>("sqlite_library_store_online_artwork_thumbnail", { albumId, dataUri });
+  },
+  artworkDiagnostics: () => invoke<[number, number, number]>("sqlite_library_artwork_diagnostics"),
   albumForTrack: (trackLocator: string) => {
     if ((!trackLocator.startsWith("sqlite-track://") && !trackLocator.startsWith("sqlite-cue://") && !trackLocator.startsWith("sqlite-sacd://")) || trackLocator.length > 16_384) return Promise.resolve(null);
     return invoke<string | null>("sqlite_library_album_for_track", { trackLocator });

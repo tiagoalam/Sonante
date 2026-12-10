@@ -17,6 +17,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import urllib.request
 
@@ -25,6 +26,14 @@ RUNTIME = 'usr/lib/sonante/runtimes/v1/'
 MAX_FILE = 128 * 1024 * 1024
 MAX_PAYLOAD = 400 * 1024 * 1024
 VARIANTS = ('ubuntu', 'fedora', 'arch')
+MPD_DIRECT_BASELINE_SHA256 = '7bf2a6c96fad672ee6a056335c1b8054a71107975c637b76f549751b43d0d4b1'
+MPD_DIRECT_DOP_SHA256 = '63b9906909ee2781860c2f8acbe29b527351a28d22bed89065ba942447efdacc'
+DOP_SOURCE_SIDECAR = {
+    'filename': 'runtime-source-materials-consumer-clock-dop-tail.tar.zst',
+    'sha256': '3dcc805de5a31a6522e23d5cc5e01c4cf574d6d7f59f8d0062c42fc2a30ed96a',
+    'bytes': 261809589,
+    'delivery': 'private-runtime-bundle',
+}
 # Exact Ubuntu Jammy package inputs used only for the Ubuntu/Arch compatibility
 # overlay. These fixed origins and hashes prevent a profile edit from silently
 # changing the copied ABI payload.
@@ -35,7 +44,7 @@ COMPATIBILITY_INPUT_PINS = {
         'bytes': 54468,
     },
     'libssh2-1_1.10.0-3ubuntu0.1_amd64.deb': {
-        'url': 'https://archive.ubuntu.com/ubuntu/pool/universe/libs/libssh2/libssh2-1_1.10.0-3ubuntu0.1_amd64.deb',
+        'url': 'https://snapshot.ubuntu.com/ubuntu/20260922T090000Z/pool/universe/libs/libssh2/libssh2-1_1.10.0-3ubuntu0.1_amd64.deb',
         'sha256': '349febf164139d7b0433e16cfb91b763bc1a87c806b1fa9e584ac57e827f9d71',
         'bytes': 109942,
     },
@@ -120,6 +129,8 @@ def checked_file(path, expected=None):
 
 def approved_input(entry):
     name = safe_name(entry.get('filename'))
+    if name == DOP_SOURCE_SIDECAR['filename']:
+        return all(entry.get(key) == value for key, value in DOP_SOURCE_SIDECAR.items())
     pin = COMPATIBILITY_INPUT_PINS.get(name)
     if pin:
         return all(entry.get(key) == value for key, value in pin.items())
@@ -206,11 +217,18 @@ def inspect_package(path, variant, stage=None):
         return read_payload(stream, stage, variant == 'arch')
 
 
-def fetch_input(entry, directory):
+def fetch_input(entry, directory, runtime_bundles=None):
     name = safe_name(entry['filename'])
     require(PurePosixPath(name).name == name, 'Input filename must be a basename')
     require(approved_input(entry), 'Unapproved runtime input origin or pin')
     target = directory / name
+    if entry.get('delivery') == 'private-runtime-bundle':
+        require(runtime_bundles is not None,
+                'The pinned DoP source sidecar must be supplied with the private runtime bundles')
+        source = checked_file(Path(runtime_bundles) / name, entry)
+        shutil.copyfile(source, target)
+        target.chmod(0o644)
+        return checked_file(target, entry)
     if target.exists() or target.is_symlink():
         return checked_file(target, entry)
     temporary = directory / (name + '.part')
@@ -250,6 +268,12 @@ def source_material_records(sources):
         require(isinstance(entry, dict), 'Invalid corresponding source record')
         name = safe_name(entry.get('filename'))
         require(PurePosixPath(name).name == name, 'Source material filename must be a basename')
+        if name == DOP_SOURCE_SIDECAR['filename']:
+            require(all(entry.get(key) == value for key, value in DOP_SOURCE_SIDECAR.items()),
+                    'Unapproved DoP corresponding-source sidecar identity')
+            rows.append({key: DOP_SOURCE_SIDECAR[key]
+                         for key in ('filename', 'sha256', 'bytes', 'delivery')})
+            continue
         expected_url = 'https://github.com/tiagoalam/Sonante/releases/download/v0.5.5/' + name
         pin = COMPATIBILITY_INPUT_PINS.get(name)
         if pin is not None:
@@ -309,12 +333,12 @@ def compatibility_specs(inputs, variant):
 
 
 def write_source_materials_manifest(output, sources, verified_inputs):
-    """Record pinned public source inputs without duplicating large downloads."""
+    """Record hash-pinned source inputs without duplicating large downloads."""
     rows = source_material_records(sources)
     for entry in rows:
         checked_file(verified_inputs / entry['filename'], entry)
     manifest = {'schema': 1,
-                'delivery': 'Pinned public release download; SHA256 and byte length verified during assembly.',
+                'delivery': 'Each source input is pinned by SHA256 and byte length; the DoP runtime source sidecar is supplied with the private runtime bundle.',
                 'sources': rows}
     path = output / 'SOURCE-MATERIALS.json'
     path.write_text(json.dumps(manifest, indent=2) + '\n')
@@ -393,6 +417,58 @@ def descriptor_files(descriptor):
     return files
 
 
+def verify_runtime_payload_manifest(stage, descriptor, payload):
+    """Check the final admitted runtime profile and its pinned documentation."""
+    pins = descriptor_files(descriptor)
+    runtime = stage / RUNTIME
+    expected_paths = {RUNTIME + name for name in pins}
+    payload_paths = {name for name in payload if name.startswith(RUNTIME)}
+    actual_paths = {str(path.relative_to(stage)) for path in runtime.rglob('*') if path.is_file()}
+    require(actual_paths == expected_paths and payload_paths == expected_paths,
+            'Runtime payload manifest file set differs from the admitted profile')
+    checked_paths = expected_paths
+    license_root = 'usr/share/licenses/sonante/runtimes/'
+    expected_licenses = {str(path.relative_to(stage)) for path in (stage / license_root).rglob('*') if path.is_file()}
+    payload_licenses = {name for name in payload if name.startswith(license_root)}
+    require(expected_licenses == payload_licenses,
+            'Runtime license payload file set differs from its profile manifest')
+    checked_paths |= expected_licenses
+    for name in ('usr/share/doc/sonante/PRIVATE_RUNTIME_SOURCES.txt',
+                 'usr/share/doc/sonante/runtime-inventory.json'):
+        require(name in payload, 'Runtime payload manifest omits ' + name)
+        checked_paths.add(name)
+    for name in checked_paths:
+        entry = payload.get(name)
+        require(isinstance(entry, dict), 'Runtime payload manifest omits ' + name)
+        path = stage / safe_name(name)
+        require(path.is_file() and entry.get('sha256') == digest(path)
+                and entry.get('bytes') == path.stat().st_size
+                and entry.get('mode') == (path.stat().st_mode & 0o7777),
+                'Runtime payload manifest hash/size/mode mismatch: ' + name)
+        if name.startswith(RUNTIME):
+            relative = name[len(RUNTIME):]
+            require(entry['sha256'] == pins[relative],
+                    'Runtime payload hash differs from the admitted descriptor: ' + name)
+
+
+def verify_runtime_candidate_bundle(stage, descriptor, sources):
+    """Require a separately staged, complete private runtime matching the target pins."""
+    stage = Path(stage)
+    require(stage.is_dir() and not stage.is_symlink(), 'Private runtime candidate stage missing')
+    verifier_path = ROOT / 'scripts/verify-private-runtime-stage.py'
+    spec = importlib.util.spec_from_file_location('verify_private_runtime_candidate', verifier_path)
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    verifier.verify(stage)
+    verify_runtime(stage, descriptor)
+    inventory = json.loads((stage / 'usr/share/doc/sonante/runtime-inventory.json').read_text())
+    sidecars = [inventory['source_sidecar'], *inventory.get('additional_source_sidecars', [])]
+    for sidecar in sidecars:
+        require(any(all(source.get(key) == sidecar.get(key) for key in ('filename', 'sha256', 'bytes'))
+                    for source in sources), 'Runtime source sidecar is absent from packaged source inputs')
+    return stage / RUNTIME / 'mpd-direct'
+
+
 def compatibility_package_members(package, entry):
     """Read two pinned regular files from a .deb without extracting links or special files."""
     checked_file(package, entry)
@@ -463,28 +539,42 @@ def verify_compatibility_elf(path, entry):
 
 
 def reconcile_runtime_profile(stage, files, variant, baseline_descriptor, target_descriptor,
-                              compatibility_libraries=(), compatibility_inputs=None):
-    """Apply only the reviewed Nettle and pinned compatibility-library profile deltas."""
+                              compatibility_libraries=(), compatibility_inputs=None,
+                              runtime_candidate=None, source_rows=()):
+    """Apply the reviewed runtime overlay and one explicitly pinned Direct upgrade."""
     verify_runtime(stage, baseline_descriptor)
     baseline = descriptor_files(baseline_descriptor)
     target = descriptor_files(target_descriptor)
     removed = set(baseline) - set(target)
     added = set(target) - set(baseline)
     changed = {name for name in set(baseline) & set(target) if baseline[name] != target[name]}
+    direct_changed = baseline.get('mpd-direct') != target.get('mpd-direct')
+    if direct_changed:
+        require(baseline.get('mpd-direct') == MPD_DIRECT_BASELINE_SHA256
+                and target.get('mpd-direct') == MPD_DIRECT_DOP_SHA256,
+                'Unapproved MPD Direct identity transition')
+        require(runtime_candidate is not None,
+                'The homologated MPD Direct runtime bundle is required for this profile')
     compatibility_files = {entry['runtime_path']: entry['library_sha256']
                            for entry in compatibility_libraries}
     compatibility_inputs = compatibility_inputs or {}
+    expected_changed = ({'manifest.json'} if baseline_descriptor != target_descriptor else set())
+    if direct_changed:
+        expected_changed.add('mpd-direct')
     if variant == 'ubuntu':
         require(removed == {'lib/libnettle.so.8'} and added == set(compatibility_files)
-                and changed == {'manifest.json'},
+                and changed == expected_changed,
                 'Ubuntu runtime profile differs beyond the reviewed compatibility overlay')
     elif variant == 'arch':
         require(not removed and added == set(compatibility_files)
-                and changed == ({'manifest.json'} if compatibility_files else set()),
+                and changed == (expected_changed if compatibility_files or direct_changed else set()),
                 'Arch runtime profile differs beyond the reviewed compatibility overlay')
     else:
-        require(not compatibility_libraries and not removed and not added and not changed,
+        require(not compatibility_libraries and not removed and not added and changed == expected_changed,
                 'Fedora runtime profile must remain byte-identical to its baseline')
+    candidate_direct = None
+    if direct_changed:
+        candidate_direct = verify_runtime_candidate_bundle(runtime_candidate, target_descriptor, source_rows)
     runtime = stage / RUNTIME
     for name in removed:
         checked_file(runtime / safe_name(name)).unlink()
@@ -516,10 +606,18 @@ def reconcile_runtime_profile(stage, files, variant, baseline_descriptor, target
         for path, value in [(RUNTIME + entry['runtime_path'], runtime_path),
                             (entry['license_destination'], license_path)]:
             files[path] = {'sha256': digest(value), 'bytes': value.stat().st_size, 'mode': 0o644}
+    if candidate_direct is not None:
+        direct_path = runtime / 'mpd-direct'
+        shutil.copyfile(checked_file(candidate_direct), direct_path)
+        direct_path.chmod(0o755)
+        files[RUNTIME + 'mpd-direct'] = {
+            'sha256': digest(direct_path), 'bytes': direct_path.stat().st_size, 'mode': 0o755,
+        }
     verify_runtime(stage, target_descriptor)
 
 
-def update_runtime_inventory(stage, files, variant, compatibility_libraries):
+def update_runtime_inventory(stage, files, variant, compatibility_libraries, target_descriptor,
+                             runtime_candidate=None):
     path = stage / 'usr/share/doc/sonante/runtime-inventory.json'
     inventory = json.loads(path.read_text())
     require(isinstance(inventory.get('system_libraries'), list)
@@ -528,6 +626,15 @@ def update_runtime_inventory(stage, files, variant, compatibility_libraries):
     system_libraries = {library for entry in compatibility_libraries
                         for library in entry.get('system_libraries', [])}
     inventory['system_libraries'] = sorted(set(inventory['system_libraries']) | system_libraries)
+    inventory['runtime_sha256'] = json.loads(target_descriptor)['binaries']
+    if runtime_candidate is not None:
+        source_inventory = json.loads(
+            (Path(runtime_candidate) / 'usr/share/doc/sonante/runtime-inventory.json').read_text())
+        inventory['source_sidecar'] = source_inventory['source_sidecar']
+        if 'additional_source_sidecars' in source_inventory:
+            inventory['additional_source_sidecars'] = source_inventory['additional_source_sidecars']
+        else:
+            inventory.pop('additional_source_sidecars', None)
     if variant == 'ubuntu':
         inventory['system_libraries'] = sorted(set(inventory['system_libraries']) | {'libnettle.so.8'})
         inventory['arch_packages'] = sorted(set(inventory['arch_packages']) | {'nettle'})
@@ -881,7 +988,7 @@ def source_archive(output, identity, revision, descriptor=None):
     return name
 
 
-def assemble(variant, inputs, candidates, work, output, identity, revision):
+def assemble(variant, inputs, candidates, work, output, identity, revision, runtime_candidate=None):
     entry = inputs['packages'][variant]
     base = checked_file(work.parent / 'inputs' / entry['filename'], entry)
     task = work / variant
@@ -901,6 +1008,14 @@ def assemble(variant, inputs, candidates, work, output, identity, revision):
     require(descriptor_path.startswith('packaging/'), 'Invalid descriptor source path')
     descriptor = checked_file(ROOT / descriptor_path).read_bytes()
     require(hashlib.sha256(descriptor).hexdigest() == entry['descriptor_sha256'], 'Runtime descriptor pin changed')
+    payload_manifest = None
+    if 'runtime_payload_manifest' in entry:
+        payload_path = safe_name(entry['runtime_payload_manifest'])
+        require(payload_path.startswith('packaging/'), 'Invalid runtime payload manifest source path')
+        payload_bytes = checked_file(ROOT / payload_path).read_bytes()
+        require(hashlib.sha256(payload_bytes).hexdigest() == entry.get('runtime_payload_manifest_sha256'),
+                'Runtime payload manifest pin changed')
+        payload_manifest = json.loads(payload_bytes)
     baseline_path = safe_name(entry['baseline_descriptor'])
     require(baseline_path.startswith('packaging/'), 'Invalid baseline descriptor source path')
     baseline_descriptor = checked_file(ROOT / baseline_path).read_bytes()
@@ -910,11 +1025,18 @@ def assemble(variant, inputs, candidates, work, output, identity, revision):
     compatibility_inputs = {entry['filename']: work.parent / 'inputs' / entry['filename']
                             for entry in compatibility_libraries}
     reconcile_runtime_profile(stage, files, variant, baseline_descriptor, descriptor,
-                              compatibility_libraries, compatibility_inputs)
-    if variant in {'ubuntu', 'arch'}:
-        update_runtime_inventory(stage, files, variant, compatibility_libraries)
+                              compatibility_libraries, compatibility_inputs,
+                              runtime_candidate, inputs['sources'])
+    if payload_manifest is None:
+        require(json.loads(baseline_descriptor)['binaries']['mpd-direct']
+                == json.loads(descriptor)['binaries']['mpd-direct'],
+                'A changed MPD Direct identity requires a pinned runtime payload manifest')
+    update_runtime_inventory(stage, files, variant, compatibility_libraries, descriptor,
+                             runtime_candidate)
     inventory = json.loads((stage / 'usr/share/doc/sonante/runtime-inventory.json').read_text())
     require(inventory['distribution_ready'] and not inventory['source_trees_installed'], 'Runtime distribution record is incomplete')
+    require(inventory.get('runtime_sha256') == json.loads(descriptor)['binaries'],
+            'Runtime inventory hashes differ from the admitted descriptor')
     sidecars = [inventory['source_sidecar'], *inventory.get('additional_source_sidecars', [])]
     for source in sidecars:
         require(any(all(value[key] == source[key] for key in ['filename', 'sha256', 'bytes']) for value in inputs['sources']), 'Runtime corresponding-source identity missing')
@@ -947,6 +1069,7 @@ def assemble(variant, inputs, candidates, work, output, identity, revision):
     (stage / 'usr/bin/sonante').chmod(0o755)
     updates = {'usr/share/licenses/sonante/LICENSE': 'LICENSE', 'usr/share/doc/sonante/AUTHORS': 'AUTHORS',
                'usr/share/doc/sonante/THIRD_PARTY_NOTICES': 'THIRD_PARTY_NOTICES',
+               'usr/share/doc/sonante/PRIVATE_RUNTIME_SOURCES.txt': 'packaging/PRIVATE_RUNTIME_SOURCES.txt',
                'usr/share/applications/sonante.desktop': 'sonante-arch/sonante.desktop',
                **{'usr/share/icons/hicolor/' + size + '/apps/sonante.png': 'src-tauri/icons/' + icon
                   for size, icon in [('32x32', '32x32.png'), ('128x128', '128x128.png'), ('256x256', '128x128@2x.png'), ('512x512', 'icon.png')]}}
@@ -954,6 +1077,10 @@ def assemble(variant, inputs, candidates, work, output, identity, revision):
         require(name in files, 'Missing application presentation/license file')
         shutil.copyfile(checked_file(ROOT / source), stage / name)
         (stage / name).chmod(0o644)
+    # The payload manifest pins the completed profile. Validate after the
+    # inventory is regenerated and the repository's source notice is installed.
+    if payload_manifest is not None:
+        verify_runtime_payload_manifest(stage, descriptor, payload_manifest)
     elf = {}
     for name in files:
         path = stage / name
@@ -966,7 +1093,9 @@ def assemble(variant, inputs, candidates, work, output, identity, revision):
     receipt = {'schema': 1, 'version': identity['version'], 'revision': revision, 'variant': variant,
                'source_commit': identity['commit'], 'source_tree': identity['tree'],
                'base_installer_sha256': entry['sha256'], 'application_sha256': digest(app),
-               'compiled_descriptor_sha256': entry['descriptor_sha256'], 'runtime_pins_unchanged': True,
+               'compiled_descriptor_sha256': entry['descriptor_sha256'],
+               'runtime_pins_match_target_descriptor': True,
+               'updated_runtime_binaries': ['mpd-direct'],
                'minimum_glibc': glibc, 'ELF_files_checked': len(elf),
                'source_materials': source_materials,
                'sources': ['sonante-' + identity['version'] + '-' + revision + ('-fedora' if variant == 'fedora' else '') + '-sources.tar.gz']
@@ -975,9 +1104,9 @@ def assemble(variant, inputs, candidates, work, output, identity, revision):
     (stage / 'usr/share/doc/sonante/RELEASE-BUILD.json').write_text(json.dumps(receipt, indent=2) + '\n')
     (stage / 'usr/share/doc/sonante/RELEASE-BUILD.json').chmod(0o644)
     # Every immutable runtime/license must survive byte-for-byte, with no extras.
-    mutable = set(updates) | {'usr/bin/sonante', 'usr/share/doc/sonante/RELEASE-BUILD.json'}
-    if variant in {'ubuntu', 'arch'}:
-        mutable.add('usr/share/doc/sonante/runtime-inventory.json')
+    mutable = set(updates) | {'usr/bin/sonante', 'usr/share/doc/sonante/RELEASE-BUILD.json',
+                              'usr/share/doc/sonante/runtime-inventory.json',
+                              RUNTIME + 'mpd-direct'}
     expected = {}
     require({str(p.relative_to(stage)) for p in stage.rglob('*') if p.is_file()} == files.keys(), 'Unexpected staged payload')
     for name, previous in files.items():
@@ -1038,6 +1167,8 @@ def main():
     parser.add_argument('--work-dir', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--revision', default='1')
+    parser.add_argument('--runtime-bundles', type=Path,
+                        help='Verified runtime stages by ubuntu/fedora/arch; required when Direct identity changes')
     parser.add_argument('--variant', action='append', choices=VARIANTS,
                         help='Assemble only this complete installer; repeat to select several. Default: all.')
     parser.add_argument('--source-commit',
@@ -1046,27 +1177,40 @@ def main():
     variants = selected_variants(args.variant)
     require(re.fullmatch('[1-9][0-9]{0,3}', args.revision), 'Invalid package revision')
     identity = source_identity(args.source_commit)
+    inputs = json.loads((ROOT / 'packaging/complete-packages.json').read_text())
+    selected_packages, selected_source_rows = inputs_for_variants(inputs, variants)
+    runtime_update = any(
+        json.loads((ROOT / inputs['packages'][variant]['baseline_descriptor']).read_text())['binaries']['mpd-direct']
+        != json.loads((ROOT / inputs['packages'][variant]['descriptor']).read_text())['binaries']['mpd-direct']
+        for variant in variants
+    )
+    runtime_bundles = args.runtime_bundles.resolve() if args.runtime_bundles else None
+    require(not runtime_update or runtime_bundles is not None,
+            'A pinned --runtime-bundles directory is required for the MPD Direct update')
+    if runtime_bundles is not None:
+        require(not runtime_bundles.is_relative_to(ROOT) and runtime_bundles.is_dir(),
+                'Private runtime bundle input must be an existing directory outside the source checkout')
     work, output = args.work_dir.resolve(), args.output.resolve()
     require(not work.exists() and not output.exists(), 'Use fresh work/output directories; prior attempts are preserved')
     require(not work.is_relative_to(ROOT) and not output.is_relative_to(ROOT), 'Build outside the source checkout')
     work.mkdir(parents=True, mode=0o755)
     output.mkdir(parents=True, mode=0o755)
-    inputs = json.loads((ROOT / 'packaging/complete-packages.json').read_text())
-    selected_packages, selected_source_rows = inputs_for_variants(inputs, variants)
     compatibility_by_variant = {variant: compatibility_specs(inputs, variant) for variant in variants}
     directory = work / 'inputs'
     directory.mkdir(mode=0o755)
     selected_sources = {entry['filename']: entry for entry in selected_source_rows}
     fetch_entries = list(selected_packages.values()) + list(selected_sources.values())
     for entry in fetch_entries:
-        fetch_input(entry, directory)
+        fetch_input(entry, directory, runtime_bundles)
     receipts = []
     tasks = work / 'build'
     tasks.mkdir(mode=0o755)
     for variant in variants:
         variant_inputs = {'packages': selected_packages, 'sources': list(selected_sources.values()),
                           'compatibility_libraries': compatibility_by_variant[variant]}
-        receipts.append(assemble(variant, variant_inputs, args.candidates.resolve(), tasks, output, identity, args.revision))
+        runtime_candidate = runtime_bundles / variant if runtime_bundles is not None else None
+        receipts.append(assemble(variant, variant_inputs, args.candidates.resolve(), tasks, output,
+                                 identity, args.revision, runtime_candidate))
     if any(variant != 'fedora' for variant in variants):
         source_archive(output, identity, args.revision)
     if 'fedora' in variants:
@@ -1083,4 +1227,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:2] == ['distribution']:
+        import distribution_packages
+        distribution_packages.main(sys.argv[2:], sys.modules[__name__])
+    else:
+        main()

@@ -12,3 +12,20 @@ export function sqliteFavoriteArtworkIdentity(
 export function localAlbumArtworkIdentity(album: Pick<LocalAlbum, "id" | "folder_path">): string {
   return JSON.stringify([album.id, album.folder_path]);
 }
+
+/** Resolves a Local album favorite only through its stored catalog identity. */
+export function localAlbumForFavorite(
+  favorite: Pick<FavoriteAlbum, "id" | "source" | "path_or_key">,
+  albums: readonly LocalAlbum[],
+  sqliteBacked: boolean,
+): LocalAlbum | null {
+  const sqliteIdentity = sqliteFavoriteArtworkIdentity(favorite, sqliteBacked);
+  if (sqliteIdentity) return albums.find(album => localAlbumArtworkIdentity(album) === sqliteIdentity) ?? null;
+  if (sqliteBacked) return null;
+
+  const exactIdentity = albums.filter(album => album.id === favorite.id && album.folder_path === favorite.path_or_key);
+  if (exactIdentity.length === 1) return exactIdentity[0];
+  if (exactIdentity.length > 1) return null;
+  const samePath = albums.filter(album => album.folder_path === favorite.path_or_key);
+  return samePath.length === 1 ? samePath[0] : null;
+}

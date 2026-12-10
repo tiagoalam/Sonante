@@ -18,7 +18,7 @@ A modern, open-source music player for enjoying your own albums, Plex and Navidr
 
 </div>
 
-**Sonante 0.7.4 is now the latest public release.** [Download the Linux packages](https://github.com/tiagoalam/Sonante/releases/tag/v0.7.4) and verify their checksums before installation.
+**0.8.2 internal validation candidate — not published.** Package qualification is pending. The latest public release remains [v0.7.4](https://github.com/tiagoalam/Sonante/releases/tag/v0.7.4).
 
 ## More music. Less searching.
 
@@ -49,7 +49,7 @@ Some features are specific to certain music sources or interface modes. [See all
 
 ## Download Sonante
 
-**The latest public Linux release is [v0.7.4](https://github.com/tiagoalam/Sonante/releases/tag/v0.7.4).**
+**The latest Linux release is v0.7.4.**
 
 [**Get the latest release for Linux**](https://github.com/tiagoalam/Sonante/releases/latest)
 
@@ -95,6 +95,7 @@ Please review logs and screenshots before posting them publicly, and remove any 
 Sonante is built with React, TypeScript, Tauri and Rust. Linux playback uses a supervised private MPD engine and ALSA.
 
 - [Detailed Linux guide, requirements and source builds](docs/LINUX_GUIDE.md)
+- [Development, profile and Tauri build rules](docs/LOCAL_TESTING.md#execução-interativa-do-aplicativo)
 - [UPnP receiver](docs/UPNP_RECEIVER.md)
 - [Remote-control API](docs/remote-control-api.md)
 - [Gapless validation notes](docs/GAPLESS_VALIDATION.md)

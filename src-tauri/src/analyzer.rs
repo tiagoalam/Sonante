@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const LEVEL_EVENT: &str = "now-playing://audio-level";
@@ -32,6 +32,8 @@ pub struct AudioLevelFrame {
     pub left_peak: f32,
     pub right_peak: f32,
     pub spectrum: Vec<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pcm_read_at_ms: Option<u64>,
 }
 
 struct SpectrumAnalyzer {
@@ -605,10 +607,13 @@ fn read_pcm(
                     println!("[Analyzer] First PCM bytes received ({} bytes).", count);
                     logged_first_bytes = true;
                 }
+                let pcm_read_at_ms = SystemTime::now().duration_since(UNIX_EPOCH).ok()
+                    .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok());
                 pending.extend_from_slice(&chunk[..count]);
                 while pending.len() >= window_bytes {
                     let mut frame = calculate_levels(&pending[..window_bytes]);
                     frame.spectrum = spectrum_analyzer.analyze_pcm(&pending[..window_bytes]);
+                    frame.pcm_read_at_ms = pcm_read_at_ms;
                     pending.drain(..window_bytes);
                     if let Some(window) = app.get_webview_window(&owner.host) {
                         match window.emit(
@@ -694,6 +699,7 @@ fn calculate_levels(bytes: &[u8]) -> AudioLevelFrame {
         left_peak: peaks[0],
         right_peak: peaks[1],
         spectrum: Vec::new(),
+        pcm_read_at_ms: None,
     }
 }
 
@@ -2215,6 +2221,7 @@ mod tests {
                 left_peak: 0.0,
                 right_peak: 0.0,
                 spectrum: Vec::new(),
+                pcm_read_at_ms: None,
             }
         );
     }

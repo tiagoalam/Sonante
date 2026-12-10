@@ -57,7 +57,10 @@ test("About exposes a keyboard-accessible, discreet sponsor action through Tauri
   assert.match(button.props.className, /text-\[11px\]/);
   await button.props.onClick();
   assert.deepEqual(opened.urls, ["https://github.com/sponsors/tiagoalam"]);
-  assert.match(readFileSync(new URL("../src-tauri/capabilities/default.json", import.meta.url), "utf8"), /"opener:default"/);
+  const capability = JSON.parse(readFileSync(new URL("../src-tauri/capabilities/default.json", import.meta.url), "utf8"));
+  assert.ok(capability.permissions.includes("opener:allow-open-url"));
+  assert.ok(capability.permissions.includes("opener:allow-default-urls"));
+  assert.ok(!capability.permissions.includes("opener:default"), "external opening stays on the scoped permission");
 });
 
 test("About reports external opener failure without affecting the dialog", async () => {

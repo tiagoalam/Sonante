@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   albumsForPlexArtist,
   derivePlexArtists,
+  plexAlbumArtistTarget,
   plexArtistBucketFirstIndices,
   sortPlexArtists,
 } from "./plexArtistNavigation.ts";
@@ -31,6 +32,24 @@ test("keeps different rating keys separate even when names match", () => {
     { id: "rating:a", albumCount: 1 },
     { id: "rating:b", albumCount: 1 },
   ]);
+});
+
+test("Plex album artist navigation preserves native key and server/library context", () => {
+  assert.deepEqual(plexAlbumArtistTarget({
+    ...album("album-1", "Phoenix", "artist-7"),
+    server_id: "server-a",
+    library_id: "section-4",
+  }), {
+    rating_key: "artist-7",
+    name: "Phoenix",
+    server_id: "server-a",
+    library_id: "section-4",
+  });
+});
+
+test("Plex album navigation does not resolve an artist from its display name", () => {
+  assert.equal(plexAlbumArtistTarget(album("album-1", "Phoenix")), null);
+  assert.equal(plexAlbumArtistTarget(album("album-2", "Phoenix", "   ")), null);
 });
 
 test("groups missing rating keys by normalized name with deterministic display", () => {

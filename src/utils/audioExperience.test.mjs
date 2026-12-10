@@ -108,3 +108,10 @@ test("EQ page availability is based only on a verified runtime or confirmed rout
  assert.equal(equalizerIsActive(null,confirmedProjection),true);
  assert.equal(equalizerIsActive(null,{...confirmedProjection,route:{...confirmedProjection.route,state:"uncertain",confirmed:null}}),false);
 });
+
+test("coordinated mode wins over cached DSP and displays the confirmed recovery", () => {
+  const staleEq = {phase:"active",verified:true,in_path:true};
+  assert.equal(helper.equalizerIsActive(staleEq, { ...projection(), coordinatedMode:{confirmed:null} }), false);
+  assert.equal(helper.equalizerIsActive(staleEq, { ...projection(), operation:"failed", coordinatedMode:{confirmed:"direct"} }), false);
+  assert.equal(helper.equalizerIsActive(null, { ...projection(), coordinatedMode:{confirmed:"equalizer"} }), true);
+});

@@ -94,6 +94,7 @@ export function thumbnailFromLoadedImage(image: HTMLImageElement,
 export class LocalAlbumThumbnails {
   private context: string | null = null;
   private folders: readonly string[] | null = null;
+  private persistenceEnabled = true;
   private generation = 0;
   private images = new Map<string, string>();
   private ranks = new Map<string, number>();
@@ -122,6 +123,7 @@ export class LocalAlbumThumbnails {
   }
 
   setContext(folders: readonly string[]): void {
+    if (!this.persistenceEnabled) return;
     const previous = this.folders;
     if (previous !== null && folders.length === previous.length && folders.every((folder, i) => folder === previous[i])) return;
     this.cancelScheduled?.(); this.cancelScheduled = undefined; this.pending = null;
@@ -131,6 +133,16 @@ export class LocalAlbumThumbnails {
     this.context = localAlbumPresentationContext(folders);
     this.stats.restore = this.restore();
     this.report("restore");
+  }
+
+  /** Disable the legacy localStorage image cache without deleting its data. */
+  setPersistenceEnabled(enabled: boolean): void {
+    if (this.persistenceEnabled === enabled) return;
+    this.persistenceEnabled = enabled;
+    this.cancelScheduled?.(); this.cancelScheduled = undefined; this.pending = null;
+    this.cancelDiagnostic?.(); this.cancelDiagnostic = undefined;
+    this.generation++; this.context = null; this.folders = null; this.images.clear(); this.ranks.clear();
+    this.observedInitial.clear(); this.capturedImages = new WeakMap(); this.stats = this.emptyStats();
   }
 
   private restore(): RestoreReason {
@@ -171,7 +183,7 @@ export class LocalAlbumThumbnails {
   // Only the DEV observer calls this effect for mounted cards near the start.
   // It changes finite RAM counters, never cache storage or product admission.
   observeInitialCard(album: LocalAlbum): void {
-    if (!this.emit || this.observedInitial.size >= MAX_THUMBNAILS || (this.ranks.get(album.id) ?? MAX_THUMBNAILS) >= MAX_THUMBNAILS || this.observedInitial.has(album.id)) return;
+    if (!this.persistenceEnabled || !this.emit || this.observedInitial.size >= MAX_THUMBNAILS || (this.ranks.get(album.id) ?? MAX_THUMBNAILS) >= MAX_THUMBNAILS || this.observedInitial.has(album.id)) return;
     this.observedInitial.add(album.id); this.stats.initial_cards++;
     if (this.get(album)) this.stats.initial_hits++; else this.stats.initial_misses++;
     this.scheduleDiagnostic();
@@ -179,10 +191,11 @@ export class LocalAlbumThumbnails {
 
   get(album: LocalAlbum): string | null {
     const key = albumKey(album);
-    return this.context !== null && key !== null ? this.images.get(key) ?? null : null;
+    return this.persistenceEnabled && this.context !== null && key !== null ? this.images.get(key) ?? null : null;
   }
 
   capture(album: LocalAlbum, image: HTMLImageElement, current: () => boolean, trigger: Trigger = "on_load"): void {
+    if (!this.persistenceEnabled) return;
     if (trigger === "already_complete") this.stats.already_complete++; else this.stats.on_load++;
     if (this.context === null) { this.reject("context"); return; }
     if (!current()) { this.reject("admission"); return; }

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.2 — validation candidate (not yet released)
+
+- Coordinate Direct and Equalizer transitions, with unified audio preferences and confirmed route feedback.
+- Add customizable Appliance shortcuts, recent and favorite albums across sources, and Local library maintenance and trash controls.
+- Improve analyzer cadence and idle behavior. ARM64 runtime validation and release packaging remain separate steps.
+
+## 0.8.1 — validation candidate (not yet released)
+
+- Consolidate Sonante Remote web and Android clients with Desktop 0.8.1 for local homologation. The Android Remote remains version 0.1.0.
+- Keep this checkpoint unpublished; package validation and any public release remain separate steps.
+
 ## 0.7.4
 
 - Strengthen Shared, Direct and Shared+EQ transitions with session-identified DSP failure handling, cancellation, FIFO ownership, and coordinated MPD/CamillaDSP cleanup with recoverable shutdown.
@@ -8,14 +19,16 @@
 - Improve album-grid thumbnails to up to 512 pixels at JPEG quality 88%, without enlarging smaller originals.
 - Improve playback controls, seeking, SQLite-backed album actions and saved favorites; harden Plex credential handling across redirects and external authentication URLs.
 - Remove Rust dead-code warnings from helpers used only by tests.
+- Prepare the 0.7.4 version metadata and distribution contracts; this version was subsequently published as v0.7.4.
 
 ## 0.7.3 — validation candidate (not published)
 
 - Prepare the 0.7.3 version metadata and distribution contracts for qualification. No package, tag, or release is published in this step.
 
-## 0.7.2
+## 0.7.2 — validation candidate (not published)
 
 - Add WavPack and WavPack/CUE catalog support, Subsonic/OpenSubsonic sources, personal collections, and the album carousel.
+- Prepare the 0.7.2 package metadata and private candidate gates. No package, tag, or release is published in this step.
 
 ## 0.7.0 — homologation candidate (not published)
 

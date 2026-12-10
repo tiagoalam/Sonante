@@ -14,6 +14,7 @@ import { nowPlayingLayout, type NowPlayingLayout, type PsychoPlacement } from ".
 import { NowPlayingImmersive } from "./NowPlayingImmersive";
 import { SleepTimerControl } from "./SleepTimerControl";
 import { TrackLyrics } from "./TrackLyrics";
+import { playbackNoticePresentation } from "../utils/playbackNoticePresentation";
 import "./nowPlaying.css";
 
 export interface NowPlayingPresentationProps {
@@ -29,12 +30,14 @@ export interface NowPlayingPresentationProps {
   onDetach?: () => void;
   onReincorporate?: () => void;
   onNavigate?: (view: "album" | "artist") => void;
+  onOpenAudioSettings?: () => void;
   levels: AudioLevelFrame;
   fullscreen: boolean;
   queueOpen: boolean;
   queue: React.ReactNode;
   optionsControls?: React.ReactNode;
   analyzerAvailable: boolean;
+  analyzerFailed?: boolean;
   analyzerInactiveLabel: string;
   analyzerInactiveHelp?: string;
   controlFailed: boolean;
@@ -72,6 +75,12 @@ export const NowPlayingPresentation: React.FC<NowPlayingPresentationProps> = pro
     || (available && status?.state === "play"
       && (playbackDiagnostic?.code === "output_busy" || playbackDiagnostic?.code === "output_unavailable"))
     ? null : playbackDiagnostic;
+  const playbackNoticeView = playbackNoticePresentation(
+    playbackNotice,
+    props.snapshot?.route?.mode,
+    status?.current_media?.kind,
+    props.snapshot?.selectedOutputName,
+  );
   const interactive = available && !props.controlsDisabled;
   const isRadio = status?.current_media?.kind === "radio";
   const progressPosition = props.isSeeking ? props.seekValue : status?.elapsed ?? 0;
@@ -144,7 +153,10 @@ export const NowPlayingPresentation: React.FC<NowPlayingPresentationProps> = pro
               </div>
               {layout === "lyrics" && <TrackLyrics track={status} />}
               {!available && <p role="status" className="np-notice">{t(health?.state === "unavailable" ? "player.engineUnavailable" : "player.engineTransitioning")}{hasTrack && ` · ${t("player.lastKnown")}`}</p>}
-              {playbackNotice && <p role="alert" className="np-error">{t(status.current_media?.kind === "navidrome" && playbackNotice.code === "format_unsupported" ? "navidrome.streamError" : isRadio && playbackNotice.code === "format_unsupported" ? "radio.directError" : `player.playbackError.${playbackNotice.code}`)}</p>}
+              {playbackNotice && playbackNoticeView && <div role="alert" className="np-error">
+                <p>{t(playbackNoticeView.key, playbackNoticeView.values)}</p>
+                {playbackNoticeView.openAudioSettings && props.onOpenAudioSettings && <button type="button" onClick={props.onOpenAudioSettings}>{t("player.openAudioSettings")}</button>}
+              </div>}
               {props.controlFailed && <p role="alert" className="np-error">{t("nowPlaying.controlFailed")}</p>}
               {layout === "sleeve" && hasTrack && <div className="np-sleeve-notes">
                 <span className="np-notes-label">{t("nowPlaying.look.recordDetails")}</span>
@@ -156,6 +168,7 @@ export const NowPlayingPresentation: React.FC<NowPlayingPresentationProps> = pro
                 </dl>
               </div>}
               {layout === "audiophile" && <VisualizerPanel levels={props.levels} active={Boolean(props.analyzerAvailable && available && status.state === "play")}
+                showUnavailable={health?.state === "unavailable" || (available && status.state === "play" && !props.analyzerAvailable && !!props.analyzerFailed)}
                 inactiveLabel={visualizerMessage.label} inactiveHelp={visualizerMessage.help} artworkTrack={status} fullscreen={props.fullscreen} compact={simpleMode} />}
               <div className="np-progress">
                 <div className="np-progress-control">
