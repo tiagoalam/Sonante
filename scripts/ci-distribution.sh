@@ -19,7 +19,13 @@ case "$phase" in
         features=custom-protocol
         if [[ $target == arch-x86_64 ]]; then features+=,arch-runtime-profile; fi
         export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/repo/src-tauri/target
+        for tool in git cargo rustc node npm pkg-config cc python3 readelf ldd tar; do
+            command -v "$tool" >/dev/null
+        done
+        pkg-config --exists openssl
         pkg-config --atleast-version=2.40 webkit2gtk-4.1
+        python3 scripts/ci-distribution.py preflight "$target" /work/inputs /work/preflight
+        rm -rf /work/preflight
         npm ci
         npm run tauri -- build --no-bundle --features "$features" -- --locked
         cargo build --manifest-path src-tauri/Cargo.toml --release --locked \

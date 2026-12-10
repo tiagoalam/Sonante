@@ -89,6 +89,15 @@ jobs:
           compression-level: 0
           retention-days: 14
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure() && inputs.phase == 'build'
+        with:
+          name: unapproved-build-diagnostics-${{ inputs.target }}
+          path: |
+            ${{ runner.temp }}/sonante-distribution/candidate/sonante
+            ${{ runner.temp }}/sonante-distribution/candidate/probe
+          retention-days: 3
+          if-no-files-found: ignore
       - name: Verify originating run and reviewed checkout
         if: inputs.phase == 'package'
         id: origin

@@ -6,14 +6,57 @@ import os
 from pathlib import Path
 import sys
 import tarfile
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 ci = importlib.import_module('ci-distribution')
 
 
 class DistributionCITest(unittest.TestCase):
+    def test_loader_checks_private_contexts_and_reports_all_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            soname = 'libpipewire-0.3.so.0'
+            mpd_provider = root / 'lib' / soname
+            camilla_provider = root / 'lib/camilla' / soname
+            for provider in (mpd_provider, camilla_provider):
+                provider.parent.mkdir(parents=True, exist_ok=True)
+                provider.write_bytes(b'provider')
+            paths = ['mpd-direct', 'mpd-eq', 'camilladsp',
+                     'lib/libpipewire-module-test.so',
+                     'lib/pipewire-0.3/module.so', 'lib/spa-0.2/plugin.so']
+            for name in paths:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'\x7fELF')
+            contexts = {}
+            failures = set()
+
+            def ldd(args, *, env, **kwargs):
+                path = args[1].relative_to(root).as_posix()
+                contexts[path] = env.get('LD_LIBRARY_PATH')
+                provider = (mpd_provider if path in paths[:4] else camilla_provider)
+                resolved = 'not found' if path in failures else str(provider)
+                return subprocess.CompletedProcess(args, 0, f'  {soname} => {resolved}\n')
+
+            with patch.object(ci.subprocess, 'run', side_effect=ldd), patch.object(ci.legacy, 'run'):
+                self.assertEqual(set(ci.loader_report(root)), set(paths))
+                self.assertEqual([contexts[name] for name in paths],
+                                 [None, None, str(camilla_provider.parent), str(mpd_provider.parent),
+                                  str(camilla_provider.parent), str(camilla_provider.parent)])
+                failures.update(paths[-2:])
+                with self.assertRaises(ValueError) as caught:
+                    ci.loader_report(root)
+                for name in failures:
+                    self.assertIn(name, str(caught.exception))
+                failures.clear()
+                camilla_provider.write_bytes(b'different provider')
+                with self.assertRaisesRegex(ValueError, 'camilladsp: .* expected'):
+                    ci.loader_report(root)
+
     def test_cargo_hard_link_outputs_are_copied_with_hash_and_single_link(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

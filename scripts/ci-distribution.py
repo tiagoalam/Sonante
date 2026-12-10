@@ -158,7 +158,13 @@ def unpack(archive, output):
                 path.chmod(0o755 if member.mode & 0o111 else 0o644)
 
 
-def loader_report(root):
+def loader_report(root, runtime_root=None):
+    runtime_root = (runtime_root or root).resolve()
+    camilla_lib = runtime_root / 'lib/camilla'
+    env_base = dict(os.environ)
+    for key in ('LD_LIBRARY_PATH', 'LD_PRELOAD', 'LD_AUDIT'):
+        env_base.pop(key, None)
+    errors = []
     report = {}
     for path in sorted(root.rglob('*')):
         if not path.is_file():
@@ -166,40 +172,66 @@ def loader_report(root):
         with path.open('rb') as stream:
             if stream.read(4) != b'\x7fELF':
                 continue
-        env = dict(os.environ)
-        env.pop('LD_LIBRARY_PATH', None)
-        if path.name == 'camilladsp':
-            env['LD_LIBRARY_PATH'] = str(path.parent / 'lib/camilla')
-        output = subprocess.check_output(['ldd', path], env=env, text=True)
-        if 'not found' in output:
-            raise ValueError(f'Unresolved ELF dependencies for {path}:\n{output}')
-        report[str(path.relative_to(root))] = {
-            'loader': output, 'dynamic': legacy.run('readelf', '-dW', path),
-            'versions': legacy.run('readelf', '-VW', path),
-        }
+        resolved_path = path.resolve()
+        relative = (resolved_path.relative_to(runtime_root)
+                    if resolved_path.is_relative_to(runtime_root) else None)
+        camilla = relative is not None and (
+            relative == Path('camilladsp') or relative.parts[:2] in (
+                ('lib', 'camilla'), ('lib', 'pipewire-0.3'), ('lib', 'spa-0.2')))
+        env = dict(env_base)
+        mpd_module = (relative is not None and relative.parent == Path('lib')
+                      and relative.name.startswith('libpipewire-module-'))
+        if camilla:
+            env['LD_LIBRARY_PATH'] = str(camilla_lib)
+        elif mpd_module:
+            # Standalone ldd lacks the MPD parent's inherited DT_RPATH.
+            env['LD_LIBRARY_PATH'] = str(runtime_root / 'lib')
+        result = subprocess.run(['ldd', path.absolute()], env=env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        output = result.stdout
+        if result.returncode or 'not found' in output:
+            errors.append(f'{path}: ldd status={result.returncode}\n{output}')
+        if relative is not None:
+            private = camilla_lib if camilla else runtime_root / 'lib'
+            for name, resolved in re.findall(r'^\s*(\S+) => (/\S+)', output, re.M):
+                expected = private / name
+                # MPD uses embedded ELF search paths. Camilla and its plugins
+                # inherit only the Camilla library directory from the supervisor.
+                actual = Path(resolved).resolve()
+                equivalent_pipewire = (camilla and name == 'libpipewire-0.3.so.0'
+                    and actual == runtime_root / 'lib' / name and expected.is_file()
+                    and legacy.digest(actual) == legacy.digest(expected))
+                if expected.is_file() and actual != expected.resolve() and not equivalent_pipewire:
+                    errors.append(f'{path}: {name} resolved to {resolved}, expected {expected}')
+        try:
+            report[str(path.relative_to(root))] = {
+                'loader': output, 'context': 'camilla' if camilla else 'mpd' if mpd_module else 'default',
+                'dynamic': legacy.run('readelf', '-dW', path),
+                'versions': legacy.run('readelf', '-VW', path),
+            }
+        except subprocess.CalledProcessError as error:
+            errors.append(f'{path}: {error}')
+    if errors:
+        raise ValueError('ELF dependency validation failed:\n' + '\n'.join(errors))
     return report
 
 
-def prepare(target, inputs, output, app, probe, commit):
+RUNTIME_PATH = Path('usr/lib/sonante/runtimes/v1')
+
+
+def stage_inputs(target, inputs, output):
     arch, profile = distribution.TARGETS[target]
     descriptor, manifest = distribution.runtime.descriptor(arch, profile)
     ledger = json.loads((PROFILES / 'REDISTRIBUTION-02-RECEIPTS-DRAFT.json').read_text())
     reviewed = ledger['targets'][target]
     output.mkdir()
-    app_copy = output / 'sonante'
-    probe_copy = output / 'probe'
-    build_output_copies = {
-        'application': copy_build_output(app, app_copy, 'application'),
-        'probe': copy_build_output(probe, probe_copy, 'probe'),
-    }
     materials = output / 'materials'
     materials.mkdir()
     receipt = {
         'schema': 1, 'target': target, 'manifest_sha256': hashlib.sha256(descriptor).hexdigest(),
-        'binaries': manifest['binaries'], 'application_sha256': legacy.digest(app_copy),
+        'binaries': manifest['binaries'],
         'materials': reviewed['materials'], 'source_archives': reviewed['source_archives'],
-        'notices': reviewed['notices'], 'source_commit': commit,
-        'probe_sha256': legacy.digest(probe_copy), 'build_output_copies': build_output_copies,
+        'notices': reviewed['notices'],
     }
     for name in receipt['materials']:
         shutil.copyfile(inputs / 'materials' / name, materials / name)
@@ -215,6 +247,39 @@ def prepare(target, inputs, output, app, probe, commit):
         pin = json.loads((ROOT / 'packaging/complete-packages.json').read_text())['packages'][baseline_target]
         legacy.checked_file(inputs / 'baseline', pin)
         shutil.copyfile(inputs / 'baseline', output / 'baseline')
+    distribution.stage_runtime(target, inputs / 'runtime', output / 'layout')
+    return arch, profile, descriptor, receipt
+
+
+def preflight(target, inputs, output):
+    output.mkdir()
+    staged = output / 'staged'
+    stage_inputs(target, inputs, staged)
+    report = loader_report(staged / 'layout' / RUNTIME_PATH)
+    (staged / 'elf-report.json').write_text(json.dumps(report, indent=2) + '\n')
+    archive = output / 'transport.tar'
+    subprocess.run(['tar', '-C', staged, '-cf', archive, '.'], check=True)
+    restored = output / 'restored'
+    unpack(archive, restored)
+    def inventory(root):
+        return {path.relative_to(root): (legacy.digest(path), path.stat().st_mode & 0o111)
+                for path in root.rglob('*') if path.is_file()}
+    if inventory(staged) != inventory(restored):
+        raise ValueError('Distribution transport changed staged files')
+    print(f'Preflight {target}: {len(report)} ELFs resolved and transport verified')
+
+
+def prepare(target, inputs, output, app, probe, commit):
+    arch, profile, descriptor, receipt = stage_inputs(target, inputs, output)
+    app_copy = output / 'sonante'
+    probe_copy = output / 'probe'
+    copies = {
+        'application': copy_build_output(app, app_copy, 'application'),
+        'probe': copy_build_output(probe, probe_copy, 'probe'),
+    }
+    receipt.update(application_sha256=copies['application']['sha256'],
+                   probe_sha256=copies['probe']['sha256'], source_commit=commit,
+                   build_output_copies=copies)
     dynamic = legacy.run('readelf', '-dW', app_copy)
     versions = legacy.run('readelf', '-VW', app_copy).partition('Version needs section')[2]
     receipt['application_elf'] = {
@@ -228,10 +293,9 @@ def prepare(target, inputs, output, app, probe, commit):
                 raise ValueError(f'Application exceeds {target} ABI: {symbol}')
     if arch == 'x86_64':
         legacy.elf_info(app_copy, profile == 'arch')
-    distribution.stage_runtime(target, inputs / 'runtime', output / 'layout')
-    report = loader_report(output)
+    report = loader_report(output, output / 'layout' / RUNTIME_PATH)
     (output / 'elf-report.json').write_text(json.dumps(report, indent=2) + '\n')
-    (materials / 'receipt.json').write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n')
+    (output / 'materials/receipt.json').write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n')
 
 
 def verify(target, candidate, source_commit):
@@ -260,6 +324,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     for name, function, arguments in (
         ('unpack', unpack, [('archive', Path), ('output', Path)]),
+        ('preflight', preflight, [('target', str), ('inputs', Path), ('output', Path)]),
         ('prepare', prepare, [('target', str), ('inputs', Path), ('output', Path),
                               ('app', Path), ('probe', Path), ('commit', str)]),
         ('verify', verify, [('target', str), ('candidate', Path), ('source_commit', str)]),
