@@ -6,6 +6,8 @@ on:
       - '.github/workflows/build-arch-distribution-images.yml'
       - 'ci/images/arch-x86_64/**'
       - 'scripts/prepare-arch-abi-build.sh'
+      - 'scripts/ci-distribution.py'
+      - 'scripts/ci-distribution.sh'
 permissions:
   contents: read
   packages: write
@@ -14,23 +16,18 @@ jobs:
     if: github.repository == 'tiagoalam/Sonante'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        kind: [build, test]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Build technical image
         env:
-          KIND: ${{ matrix.kind }}
+          KIND: build
         run: |
           set -euo pipefail
           docker buildx build --load --platform linux/amd64 -t "sonante-arch:$KIND" \
             -f "ci/images/arch-x86_64/Dockerfile.$KIND" .
       - name: Validate build image with reviewed runtime inputs
-        if: matrix.kind == 'build'
         run: |
           set -euo pipefail
           work=$(mktemp -d)
@@ -44,7 +41,7 @@ jobs:
             bash scripts/ci-distribution.sh preflight-only arch-x86_64 "$GITHUB_SHA"
       - name: Publish validated image
         env:
-          KIND: ${{ matrix.kind }}
+          KIND: build
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail

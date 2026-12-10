@@ -4,6 +4,6 @@ COPY scripts/prepare-arch-abi-build.sh /tmp/prepare-arch.sh
 RUN bash /tmp/prepare-arch.sh libarchive zstd xdotool libappindicator-gtk3 librsvg \
     audiofile avahi chromaprint faad2 fluidsynth jack2 libao libcdio-paranoia libgme \
     libid3tag libmad libmikmod libmms libmodplug libmpcdec libmpdclient libopenmpt \
-    libpipewire libpulse libsamplerate libsoxr openal sqlite wavpack wildmidi zziplib \
+    blas lapack lilv libmysofa twolame zvbi libpipewire libpulse libsamplerate libsoxr openal sqlite wavpack wildmidi zziplib \
     && rm /tmp/prepare-arch.sh && pacman -Scc --noconfirm
 RUN command -v bsdtar && command -v zstd && pkg-config --atleast-version=2.40 webkit2gtk-4.1

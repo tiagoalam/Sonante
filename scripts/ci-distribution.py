@@ -166,6 +166,10 @@ def loader_report(root, runtime_root=None):
     for key in ('LD_LIBRARY_PATH', 'LD_PRELOAD', 'LD_AUDIT'):
         env_base.pop(key, None)
     errors = []
+    manifest_file = runtime_root / 'manifest.json'
+    manifest = json.loads(manifest_file.read_bytes()) if manifest_file.is_file() else {}
+    x86 = manifest.get('target') == 'x86_64-unknown-linux-gnu'
+    eq_lib = runtime_root / 'lib/homologation-eq'
     report = {}
     for path in sorted(root.rglob('*')):
         if not path.is_file():
@@ -182,27 +186,47 @@ def loader_report(root, runtime_root=None):
         env = dict(env_base)
         mpd_module = (relative is not None and relative.parent == Path('lib')
                       and relative.name.startswith('libpipewire-module-'))
+        section = relative.parts[:2] if relative is not None else ()
+        eq = x86 and (relative == Path('mpd-eq') or section == ('lib', 'homologation-eq'))
+        private = runtime_root / 'lib'
+        expected_dirs = [private]
         if camilla:
-            env['LD_LIBRARY_PATH'] = str(camilla_lib)
-        elif mpd_module:
+            expected_dirs = [camilla_lib]
+            if x86 and section == ('lib', 'pipewire-0.3'):
+                # The installed RUNPATH is absolute. Resolve its staged counterpart.
+                expected_dirs.append(runtime_root / 'lib/pipewire-0.3')
+            env['LD_LIBRARY_PATH'] = ':'.join(map(str, expected_dirs))
+        elif eq:
+            expected_dirs = [eq_lib, private]
+            if section == ('lib', 'homologation-eq'):
+                # Standalone EQ DSOs do not inherit the executable's DT_RPATH.
+                env['LD_LIBRARY_PATH'] = str(eq_lib)
+        elif mpd_module or (x86 and relative is not None and relative.parent == Path('lib')):
             # Standalone ldd lacks the MPD parent's inherited DT_RPATH.
-            env['LD_LIBRARY_PATH'] = str(runtime_root / 'lib')
-        result = subprocess.run(['ldd', path.absolute()], env=env, text=True,
+            env['LD_LIBRARY_PATH'] = str(private)
+        engines = {Path('mpd-direct'), Path('mpd-eq'), Path('camilladsp')}
+        flags = ['-r'] if x86 and relative in engines else []
+        result = subprocess.run(['ldd', *flags, path.absolute()], env=env, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         output = result.stdout
-        if result.returncode or 'not found' in output:
+        if result.returncode or 'not found' in output or 'undefined symbol' in output:
             errors.append(f'{path}: ldd status={result.returncode}\n{output}')
         if relative is not None:
-            private = camilla_lib if camilla else runtime_root / 'lib'
             for name, resolved in re.findall(r'^\s*(\S+) => (/\S+)', output, re.M):
-                expected = private / name
+                expected = next((directory / name for directory in expected_dirs
+                                 if (directory / name).is_file()), None)
                 # MPD uses embedded ELF search paths. Camilla and its plugins
                 # inherit only the Camilla library directory from the supervisor.
                 actual = Path(resolved).resolve()
                 equivalent_pipewire = (camilla and name == 'libpipewire-0.3.so.0'
-                    and actual == runtime_root / 'lib' / name and expected.is_file()
+                    and actual == runtime_root / 'lib' / name and expected is not None
                     and legacy.digest(actual) == legacy.digest(expected))
-                if expected.is_file() and actual != expected.resolve() and not equivalent_pipewire:
+                # The EQ curl's own RUNPATH selects the system SSH2 provider.
+                eq_system_ssh2 = (eq and name == 'libssh2.so.1'
+                                  and actual.is_relative_to(Path('/usr/lib'))
+                                  and not actual.is_relative_to(runtime_root))
+                if (expected is not None and actual != expected.resolve()
+                        and not equivalent_pipewire and not eq_system_ssh2):
                     errors.append(f'{path}: {name} resolved to {resolved}, expected {expected}')
         try:
             report[str(path.relative_to(root))] = {
