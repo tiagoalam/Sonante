@@ -1,0 +1,152 @@
+name: Official distribution candidates
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        type: choice
+        options: [build, package]
+        required: true
+      target:
+        type: choice
+        options: [deb-arm64, deb-amd64, rpm-x86_64, arch-x86_64]
+        required: true
+      inputs_url:
+        description: HTTPS archive for the selected target (phase A)
+        type: string
+      inputs_sha256:
+        description: Reviewed archive digest (phase A)
+        type: string
+      build_run:
+        description: Successful phase A run ID (phase B)
+        type: string
+      revision:
+        description: Package revision (phase B)
+        default: '1'
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  candidate:
+    runs-on: ${{ inputs.target == 'deb-arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ inputs.target }}
+      PHASE: ${{ inputs.phase }}
+      BUILD_IMAGE: ${{ fromJSON(vars.SONANTE_DISTRIBUTION_IMAGES || '{}')[inputs.target].build }}
+      TEST_IMAGE: ${{ fromJSON(vars.SONANTE_DISTRIBUTION_IMAGES || '{}')[inputs.target].test }}
+      WORK: ${{ runner.temp }}/sonante-distribution
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate environment
+        run: |
+          set -eu
+          image_pin='^[a-zA-Z0-9./:_-]+@sha256:[0-9a-f]{64}$'
+          [[ "$BUILD_IMAGE" =~ $image_pin ]]
+          if [[ "$PHASE" == package ]]; then
+            [[ "$TEST_IMAGE" =~ $image_pin && "$TEST_IMAGE" != "$BUILD_IMAGE" ]]
+          fi
+          mkdir -p "$WORK"
+          df -h .
+      - name: Fetch reviewed distribution inputs
+        if: inputs.phase == 'build'
+        env:
+          INPUT_URL: ${{ inputs.inputs_url }}
+          INPUT_SHA: ${{ inputs.inputs_sha256 }}
+        run: |
+          set -eu
+          [[ "$INPUT_URL" == https://* && "$INPUT_SHA" =~ ^[0-9a-f]{64}$ ]]
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --max-time 900 --max-filesize 1073741824 --output "$WORK/inputs.tar" -- "$INPUT_URL"
+          printf '%s  %s\n' "$INPUT_SHA" "$WORK/inputs.tar" | sha256sum -c
+          python3 scripts/ci-distribution.py unpack "$WORK/inputs.tar" "$WORK/inputs"
+          rm "$WORK/inputs.tar"
+      - name: Build and generate receipt
+        if: inputs.phase == 'build'
+        run: |
+          docker run --rm -v "$PWD:/repo" -v "$WORK:/work" -w /repo \
+            "$BUILD_IMAGE" bash scripts/ci-distribution.sh build "$TARGET" "$GITHUB_SHA"
+          printf '%s\n' "$BUILD_IMAGE" > "$WORK/candidate/image.txt"
+          printf '%s\n' '${{ github.run_id }}' > "$WORK/candidate/run-id.txt"
+          sha256sum "$WORK/candidate/materials/receipt.json"
+          tar -C "$WORK/candidate" -cf "$WORK/candidate.tar" .
+      - uses: actions/upload-artifact@v4
+        if: inputs.phase == 'build'
+        with:
+          name: distribution-inputs-${{ inputs.target }}
+          path: ${{ env.WORK }}/candidate.tar
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+      - name: Verify originating run and reviewed checkout
+        if: inputs.phase == 'package'
+        id: origin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run }}
+          REVISION: ${{ inputs.revision }}
+        run: |
+          set -eu
+          [[ "$BUILD_RUN" =~ ^[0-9]+$ && "$REVISION" =~ ^[1-9][0-9]{0,3}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" > "$WORK/origin.json"
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .conclusion == "success" and .event == "workflow_dispatch" and
+            (.path | split("@")[0]) == ".github/workflows/distribution-candidates.yml" and
+            .head_repository.full_name == $repo
+          ' "$WORK/origin.json"
+          source=$(jq -er '.head_sha | select(test("^[a-f0-9]{40}$"))' "$WORK/origin.json")
+          git merge-base --is-ancestor "$source" HEAD
+          git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.2/redistribution.json'
+          printf 'source=%s\n' "$source" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        if: inputs.phase == 'package'
+        with:
+          name: distribution-inputs-${{ inputs.target }}
+          path: ${{ env.WORK }}
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_run }}
+      - name: Assemble approved candidate
+        if: inputs.phase == 'package'
+        env:
+          SOURCE: ${{ steps.origin.outputs.source }}
+          REVISION: ${{ inputs.revision }}
+          BUILD_RUN: ${{ inputs.build_run }}
+        run: |
+          set -eu
+          python3 scripts/ci-distribution.py unpack "$WORK/candidate.tar" "$WORK/candidate"
+          [[ $(cat "$WORK/candidate/image.txt") == "$BUILD_IMAGE" ]]
+          [[ $(cat "$WORK/candidate/run-id.txt") == "$BUILD_RUN" ]]
+          docker run --rm -v "$PWD:/repo:ro" -v "$WORK:/work" -w /repo \
+            "$BUILD_IMAGE" bash scripts/ci-distribution.sh package "$TARGET" "$SOURCE" "$REVISION"
+      - name: Install and verify in disposable destination
+        if: inputs.phase == 'package'
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/repo:ro" -v "$WORK:/work:ro" -w /repo \
+            "$TEST_IMAGE" bash scripts/ci-distribution.sh install-check "$TARGET" \
+            | tee "$WORK/installation-report.txt"
+          mkdir "$WORK/delivery"
+          shopt -s nullglob
+          cd "$WORK/packages"
+          packages=(*.deb *.rpm *.pkg.tar.zst)
+          [[ ${#packages[@]} -eq 1 ]]
+          cp -- "${packages[@]}" sonante-0.8.2-runtime-sources.tar.zst \
+            "$WORK/installation-report.txt" "$WORK/delivery/"
+          cd "$WORK/delivery"
+          sha256sum -- * > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: inputs.phase == 'package'
+        with:
+          name: distribution-packages-${{ inputs.target }}
+          path: ${{ env.WORK }}/delivery/
+          retention-days: 14
+          if-no-files-found: error

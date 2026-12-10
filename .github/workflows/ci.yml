@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    branches-ignore:
+      - test/linux-0.8.2-distribution
   pull_request:
   workflow_dispatch:
     inputs:
