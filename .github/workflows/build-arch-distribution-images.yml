@@ -1,0 +1,56 @@
+name: Build Arch x86_64 distribution images
+on:
+  push:
+    branches: [test/arch-0.8.2-images]
+    paths:
+      - '.github/workflows/build-arch-distribution-images.yml'
+      - 'ci/images/arch-x86_64/**'
+      - 'scripts/prepare-arch-abi-build.sh'
+permissions:
+  contents: read
+  packages: write
+jobs:
+  image:
+    if: github.repository == 'tiagoalam/Sonante'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [build, test]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build technical image
+        env:
+          KIND: ${{ matrix.kind }}
+        run: |
+          set -euo pipefail
+          docker buildx build --load --platform linux/amd64 -t "sonante-arch:$KIND" \
+            -f "ci/images/arch-x86_64/Dockerfile.$KIND" .
+      - name: Validate build image with reviewed runtime inputs
+        if: matrix.kind == 'build'
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 900 \
+            https://github.com/tiagoalam/Sonante/releases/download/ci-inputs-0.8.2-arch-x86_64/arch-x86_64-inputs.tar \
+            -o "$work/inputs.tar"
+          printf '%s  %s\n' a105e9c89af905bdc17ff3005acbf8fef5b24b5914f79f7aec0a97dde5565b27 "$work/inputs.tar" | sha256sum -c
+          python3 scripts/ci-distribution.py unpack "$work/inputs.tar" "$work/inputs"
+          docker run --rm -e RUNNER_UID="$(id -u)" -e RUNNER_GID="$(id -g)" \
+            -v "$PWD:/repo:ro" -v "$work:/work" -w /repo sonante-arch:build \
+            bash scripts/ci-distribution.sh preflight-only arch-x86_64 "$GITHUB_SHA"
+      - name: Publish validated image
+        env:
+          KIND: ${{ matrix.kind }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/tiagoalam/sonante-arch-x86_64-$KIND"
+          tag="ci-$GITHUB_SHA-$GITHUB_RUN_ID"
+          docker tag "sonante-arch:$KIND" "$image:$tag"
+          docker push "$image:$tag"
+          docker image inspect "$image:$tag" --format '{{index .RepoDigests 0}}' >> "$GITHUB_STEP_SUMMARY"
