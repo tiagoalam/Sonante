@@ -1,7 +1,8 @@
 {
   "schema": 1,
   "approved_receipts": {
-    "deb-arm64": "e2c4410e4027afd0e4cacaf34892fbdf74a0e5949fea232622d8ba9c0e636b0c"
+    "deb-arm64": "e2c4410e4027afd0e4cacaf34892fbdf74a0e5949fea232622d8ba9c0e636b0c",
+    "arch-x86_64": "c11c65417951f56635f0d84be9555685e4f8d32e51c2b4374b31e065e51f6f49"
   },
   "pending": [
     "Review and approve the curated corresponding-source archive and notices; do not add a target hash to approved_receipts before that review",
