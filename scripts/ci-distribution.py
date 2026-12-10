@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 import distribution_packages as distribution
 
@@ -296,6 +297,66 @@ def preflight(target, inputs, output):
     print(f'Preflight {target}: {len(report)} ELFs resolved and transport verified')
 
 
+def finalize_candidate(candidate, image, run_id, archive, runner_uid, runner_gid):
+    candidate = Path(candidate)
+    archive = Path(archive)
+    if not re.fullmatch(r'[a-zA-Z0-9./:_-]+@sha256:[0-9a-f]{64}', image):
+        raise ValueError('Invalid build image identity')
+    if not re.fullmatch(r'[1-9][0-9]*', str(run_id)):
+        raise ValueError('Invalid workflow run identity')
+    for name, value in (('image.txt', image), ('run-id.txt', str(run_id))):
+        path = candidate / name
+        with path.open('x') as stream:
+            stream.write(value + '\n')
+        path.chmod(0o644)
+    subprocess.run(['tar', '-C', candidate, '-cf', archive, '.'], check=True)
+    archive.chmod(0o644)
+    legacy.checked_file(archive)
+    verify_runner_access(candidate, archive, int(runner_uid), int(runner_gid))
+    print(f'Candidate transport SHA-256: {legacy.digest(archive)}')
+
+
+def verify_runner_access(candidate, archive, uid, gid):
+    if uid <= 0 or gid < 0 or os.geteuid() != 0:
+        raise ValueError('Permission-boundary check requires root and an unprivileged runner identity')
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setgroups([])
+            os.setgid(gid)
+            os.setuid(uid)
+            with Path(archive).open('rb') as stream:
+                stream.read(1)
+            try:
+                (Path(candidate) / '.runner-write-check').touch(exist_ok=False)
+            except PermissionError:
+                os._exit(0)
+            os._exit(3)
+        except BaseException:
+            os._exit(4)
+    _, status = os.waitpid(pid, 0)
+    if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+        raise ValueError('Runner cannot read transport or can write container-owned candidate')
+
+
+def preflight_container_boundary(runner_uid, runner_gid):
+    with tempfile.TemporaryDirectory(prefix='sonante-boundary-', dir='/work') as temporary:
+        root = Path(temporary)
+        os.chown(root, runner_uid, runner_gid)
+        root.chmod(0o700)
+        candidate = root / 'candidate'
+        candidate.mkdir(mode=0o755)
+        (candidate / 'sonante').write_bytes(b'diagnostic-fixture')
+        (candidate / 'sonante').chmod(0o644)
+        archive = root / 'candidate.tar'
+        finalize_candidate(candidate, 'ghcr.io/example/build@sha256:' + 'a' * 64,
+                           '1', archive, runner_uid, runner_gid)
+        extracted = root / 'extracted'
+        unpack(archive, extracted)
+        if (extracted / 'sonante').read_bytes() != b'diagnostic-fixture':
+            raise ValueError('Runner boundary fixture transport mismatch')
+
+
 def prepare(target, inputs, output, app, probe, commit):
     arch, profile, descriptor, receipt = stage_inputs(target, inputs, output)
     app_copy = output / 'sonante'
@@ -353,6 +414,11 @@ def main():
         ('unpack', unpack, [('archive', Path), ('output', Path)]),
         ('provision-deb', provision_deb, [('target', str), ('inputs', Path)]),
         ('preflight', preflight, [('target', str), ('inputs', Path), ('output', Path)]),
+        ('finalize', finalize_candidate,
+         [('candidate', Path), ('image', str), ('run_id', str), ('archive', Path),
+          ('runner_uid', int), ('runner_gid', int)]),
+        ('preflight-container-boundary', preflight_container_boundary,
+         [('runner_uid', int), ('runner_gid', int)]),
         ('prepare', prepare, [('target', str), ('inputs', Path), ('output', Path),
                               ('app', Path), ('probe', Path), ('commit', str)]),
         ('verify', verify, [('target', str), ('candidate', Path), ('source_commit', str)]),

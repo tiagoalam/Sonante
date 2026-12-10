@@ -16,6 +16,22 @@ ci = importlib.import_module('ci-distribution')
 
 
 class DistributionCITest(unittest.TestCase):
+    @unittest.skipUnless(os.geteuid() == 0, 'Container-root ownership check requires root')
+    def test_container_finalization_is_readable_without_runner_write_access(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            candidate = root / 'candidate'
+            candidate.mkdir(mode=0o755)
+            (candidate / 'sonante').write_bytes(b'app fixture')
+            (candidate / 'sonante').chmod(0o644)
+            archive = root / 'candidate.tar'
+            ci.finalize_candidate(candidate, 'ghcr.io/test/build@sha256:' + 'a' * 64,
+                                  '123', archive, 65534, 65534)
+            self.assertEqual(archive.stat().st_uid, 0)
+            self.assertEqual(archive.stat().st_mode & 0o777, 0o644)
+            self.assertTrue((candidate / 'image.txt').is_file())
+            self.assertTrue((candidate / 'run-id.txt').is_file())
+
     def test_provision_preserves_version_constraints_and_rejects_shell_input(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

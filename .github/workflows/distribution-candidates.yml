@@ -75,13 +75,12 @@ jobs:
       - name: Run preflight and optionally build
         if: inputs.phase == 'build' || inputs.phase == 'preflight-only'
         run: |
-          docker run --rm -v "$PWD:/repo" -v "$WORK:/work" -w /repo \
-            "$BUILD_IMAGE" bash scripts/ci-distribution.sh "$PHASE" "$TARGET" "$GITHUB_SHA"
+          docker run --rm --env RUNNER_UID="$(id -u)" --env RUNNER_GID="$(id -g)" \
+            -v "$PWD:/repo" -v "$WORK:/work" -w /repo \
+            "$BUILD_IMAGE" bash scripts/ci-distribution.sh "$PHASE" "$TARGET" "$GITHUB_SHA" \
+            "$BUILD_IMAGE" "$GITHUB_RUN_ID"
           [[ "$PHASE" != preflight-only ]] || exit 0
-          printf '%s\n' "$BUILD_IMAGE" > "$WORK/candidate/image.txt"
-          printf '%s\n' '${{ github.run_id }}' > "$WORK/candidate/run-id.txt"
-          sha256sum "$WORK/candidate/materials/receipt.json"
-          tar -C "$WORK/candidate" -cf "$WORK/candidate.tar" .
+          test -s "$WORK/candidate.tar"
       - uses: actions/upload-artifact@v4
         if: inputs.phase == 'build'
         with:

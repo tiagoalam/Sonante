@@ -42,7 +42,10 @@ case "$phase" in
         pkg-config --atleast-version=2.40 webkit2gtk-4.1
         python3 scripts/ci-distribution.py preflight "$target" /work/inputs /work/preflight
         rm -rf /work/preflight
-        [[ $phase != preflight-only ]] || exit 0
+        if [[ $phase == preflight-only ]]; then
+            python3 scripts/ci-distribution.py preflight-container-boundary "$RUNNER_UID" "$RUNNER_GID"
+            exit 0
+        fi
         npm ci
         npm run tauri -- build --no-bundle --features "$features" -- --locked
         cargo build --manifest-path src-tauri/Cargo.toml --release --locked \
@@ -57,6 +60,8 @@ case "$phase" in
             pkg-config --modversion webkit2gtk-4.1 openssl
             df -h .
         } > /work/candidate/environment.txt
+        python3 scripts/ci-distribution.py finalize /work/candidate "$4" "$5" \
+            /work/candidate.tar "$RUNNER_UID" "$RUNNER_GID"
         ;;
     package)
         git config --global --add safe.directory /repo
