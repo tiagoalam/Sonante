@@ -14,7 +14,7 @@ esac
 runtime=usr/lib/sonante/runtimes/v1
 
 case "$phase" in
-    build)
+    build|preflight-only)
         git config --global --add safe.directory /repo
         features=custom-protocol
         if [[ $target == arch-x86_64 ]]; then features+=,arch-runtime-profile; fi
@@ -22,10 +22,27 @@ case "$phase" in
         for tool in git cargo rustc node npm pkg-config cc python3 readelf ldd tar; do
             command -v "$tool" >/dev/null
         done
+        toolchain() {
+            rustc --version
+            cargo --version
+            node --version
+            npm --version
+            cc -dumpfullversion
+        }
+        before=$(toolchain)
+        if [[ $target == deb-* ]]; then
+            python3 scripts/ci-distribution.py provision-deb "$target" /work/inputs
+        fi
+        after=$(toolchain)
+        if [[ $before != "$after" ]]; then
+            printf 'Toolchain changed after provisioning:\n%s\n->\n%s\n' "$before" "$after" >&2
+            exit 1
+        fi
         pkg-config --exists openssl
         pkg-config --atleast-version=2.40 webkit2gtk-4.1
         python3 scripts/ci-distribution.py preflight "$target" /work/inputs /work/preflight
         rm -rf /work/preflight
+        [[ $phase != preflight-only ]] || exit 0
         npm ci
         npm run tauri -- build --no-bundle --features "$features" -- --locked
         cargo build --manifest-path src-tauri/Cargo.toml --release --locked \

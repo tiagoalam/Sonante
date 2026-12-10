@@ -5,7 +5,7 @@ on:
     inputs:
       phase:
         type: choice
-        options: [build, package]
+        options: [build, preflight-only, package]
         required: true
       target:
         type: choice
@@ -60,7 +60,7 @@ jobs:
           mkdir -p "$WORK"
           df -h .
       - name: Fetch reviewed distribution inputs
-        if: inputs.phase == 'build'
+        if: inputs.phase == 'build' || inputs.phase == 'preflight-only'
         env:
           INPUT_URL: ${{ inputs.inputs_url }}
           INPUT_SHA: ${{ inputs.inputs_sha256 }}
@@ -72,11 +72,12 @@ jobs:
           printf '%s  %s\n' "$INPUT_SHA" "$WORK/inputs.tar" | sha256sum -c
           python3 scripts/ci-distribution.py unpack "$WORK/inputs.tar" "$WORK/inputs"
           rm "$WORK/inputs.tar"
-      - name: Build and generate receipt
-        if: inputs.phase == 'build'
+      - name: Run preflight and optionally build
+        if: inputs.phase == 'build' || inputs.phase == 'preflight-only'
         run: |
           docker run --rm -v "$PWD:/repo" -v "$WORK:/work" -w /repo \
-            "$BUILD_IMAGE" bash scripts/ci-distribution.sh build "$TARGET" "$GITHUB_SHA"
+            "$BUILD_IMAGE" bash scripts/ci-distribution.sh "$PHASE" "$TARGET" "$GITHUB_SHA"
+          [[ "$PHASE" != preflight-only ]] || exit 0
           printf '%s\n' "$BUILD_IMAGE" > "$WORK/candidate/image.txt"
           printf '%s\n' '${{ github.run_id }}' > "$WORK/candidate/run-id.txt"
           sha256sum "$WORK/candidate/materials/receipt.json"

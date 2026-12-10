@@ -16,6 +16,31 @@ ci = importlib.import_module('ci-distribution')
 
 
 class DistributionCITest(unittest.TestCase):
+    def test_provision_preserves_version_constraints_and_rejects_shell_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ledger = root / 'REDISTRIBUTION-02-RECEIPTS-DRAFT.json'
+            ledger.write_text(json.dumps({'targets': {
+                'deb-arm64': {'alsa_card_profile_package': 'alsa-ucm-conf'},
+            }}))
+            depends = ('alsa-ucm-conf, libasound2t64, libc6 (>= 2.39), '
+                       'libwebkit2gtk-4.1-0, libssl3t64 (>= 3.2.0), '
+                       'libjack-jackd2-0 (>= 1.9) | libjack-0.125')
+            path = root / 'deb-depends.txt'
+            path.write_text(depends + '\n')
+            with (patch.object(ci, 'PROFILES', root),
+                  patch.object(ci.legacy, 'run', return_value='libc6:arm64\t2.41\n'),
+                  patch.object(ci.subprocess, 'run') as run):
+                ci.provision_deb('deb-arm64', root)
+                self.assertEqual(run.call_args.args[0][-2:], ['satisfy', depends])
+                self.assertIn('--no-remove', run.call_args.args[0])
+                for invalid in ('-y ' + depends, depends + '; echo unsafe'):
+                    run.reset_mock()
+                    path.write_text(invalid)
+                    with self.assertRaises(ValueError):
+                        ci.provision_deb('deb-arm64', root)
+                    run.assert_not_called()
+
     def test_loader_checks_private_contexts_and_reports_all_failures(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

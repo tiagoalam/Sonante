@@ -219,6 +219,34 @@ def loader_report(root, runtime_root=None):
 RUNTIME_PATH = Path('usr/lib/sonante/runtimes/v1')
 
 
+def reviewed_deb_dependencies(target, inputs, reviewed):
+    path = legacy.checked_file(inputs / 'deb-depends.txt')
+    depends = path.read_text().strip()
+    if not re.match(r'[a-z0-9]', depends):
+        raise ValueError('Expected a DEB package relationship')
+    distribution.validate_deb_dependencies(target, {
+        'deb_depends': depends,
+        'alsa_card_profile_package': reviewed.get('alsa_card_profile_package'),
+    })
+    return depends
+
+
+def provision_deb(target, inputs):
+    ledger = json.loads((PROFILES / 'REDISTRIBUTION-02-RECEIPTS-DRAFT.json').read_text())
+    depends = reviewed_deb_dependencies(target, inputs, ledger['targets'][target])
+    def inventory():
+        result = legacy.run('dpkg-query', '-W', '-f=${binary:Package}\t${Version}\n')
+        return dict(row.split('\t', 1) for row in result.splitlines())
+    before = inventory()
+    subprocess.run(['apt-get', 'update'], check=True)
+    subprocess.run(['apt-get', '-y', '--no-install-recommends', '--no-remove',
+                    'satisfy', depends], check=True)
+    after = inventory()
+    for name, version in sorted(after.items()):
+        if before.get(name) != version:
+            print(f'{name}: {before.get(name, "new")} -> {version}')
+
+
 def stage_inputs(target, inputs, output):
     arch, profile = distribution.TARGETS[target]
     descriptor, manifest = distribution.runtime.descriptor(arch, profile)
@@ -238,10 +266,9 @@ def stage_inputs(target, inputs, output):
     distribution.validate_materials(receipt, materials, target, receipt['manifest_sha256'],
                                     manifest['binaries'], legacy)
     if target.startswith('deb-'):
-        receipt['deb_depends'] = (inputs / 'deb-depends.txt').read_text().strip()
+        receipt['deb_depends'] = reviewed_deb_dependencies(target, inputs, reviewed)
         if target == 'deb-arm64':
             receipt['alsa_card_profile_package'] = reviewed['alsa_card_profile_package']
-        distribution.validate_deb_dependencies(target, receipt)
     else:
         baseline_target = 'fedora' if target.startswith('rpm-') else 'arch'
         pin = json.loads((ROOT / 'packaging/complete-packages.json').read_text())['packages'][baseline_target]
@@ -324,6 +351,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     for name, function, arguments in (
         ('unpack', unpack, [('archive', Path), ('output', Path)]),
+        ('provision-deb', provision_deb, [('target', str), ('inputs', Path)]),
         ('preflight', preflight, [('target', str), ('inputs', Path), ('output', Path)]),
         ('prepare', prepare, [('target', str), ('inputs', Path), ('output', Path),
                               ('app', Path), ('probe', Path), ('commit', str)]),
