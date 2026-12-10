@@ -1,0 +1,3 @@
+FROM registry.fedoraproject.org/fedora@sha256:942c64328de029b2080dd0064497baf69570772d446a4b68a262ff95540c17f3
+LABEL org.opencontainers.image.source="https://github.com/tiagoalam/Sonante"
+RUN dnf -y install binutils python3 util-linux && dnf clean all

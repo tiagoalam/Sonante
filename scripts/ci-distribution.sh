@@ -6,7 +6,15 @@ target=$2
 case "$target" in
     deb-arm64) expected=aarch64; . /etc/os-release; [[ $ID == debian && $VERSION_ID == 13 ]] ;;
     deb-amd64) expected=x86_64; . /etc/os-release; [[ $ID == ubuntu && $VERSION_ID == 22.04 ]] ;;
-    rpm-x86_64) expected=x86_64; . /etc/os-release; [[ $ID == fedora ]] ;;
+    rpm-x86_64)
+        expected=x86_64
+        . /etc/os-release
+        if [[ $phase == install-check ]]; then
+            [[ $ID == fedora ]]
+        else
+            [[ $ID == ubuntu && $VERSION_ID == 22.04 ]]
+        fi
+        ;;
     arch-x86_64) expected=x86_64; . /etc/os-release; [[ $ID == arch ]] ;;
     *) exit 2 ;;
 esac
@@ -32,6 +40,11 @@ case "$phase" in
         before=$(toolchain)
         if [[ $target == deb-* ]]; then
             python3 scripts/ci-distribution.py provision-deb "$target" /work/inputs
+        elif [[ $target == rpm-x86_64 ]]; then
+            python3 scripts/ci-distribution.py provision-deb deb-amd64 ci/images/jammy-amd64
+            for tool in rpm rpmbuild bsdtar; do
+                command -v "$tool" >/dev/null
+            done
         fi
         after=$(toolchain)
         if [[ $before != "$after" ]]; then

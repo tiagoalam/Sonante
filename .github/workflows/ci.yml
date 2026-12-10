@@ -5,6 +5,7 @@ on:
     branches-ignore:
       - test/linux-0.8.2-distribution
       - test/arch-0.8.2-images
+      - test/jammy-0.8.2-images
   pull_request:
   workflow_dispatch:
     inputs:
