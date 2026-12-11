@@ -1,4 +1,73 @@
 {
+  "interfaceMode": {
+    "title": "Presentation",
+    "desktop": "Desktop",
+    "appliance": "Appliance"
+  },
+  "appliance": {
+    "title": "Sonante Appliance",
+    "brand": "SONANTE",
+    "edition": "APPLIANCE",
+    "navigation": "Appliance navigation",
+    "home": "Home",
+    "yourMusic": "Your music",
+    "quickAccess": "Quick access to music",
+    "quickActions": "Quick actions",
+    "shortcutLabels": { "decades": "Decades", "genres": "Genres", "sources": "Sources" },
+    "shortcutSettings": {
+      "open": "Customize quick shortcuts",
+      "customize": "Customize",
+      "title": "Customize shortcuts",
+      "count": "{{count}} of 6 selected",
+      "restore": "Restore defaults",
+      "cancel": "Cancel",
+      "save": "Save",
+      "close": "Close",
+      "moveUp": "Move {{title}} up",
+      "moveDown": "Move {{title}} down"
+    },
+    "audioOutput": "Audio output",
+    "audioModeUnavailable": "Audio mode unconfirmed",
+    "recentlyHeard": "Recently played",
+    "player": "Player",
+    "library": "Library",
+    "filters": "Filters",
+    "progress": "Track progress",
+    "explore": "Explore",
+    "queue": "Queue",
+    "settings": "Settings",
+    "nowPlaying": "Now playing",
+    "views": {
+      "label": "Presentations",
+      "cover": "Cover",
+      "vu": "Analog VU",
+      "spectrum": "Spectrum",
+      "technical": "Technical information"
+    },
+    "technicalAudio": "Audio information",
+    "idleTitle": "Your listening space",
+    "idleDescription": "Choose a track from your collection to begin.",
+    "openCollection": "Open collection",
+    "originalFormat": "Original file",
+    "mono": "Mono",
+    "trackTitleUnavailable": "Title not reported",
+    "artistUnavailable": "Artist unavailable",
+    "albumUnavailable": "Album unavailable",
+    "output": "Output",
+    "outputUnavailable": "Output device not reported",
+    "route": "Audio mode",
+    "format": "Format reported by the engine",
+    "formatUnavailable": "Not reported",
+    "fullscreen": "Enter fullscreen",
+    "exitFullscreen": "Exit fullscreen",
+    "immersive": "Open immersive player",
+    "exitImmersive": "Exit immersive player",
+    "openPlayer": "Open player",
+    "recentlyAdded": "Recently added",
+    "openRecentAlbum": "Open {{title}}",
+    "viewAll": "View all",
+    "viewHistory": "View history"
+  },
   "equalizer": {
     "invalidDraft": "Some values are out of range or empty. Correct them before applying; the current route has not changed.",
     "sharedProcessingHelp": "Sonante PCM processing in Shared, with conversion and rate adjustment as needed. This is not bit-perfect or native DSD; source metadata remains separate from this route.",
@@ -408,18 +477,38 @@
     "selectedMode": "Selected mode",
     "confirmedMode": "Confirmed route",
     "mode": {
+      "directLabel": "Direct",
       "shared": "Shared",
-      "direct": "Exclusive",
-      "equalized": "Equalized (EQ)"
+      "direct": "Direct",
+      "equalized": "Equalizer"
     },
     "description": {
-      "shared": "Other apps can use the audio too.",
-      "direct": "Direct access to the device, reserved for Sonante.",
-      "equalized": "Uses Shared output with Sonante EQ. The active DSP route is confirmed separately below."
+      "shared": "System audio, without equalization.",
+      "direct": "Exclusive output, without equalization.",
+      "equalized": "Personalize sound with presets and filters."
     },
     "equalizerLabel": "Use equalizer",
     "equalizerDescription": "Shape the sound with filters and presets.",
+    "appliance": {
+      "directLabel": "Direct",
+      "directDescription": "Recommended for a new Appliance setup. Direct playback without equalization.",
+      "dspLabel": "Equalizer / DSP",
+      "dspDescription": "Personalize playback with digital processing.",
+      "advanced": "Advanced options",
+      "sharedActive": "Shared mode is active.",
+      "sharedDspActive": "Shared output with DSP processing active."
+    },
     "equalizerSharedOnly": "Available in Shared mode.",
+    "coordinated": {
+      "useDirect": "Switch to Direct",
+      "useShared": "Use Shared without EQ",
+      "authorizeDsd": "EQ converts native DSD to PCM. Allow this conversion when using EQ?",
+      "busy": "Another audio change is in progress. Try again when it finishes.",
+      "chooseDevice": "Select a device for Direct in Audio settings, then try again.",
+      "dopDirect": "This track uses DoP. Use Direct to keep playing it.",
+      "unavailable": "The audio engine for coordinated EQ is unavailable.",
+      "failed": "Could not change audio mode. Check the confirmed route before trying again."
+    },
     "status": {
       "shared": "Shared output",
       "direct": "Exclusive output",
@@ -634,6 +723,9 @@
     "filteredArtistsCount": "{{count}} of {{total}} artists"
   },
   "player": {
+    "startupRestoring": "Restoring the queue and audio output…",
+    "startupRecoveryRequired": "The queue or audio output could not be confirmed. The saved queue was preserved.",
+    "startupRetry": "Retry playback setup",
     "repeat": {
       "off": "Repeat: off",
       "all": "Repeat: queue",
@@ -664,6 +756,9 @@
       "queue_uncertain": "Playback could not be confirmed. Select a track again to restore the queue.",
       "persistence_failed": "Playback changed, but saving the queue could not be confirmed."
     },
+    "directDeviceUnavailable": "The selected Direct playback device is unavailable. Check that it is powered on and connected.",
+    "directDeviceUnavailableNamed": "The device {{deviceName}} selected for Direct playback is unavailable. Check that it is powered on and connected.",
+    "openAudioSettings": "Open audio settings",
     "noTrack": "No track playing",
     "formatReportedByMpd": "Format reported by MPD; it does not confirm the effective ALSA/DAC output.",
     "source": {
@@ -2280,10 +2375,10 @@
     "keyboardHint": "↑ ↓ navigate results · Enter opens or plays · Esc returns or clears"
   },
   "upnp": {
-    "title": "UPnP receiver",
-    "help": "Control Sonante with BubbleUPnP or another controller on the same local network. A track sent by the controller replaces the current queue. Volume control follows the selected audio output.",
-    "enable": "Allow control from the local network",
-    "name": "Name shown in controllers",
+    "title": "UPnP/DLNA RECEIVER",
+    "help": "Use Sonante as a playback device for UPnP/DLNA apps and controllers available on the network.",
+    "enable": "Enable UPnP/DLNA receiver",
+    "name": "Device name on the network",
     "apply": "Apply",
     "retry": "Try again",
     "applying": "Applying…",
@@ -2964,18 +3059,24 @@
     "notice": "This feature is in development and in beta; errors may occur. It will be improved in upcoming versions."
   },
   "remote": {
-    "saveBetaFirst": "Save preferences to configure the beta remote control.",
+    "saveBetaFirst": "Save preferences to configure the Sonante Remote beta.",
     "portNote": "Port {{port}}. Connect using the IP and port below, on the same network.",
-    "title": "Remote control",
-    "help": "Control Sonante from a phone or another device’s browser on the same local network. Audio stays on this computer; Sonante must remain open.",
-    "enable": "Allow remote control on the local network",
-    "port": "Port",
+    "title": "SONANTE REMOTE",
+    "help": "Control Sonante’s library, queue, and playback from a phone, tablet, or browser. Audio continues playing on this computer.",
+    "trustedNetwork": "For your security, use Sonante Remote only on your trusted local network.",
+    "securityDetails": "Security details",
+    "httpWarning": "Remote uses HTTP, which is not encrypted. Use it only on a trusted local network.",
+    "publicNetworkWarning": "A network interface has a public IP address. This does not confirm Internet reachability. Sonante Remote is designed for trusted local networks. Do not expose its port to the Internet.",
+    "enable": "Enable Sonante Remote",
+    "port": "Server port",
     "apply": "Apply",
     "retry": "Try again",
     "applying": "Applying…",
-    "active": "Remote control is active on the local network.",
+    "serverRunning": "Sonante Remote server is running.",
+    "available": "Available at the listed network address.",
+    "localOnly": "No eligible network address was found. The available address allows access only from this computer.",
     "inactive": "Remote control is disabled.",
-    "address": "Access address",
+    "address": "Connection address",
     "copyAddress": "Address to copy (select and copy)",
     "pair": "Generate pairing code",
     "revoke": "Revoke access",
@@ -2984,10 +3085,19 @@
     "expiry": "Expires in {{seconds}} s",
     "devices_one": "{{count}} authorized device",
     "devices_other": "{{count}} authorized devices",
-    "note": "The code authorizes a device for up to 30 days, including restarts. Revoke access at any time. Use on your local network.",
+    "noDevices": "No authorized devices.",
+    "deviceId": "ID {{id}}",
+    "deviceExpires": "Expires {{date}}",
+    "revokeClient": "Revoke",
+    "revokeClientConfirm": "Revoke access for {{name}}? This device will need to pair again.",
+    "note": "Sonante must remain open. The code authorizes a device for up to 30 days, including restarts. Revoke access at any time. Use on your local network.",
     "errors": {
       "port": "This port is already in use. Choose another and apply again.",
-      "unavailable": "Remote control could not be configured. Check the port and try again."
+      "address": "No eligible network address is available for Sonante Remote.",
+      "permission": "The system denied permission to open the Sonante Remote server.",
+      "network": "Could not prepare the network for Sonante Remote.",
+      "preferences": "Could not load or save Sonante Remote preferences.",
+      "unavailable": "Could not configure remote control. Try again."
     }
   },
   "usageMode": {
@@ -3295,6 +3405,40 @@
     "readOnlySettings": "Some settings are unavailable because this session is read-only.",
     "nullOutputTestSettings": "Null-output test is active. Output remains null and physical devices cannot be activated.",
     "nullOutputServicesUnavailable": "Network services and scrobbling are unavailable during the null-output test.",
-    "settingsUnavailable": "This external service is not running in this profile."
+    "settingsUnavailable": "This external service is not running in this profile.",
+    "refreshLibrary": "Update library",
+    "libraryMaintenance": "Library maintenance",
+    "incrementalUpdate": "Incremental update",
+    "incrementalUpdateAction": "Update incrementally",
+    "incrementalUpdateDescription": "Scan for new, changed, or missing files and apply index changes incrementally.",
+    "fullReindex": "Full reindex",
+    "fullReindexAction": "Reindex all files",
+    "fullReindexDescription": "Scan every file in this source and rebuild its catalog records.",
+    "refreshTrashList": "Refresh list",
+    "trashLoading": "Loading…",
+    "trashEmpty": "No unavailable file records.",
+    "trashFileImpact": "{{albums}} affected albums · {{tracks}} catalog tracks",
+    "trashTitle": "Unavailable files",
+    "trashCount": "{{count}} unavailable files",
+    "trashNoPhysicalDelete": "Cleaning removes catalog records only. Music files on disk are never deleted.",
+    "trashSourceCount": "{{count}} files · {{eligible}} eligible for cleanup",
+    "purgeSource": "Clean source",
+    "purging": "Cleaning…",
+    "purgeConfirm": "Remove {{count}} unavailable file records from this source? Music files will not be deleted.",
+    "purgeResult": "Removed {{removed}} · recovered {{recovered}} · blocked {{blocked}}",
+    "purgeFailed": "Could not clean this source. Refresh the status and try again.",
+    "trashLoadFailed": "Could not load unavailable file status.",
+    "eligible": "Eligible",
+    "blocked": "Blocked",
+    "recovered": "Recovered",
+    "origin": {
+      "confirmed": "Storage identity confirmed",
+      "unconfirmed": "Original storage identity is unconfirmed",
+      "changed": "Storage identity changed or could not be revalidated",
+      "network_origin_unverified": "Network storage identity cannot be confirmed for safe cleanup",
+      "unavailable_or_unconfirmed": "Storage is unavailable or cannot be confirmed",
+      "pending_reconciliation": "A catalog edit must be reconciled first",
+      "revalidation_failed": "A file could not be checked safely"
+    }
   }
 }

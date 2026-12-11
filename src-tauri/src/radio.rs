@@ -481,20 +481,34 @@ impl Store {
             .ok_or_else(|| "RADIO_STATION_EXPIRED".into())
     }
     pub fn favorite(&mut self, id: &str, enabled: bool) -> Result<Vec<Station>, String> {
+        self.favorite_guarded(id, enabled, || true)
+    }
+    pub(crate) fn favorite_guarded(
+        &mut self,
+        id: &str,
+        enabled: bool,
+        current: impl Fn() -> bool,
+    ) -> Result<Vec<Station>, String> {
         if !valid_id(id) {
             return Err(INVALID.into());
         }
+        if !current() { return Err("REMOTE_CHANGED".into()); }
         let station = if enabled {
             Some(self.station(id)?)
         } else {
             None
         };
         let mut stations = self.list()?;
+        let was_favorite = stations.iter().any(|station| station.id == id);
+        if enabled == was_favorite {
+            if !current() { return Err("REMOTE_CHANGED".into()); }
+            return Ok(stations);
+        }
         stations.retain(|s| s.id != id);
         if let Some(station) = station {
             stations.push(station);
         }
-        self.save(stations)
+        self.save_guarded(stations, current)
     }
     pub fn manual(&mut self, name: &str, url: &str) -> Result<Vec<Station>, String> {
         self.save_manual(None, name, url)
@@ -535,6 +549,13 @@ impl Store {
         self.save(stations)
     }
     fn save(&mut self, stations: Vec<Station>) -> Result<Vec<Station>, String> {
+        self.save_guarded(stations, || true)
+    }
+    fn save_guarded(
+        &mut self,
+        stations: Vec<Station>,
+        current: impl Fn() -> bool,
+    ) -> Result<Vec<Station>, String> {
         if stations.len() > MAX_FAVORITES {
             return Err("RADIO_FAVORITES_LIMIT".into());
         }
@@ -546,6 +567,7 @@ impl Store {
         if bytes.len() > MAX_BODY {
             return Err("RADIO_FAVORITES_LIMIT".into());
         }
+        if !current() { return Err("REMOTE_CHANGED".into()); }
         crate::persistence::atomic_write_private(&self.path, &bytes, "radio-favorites.json")
             .map_err(|_| STORE_ERROR)?;
         self.favorites = Some(data.clone());

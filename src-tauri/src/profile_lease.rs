@@ -7,8 +7,11 @@ use std::{
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::Path,
+    time::{Duration, Instant},
 };
 const NAME: &str = ".sonante-profile.lock";
+const STARTUP_LOCK_GRACE: Duration = Duration::from_secs(2);
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 pub(crate) const BUSY: &str = "LIBRARY_RECOVERY_PROFILE_BUSY";
 pub(crate) struct Lease {
     root: Dir,
@@ -17,7 +20,12 @@ pub(crate) struct Lease {
     ino: u64,
 }
 impl Lease {
+    #[cfg(test)]
     pub fn acquire(path: &Path) -> Result<Self, String> {
+        Self::acquire_with_grace(path, Duration::ZERO)
+    }
+
+    fn acquire_with_grace(path: &Path, grace: Duration) -> Result<Self, String> {
         if !path.try_exists().map_err(|_| UNSAFE)? {
             // A new XDG_CONFIG_HOME may not exist before AppConfig is loaded.
             // Existing directories are still checked by Dir::open below.
@@ -44,8 +52,18 @@ impl Lease {
         {
             return Err(UNSAFE.into());
         }
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(BUSY.into());
+        let deadline = Instant::now() + grace;
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            // A relaunch may arrive while the previous process is still shutting down.
+            // Keep the same descriptor and require exclusive ownership before startup.
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock {
+                return Err(UNSAFE.into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(BUSY.into());
+            }
+            std::thread::sleep(remaining.min(LOCK_RETRY_INTERVAL));
         }
         let result = Self {
             root,
@@ -212,7 +230,7 @@ pub(crate) struct State {
 }
 impl State {
     pub fn new(path: &Path) -> Self {
-        let (lease, error) = match Lease::acquire(path) {
+        let (lease, error) = match Lease::acquire_with_grace(path, STARTUP_LOCK_GRACE) {
             Ok(v) => (Some(std::sync::Arc::new(v)), None),
             Err(e) => (None, Some(e)),
         };
@@ -332,6 +350,40 @@ mod tests {
     }
 
     #[test]
+    fn immediate_relaunch_admits_existing_config_after_previous_owner_exits() {
+        let profile = fixture("immediate-relaunch");
+        let config_path = profile.join("config.json");
+        let mut config = crate::config::AppConfig::default();
+        config.first_run = false;
+        let bytes = serde_json::to_vec(&config).unwrap();
+        fs::write(&config_path, &bytes).unwrap();
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let previous = Lease::acquire(&profile).unwrap();
+        let exiting = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(previous);
+        });
+
+        let starting = State::new(&profile);
+        exiting.join().unwrap();
+        let load = |state: &State| {
+            crate::managed_save_intent::guard_startup(&profile, || {
+                state.lease()?.validate()?;
+                crate::config::AppConfig::load_from_path(&config_path)
+            })
+        };
+        let first = load(&starting);
+        drop(starting);
+        let second = load(&State::new(&profile));
+        assert_eq!(fs::read(&config_path).unwrap(), bytes);
+        fs::remove_dir_all(profile).unwrap();
+
+        let second = second.expect("a launch after shutdown must load the existing config");
+        assert!(crate::should_start_mpd_on_startup(true, &second));
+        assert_eq!(first, Ok(second));
+    }
+
+    #[test]
     fn first_run_lease_unsafe_profile_never_becomes_first_run() {
         for case in ["file", "symlink", "writable"] {
             let base = fixture(&format!("first-run-refuse-{case}"));
@@ -367,8 +419,11 @@ mod tests {
     #[test]
     fn cooperative_child_competitor() {
         if let Some(path) = std::env::var_os("SONANTE_LEASE_TEST_PROFILE") {
-            assert!(Lease::acquire(Path::new(&path)).is_err());
+            assert!(matches!(Lease::acquire(Path::new(&path)), Err(ref error) if error == BUSY));
+            let started = Instant::now();
             let state = State::new(Path::new(&path));
+            assert!(started.elapsed() >= STARTUP_LOCK_GRACE);
+            assert!(matches!(state.lease(), Err(ref error) if error == BUSY));
             let entered = std::cell::Cell::new(false);
             let result = crate::managed_save_intent::guard_startup(Path::new(&path), || {
                 state.lease()?.validate()?;

@@ -1,0 +1,247 @@
+--- a/src/config/Option.hxx
++++ b/src/config/Option.hxx
+@@ -61,6 +61,8 @@
+ 	AUTO_UPDATE_DEPTH,
+ 
+ 	MIXRAMP_ANALYZER,
++	SONANTE_EQ_GUARD,
++	SONANTE_EQ_DSD_POLICY,
+ 
+ 	MAX
+ };
+--- a/src/config/Templates.cxx
++++ b/src/config/Templates.cxx
+@@ -58,6 +58,8 @@
+ 	{ "auto_update" },
+ 	{ "auto_update_depth" },
+ 	{ "mixramp_analyzer" },
++	{ "sonante_eq_guard" },
++	{ "sonante_eq_dsd_policy" },
+ };
+ 
+ static constexpr unsigned n_config_param_templates =
+--- a/src/pcm/Convert.hxx
++++ b/src/pcm/Convert.hxx
+@@ -16,6 +16,7 @@
+ 
+ #include <cstddef>
+ #include <span>
++#include <vector>
+ 
+ struct ConfigData;
+ 
+@@ -34,6 +35,8 @@
+ 	PcmChannelsConverter channels_converter;
+ 
+ 	const AudioFormat src_format;
++	bool sonante_dop_guard = false;
++	std::vector<std::byte> dop_pending, dop_output;
+ 
+ 	bool enable_resampler, enable_format, enable_channels;
+ 
+@@ -64,6 +67,7 @@
+ 	 * @return the destination buffer
+ 	 */
+ 	std::span<const std::byte> Convert(std::span<const std::byte> src);
++	std::span<const std::byte> GuardDoP(std::span<const std::byte> src);
+ 
+ 	/**
+ 	 * Flush pending data and return it.  This should be called
+--- a/src/pcm/Convert.cxx
++++ b/src/pcm/Convert.cxx
+@@ -3,15 +3,95 @@
+ 
+ #include "Convert.hxx"
+ #include "ConfiguredResampler.hxx"
++#include "config/Data.hxx"
++#include "config/Option.hxx"
+ #include "util/SpanCast.hxx"
+ 
+ #include <cassert>
++#include <cstring>
+ #include <stdexcept>
++
++namespace {
++
++enum class SonanteDsdPolicy { Legacy, Allow, Reject };
++
++bool sonante_eq_guard;
++SonanteDsdPolicy sonante_dsd_policy = SonanteDsdPolicy::Legacy;
++
++constexpr size_t DOP_CONFIRMATION_FRAMES = 32;
++
++bool IsDoPSampleRate(unsigned rate) noexcept
++{
++	/* DSD64..512, 44.1 kHz and 48 kHz families, transported at 4x. */
++	switch (rate) {
++	case 176400: case 192000:
++	case 352800: case 384000:
++	case 705600: case 768000:
++	case 1411200: case 1536000:
++		return true;
++	default:
++		return false;
++	}
++}
++
++uint8_t DoPMarker(const std::byte *sample, SampleFormat format) noexcept
++{
++	uint32_t value;
++	std::memcpy(&value, sample, sizeof(value));
++	const unsigned shift = format == SampleFormat::S32 ? 24 : 16;
++	return uint8_t((value >> shift) & 0xff);
++}
++
++bool IsDoPSequence(std::span<const std::byte> samples, size_t frames,
++		   size_t frame_size, SampleFormat format,
++		   unsigned channels, size_t confirmation_frames) noexcept
++{
++	if (frames < confirmation_frames)
++		return false;
++
++	for (size_t start = 0; start + confirmation_frames <= frames; ++start) {
++		const uint8_t first = DoPMarker(samples.data() + start * frame_size, format);
++		if (first != 0x05 && first != 0xfa)
++			continue;
++
++		bool match = true;
++		for (size_t frame = 0; match && frame < confirmation_frames; ++frame) {
++			const uint8_t expected = (frame & 1)
++				? (first == 0x05 ? 0xfa : 0x05)
++				: first;
++			const auto *samples_frame = samples.data() + (start + frame) * frame_size;
++			for (unsigned channel = 0; channel < channels; ++channel) {
++				if (DoPMarker(samples_frame + channel * sizeof(uint32_t), format) != expected) {
++					match = false;
++					break;
++				}
++			}
++		}
++		if (match)
++			return true;
++	}
++	return false;
++}
++
++} // namespace
+ 
+ void
+ pcm_convert_global_init(const ConfigData &config)
+ {
+ 	pcm_resampler_global_init(config);
++	sonante_eq_guard = config.GetBool(ConfigOption::SONANTE_EQ_GUARD, false);
++	const char *policy = config.GetString(ConfigOption::SONANTE_EQ_DSD_POLICY,
++						      "legacy");
++	if (std::strcmp(policy, "legacy") == 0)
++		sonante_dsd_policy = SonanteDsdPolicy::Legacy;
++	else if (std::strcmp(policy, "allow") == 0)
++		sonante_dsd_policy = SonanteDsdPolicy::Allow;
++	else if (std::strcmp(policy, "reject") == 0)
++		sonante_dsd_policy = SonanteDsdPolicy::Reject;
++	else
++		throw std::runtime_error("SONANTE_EQ_DSD_POLICY_INVALID");
++	if (!sonante_eq_guard && sonante_dsd_policy != SonanteDsdPolicy::Legacy)
++		throw std::runtime_error("SONANTE_EQ_DSD_POLICY_REQUIRES_EQ_GUARD");
+ }
+ 
+ PcmConvert::PcmConvert(const AudioFormat _src_format,
+@@ -20,6 +100,11 @@
+ {
+ 	assert(src_format.IsValid());
+ 	assert(dest_format.IsValid());
++	const bool dop_marker_representation =
++		src_format.format == SampleFormat::S24_P32 ||
++		src_format.format == SampleFormat::S32;
++	sonante_dop_guard = sonante_eq_guard && dop_marker_representation &&
++		IsDoPSampleRate(src_format.sample_rate);
+ 
+ 	AudioFormat format = _src_format;
+ 	if (format.format == SampleFormat::DSD &&
+@@ -89,6 +174,8 @@
+ void
+ PcmConvert::Reset() noexcept
+ {
++	dop_pending.clear();
++	dop_output.clear();
+ 	if (enable_resampler)
+ 		resampler.Reset();
+ 
+@@ -98,10 +185,38 @@
+ }
+ 
+ std::span<const std::byte>
++PcmConvert::GuardDoP(std::span<const std::byte> src)
++{
++	if (!sonante_dop_guard)
++		return src;
++
++	const size_t frame_size = sample_format_size(src_format.format) * src_format.channels;
++	if (src.size() % frame_size != 0)
++		throw std::runtime_error("SONANTE_EQ_PCM_FRAME_INVALID");
++	dop_pending.insert(dop_pending.end(), src.begin(), src.end());
++	const size_t frames = dop_pending.size() / frame_size;
++
++	/* Keep a bounded look-behind so a marker run split at a decoder chunk or
++	   FIFO write boundary is decided before either piece reaches the resampler. */
++	if (IsDoPSequence(dop_pending, frames, frame_size, src_format.format,
++			  src_format.channels, DOP_CONFIRMATION_FRAMES))
++		throw std::runtime_error("SONANTE_EQ_DOP_UNSUPPORTED");
++
++	const size_t safe_frames = frames > DOP_CONFIRMATION_FRAMES - 1
++		? frames - (DOP_CONFIRMATION_FRAMES - 1) : 0;
++	const size_t safe_bytes = safe_frames * frame_size;
++	dop_output.assign(dop_pending.begin(), dop_pending.begin() + safe_bytes);
++	dop_pending.erase(dop_pending.begin(), dop_pending.begin() + safe_bytes);
++	return dop_output;
++}
++
++std::span<const std::byte>
+ PcmConvert::Convert(std::span<const std::byte> buffer)
+ {
+ #ifdef ENABLE_DSD
+ 	if (src_format.format == SampleFormat::DSD) {
++		if (sonante_eq_guard && sonante_dsd_policy == SonanteDsdPolicy::Reject)
++			throw std::runtime_error("SONANTE_EQ_DSD_CONVERSION_NOT_AUTHORIZED");
+ 		auto d = dsd2pcm_float
+ 			? std::as_bytes(dsd.ToFloat(src_format.channels, buffer))
+ 			: std::as_bytes(dsd.ToS24(src_format.channels, buffer));
+@@ -111,6 +226,11 @@
+ 		buffer = d;
+ 	}
+ #endif
++	if (src_format.format != SampleFormat::DSD) {
++		buffer = GuardDoP(buffer);
++		if (buffer.empty())
++			return {};
++	}
+ 
+ 	if (enable_resampler)
+ 		buffer = resampler.Resample(buffer);
+@@ -127,6 +247,27 @@
+ std::span<const std::byte>
+ PcmConvert::Flush()
+ {
++	if (!dop_pending.empty()) {
++		const size_t frame_size = sample_format_size(src_format.format) * src_format.channels;
++		const size_t frames = dop_pending.size() / frame_size;
++		if (sonante_dop_guard && IsDoPSequence(
++			dop_pending, frames, frame_size, src_format.format,
++			src_format.channels, 8))
++			throw std::runtime_error("SONANTE_EQ_DOP_UNSUPPORTED");
++		dop_output = std::move(dop_pending);
++		dop_pending.clear();
++		auto buffered = std::span<const std::byte>(dop_output);
++		std::span<const std::byte> converted = buffered;
++		if (enable_resampler)
++			converted = resampler.Resample(buffered);
++		if (converted.data() != nullptr && !converted.empty()) {
++			if (enable_format)
++				converted = format_converter.Convert(converted);
++			if (enable_channels)
++				converted = channels_converter.Convert(converted);
++			return converted;
++		}
++	}
+ 	if (enable_resampler) {
+ 		auto buffer = resampler.Flush();
+ 		if (buffer.data() != nullptr) {

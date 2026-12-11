@@ -1,0 +1,1096 @@
+package org.sonante.remote
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.Uri
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
+import android.webkit.CookieManager
+import android.webkit.SafeBrowsingResponse
+import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.net.wifi.WifiManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.io.ByteArrayInputStream
+import java.nio.charset.StandardCharsets
+import java.util.UUID
+
+class MainActivity : Activity() {
+    private lateinit var root: FrameLayout
+    private lateinit var connectionScreen: ScrollView
+    private lateinit var serverListPanel: LinearLayout
+    private lateinit var serverList: LinearLayout
+    private lateinit var serverFormPanel: LinearLayout
+    private lateinit var formTitle: TextView
+    private lateinit var remoteScreen: LinearLayout
+    private lateinit var webView: WebView
+    private lateinit var nameInput: EditText
+    private lateinit var addressInput: EditText
+    private lateinit var portInput: EditText
+    private lateinit var connectionStatus: TextView
+    private lateinit var statusPanel: LinearLayout
+    private lateinit var statusText: TextView
+    private lateinit var loadingIndicator: ProgressBar
+    private lateinit var retryButton: Button
+    private lateinit var serverStore: KnownServerStore
+    private lateinit var discoveryStatus: TextView
+    private lateinit var discoveredList: LinearLayout
+
+    private val discoveryHandler = Handler(Looper.getMainLooper())
+    private val discoveryRegistry = DiscoveryRegistry()
+    private val serviceEpochs = ServiceResolutionEpochs()
+    private val resolvingServiceKeys = mutableSetOf<String>()
+    private val serviceInfoCallbacks = mutableMapOf<String, NsdManager.ServiceInfoCallback>()
+    private var nsdManager: NsdManager? = null
+    private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private var discoveryTimeout: Runnable? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var discoveryGeneration = 0
+    private var discoveryFinished = false
+    private var pendingDiscoveryPermission = false
+    private var formAdvertisedInstanceId: String? = null
+    private var defaultNetwork: Network? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private var knownServers = emptyList<KnownServer>()
+    private var editingServerId: String? = null
+    private var activeServerId: String? = null
+    private var pendingServerId: String? = null
+    private var activeOrigin: ServerEndpoint? = null
+    private var apiUnavailable = false
+    private var fullscreenView: View? = null
+    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    private var previousSystemUiVisibility = 0
+    private var backInvokedCallback: OnBackInvokedCallback? = null
+    private var backRequestPending = false
+    private val lastConnectionDiagnostic = mutableMapOf<String, Long>()
+
+    private val preferences by lazy { getSharedPreferences(PREFERENCES, MODE_PRIVATE) }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        root = findViewById(R.id.root)
+        connectionScreen = findViewById(R.id.connectionScreen)
+        serverListPanel = findViewById(R.id.serverListPanel)
+        serverList = findViewById(R.id.serverList)
+        serverFormPanel = findViewById(R.id.serverFormPanel)
+        formTitle = findViewById(R.id.serverFormTitle)
+        remoteScreen = findViewById(R.id.remoteScreen)
+        webView = findViewById(R.id.remoteWebView)
+        nameInput = findViewById(R.id.serverName)
+        addressInput = findViewById(R.id.serverAddress)
+        portInput = findViewById(R.id.serverPort)
+        connectionStatus = findViewById(R.id.connectionStatus)
+        statusPanel = findViewById(R.id.remoteStatusPanel)
+        statusText = findViewById(R.id.remoteStatusText)
+        loadingIndicator = findViewById(R.id.loadingIndicator)
+        retryButton = findViewById(R.id.retryButton)
+        discoveryStatus = findViewById(R.id.discoveryStatus)
+        discoveredList = findViewById(R.id.discoveredList)
+        serverStore = KnownServerStore(preferences)
+        knownServers = serverStore.read()
+
+        applySystemBarInsets(root)
+        configureWebView()
+        findViewById<Button>(R.id.connectButton).setOnClickListener { saveServerFromForm() }
+        findViewById<Button>(R.id.addServerButton).setOnClickListener { showServerForm(null) }
+        findViewById<Button>(R.id.discoverButton).setOnClickListener { startDiscovery() }
+        findViewById<Button>(R.id.discoverFromFormButton).setOnClickListener {
+            showServerPicker()
+            startDiscovery()
+        }
+        findViewById<Button>(R.id.cancelFormButton).setOnClickListener { showServerPicker() }
+        retryButton.setOnClickListener { reconnectSelectedServer() }
+        registerNetworkCallback()
+        registerSystemBackCallback()
+
+        val restoredServer = restorationTarget(
+            restoreRemote = savedInstanceState?.getBoolean(KEY_WAS_REMOTE) == true,
+            activeServerId = savedInstanceState?.getString(KEY_ACTIVE_SERVER_ID),
+            knownServers = knownServers,
+        )
+        if (restoredServer != null) {
+            connectTo(restoredServer)
+        } else {
+            showInitialScreen()
+        }
+    }
+
+    private fun configureWebView() {
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
+        CookieManager.getInstance().setAcceptCookie(false)
+
+        webView.settings.apply {
+            userAgentString = "$userAgentString SonanteRemoteAndroid"
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            javaScriptCanOpenWindowsAutomatically = false
+            setSupportMultipleWindows(false)
+            mediaPlaybackRequiresUserGesture = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            safeBrowsingEnabled = true
+            builtInZoomControls = false
+            displayZoomControls = false
+            setSupportZoom(false)
+        }
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                if (activeOrigin?.permits(request.url) == true) {
+                    if (request.isForMainFrame && request.hasGesture() && request.method == "GET" &&
+                        request.url.encodedPath == "/remote/select-server" &&
+                        request.url.encodedQuery == null && request.url.encodedFragment == null
+                    ) {
+                        showServerPicker()
+                        return true
+                    }
+                    return false
+                }
+                showExternalNavigationMessage()
+                return true
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? {
+                val uri = request.url
+                val scheme = uri.scheme.orEmpty().lowercase()
+                if (scheme == "data" || scheme == "blob") return null
+                return if (activeOrigin?.permits(uri) == true) null else blockedResponse()
+            }
+
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                if (activeOrigin?.permits(Uri.parse(url)) != true) {
+                    view.stopLoading()
+                    showUnavailable(R.string.external_blocked)
+                    return
+                }
+                showLoading()
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                if (activeOrigin?.permits(Uri.parse(url)) == true && !apiUnavailable) {
+                    statusPanel.visibility = View.GONE
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: WebResourceError,
+            ) {
+                logRemoteConnectionFailure("web-error", request.url.path.orEmpty(), error.errorCode)
+                if (RemoteWebFailurePolicy.shouldShowUnavailable(request.isForMainFrame)) {
+                    apiUnavailable = true
+                    showUnavailable(R.string.unavailable)
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView,
+                request: WebResourceRequest,
+                errorResponse: WebResourceResponse,
+            ) {
+                logRemoteConnectionFailure("http-error", request.url.path.orEmpty(), errorResponse.statusCode)
+                val failedDocument = RemoteWebFailurePolicy.shouldShowUnavailable(request.isForMainFrame)
+                    && errorResponse.statusCode >= 400
+                if (failedDocument) {
+                    apiUnavailable = true
+                    showUnavailable(R.string.unavailable)
+                }
+            }
+
+            override fun onReceivedSslError(
+                view: WebView,
+                handler: SslErrorHandler,
+                error: android.net.http.SslError,
+            ) {
+                handler.cancel()
+            }
+
+            override fun onSafeBrowsingHit(
+                view: WebView,
+                request: WebResourceRequest,
+                threatType: Int,
+                callback: SafeBrowsingResponse,
+            ) {
+                callback.backToSafety(true)
+                showUnavailable(R.string.unavailable)
+            }
+        }
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+                if (fullscreenView != null) exitFullscreen()
+                fullscreenView = view
+                fullscreenCallback = callback
+                previousSystemUiVisibility = window.decorView.systemUiVisibility
+                webView.visibility = View.GONE
+                root.addView(
+                    view,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    ),
+                )
+                window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or
+                        View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                        View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    )
+            }
+
+            override fun onHideCustomView() = exitFullscreen()
+        }
+    }
+
+    private fun showInitialScreen() {
+        when (knownServers.size) {
+            0 -> showServerForm(null)
+            1 -> connectTo(knownServers.single())
+            else -> showServerPicker()
+        }
+    }
+
+    private fun renderServerList() {
+        serverList.removeAllViews()
+        knownServers.forEach { server ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(14), dp(16), dp(12))
+                setBackgroundResource(R.drawable.remote_card)
+                isFocusable = true
+                setOnClickListener { connectTo(server) }
+            }
+            val name = TextView(this).apply {
+                text = server.name
+                setTextColor(0xFFF6F5F2.toInt())
+                textSize = 17f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            }
+            val address = TextView(this).apply {
+                text = server.endpoint.authority
+                setTextColor(0xFFA4A3A0.toInt())
+                textSize = 13f
+                setPadding(0, dp(4), 0, dp(3))
+            }
+            val availability = TextView(this).apply {
+                text = getString(when {
+                    discoveryRegistry.containsEndpoint(server.endpoint) -> R.string.discovery_detected
+                    discoveryFinished -> R.string.discovery_not_found
+                    else -> R.string.discovery_not_checked
+                })
+                setTextColor(0xFFB6B4AF.toInt())
+                textSize = 11f
+                setPadding(0, 0, 0, dp(8))
+            }
+            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            actions.addView(actionButton(R.string.connect_server, primary = true) { connectTo(server) }, weightedParams(2f))
+            actions.addView(actionButton(R.string.edit_server) { showServerForm(server) }, weightedParams())
+            actions.addView(actionButton(R.string.remove_server) { confirmRemove(server) }, weightedParams())
+            card.addView(name)
+            card.addView(address)
+            card.addView(availability)
+            card.addView(actions)
+            card.addView(actionButton(R.string.clear_pairing) { confirmClearPairing(server) })
+            val params = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(12) }
+            serverList.addView(card, params)
+        }
+        renderDiscoveryResults()
+    }
+
+    private fun actionButton(label: Int, primary: Boolean = false, action: () -> Unit): Button = Button(this).apply {
+        setText(label)
+        textSize = if (primary) 14f else 12f
+        minWidth = 0
+        minimumHeight = dp(48)
+        setPadding(dp(8), 0, dp(8), 0)
+        setAllCaps(false)
+        backgroundTintList = android.content.res.ColorStateList.valueOf(
+            if (primary) 0xFFDFB749.toInt() else 0xFF303030.toInt(),
+        )
+        setTextColor(if (primary) 0xFF121212.toInt() else 0xFFF6F5F2.toInt())
+        setOnClickListener { action() }
+    }
+
+    private fun weightedParams(weight: Float = 1f): LinearLayout.LayoutParams = LinearLayout.LayoutParams(
+        0,
+        dp(48),
+        weight,
+    ).apply { marginEnd = dp(3) }
+
+    private fun showServerPicker() {
+        stopDiscovery(clearResults = true)
+        if (fullscreenView != null) exitFullscreen()
+        webView.stopLoading()
+        webView.onPause()
+        webView.pauseTimers()
+        activeOrigin = null
+        activeServerId = null
+        remoteScreen.visibility = View.GONE
+        connectionScreen.visibility = View.VISIBLE
+        serverFormPanel.visibility = View.GONE
+        serverListPanel.visibility = View.VISIBLE
+        renderServerList()
+        discoveryStatus.setText(R.string.discovery_idle)
+        clearConnectionError()
+        startDiscovery()
+    }
+
+    private fun showServerForm(server: KnownServer?, discovered: DiscoveredServer? = null) {
+        stopDiscovery(clearResults = false)
+        if (knownServers.isNotEmpty()) {
+            connectionScreen.visibility = View.VISIBLE
+            remoteScreen.visibility = View.GONE
+            serverListPanel.visibility = View.GONE
+        } else {
+            connectionScreen.visibility = View.VISIBLE
+            remoteScreen.visibility = View.GONE
+            serverListPanel.visibility = View.GONE
+            findViewById<Button>(R.id.cancelFormButton).visibility = View.GONE
+        }
+        editingServerId = server?.id
+        formAdvertisedInstanceId = discovered?.advertisedId ?: server?.advertisedInstanceId
+        formTitle.setText(if (server == null) R.string.add_server_title else R.string.edit_server_title)
+        nameInput.setText(discovered?.name ?: server?.name.orEmpty())
+        addressInput.setText(discovered?.endpoint?.address ?: server?.endpoint?.address.orEmpty())
+        portInput.setText(discovered?.endpoint?.port?.toString() ?: server?.endpoint?.port?.toString() ?: DEFAULT_PORT)
+        findViewById<Button>(R.id.cancelFormButton).visibility =
+            if (knownServers.isEmpty()) View.GONE else View.VISIBLE
+        serverFormPanel.visibility = View.VISIBLE
+        clearConnectionError()
+        nameInput.requestFocus()
+    }
+
+    private fun saveServerFromForm() {
+        clearConnectionError()
+        val name = KnownServerCodec.normalizeName(nameInput.text.toString())
+        if (name == null) {
+            showConnectionError(R.string.invalid_server_name)
+            return
+        }
+        val rawPort = portInput.text.toString().trim().ifEmpty { DEFAULT_PORT }
+        val endpoint = ServerEndpoint.parse(addressInput.text.toString().trim(), rawPort)
+        if (endpoint == null) {
+            showConnectionError(
+                if (!ServerEndpoint.isPrivateIpv4(addressInput.text.toString())) {
+                    R.string.invalid_address
+                } else {
+                    R.string.invalid_port
+                },
+            )
+            return
+        }
+        val duplicate = knownServers.any { it.id != editingServerId && it.endpoint == endpoint }
+        if (duplicate) {
+            showConnectionError(R.string.duplicate_server)
+            return
+        }
+
+        val id = editingServerId ?: UUID.randomUUID().toString()
+        val updated = KnownServer(id, name, endpoint, formAdvertisedInstanceId)
+        knownServers = if (editingServerId == null) {
+            knownServers + updated
+        } else {
+            knownServers.map { if (it.id == id) updated else it }
+        }
+        serverStore.write(knownServers)
+        editingServerId = null
+        formAdvertisedInstanceId = null
+        if (knownServers.size == 1) connectTo(knownServers.single()) else showServerPicker()
+    }
+
+    private fun confirmRemove(server: KnownServer) {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.remove_server_title)
+            .setMessage(getString(R.string.remove_server_message, server.name))
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.remove_server) { _, _ ->
+                knownServers = knownServers.filterNot { it.id == server.id }
+                serverStore.write(knownServers)
+                if (knownServers.isEmpty()) showServerForm(null) else showServerPicker()
+            }
+            .show()
+    }
+
+    private fun confirmClearPairing(server: KnownServer) {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.clear_pairing_title)
+            .setMessage(getString(R.string.clear_pairing_message, server.endpoint.authority))
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.clear_pairing) { _, _ ->
+                WebStorage.getInstance().deleteOrigin(server.endpoint.origin)
+                Toast.makeText(this, R.string.pairing_cleared, Toast.LENGTH_LONG).show()
+            }
+            .show()
+    }
+
+    private fun connectTo(server: KnownServer) {
+        stopDiscovery(clearResults = true)
+        clearConnectionError()
+        activeServerId = server.id
+        activeOrigin = server.endpoint
+        if (Build.VERSION.SDK_INT >= LOCAL_NETWORK_API && !hasLocalNetworkPermission()) {
+            pendingServerId = server.id
+            AlertDialog.Builder(this)
+                .setTitle(R.string.local_permission_title)
+                .setMessage(R.string.local_permission_message)
+                .setPositiveButton(R.string.local_permission_allow) { _, _ ->
+                    requestPermissions(
+                        arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK),
+                        LOCAL_NETWORK_PERMISSION_REQUEST,
+                    )
+                }
+                .setNegativeButton(R.string.local_permission_cancel) { _, _ ->
+                    pendingServerId = null
+                    showServerPicker()
+                    showConnectionError(R.string.local_permission_denied)
+                }
+                .show()
+            return
+        }
+        loadRemote(server.endpoint)
+    }
+
+    private fun hasLocalNetworkPermission(): Boolean =
+        Build.VERSION.SDK_INT < LOCAL_NETWORK_API ||
+            checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+
+    @Deprecated("Permission result callback is kept platform-native to avoid an AndroidX dependency.")
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != LOCAL_NETWORK_PERMISSION_REQUEST) return
+        if (pendingDiscoveryPermission) {
+            pendingDiscoveryPermission = false
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                beginDiscovery()
+            } else {
+                discoveryStatus.setText(R.string.discovery_permission_denied)
+            }
+            return
+        }
+        val id = pendingServerId
+        pendingServerId = null
+        val server = knownServers.firstOrNull { it.id == id }
+        if (server != null && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            connectTo(server)
+        } else {
+            showServerPicker()
+            showConnectionError(R.string.local_permission_denied)
+        }
+    }
+
+    private fun reconnectSelectedServer() {
+        val server = knownServers.firstOrNull { it.id == activeServerId }
+        if (server != null) connectTo(server) else showServerPicker()
+    }
+
+    private fun startDiscovery() {
+        if (Build.VERSION.SDK_INT >= LOCAL_NETWORK_API && !hasLocalNetworkPermission()) {
+            pendingDiscoveryPermission = true
+            AlertDialog.Builder(this)
+                .setTitle(R.string.discovery_permission_title)
+                .setMessage(R.string.discovery_permission_message)
+                .setPositiveButton(R.string.local_permission_allow) { _, _ ->
+                    requestPermissions(
+                        arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK),
+                        LOCAL_NETWORK_PERMISSION_REQUEST,
+                    )
+                }
+                .setNegativeButton(R.string.local_permission_cancel) { _, _ ->
+                    pendingDiscoveryPermission = false
+                    discoveryStatus.setText(R.string.discovery_permission_denied)
+                }
+                .show()
+            return
+        }
+        beginDiscovery()
+    }
+
+    private fun beginDiscovery() {
+        stopDiscovery(clearResults = true)
+        discoveryFinished = false
+        discoveryStatus.setText(R.string.discovering)
+        renderServerList()
+
+        val manager = getSystemService(NSD_SERVICE) as? NsdManager
+        if (manager == null) {
+            discoveryFinished = true
+            discoveryStatus.setText(R.string.discovery_unavailable)
+            renderServerList()
+            return
+        }
+        nsdManager = manager
+        val generation = discoveryGeneration
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(serviceType: String) {
+                discoveryHandler.post {
+                    if (isCurrentDiscovery(generation, this)) {
+                        discoveryStatus.setText(R.string.discovering)
+                    }
+                }
+            }
+
+            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                val key = serviceKey(serviceInfo)
+                val activeListener = this
+                discoveryHandler.post {
+                    if (!isCurrentDiscovery(generation, activeListener)
+                        || serviceInfoCallbacks.containsKey(key)
+                        || !resolvingServiceKeys.add(key)
+                    ) return@post
+                    val revision = serviceEpochs.next(key)
+                    if (Build.VERSION.SDK_INT >= ANDROID_14_API) {
+                        val callback = object : NsdManager.ServiceInfoCallback {
+                            override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                                discoveryHandler.post {
+                                    if (isCurrentDiscovery(generation, activeListener) && serviceEpochs.isCurrent(key, revision)) {
+                                        serviceInfoCallbacks.remove(key)
+                                        resolvingServiceKeys.remove(key)
+                                    }
+                                }
+                            }
+
+                            override fun onServiceInfoCallbackUnregistered() = Unit
+
+                            override fun onServiceLost() {
+                                discoveryHandler.post {
+                                    if (!isCurrentDiscovery(generation, activeListener) || !serviceEpochs.isCurrent(key, revision)) return@post
+                                    serviceInfoCallbacks.remove(key)?.let { callback ->
+                                        if (Build.VERSION.SDK_INT >= ANDROID_14_API) runCatching { manager.unregisterServiceInfoCallback(callback) }
+                                    }
+                                    resolvingServiceKeys.remove(key)
+                                    serviceEpochs.invalidate(key)
+                                    discoveryRegistry.remove(key)
+                                    renderServerList()
+                                }
+                            }
+
+                            override fun onServiceUpdated(info: NsdServiceInfo) {
+                                publishResolvedService(info, key, generation, activeListener, revision)
+                            }
+                        }
+                        serviceInfoCallbacks[key] = callback
+                        try {
+                            manager.registerServiceInfoCallback(
+                                serviceInfo,
+                                java.util.concurrent.Executor { task -> discoveryHandler.post(task) },
+                                callback,
+                            )
+                        } catch (_: RuntimeException) {
+                            serviceInfoCallbacks.remove(key)
+                            resolvingServiceKeys.remove(key)
+                        }
+                        return@post
+                    }
+                    try {
+                        val resolveListener = object : NsdManager.ResolveListener {
+                            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                                discoveryHandler.post {
+                                    if (isCurrentDiscovery(generation, activeListener) && serviceEpochs.isCurrent(key, revision)) {
+                                        resolvingServiceKeys.remove(key)
+                                    }
+                                }
+                            }
+
+                            override fun onServiceResolved(info: NsdServiceInfo) {
+                                publishResolvedService(info, key, generation, activeListener, revision)
+                            }
+                        }
+                        @Suppress("DEPRECATION")
+                        manager.resolveService(serviceInfo, resolveListener)
+                    } catch (_: RuntimeException) {
+                        resolvingServiceKeys.remove(key)
+                    }
+                }
+            }
+
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                val key = serviceKey(serviceInfo)
+                discoveryHandler.post {
+                    if (!isCurrentDiscovery(generation, this)) return@post
+                    serviceEpochs.invalidate(key)
+                    serviceInfoCallbacks.remove(key)?.let { callback ->
+                        if (Build.VERSION.SDK_INT >= ANDROID_14_API) runCatching { manager.unregisterServiceInfoCallback(callback) }
+                    }
+                    resolvingServiceKeys.remove(key)
+                    discoveryRegistry.remove(key)
+                    renderServerList()
+                }
+            }
+
+            override fun onDiscoveryStopped(serviceType: String) = Unit
+
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                discoveryHandler.post {
+                    if (!isCurrentDiscovery(generation, this)) return@post
+                    finishDiscovery(generation, failed = true)
+                }
+            }
+
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                discoveryHandler.post {
+                    if (!isCurrentDiscovery(generation, this)) return@post
+                    finishDiscovery(generation, failed = true)
+                }
+            }
+        }
+        discoveryListener = listener
+        if (!acquireMulticastLock()) {
+            finishDiscovery(generation, failed = true)
+            return
+        }
+        val timeout = Runnable { finishDiscovery(generation, failed = false) }
+        discoveryTimeout = timeout
+        discoveryHandler.postDelayed(timeout, DISCOVERY_TIMEOUT_MS)
+        try {
+            manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (_: RuntimeException) {
+            finishDiscovery(generation, failed = true)
+        }
+    }
+
+    private fun isCurrentDiscovery(generation: Int, listener: NsdManager.DiscoveryListener): Boolean =
+        generation == discoveryGeneration && discoveryListener === listener
+
+    private fun publishResolvedService(
+        info: NsdServiceInfo,
+        key: String,
+        generation: Int,
+        listener: NsdManager.DiscoveryListener,
+        revision: Int,
+    ) {
+        val attributes = info.attributes
+        val server = DiscoveryAdvertisementParser.parse(
+            serviceKey = serviceKey(info),
+            protocol = attributes.utf8("protocol"),
+            advertisedId = attributes.utf8("instance_id"),
+            advertisedName = attributes.utf8("name"),
+            fallbackName = info.serviceName,
+            addresses = serviceAddresses(info),
+            port = info.port,
+        )
+        discoveryHandler.post {
+            if (!isCurrentDiscovery(generation, listener) || !serviceEpochs.isCurrent(key, revision)) return@post
+            resolvingServiceKeys.remove(key)
+            if (server != null) {
+                discoveryRegistry.upsert(server)
+                renderServerList()
+            }
+        }
+    }
+
+    private fun finishDiscovery(generation: Int, failed: Boolean) {
+        if (generation != discoveryGeneration) return
+        stopDiscovery(clearResults = false)
+        discoveryFinished = !failed
+        discoveryStatus.setText(when (discoveryOutcome(failed, discoveryRegistry.hasServices())) {
+            DiscoveryOutcome.FOUND -> R.string.discovery_finished
+            DiscoveryOutcome.EMPTY -> R.string.discovery_empty
+            DiscoveryOutcome.UNAVAILABLE -> R.string.discovery_unavailable
+        })
+        renderServerList()
+    }
+
+    private fun stopDiscovery(clearResults: Boolean) {
+        discoveryGeneration += 1
+        discoveryTimeout?.let(discoveryHandler::removeCallbacks)
+        discoveryTimeout = null
+        val listener = discoveryListener
+        discoveryListener = null
+        if (Build.VERSION.SDK_INT >= ANDROID_14_API) {
+            serviceInfoCallbacks.values.forEach { callback ->
+                runCatching { nsdManager?.unregisterServiceInfoCallback(callback) }
+            }
+        }
+        serviceInfoCallbacks.clear()
+        resolvingServiceKeys.clear()
+        serviceEpochs.clear()
+        if (listener != null) {
+            runCatching { nsdManager?.stopServiceDiscovery(listener) }
+        }
+        multicastLock?.let { lock ->
+            runCatching { if (lock.isHeld) lock.release() }
+        }
+        multicastLock = null
+        if (clearResults) {
+            discoveryRegistry.clear()
+            discoveryFinished = false
+        }
+    }
+
+    private fun acquireMulticastLock(): Boolean {
+        // API 33 devices that manage multicast reception automatically may not need it;
+        // the short one-shot lock remains harmless there and covers devices without the extension.
+        val needsLock = Build.VERSION.SDK_INT <= ANDROID_13_API
+        if (!needsLock) return true
+        return runCatching {
+            val wifi = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
+            val lock = wifi.createMulticastLock("sonante-remote-discovery")
+            lock.setReferenceCounted(false)
+            lock.acquire()
+            multicastLock = lock
+            true
+        }.onFailure {
+            discoveryStatus.setText(R.string.discovery_unavailable)
+        }.getOrDefault(false)
+    }
+
+    private fun serviceKey(info: NsdServiceInfo): String = "${info.serviceType}|${info.serviceName}"
+
+    @Suppress("DEPRECATION")
+    private fun serviceAddresses(info: NsdServiceInfo): List<String> {
+        val addresses = if (Build.VERSION.SDK_INT >= 34) {
+            runCatching { info.hostAddresses.map { it.hostAddress.orEmpty() } }.getOrDefault(emptyList())
+        } else {
+            listOfNotNull(info.host?.hostAddress)
+        }
+        return addresses
+    }
+
+    private fun Map<String, ByteArray>.utf8(key: String): String? =
+        this[key]?.let { runCatching { String(it, StandardCharsets.UTF_8) }.getOrNull() }
+
+    private fun renderDiscoveryResults() {
+        if (!::discoveredList.isInitialized) return
+        discoveredList.removeAllViews()
+        discoveryRegistry.snapshot(knownServers).forEach { candidate ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(8))
+                setBackgroundResource(R.drawable.remote_card)
+            }
+            val name = TextView(this).apply {
+                text = candidate.name
+                setTextColor(0xFFF6F5F2.toInt())
+                textSize = 15f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            }
+            val detail = TextView(this).apply {
+                text = getString(R.string.discovered_server_found) + " · ${candidate.endpoint.authority}"
+                setTextColor(0xFFA4A3A0.toInt())
+                textSize = 11f
+                setPadding(0, dp(3), 0, dp(6))
+            }
+            card.addView(name)
+            card.addView(detail)
+            card.addView(actionButton(R.string.use_discovered_server) { confirmDiscoveredServer(candidate) })
+            val params = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(8) }
+            discoveredList.addView(card, params)
+        }
+    }
+
+    private fun confirmDiscoveredServer(candidate: DiscoveredServer) {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.connect_discovered_title)
+            .setMessage(getString(R.string.connect_discovered_message, candidate.name, candidate.endpoint.authority))
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.use_discovered_server) { _, _ ->
+                val selection = selectDiscoveredServer(knownServers, candidate)
+                if (selection == null) {
+                    showConnectionError(R.string.invalid_address)
+                    return@setPositiveButton
+                }
+                knownServers = selection.servers
+                serverStore.write(knownServers)
+                connectTo(selection.selected)
+            }
+            .show()
+    }
+
+    private fun registerNetworkCallback() {
+        val connectivity = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val previous = defaultNetwork
+                defaultNetwork = network
+                if (previous != null && previous != network) handleNetworkChange()
+                notifyRemoteNetworkEvent(online = true)
+                logRemoteConnectionFailure("network-restored", "", 0)
+            }
+
+            override fun onLost(network: Network) {
+                if (defaultNetwork == network) {
+                    defaultNetwork = null
+                    handleNetworkChange()
+                }
+            }
+        }
+        networkCallback = callback
+        runCatching { connectivity.registerDefaultNetworkCallback(callback, discoveryHandler) }
+            .onFailure { networkCallback = null }
+    }
+
+    private fun handleNetworkChange() {
+        stopDiscovery(clearResults = true)
+        if (serverListPanel.visibility == View.VISIBLE) {
+            discoveryStatus.setText(R.string.discovery_network_changed)
+            renderServerList()
+            startDiscovery()
+        } else if (remoteScreen.visibility == View.VISIBLE) {
+            notifyRemoteNetworkEvent(online = false)
+            logRemoteConnectionFailure("network-lost", "", 0)
+        }
+    }
+
+    private fun logRemoteConnectionFailure(event: String, path: String, code: Int) {
+        if (!::webView.isInitialized || !::remoteScreen.isInitialized || remoteScreen.visibility != View.VISIBLE) return
+        val category = if (path.isEmpty()) "network" else RemoteWebFailurePolicy.diagnosticCategory(path)
+        webView.post {
+            val optIn = "(function(){try{return localStorage.getItem('sonante.remote.connectionDiagnostics')==='1'}catch(_){return false}})()"
+            webView.evaluateJavascript(optIn) { enabled ->
+                if (enabled == "true") {
+                    val key = "$event:$category"
+                    val now = SystemClock.elapsedRealtime()
+                    val last = lastConnectionDiagnostic[key]
+                    if (last == null || now - last >= 5_000) {
+                        lastConnectionDiagnostic[key] = now
+                        Log.d("SonanteRemote", "[RemoteConnection] event=$event category=$category code=$code")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun notifyRemoteNetworkEvent(online: Boolean) {
+        if (!::webView.isInitialized || remoteScreen.visibility != View.VISIBLE) return
+        val script = if (online) {
+            "window.dispatchEvent(new Event('online'))"
+        } else {
+            "window.dispatchEvent(new Event('offline'))"
+        }
+        webView.post {
+            if (remoteScreen.visibility == View.VISIBLE) webView.evaluateJavascript(script, null)
+        }
+    }
+
+    private fun loadRemote(origin: ServerEndpoint) {
+        activeOrigin = origin
+        apiUnavailable = false
+        connectionStatus.visibility = View.GONE
+        connectionScreen.visibility = View.GONE
+        remoteScreen.visibility = View.VISIBLE
+        webView.onResume()
+        webView.resumeTimers()
+        showLoading()
+        webView.stopLoading()
+        webView.clearHistory()
+        webView.loadUrl("${origin.origin}/")
+    }
+
+    private fun blockedResponse(): WebResourceResponse = WebResourceResponse(
+        "text/plain",
+        "UTF-8",
+        403,
+        "Blocked",
+        mapOf("Cache-Control" to "no-store"),
+        ByteArrayInputStream(ByteArray(0)),
+    )
+
+    private fun showExternalNavigationMessage() {
+        Toast.makeText(this, R.string.external_blocked, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showLoading() {
+        statusText.setText(R.string.loading)
+        loadingIndicator.visibility = View.VISIBLE
+        retryButton.visibility = View.GONE
+        statusPanel.visibility = View.VISIBLE
+    }
+
+    private fun showUnavailable(message: Int) {
+        statusText.setText(message)
+        loadingIndicator.visibility = View.GONE
+        retryButton.visibility = View.VISIBLE
+        retryButton.setText(R.string.reconnect)
+        statusPanel.visibility = View.VISIBLE
+    }
+
+    private fun showConnectionError(message: Int) {
+        if (serverFormPanel.visibility != View.VISIBLE) {
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            return
+        }
+        connectionStatus.setText(message)
+        connectionStatus.visibility = View.VISIBLE
+    }
+
+    private fun clearConnectionError() {
+        connectionStatus.text = ""
+        connectionStatus.visibility = View.GONE
+    }
+
+    private fun exitFullscreen() {
+        val view = fullscreenView ?: return
+        (view.parent as? ViewGroup)?.removeView(view)
+        fullscreenView = null
+        webView.visibility = View.VISIBLE
+        window.decorView.systemUiVisibility = previousSystemUiVisibility
+        val callback = fullscreenCallback
+        fullscreenCallback = null
+        callback?.onCustomViewHidden()
+    }
+
+    private fun applySystemBarInsets(view: View) {
+        if (Build.VERSION.SDK_INT < 35) return
+        val left = view.paddingLeft
+        val top = view.paddingTop
+        val right = view.paddingRight
+        val bottom = view.paddingBottom
+        view.setOnApplyWindowInsetsListener { target, insets ->
+            val bars = insets.getInsets(WindowInsets.Type.systemBars())
+            target.setPadding(left + bars.left, top + bars.top, right + bars.right, bottom + bars.bottom)
+            insets
+        }
+        view.requestApplyInsets()
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(KEY_WAS_REMOTE, remoteScreen.visibility == View.VISIBLE)
+        outState.putString(KEY_ACTIVE_SERVER_ID, activeServerId)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::root.isInitialized) root.requestApplyInsets()
+        if (::webView.isInitialized) webView.requestLayout()
+    }
+
+    override fun onPause() {
+        stopDiscovery(clearResults = true)
+        if (::serverListPanel.isInitialized && serverListPanel.visibility == View.VISIBLE) {
+            discoveryStatus.setText(R.string.discovery_idle)
+            renderServerList()
+        }
+        if (::webView.isInitialized) {
+            webView.onPause()
+            webView.pauseTimers()
+        }
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::webView.isInitialized && remoteScreen.visibility == View.VISIBLE) {
+            webView.onResume()
+            webView.resumeTimers()
+            notifyRemoteNetworkEvent(online = true)
+        } else if (::serverListPanel.isInitialized && serverListPanel.visibility == View.VISIBLE && discoveryListener == null) {
+            startDiscovery()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        handleSystemBack()
+    }
+
+    private fun registerSystemBackCallback() {
+        if (Build.VERSION.SDK_INT < 33) return
+        val callback = OnBackInvokedCallback { handleSystemBack() }
+        backInvokedCallback = callback
+        onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
+    }
+
+    private fun handleSystemBack() {
+        if (backRequestPending) return
+        when {
+            fullscreenView != null -> exitFullscreen()
+            remoteScreen.visibility == View.VISIBLE -> {
+                backRequestPending = true
+                webView.evaluateJavascript("window.__sonanteRemoteHandleBack?.() === true") { result ->
+                    backRequestPending = false
+                    if (shouldReturnToServerPicker(result)) showServerPicker()
+                }
+            }
+            serverFormPanel.visibility == View.VISIBLE && knownServers.isNotEmpty() -> showServerPicker()
+            else -> finish()
+        }
+    }
+
+    override fun onDestroy() {
+        backInvokedCallback?.let { callback ->
+            if (Build.VERSION.SDK_INT >= 33) onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
+        }
+        stopDiscovery(clearResults = true)
+        networkCallback?.let { callback ->
+            runCatching {
+                (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager)
+                    .unregisterNetworkCallback(callback)
+            }
+        }
+        networkCallback = null
+        if (::webView.isInitialized) {
+            if (fullscreenView != null) exitFullscreen()
+            webView.stopLoading()
+            webView.onPause()
+            webView.pauseTimers()
+            webView.webChromeClient = null
+            webView.webViewClient = WebViewClient()
+            webView.removeAllViews()
+            webView.destroy()
+        }
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val PREFERENCES = "sonante_remote"
+        private const val KEY_WAS_REMOTE = "was_remote_screen"
+        private const val KEY_ACTIVE_SERVER_ID = "active_server_id"
+        private const val DEFAULT_PORT = "8787"
+        private const val LOCAL_NETWORK_API = 37
+        private const val LOCAL_NETWORK_PERMISSION_REQUEST = 37
+        private const val ANDROID_13_API = 33
+        private const val ANDROID_14_API = 34
+        private const val SERVICE_TYPE = "_sonante._tcp."
+        private const val DISCOVERY_TIMEOUT_MS = 15_000L
+    }
+}

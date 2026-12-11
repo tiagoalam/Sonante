@@ -149,6 +149,14 @@ fn negotiated_transport_is_bounded_and_only_from_one_enabled_main_alsa_output() 
     multiple.extend(good);
     assert_eq!(parse_transport(&multiple), None);
 }
+
+#[test]
+fn shared_main_output_transport_is_observable_without_accepting_analyzer_output() {
+    let shared = lines("outputid: 0\noutputname: Sonante Shared\nplugin: alsa\noutputenabled: 1\nattribute: sonante_transport=pcm:44100:44100:2:9\n");
+    assert_eq!(parse_transport(&shared).unwrap().kind, TransportKind::Pcm);
+    let analyzer = lines("outputid: 0\noutputname: Sonante Analyzer\nplugin: alsa\noutputenabled: 1\nattribute: sonante_transport=pcm:44100:44100:2:9\n");
+    assert_eq!(parse_transport(&analyzer), None);
+}
 #[test]
 fn negotiated_transport_socket_only_reads_outputs_and_does_not_mutate_playback() {
     let dir = fixture();

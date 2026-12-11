@@ -33,6 +33,31 @@ impl Scene {
     }
 }
 impl Drop for Scene {fn drop(&mut self){fs::remove_dir_all(&self.root).unwrap();}}
+
+#[test]
+fn startup_metrics_mirror_counts_the_existing_virtual_walk_without_reading_sources() {
+    let scene=Scene::new();
+    let snapshot=ReadonlyMirrorSnapshot::capture_for_startup(&scene.library).unwrap();
+    assert_eq!(snapshot.startup_source_count,1);
+    assert_eq!(snapshot.startup_capture_counts.entry_count,3);
+    assert_eq!(snapshot.startup_capture_counts.directory_count,2);
+    assert_eq!(snapshot.startup_capture_counts.symlink_count,1);
+    assert_eq!(snapshot.startup_capture_counts.directory_listings,3);
+    assert_eq!(snapshot.startup_capture_counts.metadata_observations,5);
+    assert_eq!(snapshot.startup_capture_counts.link_checks,1);
+    assert!(!scene.root.join("absent-origin").exists());
+}
+
+#[test]
+fn reused_directory_observation_refuses_replacement_before_open() {
+    let scene=Scene::new();
+    let path=scene.library.join("Music");
+    let observed=fs::symlink_metadata(&path).unwrap();
+    fs::rename(&path,scene.root.join("old-music")).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(crate::source_identity::ReadonlyDirectory::open_from_observation(&path,&observed).is_err());
+}
+
 #[test]
 fn cached_snapshot_matches_strict_topology_without_reading_absent_physical_origin() {
     let scene=Scene::new();

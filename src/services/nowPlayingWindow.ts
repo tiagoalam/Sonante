@@ -12,11 +12,15 @@ export const NOW_PLAYING_SNAPSHOT_EVENT = "now-playing://snapshot";
 export const NOW_PLAYING_READY_EVENT = "now-playing://ready";
 export const AUDIO_LEVEL_EVENT = "now-playing://audio-level";
 export const ANALYZER_STATUS_EVENT = "now-playing://analyzer-status";
+export const APPLIANCE_ANALYZER_DEMAND_EVENT = "now-playing://appliance-analyzer-demand";
+export const APPLIANCE_ANALYZER_FRAME_EVENT = "now-playing://appliance-analyzer-frame";
+export const APPLIANCE_ANALYZER_STATUS_EVENT = "now-playing://appliance-analyzer-status";
 
 export const HOST_REQUEST_EVENT = "now-playing://host-request";
 export const HOST_REPLY_EVENT = "now-playing://host-reply";
 export const REINCORPORATE_EVENT = "now-playing://reincorporate";
 export const NAVIGATE_EVENT = "now-playing://navigate";
+export const OPEN_AUDIO_SETTINGS_EVENT = "now-playing://open-audio-settings";
 let openingWindow: Promise<string> | null = null;
 let hostTransition = 0;
 const closeListeners = new Set<() => void>();

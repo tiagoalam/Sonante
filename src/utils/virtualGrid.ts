@@ -22,12 +22,65 @@ export interface VirtualGridIndexPosition {
   rowOffset: number;
 }
 
+export interface VirtualGridRenderedWindow {
+  containerWidth: number;
+  viewportHeight: number;
+  columnCount: number;
+  rowCount: number;
+  cardWidth: number;
+  cardHeight: number;
+  rowStride: number;
+  totalHeight: number;
+  startRow: number;
+  endRow: number;
+}
+
+export function virtualGridRenderedWindow(
+  metrics: VirtualGridMetrics,
+  containerWidth: number,
+  viewportHeight: number,
+): VirtualGridRenderedWindow {
+  return {
+    containerWidth,
+    viewportHeight,
+    columnCount: metrics.columnCount,
+    rowCount: metrics.rowCount,
+    cardWidth: metrics.cardWidth,
+    cardHeight: metrics.cardHeight,
+    rowStride: metrics.rowStride,
+    totalHeight: metrics.totalHeight,
+    startRow: metrics.startRow,
+    endRow: metrics.endRow,
+  };
+}
+
+export function sameVirtualGridRenderedWindow(
+  left: VirtualGridRenderedWindow | null,
+  right: VirtualGridRenderedWindow,
+): boolean {
+  return left !== null
+    && left.containerWidth === right.containerWidth
+    && left.viewportHeight === right.viewportHeight
+    && left.columnCount === right.columnCount
+    && left.rowCount === right.rowCount
+    && left.cardWidth === right.cardWidth
+    && left.cardHeight === right.cardHeight
+    && left.rowStride === right.rowStride
+    && left.totalHeight === right.totalHeight
+    && left.startRow === right.startRow
+    && left.endRow === right.endRow;
+}
+
 export function isVirtualGridMeasurementReady(
   width: number,
   height: number,
 ): boolean {
   return Number.isFinite(width) && width > 0
     && Number.isFinite(height) && height > 0;
+}
+
+export function virtualGridScrollOffset(scrollTop: number, contentTop: number): number {
+  return Math.max(0, finiteOr(scrollTop, 0) - finiteOr(contentTop, 0));
 }
 
 function finiteOr(value: number, fallback: number): number {

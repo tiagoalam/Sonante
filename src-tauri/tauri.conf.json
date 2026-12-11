@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Sonante",
-  "version": "0.7.4",
+  "version": "0.8.2",
   "identifier": "com.sonante.player",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "npm run build:remote && npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build && npm run build:remote",
     "frontendDist": "../dist"
   },
   "app": {
@@ -24,7 +24,32 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": {
+        "default-src": ["'self'"],
+        "script-src": ["'self'", "'sha256-tEa2rK+6Gl7bNmhUDcvhREp3GqQzpW4LCYgOPEsoagI='"],
+        "style-src": ["'self'", "'unsafe-inline'"],
+        "img-src": ["'self'", "blob:", "data:", "http:", "https:"],
+        "font-src": ["'self'"],
+        "connect-src": ["'self'", "ipc:", "http://ipc.localhost"],
+        "worker-src": ["'self'"],
+        "object-src": ["'none'"],
+        "base-uri": ["'self'"],
+        "form-action": ["'self'"],
+        "frame-src": ["'none'"]
+      },
+      "devCsp": {
+        "default-src": ["'self'"],
+        "script-src": ["'self'", "'sha256-tEa2rK+6Gl7bNmhUDcvhREp3GqQzpW4LCYgOPEsoagI='"],
+        "style-src": ["'self'", "'unsafe-inline'"],
+        "img-src": ["'self'", "blob:", "data:", "http:", "https:"],
+        "font-src": ["'self'"],
+        "connect-src": ["'self'", "ipc:", "http://ipc.localhost", "ws://localhost:1420"],
+        "worker-src": ["'self'"],
+        "object-src": ["'none'"],
+        "base-uri": ["'self'"],
+        "form-action": ["'self'"],
+        "frame-src": ["'none'"]
+      }
     }
   },
   "bundle": {

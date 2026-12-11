@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { SlidersHorizontal } from "lucide-react";
+import { Check, Radio, SlidersHorizontal } from "lucide-react";
 import { equalizerService } from "../services/equalizer";
 import type { AudioRouteProjection } from "../types/audio";
 import type { DspSnapshot, EqCatalog, EqPreset } from "../types/equalizer";
@@ -17,12 +17,16 @@ function activePreset(catalog: EqCatalog): EqPreset {
   return preset ? { ...preset, bands: preset.bands.map(band => ({ ...band })) } : flatPreset();
 }
 
-export function EqualizerToggle({ shared, available = null, runtime, audioRoute, disabled = false, onAudioRouteConfirmed }: {
+export function EqualizerToggle({ shared, available = null, runtime, audioRoute, disabled = false, applianceCard = false, bypassOnly = false, activeMode, onRequestShared, onAudioRouteConfirmed }: {
   shared: boolean;
   available?: boolean | null;
   runtime?: DspSnapshot | null;
   audioRoute?: AudioRouteProjection | null;
   disabled?: boolean;
+  applianceCard?: boolean;
+  bypassOnly?: boolean;
+  activeMode?: "direct" | "equalized" | "shared";
+  onRequestShared?: () => void;
   onAudioRouteConfirmed?: (projection: AudioRouteProjection, runtime: DspSnapshot) => void;
 }) {
   const { t } = useTranslation();
@@ -162,8 +166,29 @@ export function EqualizerToggle({ shared, available = null, runtime, audioRoute,
   };
 
   return (
-    <section data-equalizer-toggle className="border-t border-[color:var(--theme-border-soft,#292929)] pt-4">
-      <label className={`flex items-center gap-4 ${locked ? "cursor-not-allowed" : "cursor-pointer"}`}>
+    <section data-equalizer-toggle className={bypassOnly ? "h-full min-w-0" : applianceCard ? "min-w-0" : "border-t border-[color:var(--theme-border-soft,#292929)] pt-4"}>
+      {bypassOnly ? <button type="button" data-audio-mode="shared" aria-pressed={activeMode === "shared"} disabled={disabled || pending || refreshingAvailability || routeTransitioning || activeMode === "shared"}
+        onClick={() => enabled ? change(false) : onRequestShared?.()} className={`group flex h-full min-h-[76px] w-full items-start gap-3 rounded-xl border px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-not-allowed disabled:opacity-55 ${activeMode === "shared"
+          ? "border-[color:var(--theme-border-accent,#E5A00D)] bg-[var(--theme-surface-accent,#221B0E)] text-[color:var(--theme-fg-primary,#ffffff)]"
+          : "border-[color:var(--theme-border-soft,#2A2A2A)] bg-[var(--theme-surface-base,#141414)] text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:border-[color:var(--theme-border-soft,#444444)] hover:text-[color:var(--theme-fg-primary,#ffffff)]"}`}>
+        <Radio size={18} aria-hidden="true" className={`mt-0.5 shrink-0 ${activeMode === "shared" ? "text-[color:var(--theme-fg-accent,#E5A00D)]" : "text-[color:var(--theme-fg-muted,#888888)]"}`} />
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-2 text-sm font-semibold">{t("audioExperience.mode.shared")}
+            {activeMode === "shared" && <span aria-label={t("audioExperience.selected")} className="ml-auto inline-flex h-5 w-5 items-center justify-center rounded-full bg-[var(--theme-surface-raised,#302410)] text-[color:var(--theme-fg-accent,#E5A00D)]"><Check size={12} aria-hidden="true" /></span>}
+          </span>
+          <span className="mt-1 block text-xs leading-relaxed text-[color:var(--theme-fg-secondary,#AAAAAA)]">{t("audioExperience.description.shared")}</span>
+        </span>
+      </button> : applianceCard ? <button type="button" data-appliance-audio-mode="equalized" aria-pressed={enabled} disabled={locked}
+        onClick={() => change(!enabled)} className={`flex min-h-[76px] w-full items-start gap-3 rounded-xl border px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-not-allowed disabled:opacity-55 ${enabled
+          ? "border-[color:var(--theme-border-accent,#E5A00D)] bg-[var(--theme-surface-accent,#221B0E)] text-[color:var(--theme-fg-primary,#ffffff)]"
+          : "border-[color:var(--theme-border-soft,#2A2A2A)] bg-[var(--theme-surface-base,#141414)] text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:border-[color:var(--theme-border-soft,#444444)] hover:text-[color:var(--theme-fg-primary,#ffffff)]"}`}>
+        <span aria-hidden="true" className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--theme-surface-raised,#222222)] ${enabled ? "text-[color:var(--theme-fg-accent,#E5A00D)]" : "text-[color:var(--theme-fg-muted,#888888)]"}`}><SlidersHorizontal size={17} /></span>
+        <span className="min-w-0 flex-1">
+          <span className="block text-sm font-semibold">{t("audioExperience.appliance.dspLabel")}</span>
+          <span className="mt-1 block text-xs leading-relaxed text-[color:var(--theme-fg-secondary,#AAAAAA)]">{t("audioExperience.appliance.dspDescription")}</span>
+        </span>
+        {enabled && <span aria-label={t("audioExperience.selected")} className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--theme-surface-raised,#302410)] text-[color:var(--theme-fg-accent,#E5A00D)]"><Check size={12} aria-hidden="true" /></span>}
+      </button> : <label className={`flex items-center gap-4 ${locked ? "cursor-not-allowed" : "cursor-pointer"}`}>
         <span aria-hidden="true" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--theme-surface-raised,#222222)] text-[color:var(--theme-fg-accent,#E5A00D)]"><SlidersHorizontal size={17} /></span>
         <span className="min-w-0 flex-1">
           <span className="block text-sm font-semibold text-[color:var(--theme-fg-primary,#ffffff)]">{t("audioExperience.equalizerLabel")}</span>
@@ -172,13 +197,13 @@ export function EqualizerToggle({ shared, available = null, runtime, audioRoute,
         <input type="checkbox" role="switch" aria-label={t("audioExperience.equalizerLabel")} checked={enabled} disabled={locked}
           onChange={event => change(event.currentTarget.checked)}
           className="h-5 w-9 shrink-0 cursor-pointer appearance-none rounded-full bg-[var(--theme-border-soft,#444444)] outline-none transition-colors checked:bg-[var(--theme-control-accent,#E5A00D)] focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] before:block before:h-4 before:w-4 before:translate-x-0.5 before:translate-y-0.5 before:rounded-full before:bg-white before:transition-transform checked:before:translate-x-[18px] disabled:cursor-not-allowed disabled:opacity-45" />
-      </label>
-      {!enabled && activationBlockReason === "native_pulseaudio" && <div role="status" data-eq-block-reason="native_pulseaudio" className="ml-[52px] mt-2 space-y-1 text-xs text-[color:var(--theme-fg-secondary,#AAAAAA)]">
+      </label>}
+      {!bypassOnly && !enabled && activationBlockReason === "native_pulseaudio" && <div role="status" data-eq-block-reason="native_pulseaudio" className="ml-[52px] mt-2 space-y-1 text-xs text-[color:var(--theme-fg-secondary,#AAAAAA)]">
         <strong className="block text-[color:var(--theme-fg-primary,#ffffff)]">{t("equalizer.pulseAudioTitle")}</strong>
         <p>{t("equalizer.pulseAudioNotice")}</p>
         <button type="button" disabled={pending || refreshingAvailability} onClick={refreshAvailability} className="underline underline-offset-2 disabled:opacity-50">{t("equalizer.recheckAvailability")}</button>
       </div>}
-      {!enabled && activationBlockReason && activationBlockReason !== "operation_pending" && activationBlockReason !== "native_pulseaudio" && <p role="status" className="ml-[52px] mt-1 text-xs text-[color:var(--theme-fg-muted,#888888)]">{t(`equalizer.activationBlocked.${activationBlockReason}`)}</p>}
+      {!bypassOnly && !enabled && activationBlockReason && activationBlockReason !== "operation_pending" && activationBlockReason !== "native_pulseaudio" && <p role="status" className="ml-[52px] mt-1 text-xs text-[color:var(--theme-fg-muted,#888888)]">{t(`equalizer.activationBlocked.${activationBlockReason}`)}</p>}
       {pending && <p role="status" className="ml-[52px] mt-1 text-xs text-[color:var(--theme-fg-muted,#888888)]">{t(enabled ? "audioExperience.status.disablingEq" : "audioExperience.status.enablingEq")}</p>}
       {!pending && applyingPreset && <p role="status" className="ml-[52px] mt-1 text-xs text-[color:var(--theme-fg-muted,#888888)]">{t("audioExperience.status.applyingPreset")}</p>}
       {!pending && restoring && <p role="status" className="ml-[52px] mt-1 text-xs text-[color:var(--theme-fg-muted,#888888)]">{t("audioExperience.status.restoringEq")}</p>}

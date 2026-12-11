@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "now-playing",
+  "description": "Capability for the detached Now Playing window",
+  "windows": ["now-playing"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-close"
+  ]
+}

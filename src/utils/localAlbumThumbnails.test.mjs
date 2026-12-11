@@ -73,6 +73,25 @@ test("paint restored thumbnails without new reduction, lookups, writes or timers
   assert.equal(f.writes, 1);
 });
 
+test("SQLite mode bypasses legacy localStorage thumbnails without deleting prior user data", () => {
+  const f = fixture();
+  f.cache.setContext(["/music"]); f.cache.capture(album("a"), image, () => true); f.cache.flush();
+  const saved = f.value, writes = f.writes;
+  let reads = 0, reductions = 0;
+  const sqlite = new LocalAlbumThumbnails(() => ({ ...f.storage, getItem: key => { reads++; return f.storage.getItem(key); } }),
+    () => { reductions++; return jpeg(); }, f.schedule);
+  sqlite.setPersistenceEnabled(false);
+  sqlite.setContext(["/music"]);
+  sqlite.capture(album("a"), image, () => true);
+  assert.equal(sqlite.get(album("a")), null);
+  assert.equal(reads, 0, "SQLite navigation does not synchronously restore serialized image data");
+  assert.equal(reductions, 0, "SQLite posters do not generate Canvas thumbnails");
+  assert.equal(f.value, saved, "old localStorage artwork remains untouched");
+  assert.equal(f.writes, writes);
+  sqlite.setPersistenceEnabled(true); sqlite.setContext(["/music"]);
+  assert.equal(sqlite.get(album("a")), jpeg(), "legacy cache remains available if the non-SQLite path is re-enabled");
+});
+
 test("legacy low-resolution cache is ignored and replaced by a new full-size thumbnail", () => {
   const f = fixture(); f.cache.setContext(["/music"]); f.cache.capture(album("a"), image, () => true); f.cache.flush();
   const oldRecord = JSON.parse(f.value);
@@ -192,30 +211,34 @@ test("quota/access failures do not affect normal display or erase the last store
 const cardSource = readFileSync(new URL("../components/LocalBrowserView.tsx", import.meta.url), "utf8");
 const cardBody = ts.transpileModule(cardSource.slice(cardSource.indexOf("const LocalAlbumCard:"), cardSource.indexOf("export type LocalSubview")),
   { compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2020 } }).outputText;
-function renderCard({ confirmed, resolved, thumbnail, layout = "grid", sqliteBacked = false, localCoverResult = null, albumId = "a", collectionSelectionEnabled = false, preferFullArtwork = false }) {
-  const a = album(albumId), effects = [], stateUpdates = [], collectionAdds = []; let currentResolved = resolved, reductions = 0, lookups = 0, reads = 0, captures = 0, forgotten = 0; const triggers = [], coverRequests = [];
+function renderCard({ confirmed, resolved, thumbnail, layout = "grid", sqliteBacked = false, localCoverResult = null, albumId = "a", collectionSelectionEnabled = false, preferFullArtwork = false, thumbnailClient }) {
+  const a = album(albumId), effects = [], stateUpdates = [], collectionAdds = []; let currentResolved = resolved, reductions = 0, lookups = 0, reads = 0, captures = 0, forgotten = 0, thumbnailRequests = 0; const triggers = [], coverRequests = [];
+  class FakeIntersectionObserver { constructor(_callback) {} observe() {} disconnect() {} }
+  const sqliteClient = thumbnailClient ?? { get: () => thumbnail, request: async () => { thumbnailRequests++; return { status: "pending", dataUri: null }; },
+    subscribe: async () => () => {}, cancel: async () => {} };
   const state = { albums: confirmed ? [a] : [], loaded: confirmed, loading: false, error: null, mpdBusy: false, saveBlocked: false };
   let stateIndex = 0;
-  const component = new Function("canPlayLocalAlbum", "useMemo", "useQueueInsertion", "loadLocalAlbumQueue", "React", "useTranslation", "useState", "useRef", "useEffect", "usePersonalCollectionSelection", "localArtworkResolver", "localAlbumThumbnails", "localAlbumCatalog", "artworkReadBlocked", "getLocalAlbumCover", "logError", "AlbumArtworkPlaceholder", "Heart", "Play", "CheckCircle2", "ListPlus", "AlbumCatalogRow", cardBody + "return LocalAlbumCard;")(
-    canPlayLocalAlbum, fn => fn(), () => ({ open() {}, trigger: () => null, menu: null, notice: null }), async () => { throw new Error("unexpected album load"); }, React, () => ({ t: key => key }), initial => { const index = stateIndex++; return [index === 2 ? true : typeof initial === "function" ? initial() : initial, next => stateUpdates.push({ index, next })]; }, () => ({ current: null }), task => effects.push(task),
+  const component = new Function("canPlayLocalAlbum", "useMemo", "useQueueInsertion", "loadLocalAlbumQueue", "React", "useTranslation", "useState", "useRef", "useEffect", "usePersonalCollectionSelection", "localArtworkResolver", "localAlbumThumbnails", "sqliteArtworkThumbnails", "localAlbumCatalog", "artworkReadBlocked", "getLocalAlbumCover", "logError", "AlbumArtworkPlaceholder", "Heart", "Play", "CheckCircle2", "ListPlus", "AlbumCatalogRow", "IntersectionObserver", cardBody + "return LocalAlbumCard;")(
+    canPlayLocalAlbum, fn => fn(), () => ({ open() {}, trigger: () => null, menu: null, notice: null }), async () => { throw new Error("unexpected album load"); }, React, () => ({ t: key => key }), initial => { const index = stateIndex++; return [index === 3 ? true : typeof initial === "function" ? initial() : initial, next => stateUpdates.push({ index, next })]; }, () => ({ current: null }), task => effects.push(task),
     () => ({ enabled: collectionSelectionEnabled, isSelected: () => false, toggle: item => collectionAdds.push(item) }),
     { get: () => { lookups++; return currentResolved; }, seedPersistedLocal: (_id, cover) => { currentResolved = cover; }, subscribe: () => () => {} },
     { get: () => thumbnail, capture: (_album, _image, current, trigger) => { captures++; triggers.push(trigger); if (current()) reductions++; }, observeInitialCard() {}, forget: (_album, current) => { if (current()) forgotten++; } },
-    { getSnapshot: () => state }, artworkReadBlocked, (...args) => { reads++; coverRequests.push(args); return Promise.resolve(localCoverResult); }, () => {}, () => null, icons.Heart, icons.Play, icons.CheckCircle2, icons.ListPlus, function AlbumCatalogRow() { return null; });
+    sqliteClient, { getSnapshot: () => state }, artworkReadBlocked, (...args) => { reads++; coverRequests.push(args); const request = Promise.resolve(localCoverResult); request.cancel = () => {}; return request; }, () => {}, () => null, icons.Heart, icons.Play, icons.CheckCircle2, icons.ListPlus, function AlbumCatalogRow() { return null; }, FakeIntersectionObserver);
   const tree = component({ layout, album: a, isFavorite: false, readEnabled: confirmed, isPlaybackAvailable: confirmed,
     isLibraryUpdating: false, onlineArtworkEnabled: false, sqliteBacked, preferFullArtwork, onClick() {}, onPlayQuick() {}, onToggleFavorite() {} });
   const elements = [];
   function visit(node) { if (!React.isValidElement(node)) return; elements.push(node); React.Children.forEach(node.props.children, visit); }
   visit(tree);
-  return { tree, elements, effects, state, triggers, stateUpdates, collectionAdds, coverRequests, get counts() { return { reductions, lookups, reads, captures, forgotten }; } };
+  return { tree, elements, effects, state, triggers, stateUpdates, collectionAdds, coverRequests, get thumbnailRequests() { return thumbnailRequests; }, get counts() { return { reductions, lookups, reads, captures, forgotten }; } };
 }
+const cardEffects = { diagnostics: 0, subscriptions: 1, visibility: 2, lookup: 3, completeImage: 4, initialThumbnail: 5, focusedOriginal: 6 };
 
 test("the actual saved card paints a thumbnail with all actions and artwork requests inert", () => {
   const card = renderCard({ confirmed: false, resolved: "data:image/jpeg;base64,OLD_RAM", thumbnail: jpeg() });
   const img = card.elements.find(node => node.type === "img"); assert.equal(img.props.src, jpeg());
   assert.equal(card.tree.props.onClick, undefined);
   assert.ok(card.elements.filter(node => node.type === "button").every(node => node.props.disabled));
-  card.effects[0](); card.effects[2](); img.props.onLoad({ currentTarget: { currentSrc: jpeg() } });
+  card.effects[cardEffects.diagnostics](); card.effects[cardEffects.visibility](); img.props.onLoad({ currentTarget: { currentSrc: jpeg() } });
   assert.deepEqual(card.counts, { reductions: 0, lookups: 0, reads: 0, captures: 0, forgotten: 0 });
 });
 
@@ -243,20 +266,23 @@ test("a confirmed missing cover retires its thumbnail; unconfirmed presentation 
 test("the thumbnail cannot short-circuit the actual card's normal lookup after confirmation", async () => {
   const card = renderCard({ confirmed: true, resolved: null, thumbnail: jpeg() });
   assert.equal(card.elements.find(node => node.type === "img").props.src, jpeg());
-  card.effects[2](); await new Promise(resolve => setImmediate(resolve));
+  card.effects[cardEffects.lookup](); await new Promise(resolve => setImmediate(resolve));
   assert.equal(card.counts.reads, 1); assert.equal(card.counts.forgotten, 1);
 });
 
-test("SQLite saved thumbnail resolves artwork without rereading the source after restart", async () => {
+test("SQLite grid paints and reads a persistent thumbnail without requesting source artwork", async () => {
   const fullArtwork = "data:image/png;base64,FULL_RESOLUTION_ARTWORK";
-  const card = renderCard({ confirmed: true, resolved: null, thumbnail: jpeg(), sqliteBacked: true, localCoverResult: fullArtwork });
+  const card = renderCard({ confirmed: true, resolved: null, thumbnail: jpeg(), sqliteBacked: true,
+    albumId: "sqlite:1:YWxidW0", localCoverResult: fullArtwork,
+    thumbnailClient: { get: () => jpeg(), request: async () => ({ status: "ready", dataUri: jpeg() }), subscribe: async () => () => {}, cancel: async () => {} } });
   const img = card.elements.find(node => node.type === "img");
-  assert.equal(img.props.src, jpeg(), "paint the persisted preview immediately");
-  card.effects[0]();
-  card.effects[2]();
+  assert.equal(img.props.src, jpeg(), "paint the persistent SQLite thumbnail immediately");
+  card.effects[cardEffects.diagnostics]();
+  card.effects[cardEffects.lookup]();
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(card.counts.reads, 0, "a generation-scoped persisted thumbnail suppresses another source read");
-  assert.ok(card.stateUpdates.some(update => update.index === 0 && update.next === jpeg()));
+  assert.equal(card.counts.reads, 0, "grid artwork bypasses the original cover resolver");
+  assert.equal(card.counts.captures, 0, "the SQLite poster does not run Canvas or localStorage capture");
+  assert.ok(card.stateUpdates.some(update => update.index === 1 && update.next === jpeg()));
   assert.ok(!card.stateUpdates.some(update => update.next === fullArtwork));
 });
 
@@ -272,19 +298,19 @@ test("an already complete DOM image retries after onLoad was refused, without an
   img.props.onLoad({ currentTarget: loadedImage });
   assert.equal(card.counts.reductions, 0);
   card.state.loading = false;
-  card.effects[3]();
+  card.effects[cardEffects.completeImage]();
   assert.equal(card.counts.reductions, 1);
   assert.deepEqual(card.triggers, ["on_load", "already_complete"]);
   assert.equal(card.counts.reads, 0);
   card.state.albums = [];
-  card.effects[3](); assert.equal(card.counts.reductions, 1, "a stale album still cannot capture");
+  card.effects[cardEffects.completeImage](); assert.equal(card.counts.reductions, 1, "a stale album still cannot capture");
 });
 
 test("a restored preview's complete image does not gain capture admission", () => {
   const card = renderCard({ confirmed: false, resolved: null, thumbnail: jpeg() });
   const img = card.elements.find(node => node.type === "img");
   img.props.ref.current = { ...image, src: jpeg(), currentSrc: jpeg() };
-  card.effects[3](); card.effects[4]();
+  card.effects[cardEffects.completeImage](); card.effects[cardEffects.initialThumbnail]();
   assert.equal(card.counts.captures, 0); assert.equal(card.counts.reads, 0);
 });
 
@@ -377,19 +403,19 @@ test("Local collection selection is limited to SQLite album identities and leave
 
 test("focused carousel card upgrades a saved preview and neighbors do not request the original", async () => {
   const focused = renderCard({ confirmed: true, resolved: jpeg(), thumbnail: jpeg(), sqliteBacked: true, preferFullArtwork: true, localCoverResult: "original" });
-  focused.effects[5]();
+  focused.effects[cardEffects.focusedOriginal]();
   await Promise.resolve(); await Promise.resolve();
   assert.equal(focused.counts.reads, 1);
   assert.equal(focused.coverRequests[0][5], true);
   assert.ok(focused.stateUpdates.some(update => update.next === "original"));
   const neighbor = renderCard({ confirmed: true, resolved: jpeg(), thumbnail: jpeg(), sqliteBacked: true, preferFullArtwork: false });
-  neighbor.effects[5]();
+  neighbor.effects[cardEffects.focusedOriginal]();
   assert.equal(neighbor.counts.reads, 0);
 });
 
 test("a focused original cover response is ignored after the card loses focus", async () => {
   const card = renderCard({ confirmed: true, resolved: jpeg(), thumbnail: jpeg(), sqliteBacked: true, preferFullArtwork: true, localCoverResult: "original" });
-  const stop = card.effects[5](); stop();
+  const stop = card.effects[cardEffects.focusedOriginal](); stop();
   await Promise.resolve(); await Promise.resolve();
   assert.ok(!card.stateUpdates.some(update => update.next === "original"));
 });

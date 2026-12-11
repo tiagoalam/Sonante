@@ -23,6 +23,7 @@ import { useTranslation } from "react-i18next";
 import { PlexImage } from "./PlexImage";
 import { ConfiguredSignalRoute, MpdHealth, PlaybackStatus } from "../types/audio";
 import { audioService } from "../services/audio";
+import { playbackNoticePresentation } from "../utils/playbackNoticePresentation";
 import "./playerBar.css";
 
 interface Props {
@@ -36,6 +37,8 @@ interface Props {
   onArtworkFailed?: (status: PlaybackStatus, source: string) => void;
   health: MpdHealth;
   route: ConfiguredSignalRoute | null;
+  selectedOutputName?: string | null;
+  onOpenAudioSettings?: () => void;
   sourceInfo?: PlayerSourceInfo | null;
   interactionDisabled?: boolean;
 }
@@ -54,6 +57,8 @@ export const PlayerBar: React.FC<Props> = ({
   onArtworkFailed,
   health,
   route,
+  selectedOutputName,
+  onOpenAudioSettings,
   sourceInfo,
   interactionDisabled = false,
 }) => {
@@ -81,8 +86,14 @@ export const PlayerBar: React.FC<Props> = ({
     || (isAvailable && status.state === "play"
       && (playbackDiagnostic?.code === "output_busy" || playbackDiagnostic?.code === "output_unavailable"))
     ? null : playbackDiagnostic;
-  const playbackNoticeText = playbackNotice
-    ? t(status.current_media?.kind === "navidrome" && playbackNotice.code === "format_unsupported" ? "navidrome.streamError" : isRadio && playbackNotice.code === "format_unsupported" ? "radio.directError" : `player.playbackError.${playbackNotice.code}`)
+  const playbackNoticeView = playbackNoticePresentation(
+    playbackNotice,
+    route?.mode,
+    status.current_media?.kind,
+    selectedOutputName,
+  );
+  const playbackNoticeText = playbackNoticeView
+    ? t(playbackNoticeView.key, playbackNoticeView.values)
     : "";
 
   useEffect(() => {
@@ -367,15 +378,20 @@ export const PlayerBar: React.FC<Props> = ({
         </div>
 
       <div data-player-area="transport" className="flex min-w-0 flex-col items-center justify-center gap-1">
-        <span
-          role="status"
-          aria-live="polite"
-          aria-atomic="true"
-          title={playbackNoticeText || undefined}
-          className={playbackNotice ? "w-full truncate text-[10px] leading-tight text-[color:var(--theme-fg-accent,#C9A45D)] text-center" : "sr-only"}
-        >
-          {playbackNoticeText}
-        </span>
+        {playbackNotice ? (
+          <div className="flex w-full min-w-0 flex-col items-center gap-1">
+            <span role="status" aria-live="polite" aria-atomic="true" title={playbackNoticeText}
+              className="w-full truncate text-center text-[10px] leading-tight text-[color:var(--theme-fg-accent,#C9A45D)]">
+              {playbackNoticeText}
+            </span>
+            {playbackNoticeView?.openAudioSettings && onOpenAudioSettings && (
+              <button type="button" onClick={onOpenAudioSettings}
+                className="rounded px-2 py-0.5 text-[10px] font-semibold text-[color:var(--theme-fg-primary,#ffffff)] underline decoration-[color:var(--theme-border-accent,#E5A00D)] underline-offset-2 hover:text-[color:var(--theme-fg-accent,#E5A00D)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]">
+                {t("player.openAudioSettings")}
+              </button>
+            )}
+          </div>
+        ) : <span role="status" aria-live="polite" aria-atomic="true" className="sr-only" />}
         {!isAvailable && (
           <span title={health.state === "unavailable" ? t("player.engineUnavailable") : t("player.engineTransitioning")} className="w-full truncate text-center text-[10px] leading-tight font-semibold text-[color:var(--theme-fg-accent,#C9A45D)]">
             {health.state === "unavailable"

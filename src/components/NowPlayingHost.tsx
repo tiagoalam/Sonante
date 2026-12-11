@@ -18,6 +18,7 @@ import {
   startAudioAnalyzer,
   stopAudioAnalyzer,
 } from "../services/nowPlayingWindow";
+import { ANALYZER_FRAME_TIMEOUT_MS, isFreshAnalyzerFrame } from "../utils/instrumentMotion";
 import { analyzerOwnerMatches } from "../utils/nowPlayingHosting";
 import type { AnalyzerOwner, AnalyzerEvent, AnalyzerStatus, AudioLevelFrame, NowPlayingSnapshot } from "../types/audio";
 
@@ -40,8 +41,13 @@ interface Props {
   onDetach?: () => void;
   onReincorporate?: () => void;
   onNavigate?: (view: "album" | "artist") => void;
+  onOpenAudioSettings?: () => void;
+  analyzerRequested?: boolean;
+  analyzerOnly?: boolean;
+  onAnalyzerFrame?: (data: AudioLevelFrame) => void;
+  onAnalyzerStatus?: (data: AnalyzerStatus) => void;
 }
-export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, busy = false, hostingError = false, onReady, onCollapse, onDetach, onReincorporate, onNavigate }) => {
+export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, busy = false, hostingError = false, onReady, onCollapse, onDetach, onReincorporate, onNavigate, onOpenAudioSettings, analyzerRequested = false, analyzerOnly = false, onAnalyzerFrame, onAnalyzerStatus }) => {
   const { t } = useTranslation();
   const [queuePanels, setQueuePanels] = useState(readQueuePanels);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -55,6 +61,14 @@ export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, bus
   const [look, setLook] = useState<NowPlayingLook>(readNowPlayingLook);
   const layout = nowPlayingLayout(look.layout);
   const visualizersEnabled = snapshot !== null && nowPlayingVisualizersEnabled(layout);
+  const shouldAnalyze = snapshot?.health.state === "available" && snapshot.playback.state === "play"
+    && (visualizersEnabled || analyzerRequested);
+  const captureAllowedRef = useRef(shouldAnalyze);
+  captureAllowedRef.current = shouldAnalyze;
+  const analyzerCallbacksRef = useRef({ frame: onAnalyzerFrame, status: onAnalyzerStatus });
+  analyzerCallbacksRef.current = { frame: onAnalyzerFrame, status: onAnalyzerStatus };
+  const analyzerOnlyRef = useRef(analyzerOnly);
+  analyzerOnlyRef.current = analyzerOnly;
   const queueOpen = normalizeQueuePanels(queuePanels)[layout];
   const changeQueuePanel = (open: boolean) => {
     const next = { ...normalizeQueuePanels(queuePanels), [layout]: open };
@@ -88,8 +102,9 @@ export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, bus
     let startRequested = false;
     const cleanups: Array<() => void> = [];
     setLevels(zeroLevels()); setAnalyzerAvailable(false); setAnalyzerReason(null);
+    analyzerCallbacksRef.current.status?.({ available: false, reason: null });
     if (!owner) return;
-    if (!visualizersEnabled) { readyRef.current(owner); return; }
+    if (!shouldAnalyze) { readyRef.current(owner); return; }
     const leaseId = window.crypto.randomUUID();
     const captureOwner = { ...owner, leaseId };
     const register = async <T,>(name: string, callback: (data: T) => void) => {
@@ -100,18 +115,28 @@ export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, bus
     };
     void Promise.all([
       register<AudioLevelFrame>(AUDIO_LEVEL_EVENT, data => {
-        // Non-animated layouts do not re-render the entire player for every analyzer frame.
-        if (!showVisualsRef.current) return;
-        setLevels(data);
+        const now = Date.now();
+        if (!captureAllowedRef.current || !isFreshAnalyzerFrame(data, now)) return;
+        analyzerCallbacksRef.current.frame?.(data);
+        // Non-animated layouts and the analyzer-only host keep frame updates out
+        // of the full Now Playing component tree.
+        if (showVisualsRef.current && !analyzerOnlyRef.current) setLevels(data);
         window.clearTimeout(levelTimeoutRef.current);
-        levelTimeoutRef.current = window.setTimeout(() => setLevels(zeroLevels()), 150);
+        levelTimeoutRef.current = window.setTimeout(() => {
+          const silent = zeroLevels();
+          analyzerCallbacksRef.current.frame?.(silent);
+          if (showVisualsRef.current && !analyzerOnlyRef.current) setLevels(silent);
+        }, ANALYZER_FRAME_TIMEOUT_MS - (now - (data.pcmReadAtMs ?? now)));
       }),
       register<AnalyzerStatus>(ANALYZER_STATUS_EVENT, data => {
+        if (!data.available) window.clearTimeout(levelTimeoutRef.current);
+        analyzerCallbacksRef.current.status?.(data);
+        if (analyzerOnlyRef.current) return;
         setAnalyzerAvailable(data.available); setAnalyzerReason(data.reason);
         if (!data.available) setLevels(zeroLevels());
       }),
     ]).then(() => {
-      if (disposed) return;
+      if (disposed || !captureAllowedRef.current) return;
       startRequested = true;
       // Listener readiness is separate from PCM availability (DSD/paused/error).
       // The reserved generation already prevents a second effective capture.
@@ -119,7 +144,12 @@ export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, bus
       readyRef.current(owner);
       return start;
     }).catch(err => {
-      if (!disposed) { setAnalyzerAvailable(false); setAnalyzerReason("initial_reconcile_failed"); logError("now-playing.analyzer-start", err); }
+      if (!disposed) {
+        const unavailable = { available: false, reason: "initial_reconcile_failed" };
+        analyzerCallbacksRef.current.status?.(unavailable);
+        if (!analyzerOnlyRef.current) { setAnalyzerAvailable(false); setAnalyzerReason(unavailable.reason); }
+        logError("now-playing.analyzer-start", err);
+      }
     });
     return () => {
       disposed = true;
@@ -127,7 +157,7 @@ export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, bus
       cleanups.forEach(cleanup => cleanup());
       if (startRequested) void stopAudioAnalyzer(owner, leaseId).catch(err => logError("now-playing.analyzer-stop", err));
     };
-  }, [owner?.generation, owner?.sessionId, visualizersEnabled]);
+  }, [owner?.generation, owner?.sessionId, shouldAnalyze]);
   useEffect(() => {
     const controller = new NowPlayingFullscreen({
       window: { isFullscreen: () => getCurrentWindow().isFullscreen(), setFullscreen: value => getCurrentWindow().setFullscreen(value) },
@@ -143,7 +173,7 @@ export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, bus
   }, [embedded]);
   useEffect(() => {
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || busy || event.defaultPrevented) return;
+      if (event.key !== "Escape" || analyzerOnly || busy || event.defaultPrevented) return;
       event.preventDefault(); event.stopPropagation();
       if (queueOpen) { changeQueuePanel(false); document.getElementById("now-playing-queue-toggle")?.focus(); }
       else if (isFullscreen) void fullscreenController.current?.exit();
@@ -151,7 +181,7 @@ export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, bus
     };
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
-  }, [queueOpen, queuePanels, layout, embedded, isFullscreen, busy, onCollapse]);
+  }, [queueOpen, queuePanels, layout, embedded, isFullscreen, busy, analyzerOnly, onCollapse]);
 
   useEffect(() => {
     if (status?.state !== "play" || !isAvailable || !analyzerAvailable) {
@@ -243,10 +273,10 @@ export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, bus
   return <NowPlayingPresentation layout={look.layout} psychoPlacement={look.psychoPlacement}
     onLayoutChange={layout => changeLook({ layout })} onPsychoPlacementChange={psychoPlacement => changeLook({ psychoPlacement })}
     snapshot={snapshot} controlsDisabled={busy || !owner} embedded={embedded} busy={busy} hostingError={hostingError}
-    onDetach={onDetach} onReincorporate={onReincorporate} onNavigate={onNavigate} levels={levels} fullscreen={isFullscreen}
+    onDetach={onDetach} onReincorporate={onReincorporate} onNavigate={onNavigate} onOpenAudioSettings={onOpenAudioSettings} levels={levels} fullscreen={isFullscreen}
     optionsControls={<PlaybackOptionsControls options={status?.options ?? null} disabled={!isAvailable || status?.current_media?.kind === "radio"} />}
     queueOpen={queueOpen} queue={<NowPlayingQueue open={queueOpen} available={isAvailable} status={status} artworkContext={snapshot?.queueArtwork} detached={!embedded} />}
-    analyzerAvailable={analyzerAvailable} analyzerInactiveLabel={analyzerInactiveLabel} analyzerInactiveHelp={analyzerInactiveHelp} controlFailed={controlFailed}
+    analyzerAvailable={analyzerAvailable} analyzerFailed={!!analyzerReason && analyzerReason !== "stopped"} analyzerInactiveLabel={analyzerInactiveLabel} analyzerInactiveHelp={analyzerInactiveHelp} controlFailed={controlFailed}
     isSeeking={isSeeking} seekValue={seekValue} onSeekStart={() => setIsSeeking(true)} onSeekChange={setSeekValue} onSeekCommit={handleSeekCommit}
     onPrevious={() => void runControl(audioService.previous)} onTogglePlay={() => void runControl(audioService.togglePlay)}
     onNext={() => void runControl(audioService.next)} onVolume={value => void runControl(() => audioService.setVolume(value))}

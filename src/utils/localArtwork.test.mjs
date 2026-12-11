@@ -78,6 +78,55 @@ test("local artwork wins and online is not called", async () => {
   assert.equal(online, 0);
 });
 
+test("only a successfully resolved online cover invokes the persistence hook", async () => {
+  const events = [];
+  const onlineAlbum = { ...album, id: "sqlite:3:YWxidW0" };
+  const resolver = new LocalArtworkResolver(async () => null, async () => "data:image/jpeg;base64,online",
+    10, async () => "miss", (...args) => events.push(args));
+  resolver.setContext(false, [onlineAlbum]);
+  assert.equal(await resolver.resolve(onlineAlbum, true, false), "data:image/jpeg;base64,online");
+  assert.deepEqual(events, [[onlineAlbum, "data:image/jpeg;base64,online", "online"]]);
+
+  events.length = 0;
+  const disabledAlbum = { ...onlineAlbum, id: "sqlite:3:Yg" };
+  resolver.setContext(false, [onlineAlbum, disabledAlbum]);
+  assert.equal(await resolver.resolve(disabledAlbum, false, false), null);
+  assert.deepEqual(events, [], "an absent or preference-disabled cover cannot be persisted as online artwork");
+});
+
+test("SQLite confirmed misses use the online artwork flow without rereading the NAS and obey its setting/cache", async () => {
+  const item = { ...album, id: "sqlite:3:YWxidW0" };
+  let localReads = 0, onlineReads = 0, cacheStatus = "miss";
+  const resolver = new LocalArtworkResolver(async () => { localReads++; return null; },
+    async () => { onlineReads++; return "data:image/jpeg;base64,online"; }, 10,
+    async () => cacheStatus);
+  resolver.setContext(false, [item]);
+  assert.equal(await resolver.resolveOnlineOnly(item, false, false), null);
+  assert.equal(await resolver.resolveOnlineOnly(item, true, false), "data:image/jpeg;base64,online");
+  assert.deepEqual([localReads, onlineReads], [0, 1], "confirmed SQLite misses do not repeat original-file I/O");
+  assert.equal(resolver.getSource(item.id), "online");
+  cacheStatus = "negative";
+  const negative = { ...item, id: "sqlite:3:YWxidDI" };
+  resolver.setContext(false, [item, negative]);
+  assert.equal(await resolver.resolveOnlineOnly(negative, true, false), null);
+  assert.deepEqual([localReads, onlineReads], [0, 1], "negative online-cache results prevent repeated lookups");
+});
+
+test("SQLite album and per-disc artwork aliases issue one source lookup on a miss", async () => {
+  const albumId = "sqlite:7:YWxidW0";
+  const sqliteAlbum = {
+    ...album,
+    id: albumId,
+    folder_path: `sqlite-album://${albumId}`,
+    discs: [1, 2, 3].map(number => ({ folder_path: `sqlite-album://${albumId}/disc/${number}` })),
+  };
+  const paths = [];
+  assert.equal(await lookupAlbumArtwork(sqliteAlbum, async path => { paths.push(path); return null; },
+    async () => assert.fail("online is disabled for SQLite"), false, false), null);
+  assert.deepEqual(paths, [`sqlite-album://${albumId}`],
+    "all virtual disc locators resolve to one backend album ID and must not repeat SQLite/filesystem work");
+});
+
 test("a generation-scoped persisted SQLite thumbnail avoids rereading its source", async () => {
   let reads = 0;
   const resolver = new LocalArtworkResolver(async () => { reads++; return "network-cover"; }, async () => assert.fail("online disabled"));
@@ -129,6 +178,14 @@ test("SQLite browser and Explore seed persisted thumbnails before scheduling sou
   assert.match(app, /if \(sqliteMode && sqliteArtworkAlbumsRef\.current !== localCatalog\.albums\)[\s\S]*localArtworkResolver\.clearLocalCovers\(\)/);
 });
 
+test("development artwork diagnostics expose bounded renderer and persistent-store counts without album identifiers", () => {
+  const session = readFileSync(new URL("./localArtworkSession.ts", import.meta.url), "utf8");
+  const service = readFileSync(new URL("../services/sqliteLibrary.ts", import.meta.url), "utf8");
+  assert.match(session, /sqliteArtwork:\s*sqliteArtworkThumbnails\.diagnostics\(\)/);
+  assert.match(session, /__sonantePersistentArtworkDiagnostics[\s\S]*sqliteLibrary\.artworkDiagnostics\(\)/);
+  assert.match(service, /artworkDiagnostics:\s*\(\)\s*=>\s*invoke<\[number, number, number\]>\("sqlite_library_artwork_diagnostics"\)/);
+});
+
 test("online waits for all discs and is skipped when disabled or updating", async () => {
   const paths = [];
   let online = 0;
@@ -176,9 +233,9 @@ test("online artwork settings have locale parity", () => {
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const pending = () => {
-  let resolve;
-  const promise = new Promise(done => { resolve = done; });
-  return { promise, resolve };
+  let resolve, reject;
+  const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 };
 
 test("fast scrolling skips abandoned queued cards without increasing the two-request limit", async () => {
@@ -193,12 +250,58 @@ test("fast scrolling skips abandoned queued cards without increasing the two-req
   const first = albums.slice(0, 2).map(item => resolver.resolve(item, false, false));
   const abandoned = albums.slice(2, 7).map(item => resolver.resolve(item, false, false, undefined, () => mounted));
   mounted = false;
+  abandoned.forEach(request => request.cancel());
+  assert.equal(resolver.getDiagnostics().queued, 0, "unmounted cards release their queued reads immediately");
   const visible = resolver.resolve(albums[7], false, false);
   assert.deepEqual(calls, ["0", "1"]);
   gates.forEach(gate => gate.resolve("cover"));
   await Promise.all([...first, ...abandoned]);
   assert.equal(await visible, "cover:7");
   assert.deepEqual(calls, ["0", "1", "7"]);
+});
+
+test("200-album fast-scroll stress keeps only current viewport requests queued", async () => {
+  const gates = [pending(), pending()];
+  const calls = [];
+  const albums = Array.from({ length: 200 }, (_, index) => ({
+    ...album, id: `stress-${index}`, folder_path: String(index), discs: [],
+  }));
+  const resolver = new LocalArtworkResolver(async path => {
+    const index = Number(path);
+    calls.push(index);
+    if (index === 0) return gates[0].promise;
+    if (index === 1) return gates[1].promise;
+    if (index === 195) throw new Error("simulated artwork read failure");
+    return `data:image/jpeg;base64,${"A".repeat((index % 3 + 1) * 4096)}`;
+  }, async () => null, 150);
+  resolver.setContext(false, albums);
+
+  const consumers = [];
+  for (let index = 0; index < albums.length; index += 1) {
+    let mounted = true;
+    const request = resolver.resolve(albums[index], false, false, undefined, () => mounted);
+    consumers.push({ request, unmount: () => { mounted = false; request.cancel(); } });
+    if (index >= 12) consumers[index - 12].unmount();
+  }
+
+  await tick();
+  const duringScroll = resolver.getDiagnostics();
+  assert.deepEqual(calls, [0, 1], "only the two admitted reads reach the slow source");
+  assert.equal(duringScroll.active, 2);
+  assert.equal(duringScroll.queued, 12, "the queue tracks the simulated 12-card mounted window, not all 200 albums");
+  assert.ok(duringScroll.inFlight <= 14);
+
+  gates[0].resolve(`cover:${"x".repeat(8192)}`);
+  gates[1].reject(new Error("simulated slow-source failure after unmount"));
+  const settled = await Promise.allSettled(consumers.map(({ request }) => request));
+  assert.equal(settled[195].status, "rejected", "a current card still receives and handles its own read failure");
+  assert.ok(settled.slice(0, 188).every(result => result.status === "fulfilled" && result.value === null));
+  const afterDrain = resolver.getDiagnostics();
+  assert.equal(afterDrain.active, 0);
+  assert.equal(afterDrain.queued, 0);
+  assert.equal(afterDrain.inFlight, 0);
+  assert.equal(calls.length, 14, "obsolete queued items never issue filesystem or Tauri reads");
+  assert.ok(afterDrain.cachedCharacters > 8192, "mixed cover sizes remain handled by the existing entry-bounded cache");
 });
 
 test("visible artwork reads jump ahead of queued Windows background prefetch without exceeding concurrency", async () => {
@@ -287,6 +390,42 @@ test("local cache reuse and LRU eviction retain the existing explicit bound", as
   assert.equal(resolver.get(albums[0].id), "cover:0");
 });
 
+test("session artwork cache obeys both entry and aggregate byte limits while returning uncached full resolution art", async () => {
+  const albums = [
+    { ...album, id: "memory-a", folder_path: "memory-a", discs: [] },
+    { ...album, id: "memory-b", folder_path: "memory-b", discs: [] },
+    { ...album, id: "memory-large", folder_path: "memory-large", discs: [] },
+  ];
+  const resolver = new LocalArtworkResolver(async path => path === "memory-a"
+    ? "A".repeat(20) : path === "memory-b" ? "B".repeat(25) : "FULL".repeat(30),
+  async () => null, 10, undefined, undefined, 80);
+  resolver.setContext(false, albums);
+  assert.equal(await resolver.resolve(albums[0], false, false), "A".repeat(20));
+  assert.equal(await resolver.resolve(albums[1], false, false), "B".repeat(25));
+  assert.equal(resolver.get(albums[0].id), null, "least recently used data is evicted to stay under the aggregate byte cap");
+  const fullResolution = await resolver.resolve(albums[2], false, false);
+  assert.equal(fullResolution, "FULL".repeat(30), "an image larger than the cache remains available to its requesting screen");
+  assert.equal(resolver.get(albums[2].id), null, "an image larger than the cache budget is not retained");
+  const diagnostics = resolver.getDiagnostics();
+  assert.ok(diagnostics.estimatedBytes <= diagnostics.byteBudget);
+  assert.equal(diagnostics.byteBudget, 80);
+});
+
+test("artwork diagnostics expose only bounded aggregate cache and work counts", async () => {
+  const albums = [{ ...album, id: "fixture-a" }, { ...album, id: "fixture-b" }];
+  const resolver = new LocalArtworkResolver(async path => `image:${path}`, async () => null, 2);
+  resolver.setContext(false, albums);
+  await resolver.resolve(albums[0], false, false);
+  const diagnostics = resolver.getDiagnostics();
+  assert.deepEqual(diagnostics, {
+    active: 0, queued: 0, inFlight: 0, blocked: false,
+    cachedEntries: 1, cachedCharacters: "image:root/CD1".length,
+    catalogAlbums: 2, maxCachedEntries: 2,
+    estimatedBytes: "image:root/CD1".length * 2, byteBudget: 32 * 1024 * 1024,
+  });
+  assert.equal(Object.keys(diagnostics).some(key => /path|token|credential|albumId/i.test(key)), false);
+});
+
 test("cached covers survive blocking; deferred lookups neither do I/O nor cache a missing result", async () => {
   let local = 0, online = 0;
   const resolver = new LocalArtworkResolver(async () => { local++; return "cover"; }, async () => { online++; return "remote"; });
@@ -371,7 +510,7 @@ test("cards and selected album retain covers, invalidate obsolete reads and resu
   assert.match(view, /if \(active && cover\) setAlbumCover\(cover\)/);
   assert.equal((view.match(/getLocalAlbumCover\(/g) ?? []).length, 4, "cards, focused carousel and selected album share the bounded resolver");
   assert.match(view, /sqliteBacked \? false : onlineEnabledRef\.current/);
-  assert.match(view, /return \(\) => \{ active = false; \};\s*\}, \[selectedAlbum, artworkBlocked, sqliteBacked\]/);
+  assert.match(view, /return \(\) => \{ active = false; request\.cancel\(\); \};\s*\}, \[selectedAlbum, artworkBlocked, sqliteBacked\]/);
   const app = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
   assert.match(app, /localArtworkResolver\.setContext\(blocked, localCatalog\.albums\)/);
   assert.match(app, /localArtworkEnrichment\.setUpdating\(sqliteMode \|\| blocked \|\| localCatalog\.manualCheckPlayback === true\)/);

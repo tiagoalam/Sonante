@@ -24,12 +24,20 @@ export class NowPlayingHosting {
   private listeners = new Set<() => void>();
   private ready = new Map<number, () => void>();
   private runtime: string | null = null;
+  private detachedOwner: AnalyzerOwner | null = null;
   private closedDuringTransition = false;
   constructor(services: HostingServices) { this.services = services; }
   getSnapshot = () => this.state;
   subscribe = (fn: () => void) => { this.listeners.add(fn); return () => { this.listeners.delete(fn); }; };
   private update(value: Partial<HostingState>) { this.state = { ...this.state, ...value }; this.listeners.forEach(fn => fn()); }
   isDetachedRuntime = (runtime: string) => this.state.mode === "detached" && !this.state.busy && this.runtime === runtime;
+  getDetachedRuntime = () => this.state.mode === "detached" && !this.state.busy ? this.runtime : null;
+  getDetachedOwner = () => this.getDetachedRuntime() ? this.detachedOwner : null;
+  isDetachedAnalyzerOwner = (runtime: string, owner: AnalyzerOwner) => {
+    const expected = this.getDetachedRuntime() === runtime ? this.detachedOwner : null;
+    return !!expected && expected.host === owner.host && expected.sessionId === owner.sessionId
+      && expected.generation === owner.generation;
+  };
   hostReady = (owner: AnalyzerOwner) => { this.ready.get(owner.generation)?.(); };
   private async embed() {
     if (this.state.mode !== "embedded") this.services.beforeEmbed?.();
@@ -68,6 +76,7 @@ export class NowPlayingHosting {
       await this.services.activate(runtime, owner);
       if (this.closedDuringTransition) throw new Error("Detached host closed during activation");
       this.runtime = runtime;
+      this.detachedOwner = owner;
       this.update({ mode: "detached", owner: null });
     } catch {
       if (transferred) {
@@ -86,11 +95,13 @@ export class NowPlayingHosting {
       await this.embed();
       await this.services.close();
       this.runtime = null;
+      this.detachedOwner = null;
     } catch {
       // Roll back to the confirmed detached host if closing/activation failed.
       try {
         const owner = await this.services.claim("now-playing", this.services.id());
         await this.services.activate(this.runtime!, owner);
+        this.detachedOwner = owner;
         this.update({ mode: "detached", owner: null });
       } catch {
         try { await this.embed(); } catch { /* Keep a reviewable error in the current host. */ }
@@ -102,6 +113,7 @@ export class NowPlayingHosting {
     this.closedDuringTransition = true;
     if (!this.state.busy && this.state.mode === "detached") {
       this.runtime = null;
+      this.detachedOwner = null;
       this.update({ mode: "closed", owner: null });
     }
   };

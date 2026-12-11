@@ -5,7 +5,7 @@ on:
     inputs:
       phase:
         type: choice
-        options: [build, package]
+        options: [build, preflight-only, package]
         required: true
       target:
         type: choice
@@ -54,13 +54,17 @@ jobs:
           set -eu
           image_pin='^[a-zA-Z0-9./:_-]+@sha256:[0-9a-f]{64}$'
           [[ "$BUILD_IMAGE" =~ $image_pin ]]
-          if [[ "$PHASE" == package ]]; then
+          if [[ "$PHASE" == package || ( "$PHASE" == preflight-only && "$TARGET" == rpm-x86_64 ) ]]; then
             [[ "$TEST_IMAGE" =~ $image_pin && "$TEST_IMAGE" != "$BUILD_IMAGE" ]]
+          fi
+          if [[ "$PHASE" == preflight-only && "$TARGET" == rpm-x86_64 ]]; then
+            [[ "$BUILD_IMAGE" == 'ghcr.io/tiagoalam/sonante-jammy-amd64-build@sha256:6f59317ec76e14c2baa5a41045bcfaba535ff8f21bbff9b7557462237f800ef5' ]]
+            [[ "$TEST_IMAGE" == 'ghcr.io/tiagoalam/sonante-jammy-amd64-rpm-test@sha256:f3d91b932eaa1133feb1d5b1840ab68df908dc1ce380cbf5b62659b74cc65671' ]]
           fi
           mkdir -p "$WORK"
           df -h .
       - name: Fetch reviewed distribution inputs
-        if: inputs.phase == 'build'
+        if: inputs.phase == 'build' || inputs.phase == 'preflight-only'
         env:
           INPUT_URL: ${{ inputs.inputs_url }}
           INPUT_SHA: ${{ inputs.inputs_sha256 }}
@@ -72,23 +76,37 @@ jobs:
           printf '%s  %s\n' "$INPUT_SHA" "$WORK/inputs.tar" | sha256sum -c
           python3 scripts/ci-distribution.py unpack "$WORK/inputs.tar" "$WORK/inputs"
           rm "$WORK/inputs.tar"
-      - name: Build and generate receipt
-        if: inputs.phase == 'build'
+      - name: Run preflight and optionally build
+        if: inputs.phase == 'build' || inputs.phase == 'preflight-only'
         run: |
-          docker run --rm -v "$PWD:/repo" -v "$WORK:/work" -w /repo \
-            "$BUILD_IMAGE" bash scripts/ci-distribution.sh build "$TARGET" "$GITHUB_SHA"
-          printf '%s\n' "$BUILD_IMAGE" > "$WORK/candidate/image.txt"
-          printf '%s\n' '${{ github.run_id }}' > "$WORK/candidate/run-id.txt"
-          sha256sum "$WORK/candidate/materials/receipt.json"
-          tar -C "$WORK/candidate" -cf "$WORK/candidate.tar" .
+          docker run --rm --env RUNNER_UID="$(id -u)" --env RUNNER_GID="$(id -g)" \
+            -v "$PWD:/repo" -v "$WORK:/work" -w /repo \
+            "$BUILD_IMAGE" bash scripts/ci-distribution.sh "$PHASE" "$TARGET" "$GITHUB_SHA" \
+            "$BUILD_IMAGE" "$GITHUB_RUN_ID"
+          [[ "$PHASE" != preflight-only ]] || exit 0
+          test -s "$WORK/candidate.tar"
+      - name: Verify RPM runtime in independent Fedora 44 image
+        if: inputs.phase == 'preflight-only' && inputs.target == 'rpm-x86_64'
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -v "$WORK:/work" -w /repo "$TEST_IMAGE" \
+            bash scripts/ci-distribution-rpm-fedora-preflight.sh
       - uses: actions/upload-artifact@v4
         if: inputs.phase == 'build'
         with:
           name: distribution-inputs-${{ inputs.target }}
-          path: ${{ env.WORK }}/candidate.tar
+          path: ${{ runner.temp }}/sonante-distribution/candidate.tar
           compression-level: 0
           retention-days: 14
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure() && inputs.phase == 'build'
+        with:
+          name: unapproved-build-diagnostics-${{ inputs.target }}
+          path: |
+            ${{ runner.temp }}/sonante-distribution/candidate/sonante
+            ${{ runner.temp }}/sonante-distribution/candidate/probe
+          retention-days: 3
+          if-no-files-found: ignore
       - name: Verify originating run and reviewed checkout
         if: inputs.phase == 'package'
         id: origin
@@ -107,13 +125,19 @@ jobs:
           ' "$WORK/origin.json"
           source=$(jq -er '.head_sha | select(test("^[a-f0-9]{40}$"))' "$WORK/origin.json")
           git merge-base --is-ancestor "$source" HEAD
-          git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.2/redistribution.json'
+          # The reviewed RPM build predates a delivery-only workflow repair.
+          # No source or packaging script changes are allowed for that build.
+          if [[ "$TARGET" == rpm-x86_64 && "$BUILD_RUN" == 48763720067 && "$source" == c0b1969ec6e29ee64532e44037383229d0a9095f ]]; then
+            git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.2/redistribution.json' ':(exclude).github/workflows/distribution-candidates.yml'
+          else
+            git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.2/redistribution.json'
+          fi
           printf 'source=%s\n' "$source" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         if: inputs.phase == 'package'
         with:
           name: distribution-inputs-${{ inputs.target }}
-          path: ${{ env.WORK }}
+          path: ${{ runner.temp }}/sonante-distribution
           github-token: ${{ github.token }}
           run-id: ${{ inputs.build_run }}
       - name: Assemble approved candidate
@@ -124,6 +148,9 @@ jobs:
           BUILD_RUN: ${{ inputs.build_run }}
         run: |
           set -eu
+          if [[ "$TARGET" == rpm-x86_64 && "$BUILD_RUN" == 48763720067 && "$SOURCE" == c0b1969ec6e29ee64532e44037383229d0a9095f ]]; then
+            printf "%s  %s\n" e5bad5e803ce8c1e4e99eb1e48d6650a020b734158d21e0fe628b029cb0472f9 "$WORK/candidate.tar" | sha256sum -c
+          fi
           python3 scripts/ci-distribution.py unpack "$WORK/candidate.tar" "$WORK/candidate"
           [[ $(cat "$WORK/candidate/image.txt") == "$BUILD_IMAGE" ]]
           [[ $(cat "$WORK/candidate/run-id.txt") == "$BUILD_RUN" ]]
@@ -141,14 +168,15 @@ jobs:
           cd "$WORK/packages"
           packages=(*.deb *.rpm *.pkg.tar.zst)
           [[ ${#packages[@]} -eq 1 ]]
-          cp -- "${packages[@]}" sonante-0.8.2-runtime-sources.tar.zst \
-            "$WORK/installation-report.txt" "$WORK/delivery/"
+          cp -- "${packages[@]}" "$WORK/installation-report.txt" "$WORK/delivery/"
+          python3 "$GITHUB_WORKSPACE/scripts/ci-distribution.py" deliver-materials \
+            "$WORK/candidate/materials/receipt.json" "$WORK/packages" "$WORK/delivery"
           cd "$WORK/delivery"
           sha256sum -- * > SHA256SUMS
       - uses: actions/upload-artifact@v4
         if: inputs.phase == 'package'
         with:
           name: distribution-packages-${{ inputs.target }}
-          path: ${{ env.WORK }}/delivery/
+          path: ${{ runner.temp }}/sonante-distribution/delivery/
           retention-days: 14
           if-no-files-found: error

@@ -10,6 +10,7 @@ import ts from "typescript";
 import i18next from "i18next";
 import { configuredSignalRoute, parseReportedMpdFormat, signalPathInformation, observedAlsaOutput, observedDsdTransport, requiresDeviceVolumeControl } from "./signalPath.ts";
 import { currentMediaKey } from "./playerNavigation.ts";
+import * as playbackNoticeHelpers from "./playbackNoticePresentation.ts";
 
 const config = { first_run: false, audio_output_type: "alsa", alsa_device: "hw:CARD=Fixture,DEV=0", plex_token: "secret-token", local_folders: ["/home/private/music"] };
 const status = { state: "play", audio_format: "96000:24:2", current_media: { kind: "local", uri: "private.cue/track0001" }, volume: { backend: "mpd_software" } };
@@ -166,6 +167,7 @@ test("Now Playing receives route changes through the existing snapshot event and
   const js = ts.transpileModule(source, { compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS } }).outputText;
   let fullscreen = false;
   const dependencies = {
+    "../utils/playbackNoticePresentation": playbackNoticeHelpers,
     "./TrackLyrics": { TrackLyrics: () => null },
     "./DirectVolumeChoiceDialog": { DirectVolumeChoiceDialog: () => null },
     "./SleepTimerControl": { SleepTimerControl: () => null },
@@ -374,25 +376,59 @@ test("actual App polling carries route evidence and clears it when a newer snaps
   const observation = { state: "observed", configured_endpoint: config.alsa_device, card: 2, device: 0, subdevice: 0, format: "S32_LE", rate: 96000, channels: 2 };
   const identified = { state: "identified", evidence_id: "mpd-pcm-eof-20261017", scope: "pcm24_96000_stereo_gapless", pcm_eof_flush: true };
   const audioRoute = { generation: 7, operationId: "mpd:3", operation: "stable", route: null, applied: null, evidence: [], diagnostic: null, pcmAcquired: null, exclusiveAccessConfirmed: null, legacyIssues: [] };
-  for (const output of [observation, null, undefined]) for (const engine of [identified, null, undefined]) {
-    let requests = 0, timers = 0; const values = [], updates = [], timerCallbacks = [];
-    const vars = { audioService: { async getMpdStatusSnapshot() { const route = requests++ === 0 ? audioRoute : null; return { health, playback: status, output_observation: output, engine_evidence: engine, audio_route: route }; } }, statusRequestGenerationRef: { current: 0 },
+  for (const terminal of ["missing-route", "unavailable", "missing-playback", "rejected", "restoring", "recovery_required", "stale-route"]) {
+    let requests = 0, current = status;
+    const values = [], updates = [], timerCallbacks = [], healthStates = [], diagnostics = [], startupStates = [];
+    const dsp = { phase: "active", verified: true, in_path: true };
+    const vars = {
+      audioService: { async getMpdStatusSnapshot() {
+        if (requests++ === 0) return { health, playback: status, output_observation: observation, engine_evidence: identified, shared_dsp: dsp, audio_route: audioRoute };
+        if (terminal === "stale-route") return {
+          health: { state: "unavailable", reason: "socket_unavailable" }, playback: null,
+          audio_route: { ...audioRoute, generation: audioRoute.generation - 1, operation: "transitioning" },
+        };
+        if (terminal === "rejected") throw new Error("Fixture MPD disconnected");
+        if (terminal === "unavailable") return { health: { state: "unavailable", reason: "socket_unavailable" }, playback: null };
+        if (terminal === "restoring") return { startup_playback: terminal, health: { state: "starting" }, playback: null };
+        if (terminal === "recovery_required") return { startup_playback: terminal, health: { state: "unavailable", reason: "startup_failed" }, playback: null };
+        if (terminal === "missing-playback") return { health, playback: null };
+        return { health, playback: status };
+      } },
+      refreshAudioStatusRef: { current: null }, statusRequestGenerationRef: { current: 0 },
       audioRouteGenerationRef: { current: -1 }, audioRouteSnapshotRef: { current: null }, acceptsAudioRouteGeneration: (candidate, latest) => Number.isSafeInteger(candidate) && candidate >= latest,
-      localAlbumCatalog: { onMpdStatus: value => updates.push(value) }, setMpdHealth() {}, setPlaybackStatus: value => values.push(value), logError() { assert.fail("unexpected error"); },
-      window: { setTimeout(fn, milliseconds) { assert.equal(milliseconds,1000); timers++; timerCallbacks.push(fn); return timers; }, clearTimeout() {} } };
+      localAlbumCatalog: { onMpdStatus: value => updates.push(value) },
+      setMpdHealth: value => healthStates.push(value),
+      setStartupPlayback: value => startupStates.push(value),
+      setPlaybackStatus: value => { current = typeof value === "function" ? value(current) : value; values.push(current); },
+      logError: (...args) => diagnostics.push(args),
+      window: { setTimeout(fn, milliseconds) { assert.equal(milliseconds, 1000); timerCallbacks.push(fn); return timerCallbacks.length; }, clearTimeout() {} },
+    };
     const effectJs = ts.transpileModule(`const effect = (${effect});`, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
     const cleanup = new Function(...Object.keys(vars), `${effectJs}; return effect();`)(...Object.values(vars));
-    for (let i=0;i<10;i++) await Promise.resolve();
-    assert.equal(requests,1); assert.equal(timers,1); assert.equal(values.length,1);
-    assert.deepEqual(values[0], { ...status, output_observation: output ?? null, engine_evidence: engine ?? null, shared_dsp: null, audio_route: audioRoute });
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    assert.equal(requests, 1); assert.equal(timerCallbacks.length, 1);
+    assert.deepEqual(values[0], { ...status, output_observation: observation, engine_evidence: identified, shared_dsp: dsp, audio_route: audioRoute });
     assert.equal(vars.audioRouteGenerationRef.current, audioRoute.generation);
     assert.equal(vars.audioRouteSnapshotRef.current, audioRoute);
-    assert.equal(values[0].output_observation, output ?? null);
-    assert.deepEqual(status.output_observation, undefined); assert.equal(status.engine_evidence, undefined);
+    assert.equal(typeof vars.refreshAudioStatusRef.current, "function");
     await timerCallbacks[0]();
-    assert.equal(requests,2); assert.equal(timers,2); assert.equal(values[1].audio_route,null);
-    assert.equal(vars.audioRouteSnapshotRef.current,null);
+    assert.equal(requests, 2); assert.equal(timerCallbacks.length, 2);
+    if (terminal === "stale-route") {
+      assert.equal(values.length, 1);
+      assert.deepEqual(healthStates, [health]);
+      assert.deepEqual(startupStates, ["ready"]);
+      assert.equal(vars.audioRouteSnapshotRef.current, audioRoute);
+      cleanup();
+      continue;
+    }
+    assert.deepEqual(values[1], { ...status, output_observation: null, engine_evidence: null, shared_dsp: null, audio_route: null }, terminal);
+    assert.equal(vars.audioRouteSnapshotRef.current, null);
+    assert.equal(healthStates.at(-1).state, terminal === "missing-route" ? "available" : terminal === "restoring" ? "starting" : "unavailable");
+    assert.equal(startupStates.at(-1), ["restoring", "recovery_required"].includes(terminal) ? terminal : "ready");
+    assert.equal(diagnostics.length, terminal === "rejected" ? 1 : 0);
+    assert.equal(updates.length, terminal === "missing-route" ? 2 : 1);
     cleanup();
+    assert.equal(vars.refreshAudioStatusRef.current, null);
   }
 });
 

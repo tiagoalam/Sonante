@@ -12,6 +12,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { audioRestartExpected, localFoldersOnlyChanged } from "./audioConfigChange.ts";
 import { createDeviceAvailabilityQuery, newPhysicalOutputChoice, releasesSharedBeforeDirect, shouldCheckContextualDevice } from "./deviceAvailability.ts";
 import * as audioRoute from "./audioRoute.ts";
+import * as audioDeviceNames from "./audioDeviceNames.ts";
+import * as audioExperience from "./audioExperience.ts";
 
 const source = name => readFileSync(new URL(`../components/${name}.tsx`, import.meta.url), "utf8");
 const t = key => key;
@@ -41,6 +43,8 @@ function component(name, dependencies = {}) {
   const defaults = {
     react: { ...hooks, default: hooks, __esModule: true }, "react/jsx-runtime": jsx,
     "../utils/frontendDiagnostics": frontendDiagnostics,
+    "../utils/audioDeviceNames": audioDeviceNames,
+    "../utils/audioExperience": audioExperience,
     "lucide-react": icons,
     "../utils/musicSources": musicSources,
     "../utils/audioRoute.ts": audioRoute,
@@ -99,15 +103,17 @@ async function modal(overrides = {}) {
   const plexService = { async getServers() { calls.servers++; return []; }, async createPin() { calls.pins++; return { id: 7, code: "fixture", auth_url: "https://example.invalid" }; }, async openExternalUrl() {} };
   const h = component("SettingsModal", {
     "./SettingsPages": { SettingsPages: function SettingsPages() {} },
-    "./AudioModeSelector": { AudioModeSelector: function AudioModeSelector({ selected, onSelect, disabled = false, pendingSave = false }) {
+    "./AudioModeSelector": { AudioModeSelector: function AudioModeSelector({ selected, onSelect, disabled = false, pendingSave = false, availableModes }) {
       return React.createElement("div", { role: "group", "data-audio-mode-selector": true }, [
-        ["shared", selected !== "direct"], ["direct", selected === "direct"],
-      ].map(([mode, active]) => React.createElement("button", { key: mode, type: "button", "data-audio-mode": mode,
-        "aria-pressed": active, "data-pending-save": active && pendingSave ? "true" : undefined,
+        ...(availableModes ?? ["direct", "shared"]),
+      ].map(mode => React.createElement("button", { key: mode, type: "button", "data-audio-mode": mode,
+        "aria-pressed": selected === mode, "data-pending-save": selected === mode && pendingSave ? "true" : undefined,
         disabled, onClick: () => onSelect(mode) }, `audioExperience.mode.${mode}`)));
     } },
     "./AudioRouteStatus": { AudioRouteStatus: function AudioRouteStatus({ pendingSave }) { return pendingSave ? React.createElement("p", { "data-audio-route-status": true }, "audioExperience.status.pendingSave") : null; } },
-    "./EqualizerToggle": { EqualizerToggle: function EqualizerToggle(props) { return React.createElement("div", { "data-equalizer-toggle": true, "data-shared": props.shared }, React.createElement("input", { type: "checkbox", role: "switch", disabled: props.disabled })); } },
+    "./EqualizerToggle": { EqualizerToggle: function EqualizerToggle(props) { return props.bypassOnly
+      ? React.createElement("button", { type: "button", "data-audio-mode": "shared", "aria-pressed": props.activeMode === "shared", disabled: props.disabled || props.activeMode === "shared", onClick: () => props.onRequestShared?.() }, "audioExperience.mode.shared")
+      : React.createElement("div", { "data-equalizer-toggle": true, "data-shared": props.shared }, React.createElement("input", { type: "checkbox", role: "switch", disabled: props.disabled })); } },
     "./LyricsOnlinePreference": { LyricsOnlinePreference: function LyricsOnlinePreference() {} },
     "./ScrobblingSetting": { ScrobblingSetting: () => null },
     "./AppearanceSetting": { AppearanceSetting: function AppearanceSetting() {} },
@@ -260,7 +266,7 @@ test("audio draft survives page changes and saving retains existing controls and
 test("the two output cards stay a saved draft until the existing configuration command runs", async () => {
   const f = await modal();
   let tree = f.tree();
-  assert.deepEqual(nodes(tree).filter(node => node.props["data-audio-mode"]).map(node => node.props["data-audio-mode"]), ["shared", "direct"]);
+  assert.deepEqual(nodes(tree).filter(node => node.props["data-audio-mode"]).map(node => node.props["data-audio-mode"]), ["direct", "shared"]);
   assert.equal(modeButton(tree, "direct").props["aria-pressed"], true);
   modeButton(tree, "shared").props.onClick(); tree = f.render();
   assert.equal(modeButton(tree, "shared").props["aria-pressed"], true);
@@ -275,10 +281,36 @@ test("the two output cards stay a saved draft until the existing configuration c
   f.h.dispose();
 });
 
+test("coordinated audio cards reflect the confirmed backend route and keep Shared as a saved legacy route", async () => {
+  const requests = [];
+  const f = await modal({ props: { coordinatedAudio: {
+    confirmed: "equalizer", busy: false, error: null, config: { ...base, audio_output_type: "pipewire" },
+    request: mode => requests.push(mode),
+  } } });
+  const modes = () => nodes(f.tree()).filter(node => node.props["data-audio-mode"]);
+  assert.deepEqual(modes().map(node => node.props["data-audio-mode"]), ["direct", "equalized", "shared"]);
+  assert.deepEqual(modes().map(node => node.props["aria-pressed"]), [false, true, false]);
+  modes().find(node => node.props["data-audio-mode"] === "direct").props.onClick();
+  modes().find(node => node.props["data-audio-mode"] === "equalized").props.onClick();
+  assert.deepEqual(requests, ["direct", "equalizer"]);
+  f.h.dispose();
+
+  const shared = await modal({ props: { coordinatedAudio: {
+    confirmed: "direct", busy: false, error: null, config: { ...base }, request() { assert.fail("Shared is handled by the existing saved route preference"); },
+  } } });
+  const sharedModes = () => nodes(shared.tree()).filter(node => node.props["data-audio-mode"]);
+  sharedModes().find(node => node.props["data-audio-mode"] === "shared").props.onClick();
+  const rerendered = shared.render();
+  const rerenderedModes = nodes(rerendered).filter(node => node.props["data-audio-mode"]);
+  assert.deepEqual(rerenderedModes.map(node => node.props["aria-pressed"]), [true, false, false], "the selected card remains the backend-confirmed Direct route until Save");
+  assert.ok(find(rerendered, node => node.props["data-audio-route-status"]));
+  shared.h.dispose();
+});
+
 test("legacy ALSA default remains Shared until the user chooses a physical Direct endpoint", async () => {
   const f = await modal({ config: { ...base, audio_output_type: "alsa", alsa_device: "default" }, devices: availableDevices });
   const modes = () => nodes(f.tree()).filter(node => node.props["data-audio-mode"]);
-  assert.deepEqual(modes().map(node => node.props["data-audio-mode"]), ["shared", "direct"]);
+  assert.deepEqual(modes().map(node => node.props["data-audio-mode"]), ["direct", "shared"]);
   assert.equal(modeButton(f.tree(), "shared").props["aria-pressed"], true);
   assert.equal(nodes(f.tree()).some(node => node.type === "select" && node.props.id?.endsWith("-device")), false);
   assert.match(renderedText(f.tree()), /audioExperience\.systemDefault/);
@@ -302,7 +334,7 @@ test("legacy ALSA default remains Shared until the user chooses a physical Direc
 test("Windows Audio keeps the two output cards and Direct endpoint without Linux controls", async () => {
   const f = await modal({ windowsPreview: true, devices: availableDevices });
   const selectorModes = nodes(f.tree()).filter(node => node.props["data-audio-mode"]).map(node => node.props["data-audio-mode"]);
-  assert.deepEqual(selectorModes, ["shared", "direct"]);
+  assert.deepEqual(selectorModes, ["direct", "shared"]);
   assert.equal(nodes(f.tree()).some(node => node.type?.name === "AudioSignalDiagram"), false);
   assert.equal(nodes(f.tree()).some(node => node.props["data-equalizer-toggle"]), true);
   assert.ok(nodes(f.tree()).some(node => node.type === "input" && node.props["aria-label"] === "settings.dop"));
@@ -942,6 +974,21 @@ test("interface language and usage mode are the Interface settings; appearance h
   assert.equal(nodes(pages.interfacePage).filter(node => node.type === "legend" && text(node) === "settings.language").length, 1);
   assert.equal([...nodes(pages.appearance), ...nodes(pages.audio), ...nodes(pages.sources), ...nodes(pages.network), ...nodes(pages.experimental)].some(node => node.type === "legend" && text(node) === "settings.language"), false);
   assert.equal(Object.hasOwn(pages, "general"), false);
+  f.h.dispose();
+});
+
+test("Desktop and Appliance presentation preference stays independent of playback settings", async () => {
+  const changes = [];
+  const f = await modal({ props: { interfaceMode: "desktop", onInterfaceModeChange: mode => changes.push(mode) } });
+  const section = find(f.tree(), node => node.props["data-settings-interface-mode"] === true);
+  const radios = nodes(section).filter(node => node.type === "input" && node.props.type === "radio");
+  assert.deepEqual(radios.map(node => node.props.value), ["desktop", "appliance"]);
+  assert.equal(radios[0].props.checked, true);
+  assert.equal(radios[1].props.checked, false);
+  radios[1].props.onChange();
+  assert.deepEqual(changes, ["appliance"]);
+  assert.equal(f.calls.save.length, 0);
+  assert.equal(f.calls.started.length, 0);
   f.h.dispose();
 });
 

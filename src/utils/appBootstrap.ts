@@ -20,6 +20,10 @@ export function disabledAutoEqFallback(section: MainSection | null, betaEnabled:
   return section === "autoeq" && !betaEnabled ? "equalizer" : null;
 }
 export const MAIN_SECTION_STORAGE_KEY = "sonante.lastMainSection";
+export type ApplianceShortcutId = "direct" | "equalizer" | "albums" | "artists" | "favorites" | "playlists" | "radio" | "genres" | "decades" | "explore" | "history" | "sessions" | "compare" | "sources" | "audio-output" | "library-refresh" | "remote" | "settings" | "player";
+export const APPLIANCE_SHORTCUTS_STORAGE_KEY = "sonante.appliance.shortcuts";
+export const DEFAULT_APPLIANCE_SHORTCUTS: readonly ApplianceShortcutId[] = ["direct", "equalizer", "favorites", "playlists", "radio", "history"];
+const APPLIANCE_SHORTCUT_IDS = new Set<ApplianceShortcutId>(["direct", "equalizer", "albums", "artists", "favorites", "playlists", "radio", "genres", "decades", "explore", "history", "sessions", "compare", "sources", "audio-output", "library-refresh", "remote", "settings", "player"]);
 // This key remains backward compatible inside the dev064 WebView profile. The
 // Tauri application identifier isolates it from the stable player's storage.
 export const SQLITE_EXPERIMENTAL_MAIN_SECTION_STORAGE_KEY = MAIN_SECTION_STORAGE_KEY;
@@ -33,6 +37,32 @@ function isMainSection(value: unknown): value is MainSection {
 
 function browserStorage(): SectionStorage | null {
   try { return globalThis.localStorage ?? null; } catch { return null; }
+}
+
+function validApplianceShortcuts(value: unknown): ApplianceShortcutId[] | null {
+  if (!Array.isArray(value)) return null;
+  const result: ApplianceShortcutId[] = [];
+  for (const id of value) {
+    if (typeof id === "string" && APPLIANCE_SHORTCUT_IDS.has(id as ApplianceShortcutId) && !result.includes(id as ApplianceShortcutId)) {
+      result.push(id as ApplianceShortcutId);
+      if (result.length === 6) break;
+    }
+  }
+  return result;
+}
+
+export function readApplianceShortcutPreference(storage: () => SectionStorage | null = browserStorage): ApplianceShortcutId[] {
+  try {
+    const stored = storage()?.getItem(APPLIANCE_SHORTCUTS_STORAGE_KEY);
+    if (stored === null || stored === undefined) return [...DEFAULT_APPLIANCE_SHORTCUTS];
+    return validApplianceShortcuts(JSON.parse(stored)) ?? [...DEFAULT_APPLIANCE_SHORTCUTS];
+  } catch { return [...DEFAULT_APPLIANCE_SHORTCUTS]; }
+}
+
+export function saveApplianceShortcutPreference(shortcuts: readonly ApplianceShortcutId[], storage: () => SectionStorage | null = browserStorage): void {
+  const valid = validApplianceShortcuts(shortcuts);
+  if (!valid) return;
+  try { storage()?.setItem(APPLIANCE_SHORTCUTS_STORAGE_KEY, JSON.stringify(valid)); } catch { /* Preferences are optional; this session keeps the selected order. */ }
 }
 
 // Explore restores its principal library; legacy saved Explore values also map to Local.

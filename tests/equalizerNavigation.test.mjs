@@ -24,7 +24,7 @@ test('sidebar utilities put Equalizer before Preferences without changing route 
  assert.ok(utilities.indexOf('sidebar.preferences')<utilities.indexOf('sidebar.about'));
  assert.doesNotMatch(utilities,/<KeyboardShortcutsHelp\s*\/>/);
  const item=navItem('equalizer.title');assert.ok(item);
- assert.match(item.attributes.properties.map(p=>p.getText(ast)).join(' '),/sourceEnabled=\{equalizerActive\}/);
+ assert.match(item.attributes.properties.map(p=>p.getText(ast)).join(' '),/sourceEnabled=\{equalizerActive \|\| Boolean\(coordinatedAudio\)\}/);
 });
 
 test('Equalizer remains an independent sidebar route and legacy stored route restores it',()=>{
@@ -74,16 +74,16 @@ test('Equalizer navigation remembers the source page and stays clickable while E
  new Function('mediaSource','eqReturnSectionRef','resetAllNavigation','mainSectionPreference',code)('favorites',ref,()=>events.push('reset'),{navigate:section=>events.push(section)});
  assert.equal(ref.current,'favorites');assert.deepEqual(events,['reset','equalizer']);
  const html=source;
- assert.match(html,/sourceEnabled=\{equalizerActive\}/);assert.match(html,/data-equalizer-disabled/);
+ assert.match(html,/sourceEnabled=\{equalizerActive \|\| Boolean\(coordinatedAudio\)\}/);assert.match(html,/data-equalizer-disabled/);
 });
 
-test('inactive Equalizer page links directly to Audio settings; editor renders only from runtime state',()=>{
- assert.match(source,/\{equalizerActive\}[\s\S]*?<EqualizerView/);
+test('legacy inactive Equalizer links to settings; coordinated mode can open the editor before activating',()=>{
+ assert.match(source,/\{equalizerActive \|\| coordinatedAudio[\s\S]*?<EqualizerView/);
  assert.match(source,/configuredSignalRoute\(config\)\?\.mode === "direct"[\s\S]*?equalizer\.disabledExclusive/);
  const button=Array.from(source.matchAll(/setSettingsInitialPage\("audio"\); setShowSettings\(true\)/g));
  assert.ok(button.length>=1);
  assert.doesNotMatch(source,/label=\{t\("settings\.pages\.audio"\)\}/);
- assert.match(source,/active=\{mediaSource === "equalizer" \|\| mediaSource === "autoeq"\} sourceEnabled=\{equalizerActive\}/);
+ assert.match(source,/active=\{mediaSource === "equalizer" \|\| mediaSource === "autoeq"\} sourceEnabled=\{equalizerActive \|\| Boolean\(coordinatedAudio\)\}/);
  assert.match(source,/mediaSource === "equalizer" \|\| mediaSource === "autoeq" \? "hidden"/);
  assert.equal(expression('equalizerActive'),'fullMode && equalizerIsActive(playbackStatus.shared_dsp, playbackStatus.audio_route)');
 });
@@ -109,7 +109,20 @@ test('Equalizer can return to the previous section after opening from navigation
  const events=[],ref={current:'radio'};
  new Function('mediaSource','eqReturnSectionRef','resetAllNavigation','mainSectionPreference',code)('local',ref,()=>events.push('reset'),{navigate:section=>events.push(section)});
  assert.equal(ref.current,'local');assert.deepEqual(events,['reset','equalizer']);
- assert.match(source,/onReturn=\{\(\) => mainSectionPreference\.navigate\(eqReturnSectionRef\.current\)\}/);
+ let leave;
+ walk(node => {
+  if (ts.isJsxSelfClosingElement(node) && node.tagName.getText(ast)==='EqualizerView') {
+   leave=node.attributes.properties.find(prop=>prop.name?.getText(ast)==='onReturn')?.initializer.expression.getText(ast);
+  }
+ });
+ assert.ok(leave);
+ const returnCode=ts.transpileModule(`(${leave})();`,{compilerOptions:{target:ts.ScriptTarget.ES2020}}).outputText;
+ for (const mode of ['desktop','appliance']) {
+  const result=[];
+  new Function('mainSectionPreference','eqReturnSectionRef','interfaceMode','setAppliancePage',returnCode)(
+   {navigate:section=>result.push(section)},ref,mode,page=>result.push(page));
+  assert.deepEqual(result,mode==='desktop'?['local']:['local','home']);
+ }
  const equalizer=readFileSync(new URL('../src/components/EqualizerView.tsx',import.meta.url),'utf8');
  assert.match(equalizer,/onReturn\&&<button[^>]+className="eq-return/);
  assert.match(equalizer,/t\('equalizer\.return'\)/);
@@ -119,7 +132,63 @@ test('legacy AutoEQ route only exposes the existing manual page and does not loa
  assert.match(source,/fullMode && \(mediaSource === "equalizer" \|\| mediaSource === "autoeq"\)/);
  assert.match(source,/data-equalizer-page/);
  assert.doesNotMatch(source,/data-autoeq-page|AutoEqView|OpraCatalogBrowser/);
- assert.match(source,/active=\{mediaSource === "equalizer" \|\| mediaSource === "autoeq"\} sourceEnabled=\{equalizerActive\}/);
+ assert.match(source,/active=\{mediaSource === "equalizer" \|\| mediaSource === "autoeq"\} sourceEnabled=\{equalizerActive \|\| Boolean\(coordinatedAudio\)\}/);
  const equalizer=readFileSync(new URL('../src/components/EqualizerView.tsx',import.meta.url),'utf8');
  assert.doesNotMatch(equalizer,/OpraCatalogBrowser|apply_equalizer/);
+});
+
+test("mode requests reject a concurrent touch and read back actual backend state on failure", async () => {
+  const code = ts.transpileModule(`return (${expression("requestAudioMode")});`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const events = [];
+  const busy = { current: false };
+  let complete;
+  const inFlight = new Promise((_, reject) => { complete = reject; });
+  const request = new Function(
+    "coordinatedAudio", "audioModeBusy", "audioModeBusyRef", "configSaveInProgressRef",
+    "setAudioModeRequest", "setAudioModeError", "equalizerService", "window", "t",
+    "logError", "audioModeFailureKey", "refreshAudioModeConfig", "refreshAudioStatusRef", code,
+  )({ confirmed: "direct" }, false, busy, { current: false },
+    mode => events.push(["pending", mode]), error => events.push(["error", error]),
+    { coordinateMode: mode => { events.push(["invoke", mode]); return inFlight; } },
+    {}, key => key, () => {}, () => "audioExperience.coordinated.failed",
+    async () => events.push(["config"]), { current: async () => events.push(["status", "direct"]) });
+  const first = request("equalizer");
+  await request("direct");
+  await request("equalizer");
+  assert.equal(busy.current, true);
+  assert.deepEqual(events, [["pending", "equalizer"], ["error", null], ["invoke", "equalizer"]]);
+  complete("failure");
+  await first;
+  assert.equal(busy.current, false);
+  assert.deepEqual(events.slice(3), [
+    ["error", "audioExperience.coordinated.failed"], ["config"], ["status", "direct"], ["pending", null],
+  ]);
+});
+
+test("DSD requires explicit authorization and sends it only on the authorized retry", async () => {
+  const code = ts.transpileModule(`return (${expression("requestAudioMode")});`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  for (const choice of [true, false, null]) {
+    const events = [];
+    const request = new Function(
+      "coordinatedAudio", "audioModeBusy", "audioModeBusyRef", "configSaveInProgressRef",
+      "setAudioModeRequest", "setAudioModeError", "equalizerService", "window", "t",
+      "logError", "audioModeFailureKey", "refreshAudioModeConfig", "refreshAudioStatusRef", code,
+    )({ confirmed: "direct" }, false, { current: false }, { current: false }, () => {}, () => {},
+      { coordinateMode: async (mode, authorized) => {
+        events.push([mode, authorized]);
+        if (choice !== null && !authorized) throw "EQ_DSD_CONVERSION_REQUIRES_AUTHORIZATION";
+      } },
+      { confirm: message => { events.push(message); return choice; } }, key => key,
+      () => {}, () => {}, async () => {}, { current: async () => {} });
+    await request("equalizer");
+    assert.deepEqual(events, [
+      ["equalizer", undefined],
+      ...(choice === null ? [] : ["audioExperience.coordinated.authorizeDsd"]),
+      ...(choice === true ? [["equalizer", true]] : []),
+    ]);
+  }
 });

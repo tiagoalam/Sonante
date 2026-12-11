@@ -1,0 +1,11 @@
+[package]
+name = "sonante-sacd-iso-lab"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+scarletbook = { git = "https://github.com/aclater/scarletbook-rs", rev = "6ae5e0aacdd6da423c9cf8c7c4019d89c7dca4a6" }
+
+[profile.dev.package.scarletbook]
+opt-level = 2

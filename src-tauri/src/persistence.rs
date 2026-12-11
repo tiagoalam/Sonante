@@ -252,6 +252,36 @@ pub(crate) fn atomic_write_private_synced(
     )
 }
 
+/// Remove a private file and durably record the directory entry change.
+/// The caller supplies a fixed application-owned path; the directory handle
+/// remains open through unlink and fsync so a substituted parent is rejected.
+pub(crate) fn remove_private_synced(path: &Path, file_label: &str) -> Result<bool, String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Arquivo persistido do Sonante sem diretório pai.".to_string())?;
+    ensure_private_directory(parent)?;
+    let directory = open_sync_directory(parent)?;
+    validate_sync_directory(parent, &directory)?;
+    let destination = sync_directory_destination(&directory, path)?;
+    match fs::symlink_metadata(&destination) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "Falha ao verificar {file_label} para remoção: {error}"
+            ))
+        }
+        Ok(_) => {}
+    }
+    harden_existing_private_file(&destination, file_label)?;
+    validate_sync_directory(parent, &directory)?;
+    fs::remove_file(&destination)
+        .map_err(|error| format!("Falha ao remover {file_label}: {error}"))?;
+    File::sync_all(&directory)
+        .map_err(|error| format!("Falha ao sincronizar a remoção de {file_label}: {error}"))?;
+    validate_sync_directory(parent, &directory)?;
+    Ok(true)
+}
+
 /// Reuses the durable writer while retaining a transaction's proven parent.
 /// A substituted pathname cannot redirect its temporary, rename or cleanup.
 pub(crate) fn atomic_write_private_synced_in(
@@ -377,6 +407,28 @@ fn atomic_write_private_with_parent(
     sync_directory: Option<&dyn Fn(&File) -> std::io::Result<()>>,
     expected_parent: Option<&File>,
 ) -> Result<(), ConfigSaveError> {
+    atomic_write_private_with_parent_and_rename(
+        path,
+        content,
+        file_label,
+        sync_temp,
+        validate_destination,
+        sync_directory,
+        expected_parent,
+        |from, to| fs::rename(from, to),
+    )
+}
+
+fn atomic_write_private_with_parent_and_rename(
+    path: &Path,
+    content: &[u8],
+    file_label: &str,
+    sync_temp: impl FnOnce(&File) -> std::io::Result<()>,
+    validate_destination: impl FnOnce(&Path, &str) -> Result<(), String>,
+    sync_directory: Option<&dyn Fn(&File) -> std::io::Result<()>>,
+    expected_parent: Option<&File>,
+    rename_file: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), ConfigSaveError> {
     let parent = path
         .parent()
         .ok_or_else(|| "Arquivo persistido do Sonante sem diretório pai.".to_string())?;
@@ -414,7 +466,7 @@ fn atomic_write_private_with_parent(
         if let Some(directory) = &directory {
             validate_sync_directory(parent, directory)?;
         }
-        fs::rename(&temp_path, destination)
+        rename_file(&temp_path, destination)
             .map_err(|e| format!("Falha ao substituir {} atomicamente: {}", file_label, e))?;
         renamed = true;
         validate_destination(destination, file_label)?;
@@ -455,6 +507,29 @@ fn atomic_write_private_with_parent(
             ConfigSaveError::BeforeRename(cause)
         }
     })
+}
+
+#[cfg(test)]
+pub(crate) fn atomic_write_private_synced_with_rename_failure(
+    path: &Path,
+    content: &[u8],
+    file_label: &str,
+) -> Result<(), ConfigSaveError> {
+    atomic_write_private_with_parent_and_rename(
+        path,
+        content,
+        file_label,
+        File::sync_all,
+        harden_existing_private_file,
+        Some(&File::sync_all),
+        None,
+        |_source, _destination| {
+            Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "injected rename failure",
+            ))
+        },
+    )
 }
 
 #[cfg(all(test, unix))]

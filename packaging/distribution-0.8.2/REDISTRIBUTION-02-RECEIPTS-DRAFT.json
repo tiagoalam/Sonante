@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "targets": {
+    "arch-x86_64": {
+      "materials": {
+        "sonante-0.8.2-runtime-sources.tar.zst": "a05898e2abb647b3977a80ea4d49b61f8bfff53f6c5b3445fb4fb53c30239538",
+        "sonante-runtime-third-party-copyrights.txt": "5d5dfc1147671f5259056d6c31e822da673c141c3976d18a30efd40c28156d98"
+      },
+      "notices": [
+        "sonante-runtime-third-party-copyrights.txt"
+      ],
+      "source_archives": [
+        "sonante-0.8.2-runtime-sources.tar.zst"
+      ]
+    },
+    "deb-amd64": {
+      "materials": {
+        "sonante-0.8.2-runtime-sources.tar.zst": "a05898e2abb647b3977a80ea4d49b61f8bfff53f6c5b3445fb4fb53c30239538",
+        "sonante-runtime-third-party-copyrights.txt": "5d5dfc1147671f5259056d6c31e822da673c141c3976d18a30efd40c28156d98"
+      },
+      "notices": [
+        "sonante-runtime-third-party-copyrights.txt"
+      ],
+      "source_archives": [
+        "sonante-0.8.2-runtime-sources.tar.zst"
+      ]
+    },
+    "deb-arm64": {
+      "alsa_card_profile_package": "alsa-ucm-conf",
+      "materials": {
+        "sonante-0.8.2-runtime-sources.tar.zst": "a05898e2abb647b3977a80ea4d49b61f8bfff53f6c5b3445fb4fb53c30239538",
+        "sonante-runtime-third-party-copyrights.txt": "5d5dfc1147671f5259056d6c31e822da673c141c3976d18a30efd40c28156d98"
+      },
+      "notices": [
+        "sonante-runtime-third-party-copyrights.txt"
+      ],
+      "source_archives": [
+        "sonante-0.8.2-runtime-sources.tar.zst"
+      ]
+    },
+    "rpm-x86_64": {
+      "materials": {
+        "sonante-0.8.2-runtime-sources.tar.zst": "a05898e2abb647b3977a80ea4d49b61f8bfff53f6c5b3445fb4fb53c30239538",
+        "sonante-runtime-third-party-copyrights.txt": "5d5dfc1147671f5259056d6c31e822da673c141c3976d18a30efd40c28156d98"
+      },
+      "notices": [
+        "sonante-runtime-third-party-copyrights.txt"
+      ],
+      "source_archives": [
+        "sonante-0.8.2-runtime-sources.tar.zst"
+      ]
+    }
+  }
+}

@@ -10,7 +10,7 @@ fn route_save_real_mpd_directions_states_duplicates_mute_and_release(){
  assert_eq!(std::env::var("SONANTE_DIRECT_GAIN_QA").unwrap(),"owned-file-null");
  let root=Path::new("/build/app-source/route-save-real-proof-verified");fs::create_dir(root).unwrap();
  let engine=Path::new("/usr/lib/sonante/runtimes/v1/mpd-direct");
- use sha2::{Digest,Sha256};assert_eq!(format!("{:x}",Sha256::digest(fs::read(engine).unwrap())),"7bf2a6c96fad672ee6a056335c1b8054a71107975c637b76f549751b43d0d4b1");
+ use sha2::{Digest,Sha256};assert_eq!(format!("{:x}",Sha256::digest(fs::read(engine).unwrap())),"63b9906909ee2781860c2f8acbe29b527351a28d22bed89065ba942447efdacc");
  for direction in ["shared-direct","direct-shared","direct-direct"]{for origin in ["playing","paused","stopped","muted"]{
   let dir=root.join(format!("{direction}-{origin}"));fs::create_dir(&dir).unwrap();let music=dir.join("music");fs::create_dir(&music).unwrap();
   let pcm=vec![0u8;44100*4*4];let mut wav=b"RIFF".to_vec();wav.extend_from_slice(&(36+pcm.len()as u32).to_le_bytes());wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");wav.extend_from_slice(&44100u32.to_le_bytes());wav.extend_from_slice(&176400u32.to_le_bytes());wav.extend_from_slice(b"\x04\0\x10\0data");wav.extend_from_slice(&(pcm.len()as u32).to_le_bytes());wav.extend_from_slice(&pcm);fs::write(music.join("fixture.wav"),wav).unwrap();

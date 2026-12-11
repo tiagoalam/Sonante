@@ -12,6 +12,7 @@ interface Props {
   fullscreen?: boolean;
   compact?: boolean;
 }
+const DRAW_INTERVAL_MS = 1000 / 60;
 const defaultLabels: InstrumentLabels = { left: "L", right: "R", relative: "RMS · dBFS" };
 
 // A whole instrument (including combo) has one canvas, target and animation clock.
@@ -27,7 +28,7 @@ export const InstrumentCanvas: React.FC<Props> = ({ levels, active, mode, label,
     const canvas = canvasRef.current;
     if (!canvas) return;
     let disposed = false, visible = !document.hidden, intersecting = true;
-    let raf: number | undefined, previous: number | undefined;
+    let raf: number | undefined, previous: number | undefined, nextDraw: number | undefined;
     let size = instrumentCanvasSize(canvas.clientWidth, canvas.clientHeight, window.devicePixelRatio);
     let face: HTMLCanvasElement | null = null, faceKey = "";
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -49,17 +50,28 @@ export const InstrumentCanvas: React.FC<Props> = ({ levels, active, mode, label,
       ctx.setTransform(size.ratio, 0, 0, size.ratio, 0, 0);
       drawInstrumentForeground(ctx, size.logicalWidth, size.logicalHeight, view.mode, model.frame);
     };
-    const stop = () => { if (raf !== undefined) window.cancelAnimationFrame(raf); raf = undefined; previous = undefined; };
+    const stop = () => {
+      if (raf !== undefined) window.cancelAnimationFrame(raf);
+      raf = previous = nextDraw = undefined;
+    };
     const tick = (time: number) => {
       raf = undefined;
       if (disposed || !visible || !intersecting) return;
-      const dt = previous === undefined ? 1000 / 60 : Math.max(0, time - previous);
-      if (previous !== undefined && dt < 1000 / 60 - .01) { raf = window.requestAnimationFrame(tick); return; }
+      // Preserve the deadline across refreshes instead of restarting the
+      // interval at each draw, which halves drawing cadence on a 90 Hz screen.
+      if (nextDraw !== undefined && time + .01 < nextDraw) {
+        raf = window.requestAnimationFrame(tick);
+        return;
+      }
+      const dt = previous === undefined ? DRAW_INTERVAL_MS : Math.max(0, time - previous);
+      const due = nextDraw ?? time;
+      const periods = Math.floor(Math.max(0, time + .01 - due) / DRAW_INTERVAL_MS) + 1;
+      nextDraw = due + periods * DRAW_INTERVAL_MS;
       previous = time;
       const moving = model.step(dt, reduced);
       draw();
       if (moving && !reduced) raf = window.requestAnimationFrame(tick);
-      else previous = undefined;
+      else previous = nextDraw = undefined;
     };
     const wake = () => {
       if (disposed || !visible || !intersecting || raf !== undefined) return;

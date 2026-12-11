@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "approved_receipts": {
+    "deb-arm64": "9ecb3cf20c7de1d5044c0d0848f9ba4dfad7769c46aa2d7e88b4de3e0981c92b",
+    "deb-amd64": "e0cbc55b6363021c1c24200dd7e71235b06f0fcf2902bd6a3bf000ab72a58b92",
+    "arch-x86_64": "c11c65417951f56635f0d84be9555685e4f8d32e51c2b4374b31e065e51f6f49",
+    "rpm-x86_64": "ecef62405051a7dcd21c15c263762e67ce09475d533980abb78a37be49c0457e"
+  }
+}

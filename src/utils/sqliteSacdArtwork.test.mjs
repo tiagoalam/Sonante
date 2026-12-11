@@ -48,11 +48,14 @@ test("SACD playback artwork rejects unrelated schemes and overlong locators befo
 test("Web Remote resolves SACD originals through exact locators without weakening media or queue guards", () => {
   const bridge = readFileSync(new URL("../../src-tauri/src/remote_bridge.rs", import.meta.url), "utf8");
   const currentArtwork = bridge.slice(bridge.indexOf("fn artwork("), bridge.indexOf("fn queue_artwork("));
+  const artworkLocator = bridge.slice(bridge.indexOf("fn sqlite_artwork_locator("), bridge.indexOf("fn project_queue_page("));
   const queueArtwork = bridge.slice(bridge.indexOf("fn queue_artwork("), bridge.indexOf("\n    }", bridge.indexOf("fn queue_artwork(")));
 
-  assert.match(currentArtwork, /is_sqlite_sacd_locator/);
+  assert.match(currentArtwork, /sqlite_artwork_locator\(&media\.current\)/);
+  assert.match(artworkLocator, /SqliteLibraryState::is_sqlite_track_locator\(uri\)/);
+  assert.match(artworkLocator, /SqliteLibraryState::is_sqlite_sacd_locator\(uri\)/);
   assert.match(currentArtwork, /album_cover_for_track_locator/);
-  assert.match(currentArtwork, /sacd_locator\.is_none\(\)/, "catalog-bound images bypass media-key-only cache entries");
+  assert.match(currentArtwork, /sqlite_locator\.is_none\(\)/, "catalog-bound images bypass media-key-only cache entries");
   assert.match(currentArtwork, /if !current\(\)/, "the remote current-media revision is still checked before publishing");
   assert.match(queueArtwork, /queue_track_identity\(track\) != entry\.identity/);
   assert.match(queueArtwork, /queue_artwork_key\(&queue_wire_revision\(&fresh\.revision\), entry\.index, track\) != wanted/);

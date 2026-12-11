@@ -4,14 +4,16 @@ use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, RwLock,
     },
     thread,
     time::{Duration, Instant},
 };
+#[cfg(not(target_os = "linux"))]
+use std::net::TcpListener;
 const HTML: &str = include_str!("../remote-web/index.html");
 const JS: &str = include_str!("../remote-web/app.js");
 const CSS: &str = include_str!("../remote-web/style.css");
@@ -35,6 +37,12 @@ fn response(status: u16, value: serde_json::Value) -> Response {
 }
 fn error(status: u16, code: &str) -> Response {
     response(status, serde_json::json!({"error":code}))
+}
+
+fn artwork_http_diag(outcome: &str, status: u16, mime: Option<&str>, bytes: Option<usize>) {
+    if std::env::var_os("SONANTE_REMOTE_ARTWORK_DIAGNOSTICS").as_deref() != Some(std::ffi::OsStr::new("1")) { return; }
+    eprintln!("[RemoteArtwork] source=remote stage=http outcome={outcome} status={status} mime={} bytes={}", mime.unwrap_or("-"),
+        bytes.map_or_else(|| "-".to_string(), |value| value.to_string()));
 }
 fn read_request(mut read: impl Read) -> Result<Request, ()> {
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -123,6 +131,7 @@ fn read_request(mut read: impl Read) -> Result<Request, ()> {
         body,
     })
 }
+#[cfg(not(target_os = "linux"))]
 fn lan(ip: IpAddr) -> bool {
     matches!(ip,IpAddr::V4(v) if v.is_loopback()||v.is_private()||v.is_link_local())
 }
@@ -149,13 +158,113 @@ struct Pair {
     code: String,
     name: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibraryPlay {
+    album: String,
+    #[serde(default)]
+    index: Option<usize>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibraryPlaylistPlay {
+    playlist: String,
+    revision: String,
+    #[serde(default)]
+    index: Option<usize>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibraryFavoriteToggle {
+    album: String,
+    enabled: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibraryRadioAction {
+    station: String,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+fn valid_library_path(path: &str) -> bool {
+    match path {
+        "/api/v1/library/sources"
+        | "/api/v1/library/capabilities"
+        | "/api/v1/library/albums"
+        | "/api/v1/library/folders"
+        | "/api/v1/library/artists"
+        | "/api/v1/library/genres"
+        | "/api/v1/library/years"
+        | "/api/v1/library/search"
+        | "/api/v1/library/playlists"
+        | "/api/v1/library/radio/filters"
+        | "/api/v1/library/radio/favorites"
+        | "/api/v1/library/audio" => true,
+        _ => {
+            if let Some((endpoint, query)) = path.split_once('?') {
+                if endpoint == "/api/v1/library/folders" {
+                    if query.is_empty() || query.len() > 256 { return false; }
+                    let mut source_ok = false;
+                    for pair in query.split('&') {
+                        let Some((key, value)) = pair.split_once('=') else { return false; };
+                        match key {
+                            "source" => {
+                                source_ok = value == "local" || value.strip_prefix("sqlite-").is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()));
+                                if !source_ok { return false; }
+                            }
+                            "parent" => if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) { return false; },
+                            "offset" => if value.is_empty() || value.len() > 6 || !value.bytes().all(|b| b.is_ascii_digit()) { return false; },
+                            "limit" => if value.is_empty() || value.len() > 2 || !value.bytes().all(|b| b.is_ascii_digit()) { return false; },
+                            _ => return false,
+                        }
+                    }
+                    return source_ok;
+                }
+                if matches!(endpoint,
+                    "/api/v1/library/albums" | "/api/v1/library/artists"
+                    | "/api/v1/library/folders"
+                    | "/api/v1/library/genres" | "/api/v1/library/search"
+                    | "/api/v1/library/favorites" | "/api/v1/library/favorites/tracks" | "/api/v1/library/explore"
+                    | "/api/v1/library/current-track"
+                    | "/api/v1/library/current-navigation"
+                    | "/api/v1/library/history"
+                    | "/api/v1/library/years"
+                    | "/api/v1/library/playlists" | "/api/v1/library/radio/search"
+                    | "/api/v1/library/radio/favorites")
+                    && !query.is_empty() && query.len() <= 256
+                    && !query.bytes().any(|byte| byte <= 32 || byte >= 127 || byte == b'#')
+                {
+                    return true;
+                }
+            }
+            if let Some(key) = path.strip_prefix("/api/v1/library/album-artwork/") {
+                return key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit());
+            }
+            if let Some(key) = path.strip_prefix("/api/v1/library/albums/") {
+                return key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit());
+            }
+            if let Some(key) = path.strip_prefix("/api/v1/library/playlists/") {
+                let (key, query) = key.split_once('?').map_or((key, None), |(key, query)| (key, Some(query)));
+                return key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && query.is_none_or(|query| !query.is_empty() && query.len() <= 256
+                        && !query.bytes().any(|byte| byte <= 32 || byte >= 127 || byte == b'#'));
+            }
+            false
+        }
+    }
+}
 fn route(
     req: Request,
     local: SocketAddr,
     stop: Arc<AtomicBool>,
     shared: Arc<Shared>,
     backend: Arc<dyn Backend>,
+    network_current: Guard,
 ) -> Response {
+    if !network_current() {
+        return error(503, "network_changed");
+    }
     if !origin_allowed(&req, local) {
         return error(403, "origin");
     }
@@ -174,10 +283,13 @@ fn route(
             };
         }
     }
-    if !backend.active() || stop.load(Ordering::Acquire) {
+    if !backend.active() || stop.load(Ordering::Acquire) || !network_current() {
         return error(503, "unavailable");
     }
     if req.method == "POST" && req.path == "/api/v1/pair" {
+        if !network_current() {
+            return error(503, "network_changed");
+        }
         let Ok(pair) = serde_json::from_slice::<Pair>(&req.body) else {
             return error(400, "invalid");
         };
@@ -210,6 +322,7 @@ fn route(
     let gate = backend.clone();
     let current: Guard = Arc::new(move || {
         !active.load(Ordering::Acquire)
+            && network_current()
             && gate.active()
             && auth.auth.lock().is_ok_and(|v| v.allowed(&bearer))
     });
@@ -254,6 +367,7 @@ fn route(
                             "image/png" => "image/png",
                             "image/jpeg" => "image/jpeg",
                             "image/webp" => "image/webp",
+                            "image/gif" => "image/gif",
                             _ => return error(404, "artwork_missing"),
                         },
                         body: bytes,
@@ -275,12 +389,145 @@ fn route(
                             "image/png" => "image/png",
                             "image/jpeg" => "image/jpeg",
                             "image/webp" => "image/webp",
+                            "image/gif" => "image/gif",
                             _ => return error(404, "artwork_missing"),
                         },
                         body: bytes,
                     }
                 }
                 _ => error(404, "artwork_missing"),
+            }
+        }
+        ("GET", path) if path.starts_with("/api/v1/library/album-artwork/") => {
+            if !valid_library_path(path) { return error(404, "unavailable"); }
+            let key = path.trim_start_matches("/api/v1/library/album-artwork/");
+            match backend.library_artwork(key, current.clone()) {
+                Ok(Some((kind, bytes))) if current() => {
+                    if bytes.len() > 2 * 1024 * 1024 {
+                        artwork_http_diag("response-too-large", 413, Some(&kind), Some(bytes.len()));
+                        return error(413, "unavailable");
+                    }
+                    let mime = match kind.as_str() {
+                        "image/png" => "image/png",
+                        "image/jpeg" => "image/jpeg",
+                        "image/webp" => "image/webp",
+                        "image/gif" => "image/gif",
+                        _ => {
+                            artwork_http_diag("unsupported-content-type", 415, Some(&kind), Some(bytes.len()));
+                            return error(415, "unavailable");
+                        }
+                    };
+                    artwork_http_diag("ready", 200, Some(mime), Some(bytes.len()));
+                    Response { status: 200, mime, body: bytes }
+                }
+                Ok(Some(_)) => { artwork_http_diag("request-obsolete", 409, None, None); error(409, "changed") }
+                Ok(None) => { artwork_http_diag("not-found", 404, None, None); error(404, "artwork_missing") }
+                Err(problem) => {
+                    let code = crate::remote::public_error(&problem);
+                    artwork_http_diag("resolution-error", 409, None, None);
+                    error(409, &code)
+                }
+            }
+        }
+        ("GET", path) if path.starts_with("/api/v1/library/") => {
+            if !valid_library_path(path) { return error(404, "unavailable"); }
+            #[cfg(not(windows))]
+            let lookup = if let Some(query) = path.strip_prefix("/api/v1/library/search?") {
+                let source = query.split('&').find_map(|p| p.strip_prefix("source=")).unwrap_or("");
+                match shared.search_guard(&token, source, current.clone()) {
+                    Ok(lookup) => lookup,
+                    Err(_) => return error(409, "busy"),
+                }
+            } else { current.clone() };
+            #[cfg(windows)]
+            let lookup = current.clone();
+            match backend.library(path, lookup.clone()) {
+                Ok(payload) if lookup() => response(200, payload),
+                Ok(_) if !current() => error(401, "unauthorized"),
+                Ok(_) => error(409, "changed"),
+                Err(e) => error(409, &crate::remote::public_error(&e)),
+            }
+        }
+        ("POST", "/api/v1/library/play") => {
+            let Ok(play) = serde_json::from_slice::<LibraryPlay>(&req.body) else {
+                return error(400, "invalid");
+            };
+            if play.album.len() != 64
+                || !play.album.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || play.index.is_some_and(|index| index >= 500)
+            {
+                return error(400, "invalid");
+            }
+            match backend.library_play(&play.album, play.index, current.clone()) {
+                Ok(media) if current() => response(200, serde_json::json!({"accepted":true,"media":media})),
+                Ok(_) => error(401, "unauthorized"),
+                Err(e) => error(409, &crate::remote::public_error(&e)),
+            }
+        }
+        #[cfg(not(windows))]
+        ("POST", "/api/v1/library/favorites/track") => {
+            if !serde_json::from_slice::<crate::remote_bridge::TrackFavorite>(&req.body).is_ok_and(|request| request.valid()) {
+                return error(400, "invalid");
+            }
+            match backend.library_action(&req.path, &req.body, current.clone()) {
+                Ok(payload) if current() => response(200, payload),
+                Ok(_) => error(401, "unauthorized"),
+                Err(e) => error(409, &crate::remote::public_error(&e)),
+            }
+        }
+        #[cfg(not(windows))]
+        ("POST", "/api/v1/library/playlists/edit") => {
+            if !serde_json::from_slice::<crate::remote_bridge::PlaylistEdit>(&req.body).is_ok_and(|edit| edit.valid()) {
+                return error(400, "invalid");
+            }
+            match backend.library_action(&req.path, &req.body, current.clone()) {
+                Ok(payload) if current() => response(200, payload),
+                Ok(_) => error(401, "unauthorized"),
+                Err(e) => error(409, &crate::remote::public_error(&e)),
+            }
+        }
+        ("POST", "/api/v1/library/playlists/play") => {
+            let Ok(play) = serde_json::from_slice::<LibraryPlaylistPlay>(&req.body) else {
+                return error(400, "invalid");
+            };
+            if play.playlist.len() != 64
+                || !play.playlist.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || play.revision.len() != 64
+                || !play.revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || play.index.is_some_and(|index| index >= 500)
+            { return error(400, "invalid"); }
+            match backend.library_action("/api/v1/library/playlists/play", &req.body, current.clone()) {
+                Ok(payload) if current() => response(200, payload),
+                Ok(_) => error(401, "unauthorized"),
+                Err(e) => error(409, &crate::remote::public_error(&e)),
+            }
+        }
+        ("POST", "/api/v1/library/favorites/toggle") => {
+            let Ok(action) = serde_json::from_slice::<LibraryFavoriteToggle>(&req.body) else {
+                return error(400, "invalid");
+            };
+            if action.album.len() != 64 || !action.album.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return error(400, "invalid");
+            }
+            let _enabled = action.enabled;
+            match backend.library_action("/api/v1/library/favorites/toggle", &req.body, current.clone()) {
+                Ok(payload) if current() => response(200, payload),
+                Ok(_) => error(401, "unauthorized"),
+                Err(e) => error(409, &crate::remote::public_error(&e)),
+            }
+        }
+        ("POST", "/api/v1/library/radio/play" | "/api/v1/library/radio/favorite") => {
+            let Ok(action) = serde_json::from_slice::<LibraryRadioAction>(&req.body) else {
+                return error(400, "invalid");
+            };
+            if action.station.len() != 64 || !action.station.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || (req.path.ends_with("/play") && action.enabled.is_some())
+                || (req.path.ends_with("/favorite") && action.enabled.is_none())
+            { return error(400, "invalid"); }
+            match backend.library_action(&req.path, &req.body, current.clone()) {
+                Ok(payload) if current() => response(200, payload),
+                Ok(_) => error(401, "unauthorized"),
+                Err(e) => error(409, &crate::remote::public_error(&e)),
             }
         }
         ("POST", "/api/v1/control") => {
@@ -322,10 +569,43 @@ fn route(
         _ => error(404, "not_found"),
     }
 }
+
+#[cfg(test)]
+pub(crate) fn test_library_request(
+    path: &str,
+    token: &str,
+    shared: Arc<Shared>,
+    backend: Arc<dyn Backend>,
+) -> (u16, serde_json::Value) {
+    let local: SocketAddr = "192.168.1.20:8787".parse().unwrap();
+    let req = Request {
+        method: "GET".into(),
+        path: path.into(),
+        headers: BTreeMap::from([
+            ("host".into(), local.to_string()),
+            ("authorization".into(), format!("Bearer {token}")),
+        ]),
+        body: Vec::new(),
+    };
+    let response = route(
+        req,
+        local,
+        Arc::new(AtomicBool::new(false)),
+        shared,
+        backend,
+        Arc::new(|| true),
+    );
+    (
+        response.status,
+        serde_json::from_slice(&response.body).unwrap_or(serde_json::Value::Null),
+    )
+}
+
 fn write_response(mut stream: impl Write, reply: Response) -> std::io::Result<()> {
     write!(stream,"HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: camera=(), microphone=(), geolocation=(), fullscreen=(self)\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob: data:; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'\r\n\r\n",reply.status,if reply.status==200{"OK"}else{"Error"},reply.mime,reply.body.len())?;
     stream.write_all(&reply.body)
 }
+#[cfg(not(target_os = "linux"))]
 fn connection(
     mut stream: TcpStream,
     stop: Arc<AtomicBool>,
@@ -345,12 +625,61 @@ fn connection(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let reply = match read_request(&mut stream) {
         Ok(request) if !stop.load(Ordering::Acquire) => {
-            route(request, local, stop, shared, backend)
+            route(request, local, stop, shared, backend, Arc::new(|| true))
         }
         _ => error(400, "invalid"),
     };
     let _ = write_response(stream, reply);
 }
+
+fn connection_on_binding(
+    mut stream: TcpStream,
+    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+    backend: Arc<dyn Backend>,
+    interface: crate::remote_network_policy::InterfaceIdentity,
+    snapshot: Arc<crate::remote_network_policy::NetworkSnapshot>,
+    expected_generation: u64,
+    current_generation: Arc<AtomicU64>,
+) {
+    let network_current: Guard = Arc::new(move || {
+        current_generation.load(Ordering::Acquire) == expected_generation
+    });
+    if !network_current() {
+        return;
+    }
+    let Ok(peer) = stream.peer_addr() else {
+        return;
+    };
+    let Ok(local) = stream.local_addr() else {
+        return;
+    };
+    let (IpAddr::V4(local_ip), IpAddr::V4(peer_ip)) = (local.ip(), peer.ip()) else {
+        return;
+    };
+    if crate::remote_network_policy::peer_network_scope(
+        &snapshot,
+        &interface,
+        local_ip,
+        peer_ip,
+        None,
+    ) != crate::remote_network_policy::PeerScope::WithinConnectedPrefix
+    {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let reply = match read_request(&mut stream) {
+        Ok(request) if !stop.load(Ordering::Acquire) && network_current() => {
+            route(request, local, stop.clone(), shared, backend, network_current.clone())
+        }
+        _ => error(503, "network_changed"),
+    };
+    if network_current() && !stop.load(Ordering::Acquire) {
+        let _ = write_response(stream, reply);
+    }
+}
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn serve(
     listener: TcpListener,
     stop: Arc<AtomicBool>,
@@ -406,9 +735,189 @@ pub(crate) fn serve(
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn serve_network(
+    initial: crate::remote_network_runtime::Bindings,
+    monitor: crate::remote_network_runtime::NetworkMonitor,
+    port: u16,
+    instance_id: String,
+    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+    backend: Arc<dyn Backend>,
+    generation: Arc<AtomicU64>,
+    active_addresses: Arc<RwLock<Vec<std::net::Ipv4Addr>>>,
+    serving: Arc<AtomicBool>,
+    effective_enabled: Arc<AtomicBool>,
+) {
+    let mut bindings = Some(initial);
+    let mut tasks: Vec<thread::JoinHandle<()>> = Vec::new();
+    let mut budgets: BTreeMap<IpAddr, (Instant, u32)> = BTreeMap::new();
+    while !stop.load(Ordering::Acquire) {
+        let mut index = 0;
+        while index < tasks.len() {
+            if tasks[index].is_finished() {
+                let task = tasks.swap_remove(index);
+                let _ = task.join();
+            } else {
+                index += 1;
+            }
+        }
+
+        match monitor.changed() {
+            None => {
+                eprintln!("[Remote] network_monitor=unavailable");
+                break;
+            }
+            Some(true) => {
+                // Make all accepted requests from the previous topology stale
+                // before unregistering mDNS or dropping their listeners.
+                let next = crate::remote_network_runtime::next_generation();
+                generation.store(next, Ordering::Release);
+                serving.store(false, Ordering::Release);
+                if let Ok(mut addresses) = active_addresses.write() {
+                    addresses.clear();
+                }
+                effective_enabled.store(false, Ordering::Release);
+                drop(bindings.take());
+                match crate::remote_network_runtime::Bindings::build(
+                    port,
+                    &instance_id,
+                    backend.active(),
+                    next,
+                ) {
+                    Ok(new_bindings) => {
+                        if let Ok(mut addresses) = active_addresses.write() {
+                            *addresses = new_bindings.addresses.clone();
+                        }
+                        let active = !new_bindings.listeners.is_empty();
+                        serving.store(active, Ordering::Release);
+                        effective_enabled.store(active, Ordering::Release);
+                        bindings = Some(new_bindings);
+                    }
+                    Err(problem) => {
+                        effective_enabled.store(false, Ordering::Release);
+                        eprintln!("[Remote] network_refresh=unavailable kind={:?}", problem.kind());
+                    }
+                }
+            }
+            Some(false) => {}
+        }
+
+        let Some(active) = bindings.as_ref() else {
+            thread::sleep(Duration::from_millis(25));
+            continue;
+        };
+        let snapshot = Arc::new(active.snapshot.clone());
+        let active_generation = active.generation;
+        debug_assert_eq!(snapshot.generation(), active_generation);
+        let mut listener_failed = false;
+        for binding in &active.listeners {
+            match binding.listener.accept() {
+                Ok((stream, peer)) => {
+                    if !network_peer_prefilter(peer.ip()) || tasks.len() >= 4 {
+                        continue;
+                    }
+                    let now = Instant::now();
+                    budgets.retain(|_, value| now.duration_since(value.0) < Duration::from_secs(60));
+                    if !budgets.contains_key(&peer.ip()) && budgets.len() >= 32 {
+                        continue;
+                    }
+                    let budget = budgets.entry(peer.ip()).or_insert((now, 0));
+                    if budget.1 >= 180 {
+                        continue;
+                    }
+                    budget.1 += 1;
+                    let stop = stop.clone();
+                    let shared = shared.clone();
+                    let backend = backend.clone();
+                    let interface = binding.interface.clone();
+                    let snapshot = snapshot.clone();
+                    let generation = generation.clone();
+                    if let Ok(task) = thread::Builder::new()
+                        .name("sonante-remote-request".into())
+                        .spawn(move || {
+                            connection_on_binding(
+                                stream,
+                                stop,
+                                shared,
+                                backend,
+                                interface,
+                                snapshot,
+                                active_generation,
+                                generation,
+                            )
+                        })
+                    {
+                        tasks.push(task);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    listener_failed = true;
+                    break;
+                }
+            }
+        }
+        if listener_failed {
+            eprintln!("[Remote] listener=unavailable");
+            generation.fetch_add(1, Ordering::AcqRel);
+            serving.store(false, Ordering::Release);
+            effective_enabled.store(false, Ordering::Release);
+            if let Ok(mut addresses) = active_addresses.write() {
+                addresses.clear();
+            }
+            drop(bindings.take());
+            break;
+        }
+        if active.listeners.is_empty() {
+            thread::sleep(Duration::from_millis(25));
+        } else {
+            // Listener sockets are nonblocking; the kernel netlink monitor is
+            // event-driven and this short wait only bounds accept shutdown.
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    stop.store(true, Ordering::Release);
+    serving.store(false, Ordering::Release);
+    effective_enabled.store(false, Ordering::Release);
+    generation.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut addresses) = active_addresses.write() {
+        addresses.clear();
+    }
+    drop(bindings);
+    for task in tasks {
+        let _ = task.join();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn network_peer_prefilter(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            address.is_private() || address.is_loopback()
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_folder_routes_are_bounded_by_the_library_query_allowlist() {
+        assert!(valid_library_path("/api/v1/library/folders?source=local&offset=0&limit=50"));
+        assert!(valid_library_path("/api/v1/library/folders?source=sqlite-7&parent=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(!valid_library_path("/api/v1/library/folders?source=local&path=/home/user/Music"));
+        assert!(!valid_library_path("/api/v1/library/folders?source=local&parent=../Music"));
+    }
+    #[test]
+    fn new_simple_mode_routes_remain_inside_the_library_query_allowlist() {
+        assert!(valid_library_path("/api/v1/library/years?source=sqlite-7&offset=0&limit=36"));
+        assert!(valid_library_path(&format!("/api/v1/library/current-track?media={}", "a".repeat(64))));
+        assert!(valid_library_path("/api/v1/library/history?limit=6"));
+        assert!(!valid_library_path("/api/v1/library/history?limit=6#private"));
+    }
     use std::{io::Cursor, sync::atomic::AtomicUsize};
     struct Fake {
         calls: AtomicUsize,
@@ -460,6 +969,21 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(None)
         }
+        fn library_play(&self, _album: &str, _index: Option<usize>, current: Guard) -> Result<Option<String>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if !current() { return Err("REMOTE_CHANGED".into()); }
+            self.effects.fetch_add(1, Ordering::SeqCst);
+            Ok(Some("f".repeat(64)))
+        }
+        fn library_action(&self, _path: &str, _body: &[u8], current: Guard) -> Result<serde_json::Value, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(shared) = &self.revokes {
+                *shared.auth.lock().unwrap() = crate::remote::Auth::default();
+            }
+            if !current() { return Err("REMOTE_CHANGED".into()); }
+            self.effects.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::json!({"accepted":true,"favorite":true}))
+        }
     }
     fn scene() -> (Arc<Shared>, Arc<Fake>, String) {
         let shared = Arc::new(Shared::default());
@@ -507,7 +1031,88 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             shared,
             backend,
+            Arc::new(|| true),
         )
+    }
+    #[test]
+    fn stale_network_generation_is_rejected_before_pairing_mutates_auth_state() {
+        let (shared, backend, _) = scene();
+        let req = request(
+            "POST",
+            "/api/v1/pair",
+            "",
+            Some(serde_json::json!({"code":"123456","name":"Fixture"})),
+        );
+        let response = route(
+            req,
+            "192.168.1.20:8787".parse().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+            shared.clone(),
+            backend.clone(),
+            Arc::new(|| false),
+        );
+        assert_eq!(response.status, 503);
+        assert!(!shared.has_pending_pairing());
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "sandbox denies loopback sockets; run this isolated listener case in Konsole"]
+    fn loopback_remote_listener_serves_and_shuts_down_with_its_network_generation() {
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+        };
+
+        let generation_value = crate::remote_network_runtime::next_generation();
+        let bindings = crate::remote_network_runtime::Bindings::loopback_fixture(
+            0,
+            generation_value,
+        )
+        .unwrap();
+        let address = bindings.listeners[0].listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let monitor = crate::remote_network_runtime::NetworkMonitor::idle_for_test(stop.clone());
+        let (shared, backend, _) = scene();
+        let generation = Arc::new(AtomicU64::new(generation_value));
+        let addresses = Arc::new(RwLock::new(vec![std::net::Ipv4Addr::LOCALHOST]));
+        let serving = Arc::new(AtomicBool::new(true));
+        let enabled = Arc::new(AtomicBool::new(true));
+        let addresses_after_stop = addresses.clone();
+        let serving_after_stop = serving.clone();
+        let enabled_after_stop = enabled.clone();
+        let server_stop = stop.clone();
+        let server = thread::spawn(move || {
+            serve_network(
+                bindings,
+                monitor,
+                address.port(),
+                "0123456789abcdef0123456789abcdef".into(),
+                server_stop,
+                shared,
+                backend,
+                generation,
+                addresses,
+                serving,
+                enabled,
+            )
+        });
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .write_all(format!("GET / HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes())
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert!(!serving_after_stop.load(Ordering::Acquire));
+        assert!(!enabled_after_stop.load(Ordering::Acquire));
+        assert!(addresses_after_stop.read().unwrap().is_empty());
     }
     #[test]
     fn remote_http_rejects_duplicate_lengths_chunking_extra_headers_and_oversized_bodies() {
@@ -552,6 +1157,102 @@ mod tests {
         assert_eq!(missing.status, 404);
         assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&missing.body).unwrap()["error"], "artwork_missing");
+    }
+
+    #[test]
+    fn collection_routes_require_authentication_reject_unknown_paths_and_validate_play_ids() {
+        let (shared, backend, token) = scene();
+        let unauthenticated = run(request("GET", "/api/v1/library/sources", "", None), shared.clone(), backend.clone());
+        assert_eq!(unauthenticated.status, 401);
+
+        let malformed = run(request("GET", "/api/v1/library/no-such-route", &token, None), shared.clone(), backend.clone());
+        assert_eq!(malformed.status, 404);
+
+        let invalid_play = run(
+            request("POST", "/api/v1/library/play", &token, Some(serde_json::json!({"album":"../private","index":0}))),
+            shared.clone(), backend.clone(),
+        );
+        assert_eq!(invalid_play.status, 400);
+
+        let accepted_route_uses_existing_auth_guard = run(
+            request("GET", "/api/v1/library/albums?source=sqlite-2&offset=0&limit=36", &token, None),
+            shared.clone(),
+            backend.clone(),
+        );
+        // The fake backend intentionally does not provide a collection, but
+        // the route reaches it only after the bearer-token check.
+        assert_eq!(accepted_route_uses_existing_auth_guard.status, 409);
+        for path in [
+            "/api/v1/library/favorites?source=navidrome&offset=0&limit=36",
+            "/api/v1/library/explore?source=navidrome",
+            "/api/v1/library/capabilities",
+            "/api/v1/library/audio",
+            "/api/v1/library/current-navigation?media=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "/api/v1/library/playlists?offset=0&limit=36",
+            "/api/v1/library/playlists/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?offset=0&limit=36",
+            "/api/v1/library/radio/filters",
+            "/api/v1/library/radio/favorites?offset=0&limit=36",
+            "/api/v1/library/radio/search?offset=0&name=jazz",
+        ] {
+            let response = run(request("GET", path, &token, None), shared.clone(), backend.clone());
+            assert_eq!(response.status, 409, "authorized route should reach the backend: {path}");
+        }
+    }
+
+    #[test]
+    fn library_play_returns_only_the_opaque_media_key_for_confirmation() {
+        let (shared, backend, token) = scene();
+        let album = "b".repeat(64);
+        let response = run(request("POST", "/api/v1/library/play", &token, Some(serde_json::json!({"album":album,"index":0}))), shared, backend.clone());
+        assert_eq!(response.status, 200);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(), serde_json::json!({"accepted":true,"media":"f".repeat(64)}));
+        assert_eq!(backend.effects.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn remote_library_mutations_require_opaque_ids_and_recheck_revocation_at_effect() {
+        let (shared, backend, token) = scene();
+        let key = "a".repeat(64);
+        let revision = "b".repeat(64);
+        let invalid = run(request("POST", "/api/v1/library/playlists/play", &token, Some(serde_json::json!({"playlist":"../private","revision":revision}))), shared.clone(), backend.clone());
+        assert_eq!(invalid.status, 400);
+        assert_eq!(backend.effects.load(Ordering::SeqCst), 0);
+
+        let valid = run(request("POST", "/api/v1/library/radio/play", &token, Some(serde_json::json!({"station":key}))), shared.clone(), backend.clone());
+        assert_eq!(valid.status, 200);
+        assert_eq!(backend.effects.load(Ordering::SeqCst), 1);
+
+        let revoking_backend = Arc::new(Fake {
+            calls: AtomicUsize::new(0), effects: AtomicUsize::new(0), enabled: AtomicBool::new(true),
+            disable_on_control: false, revokes: Some(shared.clone()),
+        });
+        let revoked = run(request("POST", "/api/v1/library/favorites/toggle", &token, Some(serde_json::json!({"album":key,"enabled":true}))), shared, revoking_backend.clone());
+        assert_eq!(revoked.status, 409);
+        assert_eq!(revoking_backend.effects.load(Ordering::SeqCst), 0);
+    }
+    #[cfg(not(windows))]
+    #[test]
+    fn remote_mutation_schema_refuses_forged_selections_and_requires_delete_confirmation() {
+        let (shared,backend,token) = scene();
+        let album = "a".repeat(64);
+        let revision = format!("q1:{}", "b".repeat(64));
+        let req = |path,body| run(request("POST", path, &token, Some(body)),shared.clone(),backend.clone());
+        for command in [
+            serde_json::json!({"action":"queue_add","album":album,"index":0,"placement":"end","revision":revision}),
+            serde_json::json!({"action":"queue_add","album":album,"index":999,"track":"d".repeat(64),"placement":"next","revision":revision}),
+            serde_json::json!({"action":"queue_move","occurrence":album,"target":album,"revision":revision}),
+            serde_json::json!({"action":"queue_remove","occurrence":"/private.flac","revision":revision}),
+            serde_json::json!({"action":"cycle_repeat","expected":{"repeat":false,"random":false,"single":"unsupported"}}),
+        ] {
+            assert_eq!(req("/api/v1/control", serde_json::json!({"request_id":"new-test-001","command":command})).status,400);
+        }
+        for body in [
+            serde_json::json!({"action":"delete","playlist":album,"revision":album,"confirmed":false}),
+            serde_json::json!({"action":"add","playlist":album,"revision":album,"album":album,"uri":"http://fixture.invalid/"}),
+            serde_json::json!({"action":"create","name":"bad\nname"}),
+        ] { assert_eq!(req("/api/v1/library/playlists/edit",body).status,400); }
+        assert_eq!(req("/api/v1/library/favorites/track",serde_json::json!({"album":album,"track":"fake/path","enabled":true})).status,400);
+        assert_eq!(backend.effects.load(Ordering::SeqCst),0);
     }
     #[test]
     fn remote_queue_endpoint_preserves_a_legitimate_empty_queue_as_a_valid_response() {
@@ -616,6 +1317,22 @@ mod tests {
             401
         );
         assert_eq!(backend.effects.load(Ordering::SeqCst), 1);
+    }
+    #[test]
+    fn remotely_presented_individually_revoked_token_is_rejected_before_backend_access() {
+        let (shared, backend, token) = scene();
+        let client_id = shared.client_id_for_token(&token).unwrap();
+        shared.revoke_client(&client_id).unwrap();
+        assert_eq!(
+            run(
+                request("GET", "/api/v1/state", &token, None),
+                shared,
+                backend.clone()
+            )
+            .status,
+            401
+        );
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
     }
     #[test]
     fn remote_revocation_between_admission_and_effect_invalidates_the_backend_guard() {
@@ -725,8 +1442,5 @@ mod tests {
         assert!(text.contains("Referrer-Policy: no-referrer"));
         assert!(!text.contains("Access-Control-Allow-Origin"));
         assert!(!text.contains("Set-Cookie"));
-        assert!(lan("192.168.1.1".parse().unwrap()));
-        assert!(!lan("8.8.8.8".parse().unwrap()));
-        assert!(!lan("::1".parse().unwrap()));
     }
 }

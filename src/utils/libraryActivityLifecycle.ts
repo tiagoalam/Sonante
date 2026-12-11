@@ -1,4 +1,4 @@
-export const LIBRARY_ACTIVITY_SUCCESS_HIDE_MS = 60_000;
+export const LIBRARY_ACTIVITY_SUCCESS_HIDE_MS = 30_000;
 
 type ActivitySnapshot = { operationId: string; phase: string };
 

@@ -28,15 +28,19 @@ enum WpctlError {
 }
 
 impl SharedVolumeBackend {
-    pub(crate) fn detect(is_shared: bool, configured_as_pipewire: bool) -> Self {
-        Self::detect_with(is_shared, configured_as_pipewire, read_pipewire_volume)
+    pub(crate) fn detect(is_shared: bool, configured_as_pipewire: bool, preserve_mute: bool) -> Self {
+        Self::detect_with(is_shared, configured_as_pipewire, preserve_mute, read_pipewire_volume)
     }
 
-    fn detect_with<F>(is_shared: bool, configured_as_pipewire: bool, probe: F) -> Self
+    fn detect_with<F>(is_shared: bool, configured_as_pipewire: bool, preserve_mute: bool, probe: F) -> Self
     where
         F: FnOnce() -> Result<PipeWireVolume, String>,
     {
-        if is_shared && configured_as_pipewire && probe().is_ok() {
+        // An owned software mixer can keep Sonante silent without muting the
+        // system sink during a coordinated EQ transition.
+        if is_shared && configured_as_pipewire
+            && probe().is_ok_and(|volume| !preserve_mute || volume.muted || volume.value == 0)
+        {
             Self::PipeWire
         } else {
             Self::MpdSoftware
@@ -299,21 +303,35 @@ mod tests {
             })
         };
         assert_eq!(
-            SharedVolumeBackend::detect_with(true, true, valid),
+            SharedVolumeBackend::detect_with(true, true, false, valid),
             SharedVolumeBackend::PipeWire
         );
         assert_eq!(
-            SharedVolumeBackend::detect_with(true, false, valid),
+            SharedVolumeBackend::detect_with(true, false, false, valid),
             SharedVolumeBackend::MpdSoftware
         );
         assert_eq!(
-            SharedVolumeBackend::detect_with(false, true, valid),
+            SharedVolumeBackend::detect_with(false, true, false, valid),
             SharedVolumeBackend::MpdSoftware
         );
         assert_eq!(
-            SharedVolumeBackend::detect_with(true, true, || Err("indisponível".to_string())),
+            SharedVolumeBackend::detect_with(true, true, false, || Err("indisponível".to_string())),
             SharedVolumeBackend::MpdSoftware
         );
+    }
+
+    #[test]
+    fn coordinated_eq_preserves_mute_without_changing_audible_pipewire_sink() {
+        for (value, muted, expected) in [
+            (100, false, SharedVolumeBackend::MpdSoftware),
+            (100, true, SharedVolumeBackend::PipeWire),
+            (0, false, SharedVolumeBackend::PipeWire),
+        ] {
+            assert_eq!(
+                SharedVolumeBackend::detect_with(true, true, true, || Ok(PipeWireVolume { value, muted })),
+                expected,
+            );
+        }
     }
 
     #[test]

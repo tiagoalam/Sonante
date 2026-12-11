@@ -1,0 +1,6 @@
+FROM archlinux:base
+LABEL org.opencontainers.image.source="https://github.com/tiagoalam/Sonante"
+RUN printf '%s\n' 'Server = https://archive.archlinux.org/repos/2026/07/24/$repo/os/$arch' > /etc/pacman.d/mirrorlist \
+    && pacman -Syyuu --noconfirm --needed python binutils util-linux \
+    && test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.43' \
+    && pacman -Scc --noconfirm

@@ -1,3 +1,4 @@
+import * as instrumentMotion from "./instrumentMotion.ts";
 import { VisibleNavidromeQueueArtwork, navidromeQueueArtworkKey } from "./visibleNavidromeQueueArtwork.ts";
 import { NowPlayingFullscreen } from "./nowPlayingFullscreen.ts";
 import * as layoutHelpers from "./nowPlayingLayout.ts";
@@ -31,7 +32,8 @@ const defer=()=>{let resolve;const promise=new Promise(r=>resolve=r);return{prom
 const album=(id,folder)=>({id,title:"Same title",artist:"Same artist",folder_path:folder,discs:[],source_id:folder.split("/")[0],track_count:2});
 const a=album("a","Source/Album"),b=album("b","Other/Album");
 const track=(uri)=>({title:"Same title",artist:"Same artist",album:"Same title",uri,media_locator:{kind:"local",uri}});
-const common={"../utils/nowPlayingLayout":layoutHelpers,...passiveQueueInsertion,"../utils/queuePresentation":queuePresentationHelpers,"react/jsx-runtime":jsx,"lucide-react":icons,"react-i18next":{useTranslation:()=>({t:key=>key})},"./nowPlaying.css":{}};
+const common={
+    "../utils/instrumentMotion": instrumentMotion,"../utils/nowPlayingLayout":layoutHelpers,...passiveQueueInsertion,"../utils/queuePresentation":queuePresentationHelpers,"react/jsx-runtime":jsx,"lucide-react":icons,"react-i18next":{useTranslation:()=>({t:key=>key})},"./nowPlaying.css":{}};
 const {TrackArtwork}=compile("components/TrackArtwork.tsx",{...common,react:{...React,default:React},"./PlexImage":{PlexImage:()=>null}});
 const nodes=(tree,pred)=>Array.isArray(tree)?tree.flatMap(n=>nodes(n,pred)):!tree||typeof tree!=="object"?[]:[...(pred(tree)?[tree]:[]),...nodes(tree.props?.children,pred)];
 const fixtures=new Set();

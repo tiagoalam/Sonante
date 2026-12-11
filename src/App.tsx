@@ -22,6 +22,7 @@ import {plexTrackArtist,plexTrackDurationSeconds} from './utils/plexTrackMetadat
 import { canToggleMute, directMuteRequest, sharedMuteRequest } from "./utils/signalPath";
 import { LibraryRecoveryPanel } from "./components/LibraryRecoveryPanel";
 import { LocalWatchNotice } from "./components/LocalWatchNotice";
+import { getRememberedAudioDeviceName } from "./utils/audioDeviceNames";
 import { usePlaybackAttempt } from "./utils/usePlaybackAttempt";
 import { PlaybackRequestNotice } from "./components/PlaybackRequestNotice";
 import { usePlayerSourceInfo } from "./utils/usePlayerSourceInfo";
@@ -34,9 +35,10 @@ import { createLocalAlbumPlayback } from "./utils/localAlbumPlayback";
 import { localLibrarySourceOptions, validLocalLibrarySourceSelection, filterLocalAlbumsByScope } from "./utils/localLibraryScope";
 import { NowPlayingHost } from "./components/NowPlayingHost";
 import { NowPlayingHosting, capturePagePresentation } from "./utils/nowPlayingHosting";
-import { claimAudioAnalyzerHost, closeDetachedWindow, exchangeDetachedHost, onDetachedWindowClosed, releaseAudioAnalyzerHost, REINCORPORATE_EVENT, NAVIGATE_EVENT } from "./services/nowPlayingWindow";
+import { APPLIANCE_ANALYZER_DEMAND_EVENT, APPLIANCE_ANALYZER_FRAME_EVENT, APPLIANCE_ANALYZER_STATUS_EVENT, NOW_PLAYING_WINDOW_LABEL, claimAudioAnalyzerHost, closeDetachedWindow, exchangeDetachedHost, onDetachedWindowClosed, releaseAudioAnalyzerHost, REINCORPORATE_EVENT, NAVIGATE_EVENT, OPEN_AUDIO_SETTINGS_EVENT } from "./services/nowPlayingWindow";
 import { configuredSignalRoute } from "./utils/signalPath";
-import { equalizerIsActive, latestEqualizerSnapshot } from "./utils/audioExperience";
+import { audioModeConfig, audioModeFailureKey, equalizerIsActive, latestEqualizerSnapshot } from "./utils/audioExperience";
+import { AUDIO_MODE_CHANGED, equalizerService } from "./services/equalizer";
 import { logError, installInteractionProbe, recordInteractionState } from "./utils/frontendDiagnostics";
 import React, { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo, useSyncExternalStore, memo } from "react";
 import {
@@ -66,11 +68,19 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { PlayerBar } from "./components/PlayerBar";
+import { ApplianceShell, type AppliancePage } from "./components/appliance/ApplianceShell";
+import { ApplianceMiniPlayer, AppliancePlayer } from "./components/appliance/AppliancePlayer";
+import { ApplianceHome } from "./components/appliance/ApplianceHome";
+import type { HeardAlbum } from "./utils/applianceHome";
+import { ApplianceLibraryToolbar } from "./components/appliance/ApplianceLibraryToolbar";
+import { readInterfaceMode, saveInterfaceMode, type InterfaceMode } from "./utils/interfaceMode";
+import { queuePresentationTargets, readApplianceQueueOpen, saveApplianceQueueOpen } from "./utils/applianceQueue";
 import { SourceHeader } from "./components/SourceHeader";
 import { AlbumView } from "./components/AlbumView";
 import { ArtistView } from "./components/ArtistView";
 import { QueueDrawer } from "./components/QueueDrawer";
 import { ExploreSourceTabs } from "./components/ExploreSourceTabs";
+import { LibrarySourceTabs } from "./components/LibrarySourceTabs";
 import { configuredExploreSources, exploreSourceFor, type ExploreSource } from "./utils/exploreNavigation";
 import { discoverPush, type DiscoverPage } from "./utils/discoverNavigation";
 import { playPlexAlbum } from "./utils/plexAlbumPlayback";
@@ -81,15 +91,15 @@ import { discoverLanguage } from "./utils/plexDiscoverPresentation";
 import type { ExploreContext, ExploreEntry } from "./utils/explore";
 import { exploreEntryIsCurrent } from "./utils/explore";
 import { findCanonicalPlexAlbum, PlexCatalogCoordinator } from "./utils/plexCatalogCoordinator";
-import { LocalBrowserEntry, localAlbumCatalog, type LocalBrowserCatalogContext, type LocalSubview } from "./components/LocalBrowserView";
+import { LocalBrowserEntry, localAlbumCatalog, type LocalBrowserCatalogContext, type LocalBrowserViewMode, type LocalSubview } from "./components/LocalBrowserView";
 import { localExplorePresentation } from "./utils/localExploreState";
 import { localArtworkEnrichment, localArtworkResolver, localAlbumThumbnails } from "./utils/localArtworkSession";
-import { sqliteAlbumThumbnailContext } from "./utils/localAlbumThumbnails";
 import { isSqliteCatalogEnabled } from "./utils/sqliteExperimentalMode";
 import { artworkReadBlocked } from "./utils/localArtwork";
 import { initialMediaSource, initialSqliteMediaSource, createMainSectionPreference, disabledAutoEqFallback, MAIN_SECTION_STORAGE_KEY, SQLITE_EXPERIMENTAL_MAIN_SECTION_STORAGE_KEY,
-  preferredSqlitePlexLibrary, saveSqlitePlexLibraryPreference, type MainSection } from "./utils/appBootstrap";
+  preferredSqlitePlexLibrary, saveSqlitePlexLibraryPreference, type ApplianceShortcutId, type MainSection } from "./utils/appBootstrap";
 import { createLibraryActivityVisibility } from "./utils/libraryActivityLifecycle";
+import { applianceLibraryNavigationFor } from "./utils/applianceNavigation";
 import { FavoritesView } from "./components/FavoritesView";
 import { PersonalCollectionSelectionProvider, usePersonalCollectionSelection } from "./components/PersonalCollectionSelection";
 import { PersonalCollectionsView } from "./components/PersonalCollectionsView";
@@ -127,7 +137,7 @@ import {
   publishNowPlayingSnapshot,
 } from "./services/nowPlayingWindow";
 import { plexCollectionCacheKey } from "./services/plexArtworkCache";
-import { listen } from "@tauri-apps/api/event";
+import { emitTo, listen } from "@tauri-apps/api/event";
 import {
   PlexLibrary,
   PlexAlbum,
@@ -137,9 +147,11 @@ import {
   PlexTrack,
   PlexImageRef,
 } from "./types/plex";
-import { PlaybackStatus, AudioDevice, MpdHealth, AudioRouteProjection } from "./types/audio";
+import { PlaybackStatus, AudioDevice, MpdHealth, AudioRouteProjection, type AnalyzerStatus, type AudioLevelFrame } from "./types/audio";
 import { acceptsAudioRouteGeneration } from "./utils/audioRoute";
-import { AppConfig } from "./types/config";
+import { applianceAnalyzerRelayMatches, publishApplianceAnalyzerFrame, publishApplianceAnalyzerStatus, resetApplianceAnalyzer } from "./utils/applianceAnalyzer";
+import { AppConfig, type CoordinatedAudioMode, type MusicSource } from "./types/config";
+import type { LocalAlbum } from "./types/local";
 import type { DspSnapshot } from "./types/equalizer";
 import { FavoriteAlbum } from "./types/favorite";
 import type { NewPlaylistItem } from "./types/playlist";
@@ -155,6 +167,7 @@ import { currentMediaKey, PlayerNavigationRequests, visitPlayerTarget, type Play
 import {
   albumsForPlexArtist,
   derivePlexArtists,
+  plexAlbumArtistTarget,
   plexArtistBucketFirstIndices,
   sortPlexArtists,
   type PlexArtistSortMode,
@@ -311,7 +324,7 @@ const PlexAlbumCard = memo<{
   onSelect: (album: PlexAlbum) => void;
   onPlayQuick: (e: React.MouseEvent, album: PlexAlbum) => void;
   onToggleFav: (e: React.MouseEvent, album: PlexAlbum) => void;
-  onSelectArtist: (artistKey: string, artistName: string) => void;
+  onSelectArtist: (artist: SelectedArtist) => void;
   removeFavText: string;
   addFavText: string;
   playAlbumText: string;
@@ -338,6 +351,14 @@ const PlexAlbumCard = memo<{
   const selectedForCollection = collectionAlbum ? collectionSelection.isSelected(collectionAlbum) : false;
   const cardContext = useMemo(() => ({}), [album]);
   const cardActions = useQueueInsertion(cardContext, isPlaybackAvailable);
+  const artistTarget = plexAlbumArtistTarget(album);
+  const artistAction = artistTarget ? (
+    <button type="button" title={album.artist}
+      onClick={event => { event.stopPropagation(); onSelectArtist(artistTarget); }}
+      className="max-w-full truncate text-left text-xs text-[color:var(--theme-fg-secondary,#999999)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] transition-colors">
+      {album.artist}
+    </button>
+  ) : undefined;
   const albumRequest = { track: { title: album.title, artist: album.artist, album: album.title }, scope: "album" as const,
     load: async () => (await plexService.getAlbumTracks(album.rating_key)).map(track => plexQueueTrack(track, album)) };
   if (layout !== "grid") {
@@ -349,7 +370,7 @@ const PlexAlbumCard = memo<{
         detailed={layout === "details"} favorite={isFav} readable playable={isPlaybackAvailable}
         artwork={layout === "list" ? album.thumb ? <PlexImage image={album.thumb} alt="" className="h-full w-full object-cover" loading="lazy" /> : <Disc3 className="h-full w-full p-4" /> : undefined}
         onOpen={() => onSelect(album)} onPlay={event => onPlayQuick(event, album)} onFavorite={event => onToggleFav(event, album)}
-        queueAction={cardActions.trigger(albumRequest)} />
+        queueAction={cardActions.trigger(albumRequest)} artistAction={artistAction} />
     </div>;
   }
   return (
@@ -409,19 +430,16 @@ const PlexAlbumCard = memo<{
       <span className="album-card-caption text-sm font-semibold text-[color:var(--theme-fg-primary,#ffffff)] truncate" title={album.title}>
         {album.title}
       </span>
-      <button
-        type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          const artistKey = album.artist_rating_key?.trim();
-          if (artistKey) {
-            onSelectArtist(artistKey, album.artist);
-          }
-        }}
-        className="album-card-caption text-xs text-[color:var(--theme-fg-secondary,#999999)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] transition-colors truncate mt-0.5 text-left cursor-pointer"
-      >
-        {album.artist}
-      </button>
+      {artistTarget ? (
+        <button type="button" onClick={event => { event.stopPropagation(); onSelectArtist(artistTarget); }}
+          className="album-card-caption text-xs text-[color:var(--theme-fg-secondary,#999999)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] transition-colors truncate mt-0.5 text-left cursor-pointer">
+          {album.artist}
+        </button>
+      ) : (
+        <span className="album-card-caption text-xs text-[color:var(--theme-fg-secondary,#999999)] truncate mt-0.5">
+          {album.artist}
+        </span>
+      )}
       {album.year && (
         <span className="album-card-caption album-card-detail text-[11px] text-[color:var(--theme-fg-muted,#666666)] mt-0.5">
           {album.year}
@@ -438,6 +456,21 @@ export function App() {
   const sqliteMode = isSqliteCatalogEnabled();
   const localCatalog = useSyncExternalStore(localAlbumCatalog.subscribe, localAlbumCatalog.getSnapshot);
   const [config, setConfigState] = useState<AppConfig | null>(null);
+  const [interfaceMode, setInterfaceMode] = useState<InterfaceMode>(() => readInterfaceMode());
+  const [showQueue, setShowQueue] = useState(() => interfaceMode === "appliance" && readApplianceQueueOpen());
+  const [appliancePage, setAppliancePage] = useState<AppliancePage>("home");
+  const [applianceAnalyzerDemand, setApplianceAnalyzerDemand] = useState(false);
+  const [applianceLocalAlbumId, setApplianceLocalAlbumId] = useState<string | null>(null);
+  const [applianceLocalNavigationRevision, setApplianceLocalNavigationRevision] = useState(0);
+  const [applianceLocalViewMode, setApplianceLocalViewMode] = useState<LocalBrowserViewMode>("albums");
+  const changeInterfaceMode = (mode: InterfaceMode) => {
+    if (mode !== interfaceMode) setShowQueue(mode === "appliance" && readApplianceQueueOpen());
+    saveInterfaceMode(mode);
+    setInterfaceMode(mode);
+  };
+  useEffect(() => {
+    if (interfaceMode === "appliance") saveApplianceQueueOpen(showQueue);
+  }, [interfaceMode, showQueue]);
   const configRef = useRef(config);
   configRef.current = config;
   const [sqliteSources, setSqliteSources] = useState<SqliteSource[]>([]);
@@ -447,20 +480,30 @@ export function App() {
   const fullMode = fullModeEnabled(config);
   const experimental = experimentalFeaturesEnabled(config) && !config?.first_run;
   const navidromeConfiguration=useNavidromeConfiguration(sourceEnabled(config,"navidrome"));
-  useLayoutEffect(() => { frontendStartup.mark("shell_committed"); }, []);
+  useLayoutEffect(() => {
+    frontendStartup.mark("shell_committed");
+    let nextFrame: number | undefined;
+    const firstFrame = window.requestAnimationFrame(() => {
+      nextFrame = window.requestAnimationFrame(() => frontendStartup.mark("shell_frame_observed"));
+    });
+    return () => {
+      window.cancelAnimationFrame(firstFrame);
+      if (nextFrame !== undefined) window.cancelAnimationFrame(nextFrame);
+    };
+  }, []);
   useLayoutEffect(() => { if (config) frontendStartup.mark("config_committed"); }, [Boolean(config)]);
+  useEffect(() => { if (localCatalog.loaded) frontendStartup.mark("library_accessible"); }, [localCatalog.loaded]);
   const setConfig = useCallback((next: AppConfig) => {
     const artworkFolders = sqliteMode ? [] : next.local_folders;
     localAlbumCatalog.setPresentationContext(next.first_run || !sourceEnabled(next, "local") ? [] : next.local_folders);
     if (sqliteMode && !next.first_run && sourceEnabled(next, "local")) {
       const request = ++sqliteArtworkContextRequest.current;
       setSqliteSourcesLoaded(false);
-      localAlbumThumbnails.setContext([]);
+      localAlbumThumbnails.setPersistenceEnabled(false);
       void sqliteLibrary.sources()
         .then(sources => {
           if (request === sqliteArtworkContextRequest.current) {
             setSqliteSources(sources);
-            localAlbumThumbnails.setContext(sqliteAlbumThumbnailContext(sources));
             setSqliteSourcesLoaded(true);
           }
         })
@@ -468,12 +511,12 @@ export function App() {
           logError("artwork.local-enrich", error);
           if (request === sqliteArtworkContextRequest.current) {
             setSqliteSources([]);
-            localAlbumThumbnails.setContext([]);
           }
         });
     } else {
       sqliteArtworkContextRequest.current++;
       setSqliteSourcesLoaded(false);
+      localAlbumThumbnails.setPersistenceEnabled(true);
       localAlbumThumbnails.setContext(next.first_run || !sourceEnabled(next, "local") ? [] : artworkFolders);
     }
     localPlaybackThumbnail.setContext(next.first_run || !sourceEnabled(next, "local") ? [] : artworkFolders);
@@ -484,9 +527,13 @@ export function App() {
     setSqliteSourcesLoaded(false);
     const sources = await sqliteLibrary.sources();
     setSqliteSources(sources);
-    localAlbumThumbnails.setContext(sqliteAlbumThumbnailContext(sources));
     setSqliteSourcesLoaded(true);
   }, [sqliteMode]);
+  const refreshSqliteCatalogAfterTrashCleanup = useCallback(async () => {
+    localAlbumCatalog.requestRefresh();
+    setLocalCatalogRevision(revision => revision + 1);
+    await refreshSqliteArtworkContext();
+  }, [refreshSqliteArtworkContext]);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [mediaSource, setMediaSource] = useState<MainSection | null>(sqliteMode ? "local" : null);
   // Older installations may still restore the former AutoEQ destination.
@@ -606,6 +653,9 @@ export function App() {
   const queueClearFlowRef = useRef(createQueueClearConfirmationFlow());
   const [queueClearConfirmation, setQueueClearConfirmation] = useState<QueueClearConfirmation | null>(null);
   const configSaveInProgressRef = useRef(false);
+  const audioModeBusyRef = useRef(false);
+  const [audioModeRequest, setAudioModeRequest] = useState<CoordinatedAudioMode | null>(null);
+  const [audioModeError, setAudioModeError] = useState<string | null>(null);
   const configSaveGenerationRef = useRef(0);
   const [configSavePhase, setConfigSavePhase] = useState<"local" | "other" | null>(null);
   const [localSavePhase, setLocalSavePhase] = useState<ConfigSavePhase | null>(null);
@@ -666,7 +716,6 @@ export function App() {
     : new Set<string>();
 
   // Fila e status global
-  const [showQueue, setShowQueue] = useState(false);
   const [playbackStatus, setPlaybackStatus] = useState<PlaybackStatus>({
     state: "stop",
     elapsed: 0.0,
@@ -689,8 +738,19 @@ export function App() {
     options: null,
   });
   const [mpdHealth, setMpdHealth] = useState<MpdHealth>({ state: "starting" });
+  const [startupPlayback, setStartupPlayback] = useState<"ready" | "restoring" | "recovery_required">("ready");
+  const startupRetryRef = useRef(false);
   const isPlaybackAvailable = mpdHealth.state === "available";
+  useEffect(() => {
+    if (isPlaybackAvailable) frontendStartup.mark("playback_control_available");
+  }, [isPlaybackAvailable]);
+  const coordinatedAudio = playbackStatus.audio_route?.coordinatedMode;
+  const audioModeTransitioning = audioModeRequest !== null || playbackStatus.audio_route?.operation === "transitioning";
+  const audioModeBusy = startupPlayback !== "ready" || audioModeTransitioning;
   const equalizerActive = fullMode && equalizerIsActive(playbackStatus.shared_dsp, playbackStatus.audio_route);
+  const equalizerShared = coordinatedAudio ? equalizerActive : configuredSignalRoute(config)?.mode === "shared";
+  const refreshAudioStatusRef = useRef<(() => Promise<void>) | null>(null);
+  const audioConfigRequestRef = useRef(0);
   const sourceReadiness = useSourceReadiness({ config, available: isPlaybackAvailable, unavailable: mpdHealth.state === 'unavailable', updating: playbackStatus.is_updating, catalog: localCatalog, sqliteMode,
     plexIdentity: plexConnectionIdentity, plexCurrent: plexLibrariesIdentity === plexConnectionIdentity, plexLoading: loadingLibraries, plexError: plexLibrariesError,
     plexAttempt: plexDiscoveryAttempt, retryPlex: () => setPlexDiscoveryAttempt(value => value + 1),
@@ -789,11 +849,98 @@ export function App() {
   });
   const nowPlayingHosting = hostingRef.current;
   const hosting = useSyncExternalStore(nowPlayingHosting.subscribe, nowPlayingHosting.getSnapshot);
+  const applianceAnalyzerConsumerRef = useRef<string | null>(null);
+  if (!applianceAnalyzerConsumerRef.current) applianceAnalyzerConsumerRef.current = window.crypto.randomUUID();
+  const applianceAnalyzerSequenceRef = useRef(0);
+  const applianceAnalyzerDemandRef = useRef(applianceAnalyzerDemand);
+  applianceAnalyzerDemandRef.current = applianceAnalyzerDemand;
+  const appliancePcmSinceRef = useRef<number | null>(null);
+  if (!applianceAnalyzerDemand || mpdHealth.state !== "available" || playbackStatus.state !== "play") {
+    appliancePcmSinceRef.current = null;
+  } else {
+    appliancePcmSinceRef.current ??= Date.now();
+  }
+  const analyzerOnlyHostRef = useRef(false);
+  const [analyzerOnlyHost, setAnalyzerOnlyHost] = useState(false);
   // The embedded host is the primary Now Playing presentation for both the
   // original and SQLite-backed Local catalogs. SQLite only changes how the
   // current track is resolved; it must not suppress the host that show() waits
   // for to acknowledge readiness.
   const nowPlayingEmbedded = hosting.mode === "embedded";
+  const queueTargets = queuePresentationTargets(interfaceMode, appliancePage, nowPlayingEmbedded, showQueue);
+  useEffect(() => {
+    let disposed = false;
+    const cleanups: Array<() => void> = [];
+    const register = async <T,>(event: string, handler: (payload: T) => void) => {
+      const cleanup = await listen<T>(event, message => { if (!disposed) handler(message.payload); });
+      if (disposed) cleanup(); else cleanups.push(cleanup);
+    };
+    const acceptRelay = <T,>(relay: { runtime: string; consumerId: string; owner: { host: "now-playing"; sessionId: string; generation: number; leaseId?: string }; data: T }, apply: (data: T) => void) => {
+      const runtime = nowPlayingHosting.getDetachedRuntime();
+      const owner = nowPlayingHosting.getDetachedOwner();
+      if (!owner || owner.host !== "now-playing") return;
+      if (!applianceAnalyzerDemandRef.current
+        || !applianceAnalyzerRelayMatches(relay, runtime, applianceAnalyzerConsumerRef.current, owner)) return;
+      apply(relay.data);
+    };
+    void Promise.all([
+      register(APPLIANCE_ANALYZER_FRAME_EVENT, (relay: { runtime: string; consumerId: string; owner: { host: "now-playing"; sessionId: string; generation: number; leaseId?: string }; data: AudioLevelFrame }) =>
+        acceptRelay(relay, data => publishApplianceAnalyzerFrame(data, appliancePcmSinceRef.current))),
+      register(APPLIANCE_ANALYZER_STATUS_EVENT, (relay: { runtime: string; consumerId: string; owner: { host: "now-playing"; sessionId: string; generation: number; leaseId?: string }; data: AnalyzerStatus }) =>
+        acceptRelay(relay, publishApplianceAnalyzerStatus)),
+    ]).catch(error => { if (!disposed) logError("app.now-playing-listener", error); });
+    return () => { disposed = true; cleanups.forEach(cleanup => cleanup()); };
+  }, [nowPlayingHosting]);
+
+  useEffect(() => {
+    if (!applianceAnalyzerDemand) {
+      resetApplianceAnalyzer();
+      if (!analyzerOnlyHost) return;
+      if (hosting.mode === "embedded" && !hosting.busy) {
+        void nowPlayingHosting.collapse().finally(() => {
+          analyzerOnlyHostRef.current = false;
+          setAnalyzerOnlyHost(false);
+        });
+      } else if (hosting.mode === "closed" || hosting.mode === "detached") {
+        analyzerOnlyHostRef.current = false;
+        setAnalyzerOnlyHost(false);
+      }
+      return;
+    }
+
+    if (hosting.mode === "detached") return;
+
+    if (hosting.mode === "closed" && !hosting.busy && !analyzerOnlyHostRef.current) {
+      analyzerOnlyHostRef.current = true;
+      setAnalyzerOnlyHost(true);
+      void nowPlayingHosting.show().then(() => {
+        if (nowPlayingHosting.getSnapshot().mode !== "embedded") {
+          analyzerOnlyHostRef.current = false;
+          setAnalyzerOnlyHost(false);
+          publishApplianceAnalyzerStatus({ available: false, reason: "mpd_unavailable" });
+        }
+      });
+    }
+  }, [applianceAnalyzerDemand, analyzerOnlyHost, hosting.mode, hosting.busy, nowPlayingHosting]);
+
+  useEffect(() => {
+    if (hosting.mode !== "detached" || hosting.busy) return;
+    const runtime = nowPlayingHosting.getDetachedRuntime();
+    if (!runtime) return;
+    const sequence = ++applianceAnalyzerSequenceRef.current;
+    void emitTo(NOW_PLAYING_WINDOW_LABEL, APPLIANCE_ANALYZER_DEMAND_EVENT, {
+      runtime, consumerId: applianceAnalyzerConsumerRef.current!, sequence, active: applianceAnalyzerDemand,
+    }).catch(error => { if (applianceAnalyzerDemand) logError("now-playing.open", error); });
+  }, [applianceAnalyzerDemand, hosting.mode, hosting.busy, nowPlayingHosting]);
+
+  useEffect(() => () => {
+    const runtime = nowPlayingHosting.getDetachedRuntime();
+    if (!runtime) return;
+    const sequence = ++applianceAnalyzerSequenceRef.current;
+    void emitTo(NOW_PLAYING_WINDOW_LABEL, APPLIANCE_ANALYZER_DEMAND_EVENT, {
+      runtime, consumerId: applianceAnalyzerConsumerRef.current!, sequence, active: false,
+    }).catch(() => {});
+  }, [nowPlayingHosting]);
   const previousPageRef = useRef<HTMLDivElement>(null);
   const restorePageRef = useRef<(() => void) | null>(null);
   const previousEmbeddedRef = useRef(false);
@@ -804,14 +951,15 @@ export function App() {
     void nowPlayingHosting.show();
   };
   useLayoutEffect(() => {
-    if (nowPlayingEmbedded) setShowQueue(false);
+    if (nowPlayingEmbedded && interfaceMode === "desktop") setShowQueue(false);
     if (previousEmbeddedRef.current && !nowPlayingEmbedded) { restorePageRef.current?.(); restorePageRef.current = null; }
     previousEmbeddedRef.current = nowPlayingEmbedded;
-  }, [nowPlayingEmbedded]);
+  }, [nowPlayingEmbedded, interfaceMode]);
   useEffect(() => onDetachedWindowClosed(nowPlayingHosting.detachedClosed), [nowPlayingHosting]);
   const nowPlayingReadyRef = useRef(false);
   const nowPlayingSnapshotRef = useRef({
     usageMode: config?.usage_mode,
+    selectedOutputName: getRememberedAudioDeviceName(config?.alsa_device),
     route: configuredSignalRoute(config),
     health: mpdHealth,
     playback: presentationPlayback,
@@ -978,6 +1126,12 @@ export function App() {
     void Promise.all([
       register<{ runtime: string }>(REINCORPORATE_EVENT, data => { if (nowPlayingHosting.isDetachedRuntime(data.runtime)) void nowPlayingHosting.reincorporate(); }),
       register<{ runtime: string; view: "album" | "artist" }>(NAVIGATE_EVENT, data => { if (nowPlayingHosting.isDetachedRuntime(data.runtime) && (data.view === "album" || data.view === "artist")) void nowPlayingNavigationRef.current(data.view); }),
+      register<{ runtime: string }>(OPEN_AUDIO_SETTINGS_EVENT, data => {
+        if (nowPlayingHosting.isDetachedRuntime(data.runtime) && !configSaveInProgressRef.current) {
+          setSettingsInitialPage("audio");
+          setShowSettings(true);
+        }
+      }),
     ]).catch(err => logError("app.now-playing-listener", err));
     return () => { disposed = true; cleanups.forEach(fn => fn()); };
   }, [nowPlayingHosting]);
@@ -1259,7 +1413,7 @@ export function App() {
   }, [sqliteMode, sqliteSources, refreshSqliteArtworkContext]);
 
   const beginConfigSave = (phase: "local" | "other"): boolean => {
-    if (configSaveInProgressRef.current) return false;
+    if (configSaveInProgressRef.current || audioModeBusyRef.current) return false;
     if (queueClearFlowRef.current.isPending()) return false;
     configSaveGenerationRef.current += 1;
     configSaveInProgressRef.current = true;
@@ -1503,6 +1657,7 @@ export function App() {
   useEffect(() => {
     nowPlayingSnapshotRef.current = {
       usageMode: config?.usage_mode,
+      selectedOutputName: getRememberedAudioDeviceName(config?.alsa_device),
       route: configuredSignalRoute(config),
       health: mpdHealth,
       playback: presentationPlayback,
@@ -1522,18 +1677,34 @@ export function App() {
     let disposed = false;
     let timer: number | undefined;
 
-    const update = async () => {
+    const clearPlaybackEvidence = (health: MpdHealth) => {
+      setMpdHealth(health);
+      setPlaybackStatus(previous => ({
+        ...previous,
+        output_observation: null,
+        engine_evidence: null,
+        shared_dsp: null,
+        audio_route: audioRouteSnapshotRef.current,
+      }));
+    };
+
+    const readStatus = async () => {
       const generation = statusRequestGenerationRef.current + 1;
       statusRequestGenerationRef.current = generation;
       try {
         const snapshot = await audioService.getMpdStatusSnapshot();
         if (disposed || generation !== statusRequestGenerationRef.current) return;
 
-        if (!snapshot.audio_route || !Number.isSafeInteger(snapshot.audio_route.generation)) {
+        const route = snapshot.audio_route;
+        if (route && Number.isSafeInteger(route.generation)
+          && !acceptsAudioRouteGeneration(route.generation, audioRouteGenerationRef.current)) return;
+
+        setStartupPlayback(snapshot.startup_playback ?? "ready");
+        if (!route || !Number.isSafeInteger(route.generation)) {
           audioRouteSnapshotRef.current = null;
-        } else if (acceptsAudioRouteGeneration(snapshot.audio_route.generation, audioRouteGenerationRef.current)) {
-          audioRouteGenerationRef.current = snapshot.audio_route.generation;
-          audioRouteSnapshotRef.current = snapshot.audio_route;
+        } else {
+          audioRouteGenerationRef.current = route.generation;
+          audioRouteSnapshotRef.current = route;
         }
 
         if (snapshot.health.state === "available" && snapshot.playback) {
@@ -1541,33 +1712,99 @@ export function App() {
           setMpdHealth(snapshot.health);
           setPlaybackStatus({ ...snapshot.playback, output_observation: snapshot.output_observation ?? null, engine_evidence: snapshot.engine_evidence ?? null, shared_dsp: snapshot.shared_dsp ?? null, audio_route: audioRouteSnapshotRef.current });
         } else if (snapshot.health.state === "available") {
-          setMpdHealth({ state: "unavailable", reason: "protocol_unavailable" });
-          setPlaybackStatus(previous => ({ ...previous, audio_route: audioRouteSnapshotRef.current }));
+          clearPlaybackEvidence({ state: "unavailable", reason: "protocol_unavailable" });
         } else {
-          setMpdHealth(snapshot.health);
-          setPlaybackStatus(previous => ({ ...previous, audio_route: audioRouteSnapshotRef.current }));
+          clearPlaybackEvidence(snapshot.health);
         }
       } catch (err) {
         if (!disposed && generation === statusRequestGenerationRef.current) {
-          setMpdHealth({ state: "unavailable", reason: "protocol_unavailable" });
           audioRouteSnapshotRef.current = null;
-          setPlaybackStatus(previous => ({ ...previous, audio_route: null }));
+          clearPlaybackEvidence({ state: "unavailable", reason: "protocol_unavailable" });
           logError("audio.health", err);
-        }
-      } finally {
-        if (!disposed) {
-          timer = window.setTimeout(update, 1000);
         }
       }
     };
 
+    const update = async () => {
+      await readStatus();
+      if (!disposed) timer = window.setTimeout(update, 1000);
+    };
+    refreshAudioStatusRef.current = readStatus;
     void update();
     return () => {
       disposed = true;
+      refreshAudioStatusRef.current = null;
       statusRequestGenerationRef.current += 1;
       if (timer !== undefined) window.clearTimeout(timer);
     };
   }, []);
+
+  const retryAudioStartup = async () => {
+    if (startupRetryRef.current) return;
+    startupRetryRef.current = true;
+    setStartupPlayback("restoring");
+    try {
+      await audioService.retryAudioStartup();
+    } catch (error) {
+      logError("audio.health", error);
+      setStartupPlayback("recovery_required");
+    } finally {
+      startupRetryRef.current = false;
+      await refreshAudioStatusRef.current?.();
+    }
+  };
+
+  const refreshAudioModeConfig = useCallback(async () => {
+    const request = ++audioConfigRequestRef.current;
+    const generation = configSaveGenerationRef.current;
+    try {
+      const confirmed = await configService.getConfig();
+      if (request !== audioConfigRequestRef.current || configSaveInProgressRef.current
+        || generation !== configSaveGenerationRef.current) return;
+      setConfigState(previous => previous ? { ...previous, ...audioModeConfig(confirmed) } : previous);
+    } catch (error) {
+      logError("settings.reload", error);
+    }
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen(AUDIO_MODE_CHANGED, () => {
+      if (disposed || audioModeBusyRef.current) return;
+      void refreshAudioModeConfig();
+      void refreshAudioStatusRef.current?.();
+    }).then(cleanup => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    }).catch(error => logError("audio.health", error));
+    return () => { disposed = true; unlisten?.(); };
+  }, [refreshAudioModeConfig]);
+
+  const requestAudioMode = async (mode: CoordinatedAudioMode) => {
+    if (!coordinatedAudio || audioModeBusy || audioModeBusyRef.current || configSaveInProgressRef.current
+      || coordinatedAudio.confirmed === mode) return;
+    audioModeBusyRef.current = true;
+    setAudioModeRequest(mode);
+    setAudioModeError(null);
+    try {
+      try {
+        await equalizerService.coordinateMode(mode);
+      } catch (error) {
+        if (mode !== "equalizer" || error !== "EQ_DSD_CONVERSION_REQUIRES_AUTHORIZATION") throw error;
+        if (window.confirm(t("audioExperience.coordinated.authorizeDsd"))) {
+          await equalizerService.coordinateMode(mode, true);
+        }
+      }
+    } catch (error) {
+      logError("audio.health", error);
+      setAudioModeError(audioModeFailureKey(error));
+    } finally {
+      await Promise.all([refreshAudioModeConfig(), refreshAudioStatusRef.current?.()]);
+      audioModeBusyRef.current = false;
+      setAudioModeRequest(null);
+    }
+  };
 
   useAppWindowTitle(isPlaybackAvailable, playbackStatus);
 
@@ -1924,11 +2161,11 @@ export function App() {
     }
   }, [plexConnectionIdentity, plexFavoriteLoader]);
 
-  const handleSelectArtist = useCallback((artistKey: string, artistName: string) => {
-    const normalizedArtistKey = artistKey.trim();
+  const handleSelectArtist = useCallback((artist: SelectedArtist) => {
+    const normalizedArtistKey = artist.rating_key.trim();
     if (!normalizedArtistKey) return;
     setFallbackPlexArtist(null);
-    setActiveArtist({ rating_key: normalizedArtistKey, name: artistName });
+    setActiveArtist({ ...artist, rating_key: normalizedArtistKey });
   }, []);
 
   const handlePlexModeChange = (mode: "albums" | "artists" | "years" | "genres" | "collections") => {
@@ -2048,6 +2285,12 @@ export function App() {
     setNavidromeArea(source === "navidrome" ? "explore" : "library");
     mainSectionPreference.navigate(source === "plex" ? "plex" : source === "navidrome" ? "navidrome" : "explore");
   };
+  const applianceExploreNavigation = interfaceMode === "appliance" && isExploreSection ? {
+    sourceNavigation: showExploreTabs
+      ? <ExploreSourceTabs source={activeExploreSource} sources={exploreSources} onChange={navigateExplore} compact />
+      : undefined,
+    onPrepareSession: experimental ? () => { resetAllNavigation(); mainSectionPreference.navigate("sessions"); } : undefined,
+  } : undefined;
   const { state: localExploreState, activity: exploreLoadingActivity } = localExplorePresentation({
     configured: localExploreConfigured, starting: sqliteMode ? false : mpdHealth.state === "starting", available: sqliteMode || isPlaybackAvailable,
     updating: playbackStatus.is_updating, catalog: localCatalog,
@@ -2198,6 +2441,41 @@ export function App() {
   const showPlexArtistIndex = !hasPlexSubview
     && searchQuery.trim().length === 0
     && plexViewMode === "artists";
+  const isApplianceLibraryRoot = interfaceMode === "appliance" && centralSection === "plex"
+    && !activeAlbum && !activeArtist && !hasPlexSubview;
+  const appliancePlexCategoryOptions: { mode: typeof plexViewMode; label: string; count: number }[] = [
+    { mode: "albums", label: t("plex.tabAlbums"), count: plexCounts.albums },
+    { mode: "artists", label: t("plex.tabArtists"), count: plexCounts.artists },
+    { mode: "genres", label: t("common.genresLabel"), count: plexCounts.genres },
+    { mode: "years", label: t("plex.tabYears"), count: plexCounts.years },
+    ...(hasCollections ? [{ mode: "collections" as const, label: t("plex.tabCollections"), count: plexCounts.collections }] : []),
+  ];
+  const appliancePlexCategories = !hasPlexSubview && !searchQuery.trim() ? appliancePlexCategoryOptions.map(option =>
+    <button key={option.mode} type="button" aria-pressed={plexViewMode === option.mode}
+      onClick={() => handlePlexModeChange(option.mode)} className="appliance-library-category">
+      <span>{option.label}{plexCountsReady && <span className="ml-1 tabular-nums opacity-70">{option.count}</span>}</span>
+    </button>) : null;
+  const appliancePlexSort = !searchQuery.trim() && plexViewMode === "albums"
+    ? <ToolbarSelect value={plexSortMode} options={plexAlbumSortOptions} onChange={value => setPlexSortMode(value as PlexAlbumSortMode)} label={t("plex.sortLabel")} />
+    : !searchQuery.trim() && plexViewMode === "artists"
+      ? <ToolbarSelect value={plexArtistSortMode} options={plexArtistSortOptions} onChange={value => setPlexArtistSortMode(value as PlexArtistSortMode)} label={t("plex.sortLabel")} />
+      : null;
+  const appliancePlexLibrarySelection = <div className="appliance-library-selection">
+    <span className="appliance-library-selection-label">{t("plex.libraryLabel")}</span>
+    <ToolbarSelect value={selectedLibrary?.key ?? ""} options={plexLibraryOptions} onChange={handlePlexLibraryChange}
+      label={t("plex.libraryLabel")} disabled={loadingLibraries || libraries.length === 0} className="appliance-library-selection-select" />
+  </div>;
+  const appliancePlexFilters = <>
+    <div className="relative min-w-56 flex-1">
+      <Search size={16} className="absolute left-3 top-4 text-[color:var(--theme-fg-muted,#888)]" />
+      <input ref={searchInputRef} type="text" value={searchQuery} onChange={event => setSearchQuery(event.target.value)}
+        placeholder={t("plex.searchPlaceholder")} aria-label={t("plex.searchPlaceholder")}
+        className="min-h-12 w-full rounded-lg border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#1A1A1A)] pl-10 pr-9 text-sm text-[color:var(--theme-fg-primary,#fff)] placeholder-[color:var(--theme-fg-muted,#888)] outline-none focus:border-[color:var(--theme-border-accent,#E5A00D)]" />
+      {searchQuery && <button type="button" aria-label={t("unifiedSearch.clear")} onClick={() => setSearchQuery("")}
+        className="absolute right-2 top-1 min-h-10 min-w-10 text-[color:var(--theme-fg-muted,#888)] hover:text-white"><X size={16} /></button>}
+    </div>
+    {(plexViewMode === "albums" || searchQuery.trim()) && <div className="appliance-library-filter-view-controls"><AlbumViewControls value={plexAlbumPresentation} onChange={changePlexAlbumPresentation} /></div>}
+  </>;
 
   const handlePlexContextBack = () => {
     if (activeCollection) {
@@ -2215,7 +2493,9 @@ export function App() {
     }
   };
 
-  if (!config || mediaSource === null) {
+  const awaitingAudioStartup = !bootstrapError && !config?.first_run
+    && !startupRetryRef.current && mpdHealth.state === "starting";
+  if (!config || mediaSource === null || awaitingAudioStartup) {
     return (
       <main className="h-screen w-screen overflow-y-auto flex items-start justify-center py-12 bg-[var(--theme-surface-base,#121212)] text-[color:var(--theme-fg-primary,#E0E0E0)]">
         <div className="max-w-xl px-6 text-center">
@@ -2246,6 +2526,203 @@ export function App() {
     );
   }
 
+  const openApplianceLibrary = () => {
+    setAppliancePage("library");
+    const previousRecentAlbum = applianceLocalAlbumId !== null;
+    setApplianceLocalAlbumId(null);
+    const navigation = applianceLibraryNavigationFor(mediaSource,
+      mediaSource === "plex" ? plexArea : mediaSource === "navidrome" ? navidromeArea : null,
+      applianceLibrarySources);
+    if (navigation.source === "local") {
+      if (navigation.resetNavigation) {
+        resetAllNavigation();
+        mainSectionPreference.navigate("local");
+      }
+      if (!navigation.resetNavigation && previousRecentAlbum) setApplianceLocalNavigationRevision(value => value + 1);
+      setLocalSubview("browser");
+      return;
+    }
+    if (navigation.source === "plex") {
+      if (navigation.resetNavigation) {
+        resetAllNavigation();
+        mainSectionPreference.navigate("plex");
+      }
+      setPlexArea("library");
+      return;
+    }
+    if (navigation.source === "navidrome") {
+      if (navigation.resetNavigation) {
+        resetAllNavigation();
+        mainSectionPreference.navigate("navidrome");
+      }
+      setNavidromeArea("library");
+      return;
+    }
+    resetAllNavigation();
+    mainSectionPreference.navigate("radio");
+  };
+  const openApplianceExplore = () => {
+    setAppliancePage("explore");
+    setApplianceLocalAlbumId(null);
+    if (fullMode) navigateExplore();
+    else {
+      resetAllNavigation();
+      setExploreSource("local");
+      mainSectionPreference.navigate("explore");
+    }
+  };
+  const openApplianceSource = (source: MusicSource) => {
+    setAppliancePage("library");
+    setApplianceLocalAlbumId(null);
+    resetAllNavigation();
+    if (source === "local") {
+      setApplianceLocalNavigationRevision(value => value + 1);
+      setLocalSubview("browser");
+      mainSectionPreference.navigate("local");
+    } else if (source === "plex") {
+      setPlexArea("library");
+      mainSectionPreference.navigate("plex");
+    } else {
+      setNavidromeArea("library");
+      mainSectionPreference.navigate("navidrome");
+    }
+  };
+  const applianceHasMusicSource = sourceEnabled(config, "local") || sourceEnabled(config, "plex") || sourceEnabled(config, "navidrome");
+  const availableApplianceShortcuts: ApplianceShortcutId[] = [
+    "direct", "equalizer", "favorites", "playlists", "radio", "history", "audio-output", "remote", "settings", "player",
+    ...(sourceEnabled(config, "local") ? ["library-refresh"] as const : []),
+    ...(applianceHasMusicSource ? ["sources", "albums", "explore"] as const : []),
+    ...(sourceEnabled(config, "local") || sourceEnabled(config, "plex") ? ["artists", "genres", "decades"] as const : []),
+    ...(experimental ? ["sessions", "compare"] as const : []),
+  ];
+  const openApplianceEqualizer = () => {
+    if (!fullMode) {
+      if (!configSaveInProgressRef.current) { setSettingsInitialPage("audio"); setShowSettings(true); }
+      return;
+    }
+    eqReturnSectionRef.current = centralSection && centralSection !== "equalizer" && centralSection !== "autoeq" ? centralSection : "local";
+    resetAllNavigation();
+    mainSectionPreference.navigate("equalizer");
+    setAppliancePage("equalizer");
+  };
+  const openApplianceLocalView = (mode: LocalBrowserViewMode) => {
+    setAppliancePage("library");
+    setApplianceLocalAlbumId(null);
+    setApplianceLocalViewMode(mode);
+    setLocalSubview("browser");
+    resetAllNavigation();
+    setApplianceLocalNavigationRevision(value => value + 1);
+    mainSectionPreference.navigate("local");
+  };
+  const handleApplianceShortcut = (shortcut: ApplianceShortcutId) => {
+    if (shortcut === "direct" || shortcut === "equalizer") {
+      if (!coordinatedAudio) {
+        if (!configSaveInProgressRef.current) { setSettingsInitialPage("audio"); setShowSettings(true); }
+      } else if (shortcut === "direct") {
+        if (coordinatedAudio.confirmed !== "direct") void requestAudioMode("direct");
+      } else if (coordinatedAudio.confirmed === "equalizer") openApplianceEqualizer();
+      else void requestAudioMode("equalizer");
+      return;
+    }
+    if (shortcut === "library-refresh") {
+      setAppliancePage("library");
+      resetAllNavigation();
+      mainSectionPreference.navigate("local");
+      void (async () => {
+        for (const source of sqliteSources) await verifySqliteSource("sqlite-" + source.id);
+      })().catch(error => logError("sqlite-library.shortcut-refresh", error));
+      return;
+    }
+    if (shortcut === "audio-output" || shortcut === "remote" || shortcut === "settings") {
+      if (configSaveInProgressRef.current) return;
+      setSettingsInitialPage(shortcut === "audio-output" ? "audio" : shortcut === "remote" ? "network" : "interface");
+      setShowSettings(true);
+      return;
+    }
+    if (shortcut === "player") { setAppliancePage("player"); return; }
+    if (shortcut === "sources") {
+      const source: MusicSource | null = sourceEnabled(config, "local") ? "local"
+        : sourceEnabled(config, "plex") ? "plex" : sourceEnabled(config, "navidrome") ? "navidrome" : null;
+      if (source) openApplianceSource(source);
+      return;
+    }
+    if (shortcut === "explore") { openApplianceExplore(); return; }
+    if (shortcut === "albums" || shortcut === "artists" || shortcut === "genres" || shortcut === "decades") {
+      const mode: LocalBrowserViewMode = shortcut === "decades" ? "years" : shortcut;
+      if (sourceEnabled(config, "local")) openApplianceLocalView(mode);
+      else if (sourceEnabled(config, "plex")) {
+        setAppliancePage("library");
+        resetAllNavigation();
+        setPlexArea("library");
+        handlePlexModeChange(shortcut === "decades" ? "years" : shortcut);
+        mainSectionPreference.navigate("plex");
+      } else if (shortcut === "albums" && sourceEnabled(config, "navidrome")) openApplianceSource("navidrome");
+      return;
+    }
+    const destination: Partial<Record<ApplianceShortcutId, MainSection>> = {
+      favorites: "favorites", playlists: "playlists", radio: "radio", history: "history", sessions: "sessions", compare: "editions",
+    };
+    const section = destination[shortcut];
+    if (section) {
+      setAppliancePage("library");
+      resetAllNavigation();
+      if (shortcut === "compare") setEditionAnchor(null);
+      mainSectionPreference.navigate(section);
+    }
+  };
+  const applianceLibrarySource = centralSection === "local" || centralSection === "plex" || centralSection === "navidrome"
+    ? centralSection : null;
+  const applianceLibrarySources = (["local", "plex", "navidrome"] as const).filter(source => sourceEnabled(config, source));
+  const applianceLibrarySourceNavigation = interfaceMode === "appliance" && applianceLibrarySource
+    ? <LibrarySourceTabs source={applianceLibrarySource} onChange={openApplianceSource} idPrefix="appliance-library-source"
+        label={t("appliance.library")} sources={applianceLibrarySources}
+        labels={{ local: t("sources.names.local"), plex: t("sources.names.plex"), navidrome: t("navidrome.title") }} compact />
+    : undefined;
+  const openApplianceRecentAlbum = (album: LocalAlbum) => {
+    setAppliancePage("library");
+    setLocalSubview("browser");
+    setApplianceLocalNavigationRevision(value => value + 1);
+    setApplianceLocalAlbumId(album.id);
+    resetAllNavigation();
+    mainSectionPreference.navigate("local");
+  };
+  const openApplianceHeardRemoteAlbum = (heard: HeardAlbum) => {
+    if (heard.kind === "local") return openApplianceRecentAlbum(heard.album);
+    if (heard.kind === "plex" && (!heard.album.server_id || !heard.album.rating_key
+      || config.plex_server_id !== heard.album.server_id)) return;
+    setAppliancePage("library");
+    setApplianceLocalAlbumId(null);
+    resetAllNavigation();
+    let target: PlayerNavigationTarget;
+    if (heard.kind === "plex") {
+      setPlexArea("library");
+      mainSectionPreference.navigate("plex");
+      target = { kind: "plex", view: "album", album: heard.album,
+        artist: { rating_key: heard.album.artist_rating_key ?? "", name: heard.album.artist,
+          server_id: heard.album.server_id, library_id: heard.album.library_id } };
+    } else {
+      setNavidromeArea("library");
+      mainSectionPreference.navigate("navidrome");
+      target = { kind: "navidrome", view: "album", accountId: heard.accountId, albumId: heard.album.id, artistId: null };
+    }
+    setPlayerNavigation(previous => visitPlayerTarget(previous, target, heard.kind));
+  };
+  const openApplianceSearch = () => {
+    setAppliancePage("search");
+    setApplianceLocalAlbumId(null);
+    resetAllNavigation();
+    mainSectionPreference.navigate("search");
+    window.dispatchEvent(new Event("sonante:focus-unified-search"));
+  };
+  const handleAppliancePageChange = (page: AppliancePage) => {
+    if (page === "library") openApplianceLibrary();
+    else if (page === "explore") openApplianceExplore();
+    else {
+      setAppliancePage(page);
+      if (page === "home" || page === "player") setApplianceLocalAlbumId(null);
+    }
+  };
+
   const localBrowserCatalogContext: LocalBrowserCatalogContext = {
     sqliteBacked: sqliteMode,
     sqliteTagEditorEarlyAccessEnabled: sqliteMode && experimental,
@@ -2266,9 +2743,9 @@ export function App() {
     <PersonalCollectionSelectionProvider enabled={sqliteMode} onViewCollection={id => { resetAllNavigation(); setCollectionToOpen(id); mainSectionPreference.navigate("collections"); }}><ExperimentalFeaturesContext.Provider value={experimental}><div className="h-screen w-screen flex flex-col bg-[var(--theme-surface-base,#121212)] text-[color:var(--theme-fg-primary,#E0E0E0)] overflow-hidden select-none"
       onClickCapture={() => playerNavigationRequests.invalidate()}
       onChangeCapture={() => playerNavigationRequests.invalidate()}>
-      <div className="min-h-0 flex-1 flex overflow-hidden">
+      <div className="min-h-0 flex-1 flex overflow-hidden" data-interface-mode={interfaceMode}>
         {/* Barra Lateral */}
-        <aside data-sonante-sidebar inert={hosting.busy ? true : undefined} onClickCapture={() => { if (nowPlayingEmbedded && !hosting.busy) void nowPlayingHosting.collapse(); }} className="flex min-h-0 w-56 shrink-0 flex-col overflow-hidden border-r border-[color:var(--theme-border-soft,#262626)] bg-[var(--theme-surface-panel,#181818)] p-3">
+        <aside data-sonante-sidebar hidden={interfaceMode === "appliance"} style={interfaceMode === "appliance" ? { display: "none" } : undefined} inert={hosting.busy || interfaceMode === "appliance" ? true : undefined} onClickCapture={() => { if (nowPlayingEmbedded && !hosting.busy) void nowPlayingHosting.collapse(); }} className="flex min-h-0 w-56 shrink-0 flex-col overflow-hidden border-r border-[color:var(--theme-border-soft,#262626)] bg-[var(--theme-surface-panel,#181818)] p-3">
           <div className="mb-4 flex shrink-0 items-center gap-2.5 px-3 py-3">
             <Sparkles className="shrink-0 text-[color:var(--theme-fg-accent,#E5A00D)]" size={21} />
             <h1 className="truncate text-base font-black tracking-[0.14em] text-[color:var(--theme-fg-accent,#E5A00D)]">SONANTE</h1>
@@ -2352,7 +2829,7 @@ export function App() {
 
           <nav aria-label={t("sidebar.utilitiesGroup")} className="mt-auto shrink-0 space-y-0.5 pt-2">
             {fullMode && <SidebarNavItem icon={SlidersHorizontal} label={t("equalizer.title")}
-              active={mediaSource === "equalizer" || mediaSource === "autoeq"} sourceEnabled={equalizerActive}
+              active={mediaSource === "equalizer" || mediaSource === "autoeq"} sourceEnabled={equalizerActive || Boolean(coordinatedAudio)}
               onClick={() => {
                 if (mediaSource && mediaSource !== "equalizer" && mediaSource !== "autoeq") eqReturnSectionRef.current = mediaSource;
                 resetAllNavigation();
@@ -2372,16 +2849,77 @@ export function App() {
         </aside>
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {interfaceMode === "appliance" && <ApplianceShell
+          page={appliancePage}
+          onPageChange={handleAppliancePageChange}
+          onOpenSearch={openApplianceSearch}
+          queueOpen={showQueue}
+          onOpenQueue={() => setShowQueue(open => !open)}
+          onOpenSettings={() => {
+            if (!configSaveInProgressRef.current) { setSettingsInitialPage("interface"); setShowSettings(true); }
+          }}
+        >
+          {appliancePage === "home" && <ApplianceHome
+            config={config}
+            localAlbums={localCatalog.albums}
+            localReady={localCatalog.loaded && !localCatalog.loading && !localCatalog.error}
+            sqliteBacked={sqliteMode}
+            onlineArtworkEnabled={sourceEnabled(config, "local") && config.online_artwork_enabled}
+            isLibraryUpdating={playbackStatus.is_updating}
+            isPlaybackAvailable={isPlaybackAvailable}
+            playback={playbackStatus}
+            audioModeBusy={audioModeBusy}
+            selectedOutputName={getRememberedAudioDeviceName(config.alsa_device)}
+            availableShortcuts={availableApplianceShortcuts}
+            onOpenShortcut={handleApplianceShortcut}
+            onOpenAlbum={openApplianceRecentAlbum}
+            onOpenHeardAlbum={openApplianceHeardRemoteAlbum}
+          />}
+          {appliancePage === "player" && <div className="appliance-playback-layout" data-queue-open={queueTargets.integrated ? "true" : "false"}>
+            <div className="appliance-playback-main">
+              <AppliancePlayer
+                status={presentationPlayback}
+                health={mpdHealth}
+                route={configuredSignalRoute(config)}
+                selectedOutputName={getRememberedAudioDeviceName(config?.alsa_device)}
+                sourceInfo={sourceInfo}
+                onOpenLibrary={openApplianceLibrary}
+                onAnalyzerDemandChange={setApplianceAnalyzerDemand}
+              />
+            </div>
+            <QueueDrawer
+              isOpen={queueTargets.integrated}
+              integrated
+              appliance
+              onClose={() => setShowQueue(false)}
+              status={presentationPlayback}
+              artworkContext={queueArtwork}
+              isPlaybackAvailable={isPlaybackAvailable}
+            />
+          </div>}
+        </ApplianceShell>}
+        <div style={{ display: interfaceMode === "appliance" && appliancePage !== "library" && appliancePage !== "explore" && appliancePage !== "search" && appliancePage !== "equalizer" ? "none" : "contents" }}>
+
 
         {fullMode && (mediaSource === "equalizer" || mediaSource === "autoeq") && (
           <div className={nowPlayingEmbedded || playerTarget || !showManualEqualizer ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col"}
             id="equalizer-page"
             inert={nowPlayingEmbedded || playerTarget || !showManualEqualizer ? true : undefined} data-equalizer-page>
-            {equalizerActive
-              ? <EqualizerView shared={configuredSignalRoute(config)?.mode === "shared"}
+            {equalizerActive || coordinatedAudio || audioModeRequest !== null
+              ? <EqualizerView shared={equalizerShared}
+                  transitioning={audioModeTransitioning}
+                  onRefreshStatus={() => void refreshAudioStatusRef.current?.()}
+                  coordinated={coordinatedAudio ? {
+                    active: equalizerActive,
+                    busy: audioModeBusy,
+                    switchMode: () => void requestAudioMode(equalizerActive ? "direct" : "equalizer"),
+                  } : undefined}
                   available={mpdHealth.state === "starting" ? null : mpdHealth.state === "available"} runtime={playbackStatus.shared_dsp}
                   onConfigure={() => { if (!configSaveInProgressRef.current) { setSettingsInitialPage("audio"); setShowSettings(true); } }}
-                  onReturn={() => mainSectionPreference.navigate(eqReturnSectionRef.current)} />
+                  onReturn={() => {
+                    mainSectionPreference.navigate(eqReturnSectionRef.current);
+                    if (interfaceMode === "appliance") setAppliancePage("home");
+                  }} />
               : <main className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto p-6" data-equalizer-disabled>
                   <section className="max-w-md text-center">
                     <SlidersHorizontal size={24} aria-hidden="true" className="mx-auto mb-3 text-[color:var(--theme-fg-muted,#888888)]" />
@@ -2404,12 +2942,12 @@ export function App() {
         {/* Painel Central */}
         <div className={playerTarget ? "hidden" : "contents"}>
         <div className={isExploreSection ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" : "contents"}>
-        {experimental && isExploreSection && <div className="flex justify-end border-b border-[color:var(--theme-border-soft,#292929)] px-8 py-2"><button type="button" className="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold text-[color:var(--theme-fg-accent,#E5A00D)] hover:bg-[var(--theme-surface-raised,#242424)]" onClick={() => { resetAllNavigation(); mainSectionPreference.navigate("sessions"); }}><Headphones size={15} />{t("sessions.prepare")}</button></div>}
-        {showExploreTabs && <ExploreSourceTabs source={activeExploreSource} sources={exploreSources} onChange={navigateExplore} />}
-        <div id={showExploreTabs ? "explore-source-panel" : undefined} role={showExploreTabs ? "tabpanel" : undefined}
-          aria-labelledby={showExploreTabs ? `explore-source-${activeExploreSource}` : undefined}
-          className={isExploreSection ? "flex min-h-0 min-w-0 flex-1" : "contents"}>
-        {(!fullMode && isAdvancedSection(centralSection)) || (!experimental && isExperimentalSection(centralSection)) ? null : centralSection && (centralSection === 'local' || centralSection === 'plex' || centralSection === 'navidrome' || centralSection === 'explore') && !sourceEnabled(config, centralSection === 'explore' ? 'local' : centralSection) ? <main className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center"><p className="text-sm text-[color:var(--theme-fg-secondary,#999)]">{t('sources.disabledNotice')}</p><button type="button" className="rounded-lg bg-[var(--theme-control-accent,#E5A00D)] px-4 py-2 text-sm font-semibold text-[color:var(--theme-control-on-accent,#000)]" onClick={() => configureSource(centralSection === 'explore' ? 'local' : centralSection)}>{t('sources.enableConfigure')}</button></main> : centralSection === "collections" && sqliteMode ? <PersonalCollectionsView sourceContext={collectionSourceContext} requestedCollectionId={collectionToOpen} onRequestHandled={() => setCollectionToOpen(null)} onOpenAlbum={(member, target) => { void openCollectionAlbum(member, target); }} onContextChange={() => { collectionNavigationGeneration.current++; }} /> : fullMode && centralSection === "navidrome" && navidromeArea === "explore" ? <NavidromeExploreView available={isPlaybackAvailable} active={!playerTarget && !showSettings && !showAbout && !nowPlayingEmbedded} revision={navidromeConfiguration.revision} onConfigure={() => configureSource("navidrome")} /> : centralSection === "navidrome" ? <NavidromeView onCatalogAvailability={phase => sourceReadiness.report('navidrome', phase)} available={isPlaybackAvailable} active={!playerTarget&&!showSettings&&!showAbout&&!nowPlayingEmbedded} onConfigure={() => configureSource("navidrome")} /> : centralSection === "search" ? (
+        {interfaceMode !== "appliance" && experimental && isExploreSection && <div className="flex justify-end border-b border-[color:var(--theme-border-soft,#292929)] px-8 py-2"><button type="button" className="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold text-[color:var(--theme-fg-accent,#E5A00D)] hover:bg-[var(--theme-surface-raised,#242424)]" onClick={() => { resetAllNavigation(); mainSectionPreference.navigate("sessions"); }}><Headphones size={15} />{t("sessions.prepare")}</button></div>}
+        {interfaceMode !== "appliance" && showExploreTabs && <ExploreSourceTabs source={activeExploreSource} sources={exploreSources} onChange={navigateExplore} />}
+        <div id={showExploreTabs && interfaceMode !== "appliance" ? "explore-source-panel" : undefined} role={showExploreTabs && interfaceMode !== "appliance" ? "tabpanel" : undefined}
+          aria-labelledby={showExploreTabs && interfaceMode !== "appliance" ? `explore-source-${activeExploreSource}` : undefined}
+          className={isExploreSection ? `flex min-h-0 min-w-0 flex-1 ${interfaceMode === "appliance" ? "flex-col" : ""}` : "contents"}>
+        {(!fullMode && isAdvancedSection(centralSection)) || (!experimental && isExperimentalSection(centralSection)) ? null : centralSection && (centralSection === 'local' || centralSection === 'plex' || centralSection === 'navidrome' || centralSection === 'explore') && !sourceEnabled(config, centralSection === 'explore' ? 'local' : centralSection) ? <main className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center"><p className="text-sm text-[color:var(--theme-fg-secondary,#999)]">{t('sources.disabledNotice')}</p><button type="button" className="rounded-lg bg-[var(--theme-control-accent,#E5A00D)] px-4 py-2 text-sm font-semibold text-[color:var(--theme-control-on-accent,#000)]" onClick={() => configureSource(centralSection === 'explore' ? 'local' : centralSection)}>{t('sources.enableConfigure')}</button></main> : centralSection === "collections" && sqliteMode ? <PersonalCollectionsView sourceContext={collectionSourceContext} requestedCollectionId={collectionToOpen} onRequestHandled={() => setCollectionToOpen(null)} onOpenAlbum={(member, target) => { void openCollectionAlbum(member, target); }} onContextChange={() => { collectionNavigationGeneration.current++; }} /> : fullMode && centralSection === "navidrome" && navidromeArea === "explore" ? <NavidromeExploreView playbackStatus={playbackStatus} available={isPlaybackAvailable} active={!playerTarget && !showSettings && !showAbout && !nowPlayingEmbedded} revision={navidromeConfiguration.revision} onConfigure={() => configureSource("navidrome")} applianceNavigation={applianceExploreNavigation} /> : centralSection === "navidrome" ? <NavidromeView playbackStatus={playbackStatus} onCatalogAvailability={phase => sourceReadiness.report('navidrome', phase)} available={isPlaybackAvailable} active={!playerTarget&&!showSettings&&!showAbout&&!nowPlayingEmbedded} onConfigure={() => configureSource("navidrome")} appliance={interfaceMode === "appliance"} applianceSourceNavigation={applianceLibrarySourceNavigation} /> : centralSection === "search" ? (
           <UnifiedSearchView config={config} navidromeConfigured={navidromeConfiguration.configured} navidromeRevision={navidromeConfiguration.revision} plexIdentity={plexConnectionIdentity} status={playbackStatus}
             sqliteBacked={sqliteMode}
             sqliteIndexing={sqliteIndexing} sqliteSources={sqliteSources}
@@ -2421,6 +2959,7 @@ export function App() {
           <div className="contents">
             <div className={exploreDetail ? "hidden" : "contents"}>
               <ExploreView context={exploreContext} sqliteBacked={sqliteMode} active={!exploreDetail && !playerTarget}
+                applianceNavigation={applianceExploreNavigation}
                 configurationReady={config !== null}
                 loadingActivity={exploreLoadingActivity} onConfigure={() => { if (!configSaveInProgressRef.current) { setSettingsInitialPage("local"); setShowSettings(true); } }}
                 canRetryLocal={isPlaybackAvailable && !playbackStatus.is_updating && !localCatalog.saveBlocked && !localCatalog.loading && !localCatalog.mpdBusy}
@@ -2434,7 +2973,7 @@ export function App() {
                 ensureLocal={() => localAlbumCatalog.ensureLoaded(playbackStatus.is_updating, localExploreConfigured && isPlaybackAvailable)}
                 isCurrent={exploreEntryCurrent} onOpen={openExploreAlbum} onPlay={playExploreAlbum} isPlaybackAvailable={isPlaybackAvailable} />
             </div>
-            {exploreDetail?.source === "local" && <LocalBrowserEntry catalogContext={localBrowserCatalogContext} initialAlbumId={exploreDetail.album.id}
+            {exploreDetail?.source === "local" && <LocalBrowserEntry catalogContext={localBrowserCatalogContext} appliance={interfaceMode === "appliance"} playbackStatus={playbackStatus} initialAlbumId={exploreDetail.album.id}
               subview={exploreLocalSubview} onSubviewChange={setExploreLocalSubview}
               albumNavigationAvailable={exploreEntryCurrent(exploreDetail)} onAlbumNavigationBack={closeExploreAlbum}
               catalogRefreshRevision={localCatalogRevision} isPlaybackAvailable={isPlaybackAvailable} isLibraryUpdating={playbackStatus.is_updating}
@@ -2467,8 +3006,17 @@ export function App() {
               && !localCatalog.saveBlocked && !localCatalog.mpdBusy && !localCatalog.error && !sqliteIndexing}
           />
         ) : centralSection === "local" ? (
-          <LocalBrowserEntry catalogContext={localBrowserCatalogContext}
+          <LocalBrowserEntry key={`${applianceLocalNavigationRevision}:${applianceLocalAlbumId ?? "root"}`}
+            catalogContext={localBrowserCatalogContext}
+            appliance={interfaceMode === "appliance"} applianceSourceNavigation={applianceLibrarySourceNavigation}
+            playbackStatus={playbackStatus}
             subview={localSubview} onSubviewChange={setLocalSubview}
+            initialViewMode={interfaceMode === "appliance" ? applianceLocalViewMode : "albums"}
+            initialAlbumId={applianceLocalAlbumId ?? undefined}
+            onAlbumNavigationBack={() => {
+              setApplianceLocalAlbumId(null);
+              setApplianceLocalNavigationRevision(value => value + 1);
+            }}
             initialArtist={localSelectedArtist}
             onClearInitialArtist={() => setLocalSelectedArtist(null)}
             importPreview={importPreview}
@@ -2501,6 +3049,7 @@ export function App() {
           <div data-plex-discover className="contents">
             <div className={(discoverAlbum?.identity === discoverIdentity || discoverArtist?.identity === discoverIdentity) ? "hidden" : "contents"}>
               <PlexDiscoverView session={plexDiscover} scope={discoverScope} active={!discoverAlbum && !discoverArtist && !playerTarget}
+                applianceNavigation={applianceExploreNavigation}
                 onSaveMix={async (name, items) => {
                   try { await playlistsService.createWithItems(name, items); }
                   catch (cause) { throw isDuplicatePlaylistNameError(cause) ? "playlists.duplicateName" : "playlists.createAndAddError"; }
@@ -2518,11 +3067,11 @@ export function App() {
                 onOpenAlbum={album => { if (discoverScope && plexDiscover.isScope(discoverScope)) setDiscoverAlbum({ identity: discoverIdentity, album }); }} />
             </div>
             {discoverPages.map((page, index) => page.identity === discoverIdentity && <div key={index} className={index === discoverPages.length - 1 ? "contents" : "hidden"}>
-              {page.artist ? <ArtistView artist={page.artist} requestIdentity={discoverIdentity} loadContent={loadDiscoverArtist}
+              {page.artist ? <ArtistView appliance={interfaceMode === "appliance"} artist={page.artist} requestIdentity={discoverIdentity} loadContent={loadDiscoverArtist}
                 active={index === discoverPages.length - 1 && !playerTarget} onBack={closeDiscoverArtist}
                 onSelectAlbum={album => { if (discoverScope && plexDiscover.isScope(discoverScope)) setDiscoverAlbum({ identity: discoverIdentity, album }); }}
                 status={playbackStatus} isPlaybackAvailable={isPlaybackAvailable} />
-              : <AlbumView album={page.album} active={index === discoverPages.length - 1 && !playerTarget}
+              : <AlbumView appliance={interfaceMode === "appliance"} status={playbackStatus} album={page.album} active={index === discoverPages.length - 1 && !playerTarget}
                 onBack={() => setDiscoverAlbum(null)} onToggleFavorite={refreshPlexFavorites} isPlaybackAvailable={isPlaybackAvailable}
                 onSelectArtist={artist => {
                   if (!discoverScope || !plexDiscover.isScope(discoverScope)) return;
@@ -2532,6 +3081,8 @@ export function App() {
           </div>
         ) : activeAlbum ? (
           <AlbumView
+            appliance={interfaceMode === "appliance"}
+            status={playbackStatus}
             album={activeAlbum}
             onBack={() => setActiveAlbum(null)}
             onSelectArtist={(art) => {
@@ -2545,6 +3096,7 @@ export function App() {
           />
         ) : activeArtist ? (
           <ArtistView
+            appliance={interfaceMode === "appliance"}
             artist={activeArtist}
             requestIdentity={plexConnectionIdentity}
             onBack={() => setActiveArtist(null)}
@@ -2553,8 +3105,11 @@ export function App() {
             isPlaybackAvailable={isPlaybackAvailable}
           />
         ) : (
-          <main className="flex-1 flex flex-col overflow-hidden bg-[var(--theme-surface-base,#121212)]">
-            <div className="flex flex-wrap items-center justify-between gap-4 px-8 pt-8 pb-4">
+          <main data-appliance-library={isApplianceLibraryRoot ? "true" : undefined} className="flex-1 flex flex-col overflow-hidden bg-[var(--theme-surface-base,#121212)]">
+            {isApplianceLibraryRoot && <ApplianceLibraryToolbar title={t("appliance.library")} count={plexHeaderCount}
+              sourceNavigation={applianceLibrarySourceNavigation} librarySelection={appliancePlexLibrarySelection} categories={appliancePlexCategories}
+              sort={appliancePlexSort} filters={appliancePlexFilters} />}
+            <div className={isApplianceLibraryRoot ? "hidden" : "flex flex-wrap items-center justify-between gap-4 px-8 pt-8 pb-4"}>
               <div className="flex min-w-0 items-start space-x-3">
                 {hasPlexSubview && (
                   <button
@@ -2589,7 +3144,7 @@ export function App() {
               </div>
             </div>
 
-            {!hasPlexSubview && searchQuery.trim().length === 0 && (
+            {!isApplianceLibraryRoot && !hasPlexSubview && searchQuery.trim().length === 0 && (
               <div className="flex flex-wrap gap-1 border-b border-[color:var(--theme-border-soft,#222222)] px-8 pb-3">
                 <button
                   type="button"
@@ -2641,7 +3196,7 @@ export function App() {
               </div>
             )}
 
-            <div className="flex flex-wrap items-center gap-3 border-b border-[color:var(--theme-border-soft,#222222)] px-8 py-3">
+            <div className={isApplianceLibraryRoot ? "hidden" : "flex flex-wrap items-center gap-3 border-b border-[color:var(--theme-border-soft,#222222)] px-8 py-3"}>
               <div className="flex items-center gap-2 text-xs text-[color:var(--theme-fg-muted,#888888)]">
                 <span>{t("plex.libraryLabel")}</span>
                 <ToolbarSelect
@@ -2703,7 +3258,7 @@ export function App() {
             {(showPlexAlbumIndex || showPlexArtistIndex) && (
               <nav
                 aria-label={t(plexViewMode === "artists" ? "plex.artistIndex" : "plex.albumIndex")}
-                className="flex flex-wrap items-center gap-1 border-b border-[color:var(--theme-border-soft,#222222)] px-8 py-2"
+                className={isApplianceLibraryRoot ? "appliance-library-index flex items-center gap-1 overflow-x-auto px-8 py-1" : "flex flex-wrap items-center gap-1 border-b border-[color:var(--theme-border-soft,#222222)] px-8 py-2"}
               >
                 {LOCAL_ALBUM_INDEX_BUCKETS.map((bucket) => {
                   const index = plexViewMode === "artists"
@@ -2722,7 +3277,7 @@ export function App() {
                         if (plexViewMode === "artists") plexArtistListRef.current?.scrollToIndex(index);
                         else plexGridRef.current?.scrollToIndex(index);
                       }}
-                      className="h-6 min-w-6 rounded px-1 text-[11px] font-semibold text-[color:var(--theme-fg-secondary,#999999)] transition-colors hover:bg-[var(--theme-surface-hover,#282828)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-default disabled:text-[color:var(--theme-fg-faint,#444444)] disabled:hover:bg-transparent"
+                      className={`${isApplianceLibraryRoot ? "min-h-10 min-w-10" : "h-6 min-w-6"} rounded px-1 text-[11px] font-semibold text-[color:var(--theme-fg-secondary,#999999)] transition-colors hover:bg-[var(--theme-surface-hover,#282828)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-default disabled:text-[color:var(--theme-fg-faint,#444444)] disabled:hover:bg-transparent`}
                     >
                       {bucket}
                     </button>
@@ -2731,7 +3286,7 @@ export function App() {
               </nav>
             )}
 
-            <div ref={setPlexScrollContainer} className="flex-1 overflow-y-auto p-8">
+            <div ref={setPlexScrollContainer} className={isApplianceLibraryRoot ? "appliance-library-content min-h-0 flex-1 overflow-y-auto" : "flex-1 overflow-y-auto p-8"}>
               <PlexBrowserLoadNotice state={plexLoadState} compact={!plexLoadBlocksContent} onRetry={() => { void retryPlexBrowser(); }} />
               {plexLoadBlocksContent ? null : searchQuery.trim().length > 0 ? (
                 isSearching ? (
@@ -2776,7 +3331,7 @@ export function App() {
                         <h3 className="text-sm font-bold text-[color:var(--theme-fg-muted,#888888)] uppercase tracking-wider mb-3">
                           {t("plex.albums")} <span className="tabular-nums">({visibleSearchAlbums.length})</span>
                         </h3>
-                        <AlbumCatalog sourceLabel={t("sources.names.plex")} presentation={plexAlbumPresentation} items={visibleSearchAlbums}
+                        <AlbumCatalog sourceLabel={t("sources.names.plex")} presentation={plexAlbumPresentation} applianceGrid={isApplianceLibraryRoot} items={visibleSearchAlbums}
                           getItemKey={album => album.rating_key} scrollContainer={plexScrollContainer}
                           resetKey={JSON.stringify([selectedLibrary?.key, "search", searchQuery])}
                           renderItem={(album) => {
@@ -2898,7 +3453,7 @@ export function App() {
                   {t("plex.loading")}
                 </div>
               ) : activeCollection ? (
-                <AlbumCatalog sourceLabel={t("sources.names.plex")} presentation={plexAlbumPresentation} items={collectionAlbums}
+                <AlbumCatalog sourceLabel={t("sources.names.plex")} presentation={plexAlbumPresentation} applianceGrid={isApplianceLibraryRoot} items={collectionAlbums}
                   getItemKey={album => album.rating_key} scrollContainer={plexScrollContainer}
                   resetKey={JSON.stringify([selectedLibrary?.key, "collection", activeCollection.rating_key])}
                   renderItem={(album) => {
@@ -2924,7 +3479,7 @@ export function App() {
               ) : fallbackPlexArtist ? (
                 <AlbumCatalog
                   sourceLabel={t("sources.names.plex")}
-                  presentation={plexAlbumPresentation}
+                  presentation={plexAlbumPresentation} applianceGrid={isApplianceLibraryRoot}
                   items={fallbackPlexArtistAlbums}
                   getItemKey={(album) => album.rating_key}
                   scrollContainer={plexScrollContainer}
@@ -2951,7 +3506,7 @@ export function App() {
               ) : selectedPlexYear !== null || selectedPlexUnknownYear ? (
                 <AlbumCatalog
                   sourceLabel={t("sources.names.plex")}
-                  presentation={plexAlbumPresentation}
+                  presentation={plexAlbumPresentation} applianceGrid={isApplianceLibraryRoot}
                   items={selectedPlexYearAlbums}
                   getItemKey={(album) => album.rating_key}
                   scrollContainer={plexScrollContainer}
@@ -3008,7 +3563,7 @@ export function App() {
               ) : plexViewMode === "albums" ? (
                 <AlbumCatalog
                   sourceLabel={t("sources.names.plex")}
-                  presentation={plexAlbumPresentation}
+                  presentation={plexAlbumPresentation} applianceGrid={isApplianceLibraryRoot}
                   ref={plexGridRef}
                   items={sortedPlexAlbums}
                   getItemKey={(album) => album.rating_key}
@@ -3138,6 +3693,8 @@ export function App() {
             {playerTarget.kind === "local" ? (
               <LocalBrowserEntry catalogContext={localBrowserCatalogContext}
                 key={`${playerNavigation?.revision}:${playerTarget.view}:${playerTarget.albumId}`}
+                appliance={interfaceMode === "appliance"}
+                playbackStatus={playbackStatus}
                 subview={playerSubview} onSubviewChange={changePlayerLocalSubview}
                 playerTarget={playerTarget}
                 onPlayerNavigationBack={closePlayerNavigation}
@@ -3148,14 +3705,17 @@ export function App() {
                 configuredLocalFolders={config?.local_folders ?? []}
               />
             ) : playerTarget.kind === "navidrome" ? (
-              playerTarget.view === "artist" && playerTarget.artistId ? <NavidromeArtistView
+              playerTarget.view === "artist" && playerTarget.artistId ? <NavidromeArtistView appliance={interfaceMode === "appliance"} playbackStatus={playbackStatus}
                 key={`${playerNavigation?.revision}:${playerTarget.artistId}`} artist={{account_id:playerTarget.accountId,id:playerTarget.artistId}}
                 onBack={closePlayerNavigation} available={isPlaybackAvailable && sourceEnabled(config,"navidrome")} revision={navidromeConfiguration.revision} />
-                : <NavidromeView key={`${playerNavigation?.revision}:${playerTarget.albumId}`} embedded
+                : <NavidromeView playbackStatus={playbackStatus} key={`${playerNavigation?.revision}:${playerTarget.albumId}`} embedded
+                  appliance={interfaceMode === "appliance"}
                   initialAlbum={{account_id:playerTarget.accountId,id:playerTarget.albumId}} onAlbumBack={closePlayerNavigation}
                   available={isPlaybackAvailable && sourceEnabled(config,"navidrome")} />
             ) : playerTarget.view === "album" ? (
               <AlbumView
+                appliance={interfaceMode === "appliance"}
+                status={playbackStatus}
                 key={`${playerNavigation?.revision}:${playerTarget.album.rating_key}`}
                 album={playerTarget.album}
                 onBack={() => playerTarget.returnToArtist
@@ -3167,6 +3727,7 @@ export function App() {
               />
             ) : (
               <ArtistView
+                appliance={interfaceMode === "appliance"}
                 key={`${playerNavigation?.revision}:${playerTarget.artist.rating_key}`}
                 artist={playerTarget.artist}
                 requestIdentity={plexConnectionIdentity}
@@ -3179,16 +3740,46 @@ export function App() {
           </div>
         )}
         </div>
-        {nowPlayingEmbedded && <div className="flex-1 min-h-0 min-w-0" data-now-playing-embedded>
-          <NowPlayingHost snapshot={{ usageMode: config?.usage_mode, route: configuredSignalRoute(config), health: mpdHealth, playback: presentationPlayback, sourceInfo, queueArtwork }} owner={hosting.owner} embedded busy={hosting.busy} hostingError={hosting.error}
+        </div>
+        {nowPlayingEmbedded && <div className={analyzerOnlyHost ? "hidden" : "flex-1 min-h-0 min-w-0"} data-now-playing-embedded>
+          <NowPlayingHost snapshot={{ usageMode: config?.usage_mode, selectedOutputName: getRememberedAudioDeviceName(config?.alsa_device), route: configuredSignalRoute(config), health: mpdHealth, playback: presentationPlayback, sourceInfo, queueArtwork }} owner={hosting.owner} embedded busy={hosting.busy} hostingError={hosting.error}
+            analyzerRequested={applianceAnalyzerDemand} analyzerOnly={analyzerOnlyHost}
+            onAnalyzerFrame={(data: AudioLevelFrame) => { if (applianceAnalyzerDemand) publishApplianceAnalyzerFrame(data); }}
+            onAnalyzerStatus={(data: AnalyzerStatus) => { if (applianceAnalyzerDemand) publishApplianceAnalyzerStatus(data); }}
             onReady={nowPlayingHosting.hostReady} onCollapse={() => void nowPlayingHosting.collapse()} onDetach={() => void nowPlayingHosting.detach()}
+            onOpenAudioSettings={() => {
+              if (!configSaveInProgressRef.current) { setSettingsInitialPage("audio"); setShowSettings(true); }
+            }}
             onNavigate={view => void navigateFromNowPlaying(view)} />
         </div>}
+        {interfaceMode === "appliance" && appliancePage !== "player" && <ApplianceMiniPlayer
+          status={presentationPlayback}
+          health={mpdHealth}
+          onOpenPlayer={() => setAppliancePage("player")}
+          onOpenQueue={() => setShowQueue(true)}
+        />}
         </div>
       </div>
 
+      {startupPlayback !== "ready" && (
+        <div className="flex items-center justify-between gap-3 border-t border-[color:var(--theme-border-soft,#383838)] px-4 py-2 text-xs">
+          <span role={startupPlayback === "restoring" ? "status" : "alert"}>
+            {t(startupPlayback === "restoring" ? "player.startupRestoring" : "player.startupRecoveryRequired")}
+          </span>
+          {startupPlayback === "recovery_required" && (
+            <button type="button" className="rounded border px-3 py-1" onClick={() => void retryAudioStartup()}>
+              {t("player.startupRetry")}
+            </button>
+          )}
+        </div>
+      )}
+      {!nowPlayingEmbedded && !showSettings && startupPlayback === "ready" && (audioModeRequest || audioModeError) &&
+        <div className="flex items-center justify-between gap-3 border-t border-[color:var(--theme-border-soft,#383838)] px-4 py-2 text-xs">
+          <span role={audioModeError ? "alert" : "status"}>{t(audioModeError ?? "audioExperience.status.changing")}</span>
+          {audioModeError && <button type="button" onClick={() => setAudioModeError(null)} aria-label={t("player.dismissNavigationError")}><X size={14} /></button>}
+        </div>}
       {!nowPlayingEmbedded && hosting.error && <p role="alert" className="px-6 py-2 text-xs text-[color:var(--theme-fg-error,var(--color-red-200))]">{t("nowPlaying.transitionFailed")}</p>}
-      <div hidden={nowPlayingEmbedded} data-now-playing-player-bar>
+      <div hidden={nowPlayingEmbedded} className={interfaceMode === "appliance" ? "hidden" : ""} data-now-playing-player-bar>
       {playerNavigationError && (
         <div role="alert" className="flex items-center justify-between gap-4 border-t border-[color:var(--theme-border-soft,#383838)] bg-[var(--theme-surface-panel,#211D14)] px-6 py-2 text-xs text-[color:var(--theme-fg-accent,#D7AD52)]">
           <span>{t("player.navigationUnavailable")}</span>
@@ -3201,6 +3792,10 @@ export function App() {
       <PlayerBar
         interactionDisabled={sqliteMode && !isPlaybackAvailable}
         route={configuredSignalRoute(config)}
+        selectedOutputName={getRememberedAudioDeviceName(config?.alsa_device)}
+        onOpenAudioSettings={() => {
+          if (!configSaveInProgressRef.current) { setSettingsInitialPage("audio"); setShowSettings(true); }
+        }}
         status={presentationPlayback}
         onArtworkLoaded={(status, image) => {
           if (!status.plex_image) localPlaybackThumbnail.capture(status.current_media, image,
@@ -3280,7 +3875,8 @@ export function App() {
       )}
 
       <QueueDrawer
-        isOpen={showQueue && !nowPlayingEmbedded}
+        isOpen={queueTargets.drawer}
+        appliance={interfaceMode === "appliance"}
         onClose={() => setShowQueue(false)}
         status={presentationPlayback}
         artworkContext={queueArtwork}
@@ -3310,20 +3906,32 @@ export function App() {
           onSqliteVerifySource={verifySqliteSource}
           onSqliteReindexSource={reindexSqliteSource}
           onSqliteRemoveSource={removeSqliteSource}
+          onSqliteCatalogChanged={refreshSqliteCatalogAfterTrashCleanup}
           initialPage={settingsInitialPage}
+          interfaceMode={interfaceMode}
+          onInterfaceModeChange={changeInterfaceMode}
           initialDraft={localFoldersDraft}
           initialFolderOverlap={Boolean(localFoldersDraft)}
           equalizerAvailable={mpdHealth.state === "starting" ? null : fullMode && mpdHealth.state === "available"}
-          equalizerShared={configuredSignalRoute(config)?.mode === "shared"}
+          equalizerShared={equalizerShared}
+          coordinatedAudio={coordinatedAudio ? {
+            confirmed: coordinatedAudio.confirmed,
+            busy: audioModeBusy,
+            error: audioModeError,
+            config,
+            request: mode => void requestAudioMode(mode),
+          } : undefined}
           equalizerRuntime={playbackStatus.shared_dsp}
           audioRoute={playbackStatus.audio_route}
           onAudioRouteConfirmed={(projection, runtime: DspSnapshot) => {
             if (!acceptsAudioRouteGeneration(projection.generation, audioRouteGenerationRef.current)) return;
             audioRouteGenerationRef.current = projection.generation;
-            audioRouteSnapshotRef.current = projection;
+            const next = coordinatedAudio && !projection.coordinatedMode
+              ? { ...projection, coordinatedMode: { confirmed: null } } : projection;
+            audioRouteSnapshotRef.current = next;
             setPlaybackStatus(previous => ({
               ...previous,
-              audio_route: projection,
+              audio_route: next,
               shared_dsp: latestEqualizerSnapshot(runtime, previous.shared_dsp),
             }));
           }}

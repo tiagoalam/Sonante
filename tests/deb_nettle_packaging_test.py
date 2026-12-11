@@ -23,7 +23,10 @@ class DebianSystemNettleTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(base_bytes).hexdigest(), entries['ubuntu']['baseline_descriptor_sha256'])
         self.assertEqual(hashlib.sha256(target_bytes).hexdigest(), entries['ubuntu']['descriptor_sha256'])
         base, target = json.loads(base_bytes), json.loads(target_bytes)
-        self.assertEqual(base['binaries'], target['binaries'], 'MPD executables and hashes remain fixed')
+        self.assertEqual(base['binaries']['mpd-direct'], c.MPD_DIRECT_BASELINE_SHA256)
+        self.assertEqual(target['binaries']['mpd-direct'], c.MPD_DIRECT_DOP_SHA256)
+        for name in ('mpd-eq', 'camilladsp'):
+            self.assertEqual(base['binaries'][name], target['binaries'][name], name + ' identity remains fixed')
         self.assertEqual(base['resources']['mpd-direct']['lib/libnettle.so.8'],
                          base['resources']['mpd-eq']['lib/libnettle.so.8'])
         expected_added = {entry['runtime_path']: entry['library_sha256']
@@ -38,7 +41,10 @@ class DebianSystemNettleTests(unittest.TestCase):
         arch = self.inputs['packages']['arch']
         arch_base = json.loads(Path(arch['baseline_descriptor']).read_text())
         arch_target = json.loads(Path(arch['descriptor']).read_text())
-        self.assertEqual(arch_base['binaries'], arch_target['binaries'])
+        self.assertEqual(arch_base['binaries']['mpd-direct'], c.MPD_DIRECT_BASELINE_SHA256)
+        self.assertEqual(arch_target['binaries']['mpd-direct'], c.MPD_DIRECT_DOP_SHA256)
+        for name in ('mpd-eq', 'camilladsp'):
+            self.assertEqual(arch_base['binaries'][name], arch_target['binaries'][name])
         for runtime in ['mpd-direct', 'mpd-eq']:
             before, after = set(arch_base['resources'][runtime]), set(arch_target['resources'][runtime])
             self.assertEqual(before - after, set())
@@ -87,14 +93,18 @@ class DebianSystemNettleTests(unittest.TestCase):
             self.assertEqual(set(c.descriptor_files(target)),
                              {p.relative_to(runtime).as_posix() for p in runtime.rglob('*') if p.is_file()})
 
-    def test_fedora_descriptor_and_historical_arch_profile_remain_unchanged(self):
+    def test_fedora_descriptor_and_historical_arch_profile_keep_separate_identities(self):
         for variant in ['fedora']:
             entry = self.inputs['packages'][variant]
-            self.assertEqual(Path(entry['descriptor']).read_bytes(), Path(entry['baseline_descriptor']).read_bytes())
-            self.assertEqual(entry['descriptor_sha256'], entry['baseline_descriptor_sha256'])
+            base = json.loads(Path(entry['baseline_descriptor']).read_text())
+            target = json.loads(Path(entry['descriptor']).read_text())
+            self.assertEqual(base['binaries']['mpd-direct'], c.MPD_DIRECT_BASELINE_SHA256)
+            self.assertEqual(target['binaries']['mpd-direct'], c.MPD_DIRECT_DOP_SHA256)
+            for name in ('mpd-eq', 'camilladsp'):
+                self.assertEqual(base['binaries'][name], target['binaries'][name])
         pkgbuild = Path('sonante-arch/PKGBUILD').read_text()
-        self.assertIn('install -m644 packaging/arch-private-runtimes.json packaging/private-runtimes.json', pkgbuild)
-        historical = Path('packaging/qualified-0.5.4/ubuntu-arch.runtime.json')
+        self.assertIn('tauri -- build --features arch-runtime-profile --no-bundle', pkgbuild)
+        historical = Path('packaging/qualified-0.5.4/historical/ubuntu-arch.runtime.json')
         self.assertEqual(hashlib.sha256(historical.read_bytes()).hexdigest(),
                          self.inputs['packages']['arch']['baseline_descriptor_sha256'])
         stage_spec = importlib.util.spec_from_file_location('stage_private_runtimes', 'scripts/stage-private-runtimes.py')

@@ -15,7 +15,30 @@ test("only local-folder-only Save transfers ownership to App before closing", ()
 });
 
 test("App keeps local Save pending and confirms success only after backend completion", () => {
-  assert.match(app, /if \(configSaveInProgressRef\.current\) return false/);
+  const admissionSource = app.slice(app.indexOf("const beginConfigSave ="), app.indexOf("const finishConfigSave ="));
+  const admissionJs = ts.transpileModule(admissionSource, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
+  const configSaveInProgressRef = { current: false }, audioModeBusyRef = { current: false };
+  const configSaveGenerationRef = { current: 0 };
+  let queuePending = false;
+  const events = [];
+  const deps = { configSaveInProgressRef, audioModeBusyRef, configSaveGenerationRef,
+    queueClearFlowRef: { current: { isPending: () => queuePending } },
+    localAlbumCatalog: { setSaveBlocked: value => events.push(["blocked", value]) },
+    setConfigSavePhase: value => events.push(["phase", value]),
+    setConfigSaveNotice: value => events.push(["notice", value]),
+  };
+  const begin = new Function(...Object.keys(deps), `${admissionJs}; return beginConfigSave;`)(...Object.values(deps));
+  audioModeBusyRef.current = true;
+  assert.equal(begin("local"), false);
+  audioModeBusyRef.current = false;
+  queuePending = true;
+  assert.equal(begin("local"), false);
+  queuePending = false;
+  assert.deepEqual(events, []);
+  assert.equal(begin("local"), true);
+  assert.equal(begin("local"), false);
+  assert.equal(configSaveGenerationRef.current, 1);
+  assert.deepEqual(events, [["blocked", true], ["phase", "local"], ["notice", null]]);
   assert.match(app, /response\.status === "accepted"\) \{\s*queueClearFlowRef\.current\.accepted\(response\.operation\.id\);\s*monitor\.accepted\(response\.operation\);\s*\} else/);
   assert.doesNotMatch(app, /setConfig\(nextConfig\)/);
   assert.match(app, /operation\.phase === "completed"[\s\S]*?await configService\.getConfig\(\)[\s\S]*?setConfigSaveNotice\(operation\.coverage\?\.outcome === "partial" \? null : \{ kind: "success" \}\)/);

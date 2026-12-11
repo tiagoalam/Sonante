@@ -1,0 +1,73 @@
+name: Build and preflight Jammy distribution images
+
+on:
+  push:
+    branches: [test/jammy-0.8.2-images]
+    paths:
+      - '.github/workflows/build-jammy-distribution-images.yml'
+      - 'ci/images/jammy-amd64/**'
+      - 'scripts/ci-distribution.py'
+      - 'scripts/ci-distribution.sh'
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  images:
+    if: github.repository == 'tiagoalam/Sonante'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RECIPE: ci/images/jammy-amd64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare reviewed inputs for both preflights
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/sonante-jammy"
+          mkdir -p "$work/rpm" "$work/deb"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 900 --max-filesize 1073741824 \
+            https://github.com/tiagoalam/Sonante/releases/download/ci-inputs-0.8.2-rpm-x86_64/rpm-x86_64-inputs.tar \
+            -o "$work/rpm.tar"
+          printf '%s  %s\n' 57799c2f04693a5028fa54ce62cfdc06c0a09ccb68d2513826eafb4ed6cd98e0 "$work/rpm.tar" | sha256sum -c
+          python3 scripts/ci-distribution.py unpack "$work/rpm.tar" "$work/rpm/inputs"
+          rm "$work/rpm.tar"
+          bash "$RECIPE/prepare-deb-inputs.sh" "$work/rpm/inputs" "$work/deb.tar"
+          printf '%s  %s\n' 15dbb37d327622b2635558d1202e2310a9ccd2eff5ba4f2401c076bf064cede7 "$work/deb.tar" | sha256sum -c
+          python3 scripts/ci-distribution.py unpack "$work/deb.tar" "$work/deb/inputs"
+          rm "$work/deb.tar"
+      - name: Build common Ubuntu 22.04 image
+        id: build
+        run: docker buildx build --load --platform linux/amd64 -t sonante-jammy:build -f "$RECIPE/Dockerfile.build" .
+      - name: Preflight DEB amd64
+        run: |
+          docker run --rm -e RUNNER_UID="$(id -u)" -e RUNNER_GID="$(id -g)" \
+            -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/sonante-jammy/deb:/work" -w /repo sonante-jammy:build \
+            bash scripts/ci-distribution.sh preflight-only deb-amd64 "$GITHUB_SHA"
+      - name: Preflight RPM x86_64
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          docker run --rm -e RUNNER_UID="$(id -u)" -e RUNNER_GID="$(id -g)" \
+            -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/sonante-jammy/rpm:/work" -w /repo sonante-jammy:build \
+            bash scripts/ci-distribution.sh preflight-only rpm-x86_64 "$GITHUB_SHA"
+      - name: Build independent installation images
+        run: |
+          set -euo pipefail
+          for kind in deb-test rpm-test; do
+            docker buildx build --load --platform linux/amd64 -t "sonante-jammy:$kind" -f "$RECIPE/Dockerfile.$kind" .
+          done
+      - name: Publish validated build and installation image pins
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for kind in build deb-test rpm-test; do
+            ref="ghcr.io/tiagoalam/sonante-jammy-amd64-$kind:ci-$GITHUB_SHA-$GITHUB_RUN_ID"
+            docker tag "sonante-jammy:$kind" "$ref"
+            docker push "$ref"
+            docker image inspect "$ref" --format '{{index .RepoDigests 0}}' >> "$GITHUB_STEP_SUMMARY"
+          done

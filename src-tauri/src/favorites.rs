@@ -185,13 +185,65 @@ impl FavoriteAlbum {
         album: FavoriteAlbum,
         config: &AppConfig,
     ) -> Result<bool, String> {
-        Self::toggle_at_path(&Self::favorites_file_path(), album, config)
+        Self::toggle_at_path_guarded(&Self::favorites_file_path(), album, config, || true)
     }
 
+    pub(crate) fn set_guarded(
+        album: FavoriteAlbum,
+        enabled: bool,
+        config: &AppConfig,
+        current: impl Fn() -> bool,
+    ) -> Result<bool, String> {
+        Self::set_at_path_guarded(&Self::favorites_file_path(), album, enabled, config, current)
+    }
+
+    fn set_at_path_guarded(
+        path: &Path,
+        mut album: FavoriteAlbum,
+        enabled: bool,
+        config: &AppConfig,
+        current: impl Fn() -> bool,
+    ) -> Result<bool, String> {
+        let clean_id = album.id.trim().to_string();
+        if clean_id.is_empty() {
+            return Err("ID do álbum inválido".to_string());
+        }
+        album.sanitize_artwork(config.plex_server_id.as_deref());
+        let mut list = Self::load_all_from_path(path, Some(config))?;
+        let existing = list.iter().position(|item| item.id == clean_id && item.source == album.source);
+        if enabled {
+            if existing.is_some() {
+                return if current() { Ok(true) } else { Err("REMOTE_CHANGED".into()) };
+            }
+            album.id = clean_id;
+            if album.source == "local" {
+                album.exists = local_favorite_exists(&album, config)?;
+            }
+            list.push(album);
+        } else if let Some(index) = existing {
+            list.remove(index);
+        } else {
+            return if current() { Ok(false) } else { Err("REMOTE_CHANGED".into()) };
+        }
+        if !current() { return Err("REMOTE_CHANGED".into()); }
+        Self::save_all_to_path(path, &list)?;
+        Ok(enabled)
+    }
+
+    #[cfg(test)]
     fn toggle_at_path(
+        path: &Path,
+        album: FavoriteAlbum,
+        config: &AppConfig,
+    ) -> Result<bool, String> {
+        Self::toggle_at_path_guarded(path, album, config, || true)
+    }
+
+    fn toggle_at_path_guarded(
         path: &Path,
         mut album: FavoriteAlbum,
         config: &AppConfig,
+        current: impl Fn() -> bool,
     ) -> Result<bool, String> {
         let clean_id = album.id.trim().to_string();
         if clean_id.is_empty() {
@@ -204,6 +256,7 @@ impl FavoriteAlbum {
 
         if let Some(idx) = exists_index {
             list.remove(idx);
+            if !current() { return Err("REMOTE_CHANGED".into()); }
             Self::save_all_to_path(path, &list)?;
             Ok(false)
         } else {
@@ -213,6 +266,7 @@ impl FavoriteAlbum {
                 new_fav.exists = local_favorite_exists(&new_fav, config)?;
             }
             list.push(new_fav);
+            if !current() { return Err("REMOTE_CHANGED".into()); }
             Self::save_all_to_path(path, &list)?;
             Ok(true)
         }
@@ -286,6 +340,22 @@ mod tests {
         assert_eq!(FavoriteAlbum::load_all_from_path(&path, Some(&config)).unwrap().len(), 2);
         assert!(!FavoriteAlbum::toggle_at_path(&path, second, &config).unwrap());
         assert_eq!(FavoriteAlbum::load_all_from_path(&path, Some(&config)).unwrap().len(), 1);
+        remove_test_path(&path);
+    }
+
+    #[test]
+    fn guarded_set_is_idempotent_and_refuses_revoked_write() {
+        let path = test_path();
+        let config = config_with_server();
+        let favorite = plain_favorite();
+        assert!(FavoriteAlbum::set_at_path_guarded(&path, favorite.clone(), true, &config, || true).unwrap());
+        let after_add = fs::read(&path).unwrap();
+        assert!(FavoriteAlbum::set_at_path_guarded(&path, favorite.clone(), true, &config, || true).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), after_add);
+        assert!(!FavoriteAlbum::set_at_path_guarded(&path, favorite.clone(), false, &config, || true).unwrap());
+        let empty = fs::read(&path).unwrap();
+        assert!(FavoriteAlbum::set_at_path_guarded(&path, favorite, true, &config, || false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), empty);
         remove_test_path(&path);
     }
 

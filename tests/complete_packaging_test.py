@@ -30,6 +30,12 @@ def archive_bytes(entries):
 
 
 class CompletePackagingTests(unittest.TestCase):
+    def assert_direct_upgrade_only(self, baseline, target):
+        self.assertEqual(baseline['binaries']['mpd-direct'], c.MPD_DIRECT_BASELINE_SHA256)
+        self.assertEqual(target['binaries']['mpd-direct'], c.MPD_DIRECT_DOP_SHA256)
+        for name in ('mpd-eq', 'camilladsp'):
+            self.assertEqual(baseline['binaries'][name], target['binaries'][name])
+
     def test_final_rpm_keeps_wireplumber_as_a_weak_dependency(self):
         base_requires = {
             'rpmlib(CompressedFileNames) <= 3.0.4-1',
@@ -90,7 +96,7 @@ class CompletePackagingTests(unittest.TestCase):
         ubuntu = inputs['packages']['ubuntu']
         baseline = json.loads(Path(ubuntu['baseline_descriptor']).read_text())
         target = json.loads(Path(ubuntu['descriptor']).read_text())
-        self.assertEqual(baseline['binaries'], target['binaries'])
+        self.assert_direct_upgrade_only(baseline, target)
         self.assertEqual(set(baseline['resources']['mpd-direct']) - set(target['resources']['mpd-direct']), {'lib/libnettle.so.8'})
         self.assertEqual(set(baseline['resources']['mpd-eq']) - set(target['resources']['mpd-eq']), {'lib/libnettle.so.8'})
         expected_compatibility = {
@@ -101,27 +107,192 @@ class CompletePackagingTests(unittest.TestCase):
             entry = inputs['packages'][variant]
             base = json.loads(Path(entry['baseline_descriptor']).read_text())
             new = json.loads(Path(entry['descriptor']).read_text())
-            self.assertEqual(base['binaries'], new['binaries'])
+            self.assert_direct_upgrade_only(base, new)
             for runtime in ['mpd-direct', 'mpd-eq']:
                 self.assertEqual({name: new['resources'][runtime][name] for name in expected_compatibility},
                                  expected_compatibility)
         fedora = inputs['packages']['fedora']
-        self.assertEqual(Path(fedora['descriptor']).read_bytes(), Path(fedora['baseline_descriptor']).read_bytes())
-        self.assertEqual(len(inputs['sources']), 6)
+        fedora_base = json.loads(Path(fedora['baseline_descriptor']).read_text())
+        fedora_target = json.loads(Path(fedora['descriptor']).read_text())
+        self.assert_direct_upgrade_only(fedora_base, fedora_target)
+        self.assertEqual(len(inputs['sources']), 7)
+        source_sidecar = next(entry for entry in inputs['sources']
+                              if entry['filename'] == c.DOP_SOURCE_SIDECAR['filename'])
+        self.assertEqual(source_sidecar, c.DOP_SOURCE_SIDECAR)
         self.assertEqual(inputs['sources_by_variant'], {
-            'ubuntu': ['runtime-source-materials-consumer-clock.tar.zst',
+            'ubuntu': [c.DOP_SOURCE_SIDECAR['filename'],
                        'libshout3_2.4.5-1build3_amd64.deb',
                        'libssh2-1_1.10.0-3ubuntu0.1_amd64.deb',
                        'libsndio7.0_1.8.1-1.1_amd64.deb',
                        'libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb'],
-            'fedora': ['runtime-source-materials-consumer-clock.tar.zst',
+            'fedora': [c.DOP_SOURCE_SIDECAR['filename'],
                        'fedora-compat-source-materials-20261020.3.tar.zst'],
-            'arch': ['runtime-source-materials-consumer-clock.tar.zst',
+            'arch': [c.DOP_SOURCE_SIDECAR['filename'],
                      'libshout3_2.4.5-1build3_amd64.deb',
                      'libssh2-1_1.10.0-3ubuntu0.1_amd64.deb',
                      'libsndio7.0_1.8.1-1.1_amd64.deb',
                      'libtheora0_1.1.1+dfsg.1-15ubuntu4_amd64.deb'],
         })
+        self.assertEqual({name: inputs['packages'][name]['runtime_payload_manifest']
+                          for name in c.VARIANTS}, {
+            'ubuntu': 'packaging/qualified-0.5.4/ubuntu.payload.json',
+            'arch': 'packaging/qualified-0.5.4/arch.payload.json',
+            'fedora': 'packaging/qualified-0.5.4/fedora.payload.json',
+        })
+        for variant,entry in inputs['packages'].items():
+            payload_path=Path(entry['runtime_payload_manifest'])
+            payload=json.loads(payload_path.read_text())
+            self.assertEqual(hashlib.sha256(payload_path.read_bytes()).hexdigest(),
+                             entry['runtime_payload_manifest_sha256'])
+            target=json.loads(Path(entry['descriptor']).read_text())
+            runtime_files=c.descriptor_files(Path(entry['descriptor']).read_bytes())
+            for name,sha in runtime_files.items():
+                item=payload[c.RUNTIME+name]
+                self.assertEqual(item['sha256'],sha)
+                self.assertEqual(item['mode'],0o755 if name in target['binaries'] else 0o644)
+            self.assertEqual(len(payload),{'ubuntu':178,'arch':179,'fedora':174}[variant])
+            self.assertEqual(payload['usr/lib/sonante/runtimes/v1/mpd-direct']['sha256'],
+                             c.MPD_DIRECT_DOP_SHA256)
+
+    def test_dop_source_sidecar_is_supplied_from_the_verified_runtime_bundle(self):
+        with tempfile.TemporaryDirectory(prefix='sonante-runtime-sidecar-') as tmp:
+            root = Path(tmp)
+            bundles, inputs = root / 'bundles', root / 'inputs'
+            bundles.mkdir(); inputs.mkdir()
+            payload = b'prepared source sidecar fixture'
+            pin = {'filename': 'runtime-source-materials-consumer-clock-dop-tail.tar.zst',
+                   'sha256': hashlib.sha256(payload).hexdigest(), 'bytes': len(payload),
+                   'delivery': 'private-runtime-bundle'}
+            sidecar = bundles / pin['filename']
+            sidecar.write_bytes(payload)
+            with patch.object(c, 'DOP_SOURCE_SIDECAR', pin):
+                self.assertTrue(c.approved_input(pin))
+                c.fetch_input(pin, inputs, bundles)
+                self.assertEqual((inputs / pin['filename']).read_bytes(), payload)
+                self.assertEqual(c.source_material_records([pin]), [pin])
+                invalid = {**pin, 'sha256': '0' * 64}
+                with self.assertRaisesRegex(ValueError, 'Unapproved runtime input'):
+                    c.fetch_input(invalid, root / 'other-inputs', bundles)
+
+    def test_final_runtime_inventory_uses_the_sidecar_pinned_by_the_candidate_bundle(self):
+        with tempfile.TemporaryDirectory(prefix='sonante-runtime-inventory-') as tmp:
+            root = Path(tmp)
+            package_stage = root / 'package-stage'
+            candidate_stage = root / 'candidate-stage'
+            package_inventory = package_stage / 'usr/share/doc/sonante/runtime-inventory.json'
+            candidate_inventory = candidate_stage / 'usr/share/doc/sonante/runtime-inventory.json'
+            package_inventory.parent.mkdir(parents=True)
+            candidate_inventory.parent.mkdir(parents=True)
+            package_inventory.write_text(json.dumps({
+                'system_libraries': [], 'arch_packages': [],
+                'source_sidecar': {'filename': 'old.tar.zst', 'sha256': '1' * 64, 'bytes': 1},
+            }))
+            candidate_sidecar = {'filename': c.DOP_SOURCE_SIDECAR['filename'],
+                                 'sha256': c.DOP_SOURCE_SIDECAR['sha256'],
+                                 'bytes': c.DOP_SOURCE_SIDECAR['bytes']}
+            candidate_inventory.write_text(json.dumps({'source_sidecar': candidate_sidecar}))
+            descriptor = json.dumps({'binaries': {'mpd-direct': c.MPD_DIRECT_DOP_SHA256,
+                                                   'mpd-eq': '2' * 64,
+                                                   'camilladsp': '3' * 64}}).encode()
+            files = {}
+            c.update_runtime_inventory(package_stage, files, 'fedora', [], descriptor,
+                                       candidate_stage)
+            result = json.loads(package_inventory.read_text())
+            self.assertEqual(result['source_sidecar'], candidate_sidecar)
+            self.assertEqual(result['runtime_sha256']['mpd-direct'], c.MPD_DIRECT_DOP_SHA256)
+            self.assertEqual(files['usr/share/doc/sonante/runtime-inventory.json']['sha256'],
+                             hashlib.sha256(package_inventory.read_bytes()).hexdigest())
+
+    def test_runtime_payload_manifest_checks_exact_files_and_byte_pins(self):
+        with tempfile.TemporaryDirectory(prefix='sonante-runtime-payload-') as tmp:
+            stage=Path(tmp)
+            runtime=stage/c.RUNTIME
+            runtime.mkdir(parents=True)
+            binary=b'fixture direct runtime'
+            descriptor=json.dumps({'schema':2,'install_root':'/'+c.RUNTIME.rstrip('/'),
+                'binaries':{'mpd-direct':hashlib.sha256(binary).hexdigest()},'resources':{}}).encode()
+            (runtime/'manifest.json').write_bytes(descriptor)
+            (runtime/'mpd-direct').write_bytes(binary)
+            license_path=stage/'usr/share/licenses/sonante/runtimes/mpd-direct/COPYING'
+            license_path.parent.mkdir(parents=True);license_path.write_bytes(b'fixture license')
+            docs=stage/'usr/share/doc/sonante';docs.mkdir(parents=True)
+            for name,data in [('PRIVATE_RUNTIME_SOURCES.txt',b'sources'),('runtime-inventory.json',b'inventory')]:
+                (docs/name).write_bytes(data)
+            paths=[c.RUNTIME+'manifest.json',c.RUNTIME+'mpd-direct',
+                   'usr/share/licenses/sonante/runtimes/mpd-direct/COPYING',
+                   'usr/share/doc/sonante/PRIVATE_RUNTIME_SOURCES.txt',
+                   'usr/share/doc/sonante/runtime-inventory.json']
+            payload={name:{'sha256':c.digest(stage/name),'bytes':(stage/name).stat().st_size,
+                           'mode':(stage/name).stat().st_mode&0o7777} for name in paths}
+            c.verify_runtime_payload_manifest(stage,descriptor,payload)
+            payload['usr/share/doc/sonante/runtime-inventory.json']['mode']=0o600
+            with self.assertRaisesRegex(ValueError,'Runtime payload manifest hash/size/mode mismatch'):
+                c.verify_runtime_payload_manifest(stage,descriptor,payload)
+            payload['usr/share/doc/sonante/runtime-inventory.json']['mode']=0o644
+            payload['usr/share/doc/sonante/runtime-inventory.json']['bytes']+=1
+            with self.assertRaisesRegex(ValueError,'Runtime payload manifest hash/size/mode mismatch'):
+                c.verify_runtime_payload_manifest(stage,descriptor,payload)
+            payload['usr/share/doc/sonante/runtime-inventory.json']['bytes']-=1
+            payload['usr/share/doc/sonante/PRIVATE_RUNTIME_SOURCES.txt']['sha256']='0'*64
+            with self.assertRaisesRegex(ValueError,'Runtime payload manifest hash/size/mode mismatch'):
+                c.verify_runtime_payload_manifest(stage,descriptor,payload)
+            payload['usr/share/doc/sonante/PRIVATE_RUNTIME_SOURCES.txt']['sha256']=c.digest(
+                stage/'usr/share/doc/sonante/PRIVATE_RUNTIME_SOURCES.txt')
+            notice=stage/'usr/share/doc/sonante/PRIVATE_RUNTIME_SOURCES.txt'
+            notice_bytes=notice.read_bytes(); notice.write_bytes(b'altered source notice')
+            with self.assertRaisesRegex(ValueError,'hash/size/mode mismatch'):
+                c.verify_runtime_payload_manifest(stage,descriptor,payload)
+            notice.write_bytes(notice_bytes)
+            binary=stage/c.RUNTIME/'mpd-direct'
+            binary_bytes=binary.read_bytes(); binary.write_bytes(b'altered runtime')
+            with self.assertRaisesRegex(ValueError,'hash/size/mode mismatch'):
+                c.verify_runtime_payload_manifest(stage,descriptor,payload)
+            binary.write_bytes(binary_bytes)
+
+    def test_runtime_payload_manifest_accepts_only_regenerated_final_docs(self):
+        with tempfile.TemporaryDirectory(prefix='sonante-runtime-final-payload-') as tmp:
+            root=Path(tmp); descriptor=json.dumps({'schema':2,'install_root':'/'+c.RUNTIME.rstrip('/'),
+                'binaries':{'mpd-direct':hashlib.sha256(b'approved runtime').hexdigest()},'resources':{}}).encode()
+            baseline_inventory=json.dumps({'system_libraries':[],'arch_packages':[],
+                'source_sidecar':{'filename':'sources.tar.zst','sha256':'a'*64,'bytes':12}}).encode()
+            final_notice=b'approved runtime source notice\n'
+            stages={}
+            for name in ('actual','expected'):
+                stage=root/name; stages[name]=stage
+                runtime=stage/c.RUNTIME; runtime.mkdir(parents=True)
+                (runtime/'manifest.json').write_bytes(descriptor)
+                (runtime/'mpd-direct').write_bytes(b'approved runtime')
+                (runtime/'mpd-direct').chmod(0o755)
+                license_path=stage/'usr/share/licenses/sonante/runtimes/mpd-direct/COPYING'
+                license_path.parent.mkdir(parents=True); license_path.write_bytes(b'approved license')
+                docs=stage/'usr/share/doc/sonante'; docs.mkdir(parents=True)
+                (docs/'PRIVATE_RUNTIME_SOURCES.txt').write_bytes(b'old package notice\n')
+                (docs/'runtime-inventory.json').write_bytes(baseline_inventory)
+            c.update_runtime_inventory(stages['expected'],{},'ubuntu',[],descriptor)
+            expected_inventory=(stages['expected']/'usr/share/doc/sonante/runtime-inventory.json').read_bytes()
+            stage=stages['actual']; payload={}
+            for rel,data,mode in [
+                (c.RUNTIME+'manifest.json',descriptor,0o644),
+                (c.RUNTIME+'mpd-direct',b'approved runtime',0o755),
+                ('usr/share/licenses/sonante/runtimes/mpd-direct/COPYING',b'approved license',0o644),
+                ('usr/share/doc/sonante/PRIVATE_RUNTIME_SOURCES.txt',final_notice,0o644),
+                ('usr/share/doc/sonante/runtime-inventory.json',expected_inventory,0o644),
+            ]:
+                payload[rel]={'sha256':hashlib.sha256(data).hexdigest(),'bytes':len(data),'mode':mode}
+            with self.assertRaisesRegex(ValueError,'Runtime payload manifest hash/size/mode mismatch'):
+                c.verify_runtime_payload_manifest(stage,descriptor,payload)
+            c.update_runtime_inventory(stage,{},'ubuntu',[],descriptor)
+            notice=stage/'usr/share/doc/sonante/PRIVATE_RUNTIME_SOURCES.txt'
+            notice.write_bytes(final_notice); notice.chmod(0o644)
+            c.verify_runtime_payload_manifest(stage,descriptor,payload)
+            notice.write_bytes(b'altered final notice')
+            with self.assertRaisesRegex(ValueError,'Runtime payload manifest hash/size/mode mismatch'):
+                c.verify_runtime_payload_manifest(stage,descriptor,payload)
+            notice.write_bytes(final_notice)
+            inventory=stage/'usr/share/doc/sonante/runtime-inventory.json'
+            inventory.write_bytes(inventory.read_bytes()+b'altered')
+            with self.assertRaisesRegex(ValueError,'Runtime payload manifest hash/size/mode mismatch'):
+                c.verify_runtime_payload_manifest(stage,descriptor,payload)
 
     def test_variant_selection_defaults_to_all_and_rejects_duplicates_or_unknowns(self):
         self.assertEqual(c.selected_variants(None), ['ubuntu', 'fedora', 'arch'])
@@ -129,6 +300,48 @@ class CompletePackagingTests(unittest.TestCase):
         for request in (['ubuntu', 'ubuntu'], ['unknown']):
             with self.subTest(request=request), self.assertRaises(ValueError):
                 c.selected_variants(request)
+
+    def test_runtime_profile_allows_only_the_homologated_direct_upgrade(self):
+        baseline = json.dumps({
+            'schema': 2, 'install_root': '/' + c.RUNTIME.rstrip('/'),
+            'binaries': {'mpd-direct': c.MPD_DIRECT_BASELINE_SHA256,
+                         'mpd-eq': '1' * 64, 'camilladsp': '2' * 64},
+            'resources': {},
+        }).encode()
+        target_value = json.loads(baseline)
+        target_value['binaries']['mpd-direct'] = c.MPD_DIRECT_DOP_SHA256
+        target = json.dumps(target_value).encode()
+        with tempfile.TemporaryDirectory(prefix='sonante-runtime-upgrade-') as tmp:
+            root = Path(tmp)
+            runtime = root / c.RUNTIME
+            runtime.mkdir(parents=True)
+            (runtime / 'manifest.json').write_bytes(baseline)
+            (runtime / 'mpd-direct').write_bytes(b'old direct')
+            files = {c.RUNTIME + 'manifest.json': {'sha256': hashlib.sha256(baseline).hexdigest(),
+                     'bytes': len(baseline), 'mode': 0o644},
+                     c.RUNTIME + 'mpd-direct': {'sha256': hashlib.sha256(b'old direct').hexdigest(),
+                     'bytes': len(b'old direct'), 'mode': 0o755}}
+            candidate = root / 'candidate-mpd-direct'
+            candidate.write_bytes(b'homologated direct')
+            rows = [{'filename': 'runtime-source-materials.tar.zst', 'sha256': '3' * 64,
+                     'bytes': 123}]
+            with patch.object(c, 'verify_runtime'), \
+                    patch.object(c, 'verify_runtime_candidate_bundle', return_value=candidate) as verify:
+                c.reconcile_runtime_profile(root, files, 'fedora', baseline, target,
+                                            runtime_candidate=root / 'fedora', source_rows=rows)
+            verify.assert_called_once_with(root / 'fedora', target, rows)
+            self.assertEqual((runtime / 'mpd-direct').read_bytes(), b'homologated direct')
+            self.assertEqual(files[c.RUNTIME + 'mpd-direct']['sha256'], hashlib.sha256(b'homologated direct').hexdigest())
+
+            unrelated = json.loads(target)
+            unrelated['binaries']['mpd-direct'] = '4' * 64
+            with patch.object(c, 'verify_runtime'), \
+                    patch.object(c, 'verify_runtime_candidate_bundle') as verify:
+                with self.assertRaisesRegex(ValueError, 'Unapproved MPD Direct identity transition'):
+                    c.reconcile_runtime_profile(root, files, 'fedora', baseline,
+                                                json.dumps(unrelated).encode(),
+                                                runtime_candidate=root / 'fedora', source_rows=rows)
+            verify.assert_not_called()
 
     def test_platform_inputs_are_independent_and_keep_only_required_source_materials(self):
         runtime = {'filename': 'runtime.tar.zst'}
@@ -344,7 +557,7 @@ class CompletePackagingTests(unittest.TestCase):
         self.assertIn("options=('!debug' '!lto')", recipe)
         self.assertNotIn('openssl>=4.0.0', recipe)
         self.assertIn("'libbsd'", recipe)
-        self.assertIn('packaging/arch-private-runtimes.json packaging/private-runtimes.json', recipe)
+        self.assertIn('tauri -- build --features arch-runtime-profile --no-bundle', recipe)
         build = Path('scripts/prepare-arch-abi-build.sh').read_text()
         self.assertIn("snapshot='2026/07/24'", build)
         self.assertIn('--ignore=archlinux-keyring', build)
@@ -500,6 +713,7 @@ class CompletePackagingTests(unittest.TestCase):
             application = binary.read_bytes() + descriptor
             arch_application = binary.read_bytes() + baseline_descriptor
             sources = {'LICENSE': b'fixture license', 'AUTHORS': b'fixture authors', 'THIRD_PARTY_NOTICES': b'fixture notices',
+                       'packaging/PRIVATE_RUNTIME_SOURCES.txt': b'fixture runtime source notice',
                        'sonante-arch/sonante.desktop': b'fixture desktop',
                        **{'src-tauri/icons/' + name: b'fixture icon' for name in ['32x32.png', '128x128.png', '128x128@2x.png', 'icon.png']}}
             for name, data in sources.items():
@@ -515,12 +729,36 @@ class CompletePackagingTests(unittest.TestCase):
                      **{c.RUNTIME + name: b'fixture runtime' for name in ['mpd-direct', 'mpd-eq', 'camilladsp']},
                      'usr/share/licenses/sonante/LICENSE': b'old fixture license',
                      'usr/share/doc/sonante/AUTHORS': b'old authors', 'usr/share/doc/sonante/THIRD_PARTY_NOTICES': b'old notices',
+                     'usr/share/doc/sonante/PRIVATE_RUNTIME_SOURCES.txt': b'old runtime source notice',
                      'usr/share/doc/sonante/RELEASE-BUILD.json': b'{}',
                      'usr/share/doc/sonante/runtime-inventory.json': json.dumps({'distribution_ready': True, 'source_trees_installed': False, 'source_sidecar': sidecar,
                          'system_libraries': [], 'arch_packages': []}).encode(),
                      'usr/share/applications/sonante.desktop': b'old desktop',
                      **{'usr/share/icons/hicolor/' + size + '/apps/sonante.png': b'old icon'
                         for size in ['32x32', '128x128', '256x256', '512x512']}}
+            expected_inventory_stage = root / 'expected-inventory-stage'
+            expected_inventory_path = expected_inventory_stage / 'usr/share/doc/sonante/runtime-inventory.json'
+            expected_inventory_path.parent.mkdir(parents=True)
+            expected_inventory_path.write_bytes(files['usr/share/doc/sonante/runtime-inventory.json'])
+            expected_inventory_path.chmod(0o644)
+            c.update_runtime_inventory(expected_inventory_stage, {}, 'ubuntu', [], descriptor)
+            runtime_payload_files = {
+                c.RUNTIME + 'manifest.json': descriptor,
+                **{c.RUNTIME + name: b'fixture runtime'
+                   for name in ['mpd-direct', 'mpd-eq', 'camilladsp']},
+                'usr/share/doc/sonante/PRIVATE_RUNTIME_SOURCES.txt': sources['packaging/PRIVATE_RUNTIME_SOURCES.txt'],
+                'usr/share/doc/sonante/runtime-inventory.json': expected_inventory_path.read_bytes(),
+            }
+            base_inventory_sha256 = hashlib.sha256(files['usr/share/doc/sonante/runtime-inventory.json']).hexdigest()
+            runtime_payload_manifest = {
+                name: {'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data),
+                       'mode': (0o755 if name in {c.RUNTIME + executable
+                                                for executable in ['mpd-direct', 'mpd-eq', 'camilladsp']}
+                                else 0o644)}
+                for name, data in runtime_payload_files.items()
+            }
+            runtime_payload_manifest_bytes = json.dumps(runtime_payload_manifest, sort_keys=True).encode()
+            (source / 'packaging/runtime-payload.json').write_bytes(runtime_payload_manifest_bytes)
             def make_deb(path, version, contents):
                 stage = root / (path.name + '-stage')
                 stage.mkdir()
@@ -547,7 +785,9 @@ class CompletePackagingTests(unittest.TestCase):
             entry = {'filename': base.name, 'bytes': base.stat().st_size, 'sha256': c.digest(base), 'payload_files': len(files),
                      'descriptor': 'packaging/runtime.json', 'descriptor_sha256': hashlib.sha256(descriptor).hexdigest(),
                      'baseline_descriptor': 'packaging/runtime-baseline.json',
-                     'baseline_descriptor_sha256': hashlib.sha256(baseline_descriptor).hexdigest()}
+                     'baseline_descriptor_sha256': hashlib.sha256(baseline_descriptor).hexdigest(),
+                     'runtime_payload_manifest': 'packaging/runtime-payload.json',
+                     'runtime_payload_manifest_sha256': hashlib.sha256(runtime_payload_manifest_bytes).hexdigest()}
             identity = {'version': '0.5.6', 'commit': 'b' * 40, 'tree': 'c' * 40, 'epoch': 1}
             with patch.object(c, 'ROOT', source):
                 receipt = c.assemble('ubuntu', {'packages': {'ubuntu': entry}, 'sources': [sidecar]}, candidates, tasks, output, identity, '1')
@@ -560,6 +800,8 @@ class CompletePackagingTests(unittest.TestCase):
             self.assertEqual(payload[c.RUNTIME + 'mpd-direct']['sha256'], pin)
             self.assertEqual(payload[c.RUNTIME + 'manifest.json']['sha256'], hashlib.sha256(descriptor).hexdigest())
             self.assertEqual(payload['usr/share/licenses/sonante/LICENSE']['sha256'], hashlib.sha256(sources['LICENSE']).hexdigest())
+            self.assertEqual(payload['usr/share/doc/sonante/PRIVATE_RUNTIME_SOURCES.txt']['sha256'],
+                             hashlib.sha256(sources['packaging/PRIVATE_RUNTIME_SOURCES.txt']).hexdigest())
             self.assertEqual(c.run('dpkg-deb', '-f', package, 'Version').strip(), '0.5.6-1')
             self.assertIn('libnettle8 | libnettle8t64', c.run('dpkg-deb', '-f', package, 'Depends'))
             extracted = root / 'deb-extracted'
@@ -569,6 +811,12 @@ class CompletePackagingTests(unittest.TestCase):
             inventory = json.loads((extracted / 'usr/share/doc/sonante/runtime-inventory.json').read_text())
             self.assertIn('libnettle.so.8', inventory['system_libraries'])
             self.assertIn('nettle', inventory['arch_packages'])
+            self.assertEqual(payload['usr/share/doc/sonante/runtime-inventory.json']['sha256'],
+                             hashlib.sha256((extracted / 'usr/share/doc/sonante/runtime-inventory.json').read_bytes()).hexdigest())
+            self.assertEqual(payload['usr/share/doc/sonante/runtime-inventory.json']['sha256'],
+                             runtime_payload_manifest['usr/share/doc/sonante/runtime-inventory.json']['sha256'])
+            self.assertNotEqual(payload['usr/share/doc/sonante/runtime-inventory.json']['sha256'],
+                                base_inventory_sha256)
             c.verify_deb_controls(package)
 
             # The Arch result is also encoded and reread, including directory entries and its actual glibc floor.
@@ -596,6 +844,8 @@ class CompletePackagingTests(unittest.TestCase):
             arch_entry = {**entry, 'filename': arch_base.name, 'bytes': arch_base.stat().st_size, 'sha256': c.digest(arch_base),
                           'descriptor': 'packaging/runtime-baseline.json',
                           'descriptor_sha256': hashlib.sha256(baseline_descriptor).hexdigest()}
+            arch_entry.pop('runtime_payload_manifest')
+            arch_entry.pop('runtime_payload_manifest_sha256')
             with patch.object(c, 'ROOT', source):
                 arch_tasks, arch_output = root / 'arch-build', root / 'arch-output'
                 arch_tasks.mkdir()

@@ -19,6 +19,7 @@ const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 static NEXT_TRACE: AtomicU64 = AtomicU64::new(1);
 static NEXT_EVENT: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_TRACE: AtomicU64 = AtomicU64::new(0);
+static FORCED_AUDIO_MODE_TRACE: AtomicU64 = AtomicU64::new(0);
 static RUN_ID: OnceLock<String> = OnceLock::new();
 static ACTIVE_STARTED: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
 static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -127,25 +128,50 @@ pub(crate) struct Attempt {
     id: u64,
     started: std::time::Instant,
     active: bool,
+    operation: &'static str,
+    forced: bool,
 }
 
 impl Attempt {
     pub(crate) fn begin() -> Self {
+        Self::begin_named("activation", "activation.received", false)
+    }
+
+    /// Coordinated mode transitions are initiated only by the local
+    /// homologation control in the experimental package. Keep their
+    /// stage trace available in that package without requiring an extra
+    /// environment variable from the maintainer. The normal build remains
+    /// opt-in through SONANTE_EQ_DIAGNOSTICS.
+    pub(crate) fn begin_audio_mode() -> Self {
+        Self::begin_named("audio_mode", "audio_mode.received", true)
+    }
+
+    fn begin_named(
+        operation: &'static str,
+        start_stage: &'static str,
+        force_for_homologation: bool,
+    ) -> Self {
         let id = NEXT_TRACE.fetch_add(1, Ordering::Relaxed).max(1);
-        let active = enabled();
+        let forced = force_for_homologation && cfg!(feature = "homologation-package");
+        let active = enabled() || forced;
         if active {
             ACTIVE_TRACE.store(id, Ordering::Release);
+            if forced {
+                FORCED_AUDIO_MODE_TRACE.store(id, Ordering::Release);
+            }
             *ACTIVE_STARTED
                 .get_or_init(|| Mutex::new(None))
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(std::time::Instant::now());
-            emit_for(id, "activation.received", "ok", Some(0), json!({}));
+            emit_for(id, start_stage, "ok", Some(0), json!({}));
         }
         Self {
             id,
             started: std::time::Instant::now(),
             active,
+            operation,
+            forced,
         }
     }
 
@@ -165,12 +191,25 @@ impl Attempt {
         if !self.active {
             return;
         }
+        let stage = if self.operation == "audio_mode" {
+            "audio_mode.finished"
+        } else {
+            "activation.finished"
+        };
         self.event(
-            "activation.finished",
+            stage,
             outcome,
             Some(self.started.elapsed().as_millis()),
             json!({"code": code}),
         );
+        if self.forced {
+            let _ = FORCED_AUDIO_MODE_TRACE.compare_exchange(
+                self.id,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
         // Keep the trace active after the command returns so later health,
         // rollback, and owned-process cleanup events remain correlated.
         self.active = false;
@@ -191,11 +230,21 @@ pub(crate) fn event(
     elapsed_ms: Option<u128>,
     details: Value,
 ) {
-    if !enabled() {
-        return;
-    }
     let trace = ACTIVE_TRACE.load(Ordering::Acquire);
-    if trace != 0 {
+    let forced_audio_mode_event = FORCED_AUDIO_MODE_TRACE.load(Ordering::Acquire) == trace
+        && (stage.starts_with("audio_mode.")
+            || matches!(
+            stage,
+            "audio_mode.received"
+                | "mpd.eq_runtime_validation"
+                | "mpd.eq_config_generated"
+                | "mpd.eq_process_start"
+                | "mpd.eq_output_start"
+                | "fifo.mpd_validation"
+                | "fifo.camilla_prepare"
+                | "camilla.runtime_validation"
+        ));
+    if trace != 0 && (enabled() || forced_audio_mode_event) {
         emit_for(trace, stage, outcome, elapsed_ms, details);
     }
 }
@@ -225,6 +274,8 @@ pub(crate) fn safe_error_code(error: &str) -> &'static str {
         "EQ_STOP_FAILED" => "dsp_stop_failed",
         "EQ_SWITCH_FAILED" => "switch_failed",
         "EQ_POSITION_NOT_RESTORED" => "playback_position_unconfirmed",
+        "EQ_RESUME_UNCONFIRMED" | "AUDIO_TRANSITION_RESUME_NOT_CONFIRMED" => "playback_resume_unconfirmed",
+        "EQ_RESTORE_REQUIRED" => "eq_restore_required",
         "EQ_RUNTIME_UNCONFIRMED" => "runtime_unconfirmed",
         "EQ_BYPASS_LEVEL_RETURN_CONFIRMATION_REQUIRED" => "bypass_confirmation_required",
         "EQ_ContinuityLost" => "continuity_lost",
@@ -245,6 +296,12 @@ pub(crate) fn safe_error_code(error: &str) -> &'static str {
         "MPD_STARTUP_PROBE_TIMEOUT" => "mpd_probe_timeout",
         "MPD_STARTUP_PROBE_UNCONFIRMED" => "mpd_probe_unconfirmed",
         "MPD_STARTUP_PROBE_CLEANUP_UNCONFIRMED" => "mpd_cleanup_unconfirmed",
+        "AUDIO_TRANSITION_CANNOT_PRESERVE_MUTE_ON_SHARED_OUTPUT"
+        | "AUDIO_TRANSITION_MUTE_UNCONFIRMED" => "playback_mute_unconfirmed",
+        "AUDIO_TRANSITION_RESUME_INVALID" => "playback_cursor_invalid",
+        "AUDIO_TRANSITION_QUEUE_RESTORE_UNCONFIRMED" => "queue_restore_unconfirmed",
+        "AUDIO_TRANSITION_QUEUE_NOT_STOPPED" => "queue_restore_not_stopped",
+        "PLAYBACK_QUEUE_UNCERTAIN" => "queue_uncertain",
         "EQ_AUDIO_UNAVAILABLE" => "audio_state_unavailable",
         "EQ_SUPERVISOR_UNAVAILABLE" => "supervisor_unavailable",
         _ => "unclassified",
@@ -410,6 +467,7 @@ mod tests {
         assert_eq!(safe_error_code("EQ_RUNTIME_UNAVAILABLE"), "runtime_unavailable");
         assert_eq!(safe_error_code("EQ_CAMILLA_RUNTIME_UNAVAILABLE"), "camilla_runtime_unavailable");
         assert_eq!(safe_error_code("EQ_POSITION_NOT_RESTORED"), "playback_position_unconfirmed");
+        assert_eq!(safe_error_code("EQ_RESUME_UNCONFIRMED"), "playback_resume_unconfirmed");
         assert_eq!(safe_error_code("EQ_PULSEAUDIO_UNSUPPORTED"), "pulseaudio_unsupported");
         assert_eq!(
             safe_error_code("private path /home/user/runtime"),

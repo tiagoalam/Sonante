@@ -3,38 +3,95 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
-    net::{Ipv4Addr, TcpListener},
+    net::Ipv4Addr,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(not(target_os = "linux"))]
+use std::net::TcpListener;
 pub(crate) type Guard = Arc<dyn Fn() -> bool + Send + Sync>;
+// A device revocation and a native mutation have one ordering. Hold this
+// only for the native commit, after provider I/O and admission to AudioState.
+static EFFECT: Mutex<()> = Mutex::new(());
+pub(crate) fn authorized_effect<T>(guard: &Guard, apply: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _permit = EFFECT.lock().map_err(|_| "REMOTE_BUSY")?;
+    if !guard() { return Err("REMOTE_CHANGED".into()); }
+    apply()
+}
+pub(crate) fn validate_provider_text(value: &serde_json::Value, secrets: &[&str]) -> Result<(), String> {
+    match value {
+        serde_json::Value::String(text) => {
+            let decoded = urlencoding::decode(text).unwrap_or_else(|_| std::borrow::Cow::Borrowed(text));
+            if secrets.iter().any(|s| !s.is_empty() && (text.contains(*s) || decoded.contains(*s))) {
+                return Err("REMOTE_UNAVAILABLE".into());
+            }
+        }
+        serde_json::Value::Array(items) => for item in items { validate_provider_text(item, secrets)?; },
+        serde_json::Value::Object(fields) => for item in fields.values() { validate_provider_text(item, secrets)?; },
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn opaque(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+pub(crate) fn valid_track_selection(index: Option<usize>, track: Option<&str>) -> bool {
+    match (index,track) {
+        (None,None) => true,
+        (Some(index),Some(track)) => index < 500 && opaque(track),
+        _ => false,
+    }
+}
+fn queue_revision(value: &str) -> bool {
+    value.strip_prefix("q1:").is_some_and(opaque)
+}
 pub(crate) const DEFAULT_PORT: u16 = 8787;
 /// Keep the opt-in listener's initial port distinct from the installed profile.
 /// The service is still off by default and a port collision fails closed.
 pub(crate) const ISOLATED_PROFILE_DEFAULT_PORT: u16 = 8788;
 pub(crate) const CLIENT_LIFETIME: u64 = 30 * 24 * 3600;
+pub(crate) const DISCOVERY_PROTOCOL_VERSION: &str = "1";
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
 }
+fn random_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| "REMOTE_RANDOM")?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+fn valid_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+fn migrated_client_id(token_hash: &str) -> String {
+    let digest = Sha256::digest(format!("sonante-remote-device-v1:{token_hash}").as_bytes());
+    digest[..16].iter().map(|byte| format!("{byte:02x}")).collect()
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Preferences {
     pub enabled: bool,
     pub port: u16,
+    #[serde(default)]
+    pub instance_id: Option<String>,
 }
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             enabled: false,
             port: DEFAULT_PORT,
+            instance_id: None,
         }
     }
 }
@@ -55,9 +112,14 @@ pub(crate) struct Snapshot {
     pub volume: u32,
     pub muted: bool,
     pub volume_writable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playback_options: Option<crate::playback_options::PlaybackOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_transport: Option<crate::signal_processing::OutputTransport>,
 }
 #[derive(Serialize)]
 pub(crate) struct QueueTrack {
+    pub occurrence: String,
     pub index: usize,
     pub title: String,
     pub artist: String,
@@ -82,6 +144,12 @@ pub(crate) enum Command {
     Seek { media: String, seconds: f64 },
     Volume { value: u32 },
     QueuePlay { index: usize, revision: String },
+    QueueRemove { occurrence: String, revision: String },
+    QueueNext { occurrence: String, revision: String },
+    QueueMove { occurrence: String, target: String, revision: String },
+    QueueAdd { album: String, track: Option<String>, index: Option<usize>, placement: crate::audio::QueueInsertPlacement, revision: String },
+    ToggleRandom { expected: crate::playback_options::PlaybackOptions },
+    CycleRepeat { expected: crate::playback_options::PlaybackOptions },
 }
 impl Command {
     pub(crate) fn valid(&self) -> bool {
@@ -95,6 +163,13 @@ impl Command {
                 media(m) && seconds.is_finite() && (0.0..=86400.0).contains(seconds)
             }
             Self::Volume { value } => *value <= 100,
+            Self::QueueRemove { occurrence, revision } | Self::QueueNext { occurrence, revision } =>
+                opaque(occurrence) && queue_revision(revision),
+            Self::QueueMove { occurrence, target, revision } =>
+                opaque(occurrence) && opaque(target) && occurrence != target && queue_revision(revision),
+            Self::QueueAdd { album, track, index, revision, .. } =>
+                opaque(album) && valid_track_selection(*index, track.as_deref()) && queue_revision(revision),
+            Self::ToggleRandom { .. } | Self::CycleRepeat { .. } => true,
             Self::QueuePlay { index, revision } => {
                 *index < 100_000
                     && revision.len() == 67
@@ -129,6 +204,18 @@ pub(crate) trait Backend: Send + Sync + 'static {
     fn control(&self, command: Command, current: Guard) -> Result<(), String>;
     fn artwork(&self, key: &str, current: Guard) -> Result<Option<(String, Vec<u8>)>, String>;
     fn queue_artwork(&self, key: &str, current: Guard) -> Result<Option<(String, Vec<u8>)>, String>;
+    fn library(&self, _path: &str, _current: Guard) -> Result<serde_json::Value, String> {
+        Err("REMOTE_UNAVAILABLE".into())
+    }
+    fn library_artwork(&self, _key: &str, _current: Guard) -> Result<Option<(String, Vec<u8>)>, String> {
+        Err("REMOTE_UNAVAILABLE".into())
+    }
+    fn library_play(&self, _album: &str, _index: Option<usize>, _current: Guard) -> Result<Option<String>, String> {
+        Err("REMOTE_UNAVAILABLE".into())
+    }
+    fn library_action(&self, _path: &str, _body: &[u8], _current: Guard) -> Result<serde_json::Value, String> {
+        Err("REMOTE_UNAVAILABLE".into())
+    }
 }
 pub(crate) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -176,6 +263,7 @@ struct Remembered {
 }
 #[derive(Clone)]
 struct Client {
+    id: String,
     name: String,
     until: u64,
     requests: VecDeque<Remembered>,
@@ -221,6 +309,7 @@ impl Auth {
             return Err("device_limit".into());
         }
         let token = secret()?;
+        let id = random_id()?;
         let name = name
             .trim()
             .chars()
@@ -230,6 +319,7 @@ impl Auth {
         self.clients.insert(
             digest(token.as_bytes()),
             Client {
+                id,
                 name: if name.is_empty() {
                     "Browser".into()
                 } else {
@@ -294,6 +384,8 @@ pub(crate) struct Stamped {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SavedClient {
+    #[serde(default)]
+    client_id: String,
     token_hash: String,
     name: String,
     expires_at: u64,
@@ -313,6 +405,7 @@ impl Auth {
                 .iter()
                 .filter(|(_, v)| v.until > unix_now())
                 .map(|(hash, v)| SavedClient {
+                    client_id: v.id.clone(),
                     token_hash: hash.clone(),
                     name: v.name.clone(),
                     expires_at: v.until,
@@ -326,6 +419,7 @@ impl Auth {
             return Err("REMOTE_PREFERENCES".into());
         }
         let mut auth = Self::default();
+        let mut ids = std::collections::BTreeSet::new();
         for record in saved.clients {
             if record.token_hash.len() != 64
                 || !record
@@ -341,11 +435,20 @@ impl Auth {
             if record.expires_at <= now {
                 continue;
             }
+            let id = if record.client_id.is_empty() {
+                migrated_client_id(&record.token_hash)
+            } else {
+                record.client_id
+            };
+            if !valid_id(&id) || !ids.insert(id.clone()) {
+                return Err("REMOTE_PREFERENCES".into());
+            }
             if auth
                 .clients
                 .insert(
                     record.token_hash,
                     Client {
+                        id,
                         name: record.name,
                         until: record.expires_at,
                         requests: VecDeque::new(),
@@ -360,6 +463,7 @@ impl Auth {
     }
 }
 pub(crate) struct Shared {
+    searches: Mutex<BTreeMap<(String, String), std::sync::Weak<AtomicBool>>>,
     pub snapshot: Mutex<Option<Stamped>>,
     pub auth: Mutex<Auth>,
     auth_write: Mutex<()>,
@@ -369,6 +473,7 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             snapshot: Mutex::new(None),
+            searches: Mutex::new(BTreeMap::new()),
             auth: Mutex::new(Auth::default()),
             auth_write: Mutex::new(()),
             credential_path: None,
@@ -376,6 +481,20 @@ impl Default for Shared {
     }
 }
 impl Shared {
+    /// A later query supersedes just this device's preceding lookup on the
+    /// same source. Only in-flight searches occupy entries in the registry.
+    pub(crate) fn search_guard(&self, token: &str, source: &str, authorized: Guard) -> Result<Guard, String> {
+        let active = Arc::new(AtomicBool::new(true));
+        let mut searches = self.searches.lock().map_err(|_| "REMOTE_BUSY")?;
+        searches.retain(|_, entry| entry.strong_count() > 0);
+        if let Some(previous) = searches.insert((digest(token.as_bytes()), source.to_owned()), Arc::downgrade(&active))
+            .and_then(|entry| entry.upgrade()) {
+            previous.store(false, Ordering::Release);
+        }
+        let deadline = Instant::now() + Duration::from_secs(12);
+        Ok(Arc::new(move || active.load(Ordering::Acquire) && Instant::now() < deadline && authorized()))
+    }
+
     fn with_store(path: Option<PathBuf>) -> Result<Self, String> {
         let mut value = Self {
             credential_path: path,
@@ -441,12 +560,35 @@ impl Shared {
         Ok(token)
     }
     pub(crate) fn revoke(&self) -> Result<(), String> {
+        let _effects = EFFECT.lock().map_err(|_| "REMOTE_BUSY")?;
         let _serial = self.auth_write.lock().map_err(|_| "REMOTE_BUSY")?;
-        *self.auth.lock().map_err(|_| "REMOTE_BUSY")? = Auth::default();
+        let mut auth = self.auth.lock().map_err(|_| "REMOTE_BUSY")?;
         self.save(&SavedClients {
             schema: 1,
             clients: Vec::new(),
-        })
+        })?;
+        *auth = Auth::default();
+        Ok(())
+    }
+    pub(crate) fn revoke_client(&self, client_id: &str) -> Result<(), String> {
+        let _effects = EFFECT.lock().map_err(|_| "REMOTE_BUSY")?;
+        if !valid_id(client_id) {
+            return Err("REMOTE_DEVICE_NOT_FOUND".into());
+        }
+        let _serial = self.auth_write.lock().map_err(|_| "REMOTE_BUSY")?;
+        let mut auth = self.auth.lock().map_err(|_| "REMOTE_BUSY")?;
+        let Some(token_hash) = auth
+            .clients
+            .iter()
+            .find_map(|(hash, client)| (client.id == client_id).then(|| hash.clone()))
+        else {
+            return Err("REMOTE_DEVICE_NOT_FOUND".into());
+        };
+        let mut candidate = auth.clone();
+        candidate.clients.remove(&token_hash);
+        self.save(&candidate.saved())?;
+        *auth = candidate;
+        Ok(())
     }
     pub(crate) fn snapshot(&self) -> Snapshot {
         self.snapshot
@@ -467,16 +609,43 @@ impl Shared {
                 ..Snapshot::default()
             })
     }
+
+    #[cfg(test)]
+    pub(crate) fn client_id_for_token(&self, token: &str) -> Option<String> {
+        self.auth
+            .lock()
+            .ok()?
+            .clients
+            .get(&digest(token.as_bytes()))
+            .map(|client| client.id.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_pairing(&self) -> bool {
+        self.auth.lock().is_ok_and(|auth| auth.pair.is_some())
+    }
 }
 struct Worker {
     stop: Arc<AtomicBool>,
     join: thread::JoinHandle<()>,
     port: u16,
     shared: Arc<Shared>,
+    discovery: Option<crate::remote_discovery::Advertiser>,
+    active_addresses: Arc<RwLock<Vec<Ipv4Addr>>>,
+    serving: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
 }
 impl Worker {
     fn shutdown(self) {
         self.stop.store(true, Ordering::Release);
+        self.serving.store(false, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut addresses) = self.active_addresses.write() {
+            addresses.clear();
+        }
+        if let Some(discovery) = self.discovery {
+            discovery.shutdown();
+        }
         if self.join.join().is_err() {
             eprintln!("[Remote] worker=interrupted");
         }
@@ -491,7 +660,7 @@ struct Runtime {
 pub(crate) struct State {
     pub operation: Mutex<()>,
     runtime: Mutex<Runtime>,
-    pub enabled: AtomicBool,
+    pub enabled: Arc<AtomicBool>,
 }
 #[derive(Serialize)]
 pub(crate) struct Status {
@@ -499,9 +668,16 @@ pub(crate) struct Status {
     pub requested_enabled: bool,
     pub port: u16,
     pub urls: Vec<String>,
+    pub public_address_detected: Option<bool>,
     pub code: Option<String>,
     pub expires_in: u64,
-    pub devices: Vec<String>,
+    pub devices: Vec<Device>,
+}
+#[derive(Clone, Serialize)]
+pub(crate) struct Device {
+    pub id: String,
+    pub name: String,
+    pub expires_at: u64,
 }
 impl State {
     pub(crate) fn isolated_profile() -> Self {
@@ -511,20 +687,28 @@ impl State {
                 preferences: Preferences {
                     enabled: false,
                     port: ISOLATED_PROFILE_DEFAULT_PORT,
+                    instance_id: None,
                 },
                 worker: None,
             }),
-            enabled: AtomicBool::new(false),
+            enabled: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub(crate) fn configure(
         &self,
-        prefs: Preferences,
+        mut prefs: Preferences,
         backend: Arc<dyn Backend>,
     ) -> Result<(), String> {
         if prefs.port < 1024 {
             return Err("REMOTE_INVALID_PORT".into());
+        }
+        if prefs.enabled {
+            match prefs.instance_id.as_deref() {
+                Some(value) if valid_id(value) => {}
+                Some(_) => return Err("REMOTE_PREFERENCES".into()),
+                None => prefs.instance_id = Some(random_id()?),
+            }
         }
         let previous = {
             let mut runtime = self.runtime.lock().map_err(|_| "REMOTE_BUSY")?;
@@ -555,26 +739,106 @@ impl State {
             shared.revoke()?;
             return Ok(());
         }
-        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, prefs.port))
-            .map_err(|_| "REMOTE_PORT_UNAVAILABLE")?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|_| "REMOTE_NETWORK")?;
-        let port = listener.local_addr().map_err(|_| "REMOTE_NETWORK")?.port();
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared::with_store(backend.credential_path())?);
         let shutdown = stop.clone();
         let data = shared.clone();
-        let join = thread::Builder::new()
-            .name("sonante-remote".into())
-            .spawn(move || crate::remote_http::serve(listener, shutdown, data, backend))
-            .map_err(|_| "REMOTE_NETWORK")?;
-        self.runtime.lock().map_err(|_| "REMOTE_BUSY")?.worker = Some(Worker {
+        let remote_available = backend.active();
+        let worker_backend = backend.clone();
+        let active_addresses = Arc::new(RwLock::new(Vec::new()));
+        let serving = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "linux")]
+        let generation = Arc::new(AtomicU64::new(crate::remote_network_runtime::next_generation()));
+        #[cfg(not(target_os = "linux"))]
+        let generation = Arc::new(AtomicU64::new(1));
+
+        #[cfg(target_os = "linux")]
+        let (join, discovery) = {
+            let monitor = crate::remote_network_runtime::NetworkMonitor::start(stop.clone())
+                .map_err(|_| "REMOTE_NETWORK")?;
+            let instance_id = prefs.instance_id.as_deref().ok_or("REMOTE_PREFERENCES")?;
+            let network_generation = generation.load(Ordering::Acquire);
+            let bindings = crate::remote_network_runtime::Bindings::build(
+                prefs.port,
+                instance_id,
+                remote_available,
+                network_generation,
+            )
+            .map_err(|error| {
+                eprintln!("[Remote] listener setup failed kind={:?} errno={:?}", error.kind(), error.raw_os_error());
+                match error.kind() {
+                    std::io::ErrorKind::AddrInUse => "REMOTE_PORT_UNAVAILABLE",
+                    std::io::ErrorKind::AddrNotAvailable => "REMOTE_NETWORK_ADDRESS",
+                    std::io::ErrorKind::PermissionDenied => "REMOTE_NETWORK_PERMISSION",
+                    _ => "REMOTE_NETWORK",
+                }
+            })?;
+            *active_addresses.write().map_err(|_| "REMOTE_BUSY")? = bindings.addresses.clone();
+            serving.store(!bindings.listeners.is_empty(), Ordering::Release);
+            let worker_generation = generation.clone();
+            let worker_addresses = active_addresses.clone();
+            let worker_serving = serving.clone();
+            let effective_enabled = self.enabled.clone();
+            let id = instance_id.to_owned();
+            self.enabled.store(true, Ordering::Release);
+            let join = thread::Builder::new()
+                .name("sonante-remote".into())
+                .spawn(move || {
+                    crate::remote_http::serve_network(
+                        bindings,
+                        monitor,
+                        prefs.port,
+                        id,
+                        shutdown,
+                        data,
+                        worker_backend,
+                        worker_generation,
+                        worker_addresses,
+                        worker_serving,
+                        effective_enabled,
+                    )
+                })
+                .map_err(|_| {
+                    self.enabled.store(false, Ordering::Release);
+                    "REMOTE_NETWORK"
+                })?;
+            // Discovery has the same lifetime as the active listener set.
+            (join, None)
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let (join, discovery) = {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, prefs.port))
+                .map_err(|_| "REMOTE_PORT_UNAVAILABLE")?;
+            listener.set_nonblocking(true).map_err(|_| "REMOTE_NETWORK")?;
+            let port = listener.local_addr().map_err(|_| "REMOTE_NETWORK")?.port();
+            *active_addresses.write().map_err(|_| "REMOTE_BUSY")? = vec![Ipv4Addr::LOCALHOST];
+            serving.store(true, Ordering::Release);
+            let join = thread::Builder::new()
+                .name("sonante-remote".into())
+                .spawn(move || crate::remote_http::serve(listener, shutdown, data, worker_backend))
+                .map_err(|_| "REMOTE_NETWORK")?;
+            (join, None)
+        };
+        let worker = Worker {
             stop,
             join,
-            port,
+            port: prefs.port,
             shared,
-        });
+            discovery,
+            active_addresses,
+            serving,
+            generation,
+        };
+        match self.runtime.lock() {
+            Ok(mut runtime) => runtime.worker = Some(worker),
+            Err(_) => {
+                worker.shutdown();
+                self.enabled.store(false, Ordering::Release);
+                return Err("REMOTE_BUSY".into());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         self.enabled.store(true, Ordering::Release);
         Ok(())
     }
@@ -607,21 +871,34 @@ impl State {
             }
         }
     }
-    pub(crate) fn status(&self, addresses: Vec<Ipv4Addr>) -> Result<Status, String> {
+    pub(crate) fn status(&self) -> Result<Status, String> {
         let runtime = self.runtime.lock().map_err(|_| "REMOTE_BUSY")?;
         let running = runtime
             .worker
             .as_ref()
             .filter(|w| !w.stop.load(Ordering::Acquire) && !w.join.is_finished());
         let port = running.map(|w| w.port).unwrap_or(runtime.preferences.port);
+        let active_addresses = running
+            .and_then(|worker| worker.active_addresses.read().ok().map(|value| value.clone()))
+            .unwrap_or_default();
+        let enabled = running.is_some_and(|worker| worker.serving.load(Ordering::Acquire));
+        #[cfg(target_os = "linux")]
+        let public_address_detected = crate::remote_network_runtime::public_address_detected();
+        #[cfg(not(target_os = "linux"))]
+        let public_address_detected = None;
         let mut status = Status {
-            enabled: running.is_some(),
+            enabled,
             requested_enabled: runtime.preferences.enabled,
             port,
-            urls: addresses
-                .iter()
-                .map(|ip| format!("http://{ip}:{port}"))
-                .collect(),
+            urls: if enabled {
+                active_addresses
+                    .iter()
+                    .map(|ip| format!("http://{ip}:{port}"))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            public_address_detected,
             code: None,
             expires_in: 0,
             devices: Vec::new(),
@@ -630,10 +907,20 @@ impl State {
             let mut auth = worker.shared.auth.lock().map_err(|_| "REMOTE_BUSY")?;
             let now = Instant::now();
             auth.prune(now);
-            status.devices = auth.clients.values().map(|v| v.name.clone()).collect();
-            if let Some(pair) = &auth.pair {
-                status.code = Some(pair.code.clone());
-                status.expires_in = pair.until.saturating_duration_since(now).as_secs();
+            status.devices = auth
+                .clients
+                .values()
+                .map(|client| Device {
+                    id: client.id.clone(),
+                    name: client.name.clone(),
+                    expires_at: client.until,
+                })
+                .collect();
+            if status.enabled {
+                if let Some(pair) = &auth.pair {
+                    status.code = Some(pair.code.clone());
+                    status.expires_in = pair.until.saturating_duration_since(now).as_secs();
+                }
             }
         }
         Ok(status)
@@ -675,7 +962,11 @@ mod tests {
         let clients = Shared::with_store(Some(file.clone())).unwrap();
         let token = paired(&clients); let original = std::fs::read(&file).unwrap();
         let state = State::default();
-        state.runtime.lock().unwrap().preferences = Preferences { enabled: true, port: 8787 };
+        state.runtime.lock().unwrap().preferences = Preferences {
+            enabled: true,
+            port: 8787,
+            instance_id: Some("0123456789abcdef0123456789abcdef".into()),
+        };
         let serial = state.operation.lock().unwrap();
         state.suspend_under_operation();
         assert!(!state.enabled.load(Ordering::Acquire));
@@ -689,17 +980,51 @@ mod tests {
     fn remote_defaults_never_enable_a_listener() {
         let state = State::default();
         assert!(!state.enabled.load(Ordering::Acquire));
-        let status = state.status(Vec::new()).unwrap();
+        let status = state.status().unwrap();
         assert!(!status.enabled);
         assert!(!status.requested_enabled);
         assert_eq!(status.port, 8787);
         assert!(state.shared().is_none());
     }
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn remote_discovery_is_optional_and_worker_shutdown_releases_listener_resources() {
+        struct AvailableBackend;
+        impl Backend for AvailableBackend {
+            fn active(&self) -> bool { true }
+            fn credential_path(&self) -> Option<PathBuf> { None }
+            fn queue(&self, _: usize) -> Result<QueuePage, String> { panic!("no player work") }
+            fn control(&self, _: Command, _: Guard) -> Result<(), String> { panic!("no player work") }
+            fn artwork(&self, _: &str, _: Guard) -> Result<Option<(String, Vec<u8>)>, String> { panic!("no player work") }
+            fn queue_artwork(&self, _: &str, _: Guard) -> Result<Option<(String, Vec<u8>)>, String> { panic!("no player work") }
+        }
+        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let state = State::default();
+        state
+            .configure(
+                Preferences {
+                    enabled: true,
+                    port,
+                    instance_id: Some("0123456789abcdef0123456789abcdef".into()),
+                },
+                Arc::new(AvailableBackend),
+            )
+            .unwrap();
+        assert!(state.enabled.load(Ordering::Acquire));
+        // Discovery may be unavailable on a constrained host, but must never
+        // make the explicit HTTP remote unavailable.
+        assert!(state.status().unwrap().enabled);
+        state.shutdown();
+        assert!(!state.enabled.load(Ordering::Acquire));
+        assert!(TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok());
+    }
 
     #[test]
     fn isolated_profile_has_its_own_disabled_remote_port_default() {
         let state = State::isolated_profile();
-        let status = state.status(Vec::new()).unwrap();
+        let status = state.status().unwrap();
         assert!(!status.enabled);
         assert!(!status.requested_enabled);
         assert_eq!(status.port, ISOLATED_PROFILE_DEFAULT_PORT);
@@ -743,6 +1068,66 @@ mod tests {
         auth = Auth::default();
         assert!(!auth.allowed(&tokens[1]));
     }
+
+    #[test]
+    fn legacy_client_records_migrate_ids_without_losing_authorizations() {
+        let token = "a".repeat(64);
+        let hash = digest(token.as_bytes());
+        let saved = serde_json::json!({
+            "schema": 1,
+            "clients": [{
+                "token_hash": hash,
+                "name": "Old phone",
+                "expires_at": unix_now() + 3600
+            }]
+        });
+        let auth = Auth::restore(serde_json::from_value(saved).unwrap()).unwrap();
+        assert!(auth.allowed(&token));
+        let migrated = auth.clients.values().next().unwrap();
+        assert!(valid_id(&migrated.id));
+        let next = serde_json::to_value(auth.saved()).unwrap();
+        assert!(next["clients"][0]["client_id"].as_str().is_some());
+        let restored = Auth::restore(serde_json::from_value(next).unwrap()).unwrap();
+        assert!(restored.allowed(&token));
+        assert_eq!(restored.clients.values().next().unwrap().id, migrated.id);
+    }
+
+    #[test]
+    fn individual_revocation_persists_and_global_revocation_still_clears_every_device() {
+        let dir = Scratch::new();
+        let file = dir.0.join("clients.json");
+        let shared = Shared::with_store(Some(file.clone())).unwrap();
+        let first = paired(&shared);
+        let second = paired(&shared);
+        let first_id = shared
+            .auth
+            .lock()
+            .unwrap()
+            .clients
+            .get(&digest(first.as_bytes()))
+            .unwrap()
+            .id
+            .clone();
+
+        shared.revoke_client(&first_id).unwrap();
+        assert!(!shared.auth.lock().unwrap().allowed(&first));
+        assert!(shared.auth.lock().unwrap().allowed(&second));
+        let restored = Shared::with_store(Some(file)).unwrap();
+        assert!(!restored.auth.lock().unwrap().allowed(&first));
+        assert!(restored.auth.lock().unwrap().allowed(&second));
+
+        restored.revoke().unwrap();
+        assert!(!restored.auth.lock().unwrap().allowed(&second));
+    }
+
+    #[test]
+    fn remote_control_preferences_migrate_without_an_instance_id() {
+        let old = br#"{"enabled":false,"port":8787}"#;
+        let preferences: Preferences = serde_json::from_slice(old).unwrap();
+        assert!(!preferences.enabled);
+        assert_eq!(preferences.port, 8787);
+        assert_eq!(preferences.instance_id, None);
+    }
     #[test]
     fn remote_request_replay_returns_the_original_ack_without_reapplying_a_command() {
         let mut auth = Auth::default();
@@ -767,6 +1152,48 @@ mod tests {
             },
         };
         assert_eq!(auth.claim(&token, &other).unwrap_err(), "invalid");
+    }
+    #[test]
+    fn remote_effect_and_revocation_are_ordered_at_commit() {
+        let shared = Arc::new(Shared::default());
+        let token = shared.auth.lock().unwrap().test_token();
+        let id = shared.client_id_for_token(&token).unwrap();
+        let auth = shared.clone();
+        let guard: Guard = Arc::new(move || auth.auth.lock().unwrap().allowed(&token));
+        let (entered, ready) = std::sync::mpsc::channel();
+        let (release, work) = std::sync::mpsc::channel();
+        let (start_revoke, started) = std::sync::mpsc::channel();
+        let applied = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let granted = guard.clone();
+            let applied_ref = &applied;
+            scope.spawn(move || authorized_effect(&granted, || {
+                entered.send(()).unwrap();
+                work.recv().unwrap();
+                applied_ref.store(true, Ordering::Release);
+                Ok(())
+            }).unwrap());
+            ready.recv().unwrap();
+            scope.spawn(|| {
+                start_revoke.send(()).unwrap();
+                shared.revoke_client(&id).unwrap();
+                assert!(applied.load(Ordering::Acquire));
+            });
+            started.recv().unwrap();
+            release.send(()).unwrap();
+        });
+        assert!(authorized_effect::<()>(&guard, || panic!("revoked commit")).is_err());
+    }
+
+    #[test]
+    fn remote_searches_supersede_only_the_same_device_and_source() {
+        let shared = Shared::default();
+        let granted: Guard = Arc::new(|| true);
+        let local = shared.search_guard("device-a","sqlite-1",granted.clone()).unwrap();
+        let plex = shared.search_guard("device-a","plex-1",granted.clone()).unwrap();
+        let other = shared.search_guard("device-b","sqlite-1",granted.clone()).unwrap();
+        let newer = shared.search_guard("device-a","sqlite-1",granted).unwrap();
+        assert!(!local() && newer() && plex() && other());
     }
     #[test]
     fn remote_command_schema_rejects_paths_unknown_actions_invalid_ranges_and_extra_fields() {
@@ -944,6 +1371,7 @@ mod tests {
                 Preferences {
                     enabled: false,
                     port: DEFAULT_PORT,
+                    instance_id: None,
                 },
                 Arc::new(SavedBackend(file.clone())),
             )

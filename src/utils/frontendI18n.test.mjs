@@ -98,9 +98,10 @@ function muteLabelKeys(source) {
 
 const catalogErrorProducer = readFileSync(new URL("utils/localAlbumCatalog.ts", src), "utf8");
 const equalizerErrorProducer = readFileSync(new URL("utils/equalizerError.ts", src), "utf8");
-function equalizerFailureKeys(source) {
+const audioExperienceProducer = readFileSync(new URL("utils/audioExperience.ts", src), "utf8");
+function equalizerFailureKeys(source, name = "equalizerFailureMessageKey") {
   const tree = ts.createSourceFile("equalizerError.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  const producer = tree.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "equalizerFailureMessageKey");
+  const producer = tree.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
   assert.ok(producer?.body, "equalizer failure message producer must remain inspectable");
   const keys = new Set();
   function finite(node) {
@@ -180,6 +181,17 @@ function translationCollector(tree, file, keys, mixSaveKeys) {
       assert.ok(imported, `${file}: muteLabel must bind to its inspected producer`);
       muteLabelKeys(muteLabelProducer).forEach(key => keys.add(key));
     }
+    else if (["components/PlayerBar.tsx", "components/NowPlayingPresentation.tsx"].includes(file)
+      && ts.isPropertyAccessExpression(node) && node.getText(tree) === "playbackNoticeView.key") {
+      const imported = tree.statements.some(statement => ts.isImportDeclaration(statement)
+        && statement.moduleSpecifier.text === "../utils/playbackNoticePresentation"
+        && statement.importClause?.namedBindings && ts.isNamedImports(statement.importClause.namedBindings)
+        && statement.importClause.namedBindings.elements.some(item => item.name.text === "playbackNoticePresentation"
+          && (item.propertyName?.text ?? item.name.text) === "playbackNoticePresentation"));
+      assert.ok(imported, `${file}: playback notice keys must bind to their inspected producer`);
+      ["player.directDeviceUnavailable", "player.directDeviceUnavailableNamed", "navidrome.streamError", "radio.directError",
+        ...Object.keys(catalogs.en).filter(key => key.startsWith("player.playbackError."))].forEach(key => keys.add(key));
+    }
     else if (["components/LocalBrowserView.tsx", "components/LocalCatalogReadError.tsx"].includes(file) && ts.isCallExpression(node)
       && node.getText(tree) === "localCatalogErrorKey(catalog.error)") {
       const imported = tree.statements.some(statement => ts.isImportDeclaration(statement)
@@ -200,6 +212,13 @@ function translationCollector(tree, file, keys, mixSaveKeys) {
           && (item.propertyName?.text ?? item.name.text) === "equalizerFailureMessageKey"));
       assert.ok(imported, `${file}: equalizer failure translation must bind to its inspected producer`);
       equalizerFailureKeys(equalizerErrorProducer).forEach(key => keys.add(key));
+    }
+    else if (
+      file === "App.tsx" && node.getText(tree) === 'audioModeError ?? "audioExperience.status.changing"'
+      || file === "components/SettingsModal.tsx" && node.getText(tree) === "coordinatedAudio.error"
+    ) {
+      equalizerFailureKeys(audioExperienceProducer, "audioModeFailureKey").forEach(key => keys.add(key));
+      keys.add("audioExperience.status.changing");
     }
     else if (file === "components/PlexDiscoverView.tsx" && ts.isPropertyAccessExpression(node)
       && node.getText(tree) === "state.mixSave.error") mixSaveKeys.forEach(key => keys.add(key));

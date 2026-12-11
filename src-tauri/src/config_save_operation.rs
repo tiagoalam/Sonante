@@ -618,6 +618,7 @@ impl Coordinator {
 impl Transaction<'_> {
     pub(crate) fn register_dsp(&self,record:Arc<dyn crate::shared_dsp::request::Pending>)->Result<(),String>{self.coordinator.register_dsp_pending(self,record)}
     pub(crate) fn transition_id(&self)->Option<u64>{self.audio_transition_id}
+    pub(crate) fn shutdown_requested(&self)->bool{self.coordinator.shutdown_requested()}
     pub(crate) fn belongs_to(&self, coordinator: &Coordinator) -> bool {
         std::ptr::eq(self.coordinator, coordinator)
     }
@@ -634,6 +635,11 @@ impl Transaction<'_> {
             .map_err(|_| "Coordenador de áudio indisponível.".to_string())?;
         if inner.shutdown || !inner.busy {
             return Err("A operação de áudio não pode ser admitida.".into());
+        }
+        if inner.audio_transition.as_ref()
+            .is_some_and(|transition| transition.state == RouteOperationState::Uncertain)
+        {
+            return Err("AUDIO_ROUTE_RECOVERY_REQUIRED".into());
         }
         inner.next_audio_transition_id = inner.next_audio_transition_id.checked_add(1)
             .ok_or_else(|| "Identidade da transição de áudio esgotada.".to_string())?;
@@ -679,6 +685,24 @@ impl AudioTransitionHandle {
     }
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// A playback continuation may use this capability while the already-held
+    /// route transaction remains active. It does not acquire another admission.
+    pub(crate) fn is_current(&self) -> bool {
+        self.coordinator.inner.lock().is_ok_and(|inner| {
+            !inner.shutdown
+                && inner.busy
+                && inner.active_audio_transition_generation == Some(self.generation)
+                && inner.audio_transition.as_ref().is_some_and(|transition| {
+                    transition.generation == self.generation
+                        && transition.state == RouteOperationState::Transitioning
+                })
+        })
+    }
+
+    pub(crate) fn belongs_to(&self, coordinator: &Coordinator) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.coordinator), coordinator)
     }
 
     pub(crate) fn mark_uncertain(&self) {
@@ -1021,9 +1045,21 @@ mod tests {
         route.mark_uncertain();
         drop(transaction); // inconclusive rollback remains uncertain
         assert_eq!(state.audio_transition_snapshot().unwrap().unwrap().state, RouteOperationState::Uncertain);
-        let _unrelated_transaction = state.begin().unwrap();
+        let mut unrelated_transaction = state.begin().unwrap();
+        assert_eq!(
+            unrelated_transaction
+                .begin_audio_transition(
+                    test_route(
+                        crate::audio_route::AudioAccess::Shared,
+                        crate::audio_route::AudioProcessing::Equalizer,
+                    ),
+                    AudioTransitionKind::Equalizer,
+                )
+                .unwrap_err(),
+            "AUDIO_ROUTE_RECOVERY_REQUIRED",
+        );
         assert_eq!(state.audio_transition_snapshot().unwrap().unwrap().state, RouteOperationState::Uncertain,
-            "a later unrelated transaction must not make the old uncertain route look active");
+            "an unrelated transaction cannot make the old uncertain route look active");
     }
 
     #[test]

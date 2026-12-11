@@ -64,7 +64,7 @@ pub(crate) async fn resolve_saved(locator: &MediaLocator) -> Result<(String, Med
 }
 pub(crate) async fn available(locator: &MediaLocator) -> Result<bool, String> { song(locator).await.map(|_| true) }
 #[derive(Serialize)]
-pub(crate) struct SongNavigation { account_id: String, album_id: String }
+pub(crate) struct SongNavigation { pub(crate) account_id: String, pub(crate) album_id: String }
 pub(super) async fn song_navigation(app: tauri::AppHandle, locator: MediaLocator) -> Result<SongNavigation, String> {
     if !crate::music_sources::navidrome() { return Err(CHANGED.into()); }
     super::navidrome_status(app).await?;

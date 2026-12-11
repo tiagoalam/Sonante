@@ -34,6 +34,7 @@ import { UpdateCheckPreference } from "./UpdateCheckPreference";
 import { fullModeEnabled } from "../utils/usageMode";
 import { ExperimentalFeaturesSetting } from "./ExperimentalFeatures";
 import { AppearanceSetting } from "./AppearanceSetting";
+import type { InterfaceMode } from "../utils/interfaceMode";
 import { EqualizerToggle } from "./EqualizerToggle";
 import { AudioRouteStatus } from "./AudioRouteStatus";
 import { AudioModeSelector, type AudioExperienceMode } from "./AudioModeSelector";
@@ -50,13 +51,25 @@ import { refreshCatalogAfterSuccessfulCheck } from "../utils/localAlbumCatalog";
 import { createDeviceAvailabilityQuery, newPhysicalOutputChoice, releasesSharedBeforeDirect, shouldCheckContextualDevice, type AvailabilityQueryState } from "../utils/deviceAvailability";
 import { interpretLegacyAudioRoute } from "../utils/audioRoute.ts";
 import { isWindowsPreview } from "../utils/platform";
+import { rememberAudioDeviceName } from "../utils/audioDeviceNames";
+import { audioModeConfig, equalizerIsActive } from "../utils/audioExperience";
+import type { CoordinatedAudioMode } from "../types/config";
 
 interface Props {
+  interfaceMode: InterfaceMode;
+  onInterfaceModeChange: (mode: InterfaceMode) => void;
   initialPage?: SettingsPage;
   initialDraft?: AppConfig | null;
   initialFolderOverlap?: boolean;
   equalizerAvailable?: boolean | null;
   equalizerShared?: boolean;
+  coordinatedAudio?: {
+    confirmed: CoordinatedAudioMode | "shared" | null;
+    busy: boolean;
+    error: string | null;
+    config: AppConfig;
+    request: (mode: CoordinatedAudioMode) => void;
+  };
   equalizerRuntime?: DspSnapshot | null;
   audioRoute?: AudioRouteProjection | null;
   onAudioRouteConfirmed?: (projection: AudioRouteProjection, runtime: DspSnapshot) => void;
@@ -73,6 +86,7 @@ interface Props {
   onSqliteVerifySource?: (sourceId: string) => Promise<boolean>;
   onSqliteReindexSource?: (sourceId: string) => Promise<void>;
   onSqliteRemoveSource?: (sourceId: string) => Promise<void>;
+  onSqliteCatalogChanged?: () => Promise<void>;
   onClose: () => void;
   onSaved: (audioRestartExpected: boolean, warning?: ConfigSaveWarning) => void;
   onSaveStarted: (audioRestartExpected: boolean) => boolean;
@@ -104,11 +118,14 @@ export const formatConfigError = (error: unknown): string => {
 };
 
 export const SettingsModal: React.FC<Props> = ({
+  interfaceMode,
+  onInterfaceModeChange,
   initialPage,
   initialDraft,
   initialFolderOverlap,
   equalizerAvailable = null,
   equalizerShared = false,
+  coordinatedAudio,
   equalizerRuntime = null,
   audioRoute = null,
   onAudioRouteConfirmed,
@@ -125,6 +142,7 @@ export const SettingsModal: React.FC<Props> = ({
   onSqliteVerifySource,
   onSqliteReindexSource,
   onSqliteRemoveSource,
+  onSqliteCatalogChanged,
   onClose,
   onSaved,
   onSaveStarted,
@@ -173,6 +191,11 @@ export const SettingsModal: React.FC<Props> = ({
   const availabilityQueryRef = useRef<ReturnType<typeof createDeviceAvailabilityQuery> | null>(null);
 
   useEffect(() => {
+    const selected = config && devices.find(device => device.id === config.alsa_device);
+    if (selected) rememberAudioDeviceName(selected.id, selected.name);
+  }, [config?.alsa_device, devices]);
+
+  useEffect(() => {
     mountedRef.current = true;
     if (readOnly || nullOutputTestMode) {
       availabilityQueryRef.current = null;
@@ -188,6 +211,16 @@ export const SettingsModal: React.FC<Props> = ({
       availabilityQueryRef.current = null;
     };
   }, [readOnly, nullOutputTestMode]);
+
+  const coordinatedConfig = coordinatedAudio?.config;
+  useEffect(() => {
+    const original = originalConfigRef.current;
+    if (!coordinatedConfig || !original) return;
+    const confirmed = audioModeConfig(coordinatedConfig);
+    originalConfigRef.current = { ...original, ...confirmed };
+    setConfig(draft => draft && draft.audio_output_type === original.audio_output_type
+      && draft.alsa_device === original.alsa_device ? { ...draft, ...confirmed } : draft);
+  }, [coordinatedConfig]);
 
   useEffect(() => {
     let active = true;
@@ -476,13 +509,19 @@ export const SettingsModal: React.FC<Props> = ({
 
   const configuredRoute = interpretLegacyAudioRoute(config.audio_output_type, config.alsa_device).route;
   const effectiveIsDirect = configuredRoute.access === "exclusive";
-  const isDirect = pendingDirect || effectiveIsDirect;
   const routeDraftChanged = Boolean(originalConfigRef.current
     && (config.audio_output_type !== originalConfigRef.current.audio_output_type
       || config.alsa_device !== originalConfigRef.current.alsa_device));
-  const selectedAudioMode: AudioExperienceMode = pendingDirect || effectiveIsDirect ? "direct" : "shared";
+  const selectedAudioMode: AudioExperienceMode = coordinatedAudio?.confirmed === "direct" ? "direct"
+    : coordinatedAudio?.confirmed === "equalizer" ? "equalized"
+      : coordinatedAudio?.confirmed === "shared" ? "shared"
+        : pendingDirect || effectiveIsDirect ? "direct"
+          : equalizerIsActive(equalizerRuntime, audioRoute) ? "equalized" : "shared";
+  const isDirect = coordinatedAudio?.confirmed
+    ? coordinatedAudio.confirmed === "direct"
+    : pendingDirect || effectiveIsDirect;
   const requestOutputMode = (mode: "shared" | "direct") => {
-    if (saveInProgressRef.current || nullOutputTestMode) return;
+    if (saveInProgressRef.current || nullOutputTestMode || coordinatedAudio?.busy) return;
     if (mode === "shared" && !pendingDirect && config.audio_output_type === "pipewire") return;
     if (mode === "direct" && !pendingDirect && effectiveIsDirect && config.audio_output_type === "alsa") return;
     availabilityQueryRef.current?.invalidate();
@@ -589,6 +628,21 @@ export const SettingsModal: React.FC<Props> = ({
               <UsageModeSetting value={config.usage_mode} disabled={saving} onChange={usage_mode => setConfig({ ...config, usage_mode })} />
               <UpdateCheckPreference disabled={readOnly || saving} />
             </div>
+            <div className="settings-section-list" data-settings-interface-mode>
+              <fieldset className="settings-section">
+                <legend className="settings-section-title">{t("interfaceMode.title")}</legend>
+                <div className="grid max-w-2xl grid-cols-1 gap-2 sm:grid-cols-2 sm:gap-3">
+                  {(["desktop", "appliance"] as const).map(mode => <label key={mode}
+                    className={"flex min-h-12 cursor-pointer items-center gap-3 rounded-xl border px-4 py-3 text-sm font-semibold transition-colors focus-within:ring-2 focus-within:ring-[color:var(--theme-border-accent,#E5A00D)] " + (interfaceMode === mode
+                      ? "border-[color:var(--theme-border-accent,#E5A00D)] bg-[var(--theme-surface-accent,#221B0E)] text-[color:var(--theme-fg-accent,#E5A00D)]"
+                      : "border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-base,#121212)] text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:text-[color:var(--theme-fg-primary,#ffffff)]")}>
+                    <input type="radio" name="sonante-interface-mode" value={mode} checked={interfaceMode === mode}
+                      onChange={() => onInterfaceModeChange(mode)} className="accent-[var(--theme-fg-accent,#E5A00D)]" />
+                    <span>{mode === "desktop" ? t("interfaceMode.desktop") : t("interfaceMode.appliance")}</span>
+                  </label>)}
+                </div>
+              </fieldset>
+            </div>
           </>}
           appearance={<AppearanceSetting />}
           experimental={fullModeEnabled(config)
@@ -621,8 +675,45 @@ export const SettingsModal: React.FC<Props> = ({
                 {t("settings.audioGroups.output")}
               </h3>
 
-              <AudioModeSelector selected={selectedAudioMode} pendingSave={routeDraftChanged}
-                onSelect={requestOutputMode} disabled={readOnly || saving || nullOutputTestMode} />
+              {coordinatedAudio ? <>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3" data-coordinated-audio-modes>
+                  <AudioModeSelector selected={selectedAudioMode} pendingSave={routeDraftChanged}
+                    availableModes={["direct", "equalized"]} layout="contents"
+                    onSelect={mode => { if (mode === "direct") coordinatedAudio.request("direct"); else if (mode === "equalized") coordinatedAudio.request("equalizer"); }}
+                    disabled={readOnly || saving || nullOutputTestMode || coordinatedAudio.busy || routeDraftChanged || pendingDirect} />
+                  <EqualizerToggle bypassOnly shared={equalizerShared && !isDirect} available={equalizerAvailable}
+                    runtime={equalizerRuntime} audioRoute={audioRoute}
+                    activeMode={selectedAudioMode} onRequestShared={() => requestOutputMode("shared")}
+                    disabled={readOnly || saving || nullOutputTestMode || coordinatedAudio.busy || routeDraftChanged || pendingDirect}
+                    onAudioRouteConfirmed={onAudioRouteConfirmed} />
+                </div>
+                {coordinatedAudio.error && <p role="alert" className="mt-2 text-xs text-[color:var(--theme-fg-error,#FF8686)]">{t(coordinatedAudio.error)}</p>}
+                {coordinatedAudio.busy
+                  ? <p role="status" className="mt-2 text-xs">{t("audioExperience.status.changing")}</p>
+                  : coordinatedAudio.confirmed === "shared" && <p role="status" className="mt-2 text-xs">{t("audioExperience.appliance.sharedActive")}</p>}
+              </> : interfaceMode === "appliance" ? <>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2" data-appliance-audio-mode-cards>
+                  <AudioModeSelector selected={selectedAudioMode} pendingSave={routeDraftChanged}
+                    availableModes={["direct"]} presentation="appliance" onSelect={mode => { if (mode !== "equalized") requestOutputMode(mode); }}
+                    disabled={readOnly || saving || nullOutputTestMode} />
+                  {fullModeEnabled(config) && <EqualizerToggle applianceCard shared={equalizerShared && !isDirect} available={equalizerAvailable}
+                    runtime={equalizerRuntime} audioRoute={audioRoute} disabled={readOnly || saving || nullOutputTestMode}
+                    onAudioRouteConfirmed={onAudioRouteConfirmed} />}
+                </div>
+                {!isDirect && <p role="status" data-appliance-current-audio-state={selectedAudioMode}
+                  className="mt-2 text-xs text-[color:var(--theme-fg-secondary,#AAAAAA)]">
+                  {t(selectedAudioMode === "equalized" ? "audioExperience.appliance.sharedDspActive" : "audioExperience.appliance.sharedActive")}
+                </p>}
+                <details className="mt-3" data-appliance-audio-advanced>
+                  <summary className="min-h-12 cursor-pointer rounded-lg px-3 py-3 text-sm font-semibold text-[color:var(--theme-fg-secondary,#BBBBBB)] hover:text-[color:var(--theme-fg-primary,#ffffff)]">{t("audioExperience.appliance.advanced")}</summary>
+                  <div className="mt-2">
+                    <AudioModeSelector selected={selectedAudioMode} pendingSave={routeDraftChanged}
+                      availableModes={["shared"]} onSelect={mode => { if (mode !== "equalized") requestOutputMode(mode); }}
+                      disabled={readOnly || saving || nullOutputTestMode} />
+                  </div>
+                </details>
+              </> : <AudioModeSelector selected={selectedAudioMode} pendingSave={routeDraftChanged}
+                onSelect={mode => { if (mode !== "equalized") requestOutputMode(mode); }} disabled={readOnly || saving || nullOutputTestMode} />}
 
               {/* Painel Contextual do Modo Selecionado */}
               {isDirect ? (
@@ -648,6 +739,8 @@ export const SettingsModal: React.FC<Props> = ({
                       if (id === config.alsa_device || id === "default") return;
                       availabilityQueryRef.current?.invalidate();
                       setPendingDirect(false);
+                      const selected = devices.find(device => device.id === id);
+                      if (selected) rememberAudioDeviceName(selected.id, selected.name);
                       setConfig({ ...config, audio_output_type: "alsa", alsa_device: id });
                       if (id.startsWith("hw:") && devices.some(device => device.id === id)) {
                         void availabilityQueryRef.current?.check(id);
@@ -711,7 +804,7 @@ export const SettingsModal: React.FC<Props> = ({
               {isDirect && !pendingDirect && <p className="text-xs text-[color:var(--theme-fg-muted,#888888)]">{t("audioExperience.directAvailabilityNotice")}</p>}
             <AudioRouteStatus projection={audioRoute} selectedMode={selectedAudioMode} pendingSave={routeDraftChanged}
               playing={isPlaying} outputObservation={outputObservation} />
-            {fullModeEnabled(config) && <EqualizerToggle shared={equalizerShared && !isDirect} available={equalizerAvailable}
+            {!coordinatedAudio && interfaceMode !== "appliance" && fullModeEnabled(config) && <EqualizerToggle shared={equalizerShared && !isDirect} available={equalizerAvailable}
               runtime={equalizerRuntime} audioRoute={audioRoute} disabled={readOnly || saving || nullOutputTestMode}
               onAudioRouteConfirmed={onAudioRouteConfirmed} />}
 
@@ -808,6 +901,7 @@ export const SettingsModal: React.FC<Props> = ({
               onVerify={sourceId => onSqliteVerifySource?.(sourceId) ?? Promise.reject(new Error("SQLite source verification is unavailable"))}
               onReindex={sourceId => onSqliteReindexSource?.(sourceId) ?? Promise.reject(new Error("SQLite source reindex is unavailable"))}
               onRemove={sourceId => onSqliteRemoveSource?.(sourceId) ?? Promise.reject(new Error("SQLite source removal is unavailable"))}
+              onCatalogChanged={onSqliteCatalogChanged}
             /> : <>
             {/* Fontes e atualização */}
             <div className="settings-section" data-settings-section="local-libraries">

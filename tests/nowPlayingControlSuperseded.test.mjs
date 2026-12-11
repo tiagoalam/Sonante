@@ -1,3 +1,4 @@
+import * as instrumentMotion from "../src/utils/instrumentMotion.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -40,6 +41,7 @@ function hostWith(audioService) {
     normalizeQueuePanels: value => value, parseQueuePanels: value => value,
   };
   const dependencies = {
+    "../utils/instrumentMotion": instrumentMotion,
     react: hooks,
     "react/jsx-runtime": jsx,
     "react-i18next": { useTranslation: () => ({ t: key => key }) },

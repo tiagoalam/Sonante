@@ -507,6 +507,7 @@ pub enum PlaybackDiagnostic {
     OutputBusy,
     OutputUnavailable,
     FormatUnsupported,
+    DopUnsupported,
     PlaybackError,
     QueueUncertain,
     PersistenceFailed,
@@ -514,6 +515,7 @@ pub enum PlaybackDiagnostic {
 
 impl PlaybackDiagnostic {
     fn from_mpd_error(error: &str) -> Self {
+        if error.contains("SONANTE_EQ_DOP_UNSUPPORTED") { return Self::DopUnsupported; }
         // Match ALSA output context AND a known terminal error, not arbitrary
         // "busy" / "not found" text which could describe a media source.
         // A prefix alone is not evidence of a format refusal (it may even be
@@ -527,16 +529,14 @@ impl PlaybackDiagnostic {
         let alsa_open = error.contains("Failed to open ALSA device ");
         if alsa_open && error.ends_with(": Device or resource busy") {
             Self::OutputBusy
-        } else if (alsa_open
+        } else if alsa_open
             && [
                 ": No such device",
                 ": No such device or address",
                 ": No such file or directory",
             ]
             .iter()
-            .any(|suffix| error.ends_with(suffix)))
-            || error == "All audio outputs are disabled"
-        {
+            .any(|suffix| error.ends_with(suffix)){
             Self::OutputUnavailable
         } else {
             Self::PlaybackError
@@ -601,6 +601,10 @@ impl PlaybackResumeSnapshot {
             && self.elapsed.is_finite()
             && self.elapsed >= 0.0
             && self.state != PlaybackState::Stopped
+    }
+
+    fn valid_selection_for(&self, queue_len: usize) -> bool {
+        self.queue_index < queue_len && self.elapsed.is_finite() && self.elapsed >= 0.0
     }
 }
 
@@ -686,6 +690,7 @@ pub struct DeviceSwitchSnapshot {
     pub queue_index: usize,
     pub elapsed: f64,
     pub state: PlaybackState,
+    pub selected_track: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -742,6 +747,7 @@ impl std::fmt::Display for MpdQueueStructureError {
 pub struct DeviceSwitchPreparationError {
     pub cause: String,
     pub snapshot: Option<DeviceSwitchSnapshot>,
+    pub suspend_attempted: bool,
 }
 
 fn get_queue_cache_path() -> Option<PathBuf> {
@@ -998,6 +1004,167 @@ pub(crate) struct ResolvedDeviceSwitchQueue {
     playback_uris: Vec<String>,
 }
 
+/// Playback state owned by a future coordinated route transition. The queue
+/// reservation stays with this value from capture through restoration; the
+/// existing MPD helpers remain the only code that snapshots, suspends,
+/// restores, and resumes playback.
+#[allow(dead_code)]
+pub(crate) struct AudioTransitionPlayback {
+    queue: ResolvedDeviceSwitchQueue,
+    saved: Option<DeviceSwitchSnapshot>,
+    contract: TransitionPlaybackContract,
+    watch: Option<EqTransitionWatch>,
+    captured: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransitionPlaybackContract {
+    ConfigurationSave,
+    Equalizer,
+    CoordinatedMode,
+}
+
+#[allow(dead_code)]
+impl AudioTransitionPlayback {
+    pub(crate) fn new(
+        queue: ResolvedDeviceSwitchQueue,
+        contract: TransitionPlaybackContract,
+        watch: Option<EqTransitionWatch>,
+    ) -> Self {
+        Self { queue, saved: None, contract, watch, captured: false }
+    }
+
+    pub(crate) fn queue(&self) -> &ResolvedDeviceSwitchQueue { &self.queue }
+    pub(crate) fn saved(&self) -> Option<DeviceSwitchSnapshot> { self.saved }
+    pub(crate) fn watch(&self) -> Option<&EqTransitionWatch> { self.watch.as_ref() }
+
+    /// Capture once under AudioState. Legacy contracts retain their existing
+    /// combined capture/suspend helper; CoordinatedMode captures read-only
+    /// and suspends only after its Pending journal is durable..
+    pub(crate) fn capture(
+        &mut self,
+        audio: &mut AudioEngine,
+    ) -> Result<Option<DeviceSwitchSnapshot>, DeviceSwitchPreparationError> {
+        if self.captured {
+            return Err(DeviceSwitchPreparationError {
+                cause: "A captura da reprodução já foi realizada para esta transição.".into(),
+                snapshot: self.saved,
+                suspend_attempted: false,
+            });
+        }
+        self.captured = true;
+        let result = match self.contract {
+            TransitionPlaybackContract::ConfigurationSave => audio.prepare_reserved_route_save(&self.queue),
+            TransitionPlaybackContract::Equalizer => audio.prepare_reserved_device_switch(&self.queue),
+            TransitionPlaybackContract::CoordinatedMode => audio.capture_reserved_coordinated_mode(&self.queue),
+        };
+        match result {
+            Ok(saved) => {
+                self.saved = saved;
+                Ok(saved)
+            }
+            Err(error) => {
+                self.saved = error.snapshot;
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn update_coordinated_snapshot(&mut self, snapshot: DeviceSwitchSnapshot) -> Result<(), String> {
+        if self.contract != TransitionPlaybackContract::CoordinatedMode || !self.captured {
+            return Err("AUDIO_TRANSITION_PLAYBACK_SNAPSHOT_UNAVAILABLE".into());
+        }
+        self.saved = Some(snapshot);
+        Ok(())
+    }
+
+    pub(crate) fn suspend_coordinated_mode(
+        &mut self,
+        audio: &mut AudioEngine,
+    ) -> Result<bool, DeviceSwitchPreparationError> {
+        if self.contract != TransitionPlaybackContract::CoordinatedMode || !self.captured {
+            return Err(DeviceSwitchPreparationError {
+                cause: "AUDIO_TRANSITION_PLAYBACK_SNAPSHOT_UNAVAILABLE".into(),
+                snapshot: self.saved,
+                suspend_attempted: false,
+            });
+        }
+        match audio.suspend_reserved_coordinated_mode(self.saved, &self.queue) {
+            Ok((snapshot, attempted)) => {
+                self.saved = snapshot;
+                Ok(attempted)
+            }
+            Err(error) => {
+                self.saved = error.snapshot;
+                Err(error)
+            }
+        }
+    }
+
+    /// Keep the structural queue fence if a caller is about to mutate output
+    /// resources. It may be released only after destination or origin recovery
+    /// is confirmed.
+    pub(crate) fn mark_resources_mutating(&mut self) {
+        self.queue.snapshot.owner.arm_destructive();
+    }
+
+    pub(crate) fn release_queue_after_confirmed_state(&mut self) {
+        self.queue.snapshot.owner.release_after_confirmed_completion();
+    }
+
+    pub(crate) fn restore_destination_paused(
+        &mut self,
+        audio: &mut AudioEngine,
+    ) -> Result<DeviceSwitchRestoreOutcome, String> {
+        let result = match self.contract {
+            TransitionPlaybackContract::ConfigurationSave => audio.restore_for_route_save(self.saved, &self.queue),
+            TransitionPlaybackContract::Equalizer => audio.restore_eq_switch(self.saved, &self.queue),
+            TransitionPlaybackContract::CoordinatedMode => audio.restore_for_coordinated_mode(self.saved, &self.queue),
+        };
+        result
+    }
+
+    /// Recovery deliberately stages the queue paused. The caller must restore
+    /// the recorded origin route and confirm its resource release first.
+    pub(crate) fn restore_origin_paused(
+        &mut self,
+        audio: &mut AudioEngine,
+    ) -> Result<DeviceSwitchRestoreOutcome, String> {
+        let result = match self.contract {
+            TransitionPlaybackContract::CoordinatedMode => audio.restore_for_coordinated_mode(self.saved, &self.queue),
+            TransitionPlaybackContract::ConfigurationSave | TransitionPlaybackContract::Equalizer => {
+                audio.restore_for_route_save(self.saved, &self.queue)
+            }
+        };
+        result
+    }
+
+    pub(crate) fn resume_eq(&mut self, audio: &mut AudioEngine) -> Result<&'static str, String> {
+        let watch = self.watch.as_ref().ok_or("EQ_RESUME_WATCH_UNAVAILABLE")?;
+        audio.resume_eq_switch(self.saved, &self.queue, watch)
+    }
+
+    pub(crate) fn resume_saved_route(
+        &mut self,
+        audio: &mut AudioEngine,
+        owner: &crate::config_save_operation::Transaction<'_>,
+        verify_mute: impl FnOnce(&AudioEngine) -> Result<(), String>,
+    ) -> Result<&'static str, String> {
+        let watch = self.watch.as_ref().ok_or("OUTPUT_SAVE_RESUME_WATCH_UNAVAILABLE")?;
+        audio.resume_saved_route(self.saved, &self.queue, watch, owner, verify_mute)
+    }
+
+    pub(crate) fn resume_coordinated_route(
+        &mut self,
+        audio: &mut AudioEngine,
+        owner: &crate::config_save_operation::AudioTransitionHandle,
+    ) -> Result<&'static str, String> {
+        let watch = self.watch.as_ref().ok_or("AUDIO_TRANSITION_RESUME_WATCH_UNAVAILABLE")?;
+        audio.resume_coordinated_route(self.saved, &self.queue, watch, owner)
+    }
+}
+
 impl DeviceSwitchQueueSnapshot {
     pub(crate) fn tracks(&self) -> &[TrackMetadata] {
         &self.tracks
@@ -1047,6 +1214,7 @@ pub(crate) struct ReservedQueueEffect<'reservation> {
     socket_path: String,
     owner: Arc<AtomicU8>,
     identity: Arc<()>,
+    direct_playback: Option<Arc<crate::direct_playback::Gate>>,
     _owner_scope: std::marker::PhantomData<&'reservation QueueStructureReservation>,
 }
 
@@ -1225,6 +1393,9 @@ impl ReservedQueueEffect<'_> {
             return Err(failure.into());
         }
         if snapshot.state == PlaybackState::Playing {
+            if let Some(gate) = &self.direct_playback {
+                gate.ensure_playback_allowed("pause 0").map_err(|_| failure)?;
+            }
             AudioEngine::send_command_to_socket(&self.socket_path, "pause 0")
                 .map_err(|_| failure)?;
             AudioEngine::verify_shared_progress_at(&self.socket_path, is_shared)
@@ -2677,6 +2848,14 @@ impl AudioEngine {
         socket_path: &str,
         snapshot: &MpdPlaybackSnapshot,
     ) -> Result<(), String> {
+        Self::restore_mpd_playback_snapshot_with_gate(socket_path, snapshot, None)
+    }
+
+    pub(crate) fn restore_mpd_playback_snapshot_with_gate(
+        socket_path: &str,
+        snapshot: &MpdPlaybackSnapshot,
+        gate: Option<&crate::direct_playback::Gate>,
+    ) -> Result<(), String> {
         Self::validate_mpd_playback_snapshot(snapshot)?;
         let mut commands = String::from("command_list_begin\nclear\n");
         for uri in &snapshot.uris {
@@ -2690,6 +2869,11 @@ impl AudioEngine {
             commands.push_str("pause 1\n");
         }
         commands.push_str("command_list_end");
+        if snapshot.state != PlaybackState::Stopped {
+            if let Some(gate) = gate {
+                gate.ensure_playback_allowed("play")?;
+            }
+        }
         Self::send_command_to_socket(socket_path, &commands)
             .map_err(|error| Self::sanitize_mpd_error(error, &snapshot.uris))?;
 
@@ -2861,7 +3045,7 @@ impl AudioEngine {
         let retained: Vec<_> = queue.iter().enumerate()
             .filter_map(|(index, track)| Self::durable_queue_entry(track).map(|entry| (index, entry)))
             .collect();
-        let durable_resume = resume.filter(|cursor| cursor.valid_for(queue.len()))
+        let durable_resume = resume.filter(|cursor| cursor.valid_selection_for(queue.len()))
             .and_then(|cursor| retained.iter().position(|(index, _)| *index == cursor.queue_index)
                 .map(|queue_index| PlaybackResumeSnapshot { queue_index, ..*cursor }));
         let tracks = retained.into_iter().map(|(_, entry)| entry).collect();
@@ -2905,7 +3089,7 @@ impl AudioEngine {
     }
 
     fn migrate_loaded_queue_with_resume(queue: Vec<TrackMetadata>, resume: Option<PlaybackResumeSnapshot>) -> (Vec<TrackMetadata>, Option<PlaybackResumeSnapshot>, bool) {
-        let resume = resume.filter(|cursor| cursor.valid_for(queue.len()));
+        let resume = resume.filter(|cursor| cursor.valid_selection_for(queue.len()));
         let mut restored = None;
         let mut retained = 0;
         let mut changed = false;
@@ -3111,8 +3295,12 @@ impl AudioEngine {
                 })
                 .unwrap_or_default();
             format!("mpd_socket_response{details}")
-        } else if error.starts_with("Handshake inválido") {
+        } else if error.starts_with("Handshake inválido") || error.starts_with("Falha ao ler handshake do MPD") {
             "mpd_handshake".into()
+        } else if error == crate::direct_volume::STALE {
+            "mpd_peer_unconfirmed".into()
+        } else if matches!(error, "STARTUP_QUEUE_NOT_STOPPED" | "QUEUE_INSERT_UNAVAILABLE" | "QUEUE_INSERT_CHANGED") {
+            error.into()
         } else {
             "mpd_protocol_or_transport".into()
         }
@@ -3285,6 +3473,12 @@ impl AudioEngine {
         }
     }
     pub(crate) fn note_eq_intervention(&self) {
+        // A transport request refused by startup cannot supersede its route restore.
+        if self.direct_playback.as_ref().is_some_and(|gate|
+            gate.startup() != crate::direct_playback::StartupPlayback::Ready)
+        {
+            return;
+        }
         self.eq_intervention.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -3366,6 +3560,64 @@ impl AudioEngine {
                 })
         });
         if matches!(result,Ok("resumed")){self.restored_resume=None;}
+        result
+    }
+
+    pub(crate) fn pause_coordinated_route(
+        &mut self,
+        owner: &crate::config_save_operation::AudioTransitionHandle,
+    ) -> Result<(), String> {
+        let gate = self.direct_playback.as_ref().ok_or("AUDIO_TRANSITION_PAUSE_GUARD_UNAVAILABLE")?;
+        gate.pause_transition(&self.socket_path, owner).map(|_| ())
+    }
+
+    pub(crate) fn resume_coordinated_route(
+        &mut self,
+        saved: Option<DeviceSwitchSnapshot>,
+        resolved: &ResolvedDeviceSwitchQueue,
+        watch: &EqTransitionWatch,
+        owner: &crate::config_save_operation::AudioTransitionHandle,
+    ) -> Result<&'static str, String> {
+        let result = self.resume_checked_output_switch(saved, resolved, watch, true, |audio, expected| {
+            let snapshot = saved.ok_or("AUDIO_TRANSITION_RESUME_INVALID")?;
+            let socket = audio.socket_path.clone();
+            let gate = audio.direct_playback.as_ref().ok_or("AUDIO_TRANSITION_RESUME_GUARD_UNAVAILABLE")?;
+            let result = gate.start_saved_route_transition(
+                &socket,
+                owner,
+                || watch.current(),
+                snapshot.queue_index,
+                snapshot.elapsed,
+                || {
+                    let actual = Self::capture_mpd_queue_structure(&socket)
+                        .map_err(|_| "AUDIO_TRANSITION_RESUME_QUEUE_UNCONFIRMED")?;
+                    if actual.playlist_version != expected.playlist_version
+                        || actual.entries != expected.entries
+                    {
+                        return Err("AUDIO_TRANSITION_RESUME_QUEUE_CHANGED".into());
+                    }
+                    let status = Self::parse_mpd_queue_status(&audio.send_command("status")?)?;
+                    if status.state != PlaybackState::Stopped {
+                        return Err("AUDIO_TRANSITION_RESUME_CONTEXT_CHANGED".into());
+                    }
+                    Ok(())
+                },
+            );
+            if let Err(error) = &result {
+                crate::shared_dsp::diagnostics::event(
+                    "audio_mode.resume_effect",
+                    "error",
+                    None,
+                    serde_json::json!({
+                        "error_hint": crate::diagnostics::error_summary(error),
+                    }),
+                );
+            }
+            result
+        });
+        if matches!(result, Ok("resumed")) {
+            self.restored_resume = None;
+        }
         result
     }
     fn resume_checked_output_switch(
@@ -3457,7 +3709,11 @@ impl AudioEngine {
 
     pub(crate) fn mark_queue_uncertain(&mut self) {
         self.queue_coherent = false;
-        self.restored_resume = None;
+        if self.direct_playback.as_ref().is_none_or(|gate|
+            gate.startup() == crate::direct_playback::StartupPlayback::Ready)
+        {
+            self.restored_resume = None;
+        }
         self.startup_restore = StartupQueueRestore::Failed;
     }
 
@@ -3508,6 +3764,7 @@ impl AudioEngine {
     }
 
     pub(crate) fn attach_direct_playback(&mut self,gate:Arc<crate::direct_playback::Gate>){self.direct_playback=Some(gate);}
+    pub(crate) fn direct_playback_gate(&self)->Option<Arc<crate::direct_playback::Gate>>{self.direct_playback.clone()}
     fn send_with_gate(socket:&str,gate:Option<&crate::direct_playback::Gate>,command:&str)->Result<Vec<String>,String>{
         match gate{Some(gate)=>gate.send(socket,command),None=>Self::send_command_to_socket(socket,command)}
     }
@@ -3976,7 +4233,8 @@ impl AudioEngine {
                     started.elapsed().as_millis()
                 ));
             }
-            if bytes == 0 {
+            if bytes == 0 || !line.ends_with('\n') {
+                response_bytes = response_bytes.saturating_add(bytes);
                 return Err(format!(
                     "Conexão MPD encerrada antes da resposta final: [response stage=eof kind=none errno=none bytes={response_bytes} elapsed_ms={} retries={retries} limit_ms={limit_ms}]",
                     started.elapsed().as_millis()
@@ -4127,6 +4385,7 @@ impl AudioEngine {
             .map_err(|cause| DeviceSwitchPreparationError {
                 cause,
                 snapshot: None,
+                suspend_attempted: false,
             })?;
         self.prepare_device_switch()
     }
@@ -4136,12 +4395,77 @@ impl AudioEngine {
         let captured=self.prepare_reserved_device_switch(resolved)?;
         if captured.is_some_and(|s|s.state==PlaybackState::Stopped) {
             if let Some(cursor)=logical.filter(|s|s.valid_for(self.queue.len())) {
-                // A stopped daemon with a logical paused cursor is never a
-                // Playing origin. Keep its position across successive Saves.
-                return Ok(Some(DeviceSwitchSnapshot{queue_index:cursor.queue_index,elapsed:cursor.elapsed,state:PlaybackState::Paused}));
+                // Preserve the legacy Save contract: a stopped daemon's
+                // logical resume cursor remains a paused cursor.
+                return Ok(Some(DeviceSwitchSnapshot{queue_index:cursor.queue_index,elapsed:cursor.elapsed,state:PlaybackState::Paused,selected_track:true}));
             }
         }
         Ok(captured)
+    }
+
+    fn coordinated_mode_snapshot(&self, captured: Option<DeviceSwitchSnapshot>) -> Option<DeviceSwitchSnapshot> {
+        if captured.is_none_or(|snapshot| snapshot.state == PlaybackState::Stopped) {
+            if let Some(cursor) = self.restored_resume.filter(|cursor| cursor.valid_selection_for(self.queue.len())) {
+                return Some(DeviceSwitchSnapshot {
+                    queue_index: cursor.queue_index,
+                    elapsed: cursor.elapsed,
+                    state: if cursor.state == PlaybackState::Playing { PlaybackState::Paused } else { cursor.state },
+                    selected_track: true,
+                });
+            }
+        }
+        captured
+    }
+
+    pub(crate) fn capture_reserved_coordinated_mode(
+        &self,
+        resolved: &ResolvedDeviceSwitchQueue,
+    ) -> Result<Option<DeviceSwitchSnapshot>, DeviceSwitchPreparationError> {
+        self.validate_device_switch_queue(resolved)
+            .map_err(|cause| DeviceSwitchPreparationError { cause, snapshot: None, suspend_attempted: false })?;
+        let captured = self.capture_device_switch_snapshot()?;
+        Ok(self.coordinated_mode_snapshot(captured))
+    }
+
+    pub(crate) fn suspend_reserved_coordinated_mode(
+        &self,
+        saved: Option<DeviceSwitchSnapshot>,
+        resolved: &ResolvedDeviceSwitchQueue,
+    ) -> Result<(Option<DeviceSwitchSnapshot>, bool), DeviceSwitchPreparationError> {
+        self.validate_device_switch_queue(resolved)
+            .map_err(|cause| DeviceSwitchPreparationError { cause, snapshot: saved, suspend_attempted: false })?;
+        let raw = self.capture_device_switch_snapshot()?;
+        let current = self.coordinated_mode_snapshot(raw);
+        let matches = match (saved, current) {
+            (None, None) => true,
+            (Some(saved), Some(current)) => {
+                saved.state == current.state
+                    && saved.selected_track == current.selected_track
+                    && (!saved.selected_track || saved.queue_index == current.queue_index)
+                    && if saved.state == PlaybackState::Playing {
+                        current.elapsed + 0.25 >= saved.elapsed
+                    } else {
+                        (saved.elapsed - current.elapsed).abs() <= 0.25
+                    }
+            }
+            _ => false,
+        };
+        if !matches {
+            return Err(DeviceSwitchPreparationError {
+                cause: "AUDIO_TRANSITION_PLAYBACK_CHANGED".into(),
+                snapshot: current,
+                suspend_attempted: false,
+            });
+        }
+        let attempted = raw.is_some_and(|snapshot| snapshot.state != PlaybackState::Stopped);
+        if attempted {
+            self.send_command("stop").map_err(|cause| DeviceSwitchPreparationError {
+                cause,
+                snapshot: current,
+                suspend_attempted: true,
+            })?;
+        }
+        Ok((current, attempted))
     }
 
     pub(crate) fn queue_has_logical_resume(&self) -> bool {
@@ -4224,6 +4548,7 @@ impl AudioEngine {
             socket_path: self.socket_path.clone(),
             owner: Arc::clone(&owner.0),
             identity: Arc::clone(&owner.2),
+            direct_playback: self.direct_playback.clone(),
             _owner_scope: std::marker::PhantomData,
         })
     }
@@ -4254,7 +4579,20 @@ impl AudioEngine {
         }
     }
 
-    pub(crate) fn restore_startup_queue_references(&mut self, captured: &[TrackMetadata], rebound: Vec<TrackMetadata>, playback_uris: &[String]) -> Result<(), String> {
+    pub(crate) fn startup_queue_references(&self) -> Vec<TrackMetadata> {
+        self.queue.clone()
+    }
+
+    pub(crate) fn retry_startup_queue_restore(&mut self) {
+        if self.startup_restore == StartupQueueRestore::Failed {
+            self.startup_restore = StartupQueueRestore::Pending;
+        }
+    }
+
+    pub(crate) fn restore_startup_queue_references(
+        &mut self, captured: &[TrackMetadata], rebound: Vec<TrackMetadata>,
+        playback_uris: &[String], pid: u32, retry: bool,
+    ) -> Result<(), String> {
         // A newer explicit playback request wins over this late startup work.
         if !self.startup_queue_pending() { return Ok(()); }
         let matches = self.queue.len() == captured.len() && captured.len() == rebound.len()
@@ -4272,103 +4610,140 @@ impl AudioEngine {
             self.fail_startup_queue_restore();
             return Err("STARTUP_QUEUE_CONTEXT_CHANGED".into());
         }
-        self.restore_startup_queue(playback_uris)?;
+        let socket = self.socket_path.clone();
+        self.restore_startup_queue_with_io(playback_uris, retry, |command| {
+            Self::send_owned_command_to_socket(&socket, pid, command)
+        })?;
         // Only publish the live session references after MPD accepts every add.
         self.queue = rebound;
         self.prune_queue_media_resources();
         Ok(())
     }
 
-    pub fn restore_startup_queue(&mut self, playback_uris: &[String]) -> Result<(), String> {
+    #[cfg(test)]
+    fn restore_startup_queue(&mut self, playback_uris: &[String]) -> Result<(), String> {
+        let socket = self.socket_path.clone();
+        self.restore_startup_queue_with_io(playback_uris, false, |command| {
+            Self::send_command_to_socket(&socket, command)
+        })
+    }
+
+    fn restore_startup_queue_with_io(
+        &mut self, playback_uris: &[String], retry: bool,
+        mut send: impl FnMut(&str) -> Result<Vec<String>, String>,
+    ) -> Result<(), String> {
         if !self.startup_queue_pending() {
             return Ok(());
         }
         self.ensure_queue_structure_available()?;
-        if playback_uris.iter().any(|uri| uri.starts_with("sonante-cue-range://")) {
-            let socket = self.socket_path.clone();
-            let gate = self.direct_playback.clone();
-            let mut send = |command: &str| Self::send_with_gate(&socket, gate.as_deref(), command);
-            if let Err(error) = self.restore_queue_with_ranges_io(playback_uris, None, false, &mut send) {
-                self.startup_restore = StartupQueueRestore::Failed;
-                return Err(error);
+        let check = |send: &mut _| -> Result<bool, String> {
+            let (status, entries) = Self::queue_insert_snapshot(send)?;
+            if status.state != PlaybackState::Stopped {
+                return Err("STARTUP_QUEUE_NOT_STOPPED".into());
             }
-            self.startup_restore = StartupQueueRestore::Ready;
-            return Ok(());
-        }
-        let commands = match self.device_switch_queue_restore_commands(None, playback_uris) {
-            Ok(commands) => commands,
-            Err(error) => {
-                self.startup_restore = StartupQueueRestore::Failed;
-                return Err(error);
-            }
+            Ok(entries.len() == playback_uris.len() && entries.iter().zip(playback_uris)
+                .all(|(entry, uri)| queue_entry_matches_playback_uri(entry, uri)))
         };
-        match self.send_command(&commands) {
-            Ok(_) => {
-                self.startup_restore = StartupQueueRestore::Ready;
-                Ok(())
+
+        let result = (|| {
+            // On explicit retry, adopt matching state or replace only after a
+            // valid observation proves a stopped queue with different contents.
+            if retry && check(&mut send)? {
+                eprintln!("[Audio] startup_queue_reconciliation=confirmed_on_retry");
+                return Ok(());
             }
-            Err(error) => {
-                self.startup_restore = StartupQueueRestore::Failed;
-                Err(Self::sanitize_mpd_error(error, playback_uris))
+            let result = if playback_uris.iter().any(|uri| uri.starts_with("sonante-cue-range://")) {
+                self.restore_queue_with_ranges_io(playback_uris, None, false, &mut send)
+            } else {
+                let commands = self.device_switch_queue_restore_commands(None, playback_uris)?;
+                send(&commands).map(|_| ())
+            };
+            let Err(error) = result else { return Ok(()) };
+            eprintln!("[Audio] startup_queue_apply_failed cause={}", Self::queue_play_failure_reason(&error));
+            if error.starts_with("ACK ") || error == crate::direct_volume::STALE {
+                return Err(Self::sanitize_mpd_error(error, playback_uris));
             }
-        }
+
+            // Each query connects and handshakes with the expected peer anew.
+            // A truncated reply does not justify sending the batch again.
+            match check(&mut send) {
+                Ok(true) => {
+                    eprintln!("[Audio] startup_queue_reconciliation=confirmed");
+                    Ok(())
+                }
+                Ok(false) => {
+                    eprintln!("[Audio] startup_queue_reconciliation=divergent");
+                    Err("STARTUP_QUEUE_RECONCILIATION_DIVERGENT".into())
+                }
+                Err(error) => {
+                    eprintln!("[Audio] startup_queue_reconciliation=indeterminate cause={}", Self::queue_play_failure_reason(&error));
+                    Err("STARTUP_QUEUE_RECONCILIATION_UNCONFIRMED".into())
+                }
+            }
+        })();
+        self.startup_restore = if result.is_ok() { StartupQueueRestore::Ready } else { StartupQueueRestore::Failed };
+        if result.is_ok() { self.queue_coherent = true; }
+        result
     }
 
-    /// Prepara a troca de saída: captura a posição e para a reprodução sem destruir a fila
+    /// Prepara a troca de saída: captura a posição e para a reprodução sem destruir a fila.
     pub fn prepare_device_switch(
         &mut self,
+    ) -> Result<Option<DeviceSwitchSnapshot>, DeviceSwitchPreparationError> {
+        let snapshot = self.capture_device_switch_snapshot()?;
+        if snapshot.is_some_and(|value| value.state != PlaybackState::Stopped) {
+            self.send_command("stop")
+                .map_err(|cause| DeviceSwitchPreparationError {
+                    cause,
+                    snapshot,
+                    suspend_attempted: true,
+                })?;
+        }
+        Ok(snapshot)
+    }
+
+    fn capture_device_switch_snapshot(
+        &self,
     ) -> Result<Option<DeviceSwitchSnapshot>, DeviceSwitchPreparationError> {
         let before_stop = |cause| DeviceSwitchPreparationError {
             cause,
             snapshot: None,
+            suspend_attempted: false,
         };
-        self.ensure_logical_resume_available()
-            .map_err(before_stop)?;
+        self.ensure_logical_resume_available().map_err(before_stop)?;
         let status_lines = self.send_command("status").map_err(before_stop)?;
         let mut state = None;
         let mut elapsed = 0.0;
-        let mut queue_index = 0;
+        let mut queue_index = None;
         for line in status_lines {
             if let Some((key, value)) = line.split_once(": ") {
                 match key {
-                    "state" => {
-                        state = Some(Self::parse_playback_state(value).map_err(before_stop)?)
-                    }
-                    "elapsed" => {
-                        elapsed = value.parse::<f64>().map_err(|e| {
-                            before_stop(format!(
-                                "Posição inválida retornada pelo MPD ({}): {}",
-                                value, e
-                            ))
-                        })?;
-                    }
-                    "song" => {
-                        queue_index = value.parse::<usize>().map_err(|e| {
-                            before_stop(format!(
-                                "Índice inválido retornado pelo MPD ({}): {}",
-                                value, e
-                            ))
-                        })?;
-                    }
+                    "state" => state = Some(Self::parse_playback_state(value).map_err(before_stop)?),
+                    "elapsed" => elapsed = value.parse::<f64>().map_err(|error| before_stop(format!(
+                        "Posição inválida retornada pelo MPD ({}): {}", value, error
+                    )))?,
+                    "song" => queue_index = Some(value.parse::<usize>().map_err(|error| before_stop(format!(
+                        "Índice inválido retornado pelo MPD ({}): {}", value, error
+                    )))?),
                     _ => {}
                 }
             }
         }
-        let state = state.ok_or_else(|| {
-            before_stop("Resposta de status do MPD não contém o estado de reprodução.".to_string())
-        })?;
-        let snapshot = (!self.queue.is_empty()).then_some(DeviceSwitchSnapshot {
-            queue_index,
+        let state = state.ok_or_else(|| before_stop(
+            "Resposta de status do MPD não contém o estado de reprodução.".to_string()
+        ))?;
+        if state != PlaybackState::Stopped && queue_index.is_none() {
+            return Err(before_stop("Status MPD sem índice da faixa selecionada.".into()));
+        }
+        if self.queue.is_empty() && state != PlaybackState::Stopped {
+            return Err(before_stop("A fila MPD não corresponde ao estado de reprodução.".into()));
+        }
+        Ok((!self.queue.is_empty()).then_some(DeviceSwitchSnapshot {
+            queue_index: queue_index.unwrap_or(0),
             elapsed,
             state,
-        });
-
-        if state != PlaybackState::Stopped {
-            self.send_command("stop")
-                .map_err(|cause| DeviceSwitchPreparationError { cause, snapshot })?;
-        }
-
-        Ok(snapshot)
+            selected_track: queue_index.is_some(),
+        }))
     }
 
     /// Restaura fila, faixa e posição quando possível; Playing/Paused terminam pausados e Stopped permanece parado.
@@ -4397,7 +4772,46 @@ impl AudioEngine {
     /// play/seek before durable commit, including on an unattenuated Shared sink.
     pub(crate) fn restore_for_route_save(&mut self,saved:Option<DeviceSwitchSnapshot>,resolved:&ResolvedDeviceSwitchQueue)->Result<DeviceSwitchRestoreOutcome,String>{
         self.validate_device_switch_queue(resolved)?;
-        if saved.is_some_and(|s|!s.elapsed.is_finite()||s.elapsed<0.||s.queue_index>=self.queue.len()){return Err("OUTPUT_SAVE_RESUME_INVALID".into());}
+        if saved.is_some_and(|s|!s.elapsed.is_finite()||s.elapsed<0.||s.queue_index>=self.queue.len()) {return Err("OUTPUT_SAVE_RESUME_INVALID".into());}
+        let logical_cursor = saved.filter(|s| s.state != PlaybackState::Stopped && s.selected_track).map(|s| PlaybackResumeSnapshot {
+            queue_index: s.queue_index,
+            elapsed: s.elapsed,
+            state: PlaybackState::Paused,
+        });
+        self.restore_route_save_queue(resolved, logical_cursor)
+    }
+
+    pub(crate) fn restore_for_coordinated_mode(&mut self,saved:Option<DeviceSwitchSnapshot>,resolved:&ResolvedDeviceSwitchQueue)->Result<DeviceSwitchRestoreOutcome,String>{
+        self.validate_device_switch_queue(resolved)?;
+        if saved.is_some_and(|s|!s.elapsed.is_finite()||s.elapsed<0.||s.queue_index>=self.queue.len()
+            || (s.state != PlaybackState::Stopped && !s.selected_track)) {return Err("AUDIO_TRANSITION_RESUME_INVALID".into());}
+        let logical_cursor = saved.filter(|s| s.selected_track).map(|s| PlaybackResumeSnapshot {
+            queue_index: s.queue_index,
+            elapsed: s.elapsed,
+            state: if s.state == PlaybackState::Playing { PlaybackState::Paused } else { s.state },
+        });
+        let restored = self.restore_route_save_queue(resolved, logical_cursor)?;
+        if restored == DeviceSwitchRestoreOutcome::Complete {
+            let actual = Self::capture_mpd_queue_structure(&self.socket_path)
+                .map_err(|_| "AUDIO_TRANSITION_QUEUE_RESTORE_UNCONFIRMED")?;
+            if actual.entries.len() != resolved.playback_uris.len()
+                || !actual.entries.iter().zip(&resolved.playback_uris)
+                    .all(|(entry, uri)| queue_entry_matches_playback_uri(entry, uri))
+            {
+                self.mark_queue_uncertain();
+                return Err("AUDIO_TRANSITION_QUEUE_RESTORE_UNCONFIRMED".into());
+            }
+            let status = Self::parse_mpd_queue_status(
+                &Self::send_command_to_socket(&self.socket_path, "status")?
+            )?;
+            if status.state != PlaybackState::Stopped {
+                return Err("AUDIO_TRANSITION_QUEUE_NOT_STOPPED".into());
+            }
+        }
+        Ok(restored)
+    }
+
+    fn restore_route_save_queue(&mut self,resolved:&ResolvedDeviceSwitchQueue,logical_cursor:Option<PlaybackResumeSnapshot>)->Result<DeviceSwitchRestoreOutcome,String>{
         if resolved.playback_uris.iter().any(|uri| parse_cue_range_uri(uri).is_some()) {
             let socket = self.socket_path.clone();
             let mut send = |command: &str| Self::send_command_to_socket(&socket, command);
@@ -4405,12 +4819,12 @@ impl AudioEngine {
                 if error == "PLAYBACK_QUEUE_UNCERTAIN" { self.mark_queue_uncertain(); }
                 return Err(error);
             }
-            self.restored_resume=saved.filter(|s|s.state!=PlaybackState::Stopped).map(|s|PlaybackResumeSnapshot{queue_index:s.queue_index,elapsed:s.elapsed,state:PlaybackState::Paused});
+            self.restored_resume=logical_cursor;
             return Ok(DeviceSwitchRestoreOutcome::Complete);
         }
         let command=self.device_switch_queue_restore_commands(None,&resolved.playback_uris)?;
         if Self::send_command_to_socket(&self.socket_path,&command).is_err(){self.mark_queue_uncertain();return Err("PLAYBACK_QUEUE_UNCERTAIN".into());}
-        self.restored_resume=saved.filter(|s|s.state!=PlaybackState::Stopped).map(|s|PlaybackResumeSnapshot{queue_index:s.queue_index,elapsed:s.elapsed,state:PlaybackState::Paused});
+        self.restored_resume=logical_cursor;
         Ok(DeviceSwitchRestoreOutcome::Complete)
     }
 
@@ -5115,6 +5529,9 @@ impl AudioEngine {
     }
 
     pub fn play_tracks(&mut self, tracks: Vec<TrackMetadata>, playback_uris: Vec<String>, start_index: usize) -> Result<(), String> {
+        // A ranged replacement issues addid/rangeid before its final play.
+        // Refuse the whole operation before any queue command when fenced.
+        if let Some(gate) = &self.direct_playback { gate.ensure_playback_allowed("play")?; }
         self.note_eq_intervention();
         let socket = self.socket_path.clone();
         let gate=self.direct_playback.clone();
@@ -5570,7 +5987,7 @@ impl AudioEngine {
         }
         self.ensure_startup_queue_ready()?;
         if let Some(snapshot) = self.restored_resume {
-            if !snapshot.valid_for(self.queue.len()) {
+            if !snapshot.valid_selection_for(self.queue.len()) {
                 return Err("Cursor de retomada inválido para a fila atual.".to_string());
             }
             self.send_command(&format!("play {}", snapshot.queue_index))?;
@@ -5957,6 +6374,7 @@ impl AudioEngine {
         let mut pre_status = true;
         let gate=self.direct_playback.clone();
         let mut send_command = |command: &str| {
+            if let Some(gate) = gate.as_deref() { gate.ensure_playback_allowed(command)?; }
             let result = if !is_shared {Self::send_with_gate(&socket_path,gate.as_deref(),command)}else{Self::send_command_to_socket_before(&socket_path, command, deadline.get())};
             // Activate only after observing Shared Playing. Direct, paused,
             // stopped and logical restored seeks retain their original I/O path.
@@ -6335,14 +6753,31 @@ impl AudioEngine {
             "Resposta de status do MPD não contém o estado de reprodução.".to_string()
         })?;
 
-        if !self.queue_coherent { playback_error = Some(PlaybackDiagnostic::QueueUncertain); }
-        else if self.cache_persistence_pending { playback_error = Some(PlaybackDiagnostic::PersistenceFailed); }
+        let is_dop_unsupported = playback_error.as_ref().is_some_and(|error| matches!(error, PlaybackDiagnostic::DopUnsupported));
+        if !self.queue_coherent && !is_dop_unsupported { playback_error = Some(PlaybackDiagnostic::QueueUncertain); }
+        else if self.cache_persistence_pending && !is_dop_unsupported { playback_error = Some(PlaybackDiagnostic::PersistenceFailed); }
         let queue = if self.queue_coherent { self.queue.as_slice() } else { &[] };
 
-        // Se o MPD estiver parado e sem nenhuma faixa ativa, retorna estado neutro e limpo
-        if state == "stop" && song_index.is_none() {
+        // A queue rebuild can leave MPD stopped on its first entry even when
+        // the coordinated transition preserved a different logical Stopped
+        // cursor. Prefer that cursor for the application UI; raw MPRIS status
+        // remains tied to MPD through `include_logical_resume = false`.
+        let stopped_logical_cursor = state == "stop"
+            && !is_dop_unsupported
+            && include_logical_resume
+            && self.startup_restore == StartupQueueRestore::Ready
+            && self.restored_resume.as_ref().is_some_and(|resume| {
+                resume.valid_selection_for(self.queue.len())
+            });
+        if state == "stop" && (song_index.is_none() || stopped_logical_cursor) {
+            if is_dop_unsupported && song_index.is_none() {
+                return Ok(PlaybackStatus { snapshot_consistent: true, processing: self.queue_coherent.then_some(processing), options,
+                    state, elapsed: 0.0, duration: 0.0, audio_format: String::new(), current_media: None,
+                    title: String::new(), artist: String::new(), album: String::new(), thumb: None, plex_image: None,
+                    volume: VolumeStatus::from_mpd(volume), is_updating, playback_error });
+            }
             if include_logical_resume && self.startup_restore == StartupQueueRestore::Ready {
-                if let Some(resume) = self.restored_resume.as_ref().filter(|resume| resume.valid_for(self.queue.len())) {
+                if let Some(resume) = self.restored_resume.as_ref().filter(|resume| resume.valid_selection_for(self.queue.len())) {
                     let track = &self.queue[resume.queue_index];
                     let local_uri = match &track.media_locator {
                         Some(MediaLocator::Local { uri }) => Some(uri.as_str()),
@@ -6354,7 +6789,7 @@ impl AudioEngine {
                         snapshot_consistent: true,
                         processing: self.queue_coherent.then_some(processing),
                         options,
-                        state: "pause".to_string(),
+                        state: if resume.state == PlaybackState::Stopped { "stop" } else { "pause" }.to_string(),
                         elapsed: resume.elapsed,
                         duration: track.duration.unwrap_or(0.0),
                         audio_format,
@@ -6451,6 +6886,17 @@ impl AudioEngine {
 
         let current_media_queue_index =
             Self::consistent_queue_index(song_index, current_song_index);
+        if is_dop_unsupported {
+            let identity_matches = song_index.zip(current_song_index).is_some_and(|(a, b)| a == b)
+                && song_id.zip(current_song_id).is_some_and(|(a, b)| a == b)
+                && current_media_queue_index.is_some_and(|index| self.current_media_for_queue_index(Some(index)).is_some());
+            if !identity_matches {
+                return Ok(PlaybackStatus { snapshot_consistent: true, processing: self.queue_coherent.then_some(processing), options,
+                    state, elapsed: 0.0, duration: 0.0, audio_format: String::new(), current_media: None,
+                    title: String::new(), artist: String::new(), album: String::new(), thumb: None, plex_image: None,
+                    volume: VolumeStatus::from_mpd(volume), is_updating, playback_error });
+            }
+        }
         if song_index.is_none() {
             song_index = current_song_index;
         }
@@ -8732,12 +9178,18 @@ mod tests {
     pub(super) fn fake_mpd_script(
         responses: Vec<(String, Option<String>)>,
     ) -> (String, thread::JoinHandle<()>) {
+        fake_mpd_script_with_delayed_first_reply(responses, false)
+    }
+
+    fn fake_mpd_script_with_delayed_first_reply(
+        responses: Vec<(String, Option<String>)>, delay_first: bool,
+    ) -> (String, thread::JoinHandle<()>) {
         let id = ALBUM_TEST_ID.fetch_add(1, Ordering::Relaxed);
         let path = PathBuf::from(format!("/tmp/smp{}-{id}.sock", std::process::id()));
         let listener = UnixListener::bind(&path).unwrap();
         let socket_path = path.to_string_lossy().into_owned();
         let server = thread::spawn(move || {
-            for (expected, response) in responses {
+            for (index, (expected, response)) in responses.into_iter().enumerate() {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream.write_all(b"OK MPD 0.23.5\n").unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -8756,6 +9208,13 @@ mod tests {
                 assert_eq!(actual.trim_end(), expected);
                 if let Some(response) = response {
                     stream.write_all(response.as_bytes()).unwrap();
+                }
+                if delay_first && index == 0 {
+                    // Release the late terminator only after the client closes
+                    // the first connection. A reconciliation must open a new one.
+                    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+                    let _ = stream.write_all(b"K\n");
                 }
             }
             std::fs::remove_file(path).unwrap();
@@ -12126,6 +12585,51 @@ mod tests {
     }
 
     #[test]
+    fn eq_restore_gate_blocks_reserved_queue_resume() {
+        let status = queue_status_response(
+            34,
+            1,
+            PlaybackState::Paused,
+            Some(0),
+            Some(17.0),
+        );
+        let queue = "file: Remove/Imagem.CUE/track0001\nPos: 0\nId: 171\nOK\n";
+        let mut script = Vec::new();
+        for _ in 0..2 {
+            script.extend([
+                ("status".into(), Some(status.clone())),
+                ("playlistinfo".into(), Some(queue.into())),
+                ("status".into(), Some(status.clone())),
+            ]);
+        }
+        script.push(("status".into(), Some(status)));
+        let (socket, server) = fake_mpd_script(script);
+        let mut engine = engine_with_track("Remove/Imagem.CUE/track0001");
+        engine.socket_path = socket;
+        let gate = Arc::new(crate::direct_playback::Gate::new(Arc::new(
+            crate::config_save_operation::Coordinator::new(),
+        )));
+        gate.set_eq_restore_required(true);
+        engine.attach_direct_playback(gate);
+        let snapshot = MpdPlaybackSnapshot {
+            uris: vec![engine.queue[0].uri.clone()],
+            current_index: Some(0),
+            elapsed: 17.0,
+            state: PlaybackState::Playing,
+            playlist_version: 34,
+        };
+        let mut owner = engine.reserve_queue_structure().unwrap();
+        let effect = engine.begin_reserved_queue_effect(&mut owner).unwrap();
+        assert_eq!(
+            effect
+                .confirm_reserved_queue_restore(engine.get_queue(), &snapshot, true)
+                .unwrap_err(),
+            "LOCAL_SOURCE_REMOVAL_QUEUE_RECOVERY_UNCONFIRMED"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn removal_queue_structure_accepts_duplicates_cue_and_playback_transitions() {
         let playlist = "file: Keep/Álbum/a.flac\nPos: 0\nId: 7\nfile: Keep/Álbum/a.flac\nPos: 1\nId: 8\nfile: Keep/Imagem.CUE/track0001\nPos: 2\nId: 9\nOK\n";
         let mut captures = Vec::new();
@@ -12411,7 +12915,7 @@ mod tests {
             ),
             (
                 "All audio outputs are disabled",
-                PlaybackDiagnostic::OutputUnavailable,
+                PlaybackDiagnostic::PlaybackError,
             ),
             (
                 "Failed to decode file: Device or resource busy",
@@ -12421,10 +12925,53 @@ mod tests {
                 "Failed to open ALSA device \"hw:0\": Invalid argument",
                 PlaybackDiagnostic::PlaybackError,
             ),
+            ("SONANTE_EQ_DOP_UNSUPPORTED", PlaybackDiagnostic::DopUnsupported),
             ("Unknown failure", PlaybackDiagnostic::PlaybackError),
         ] {
             assert_eq!(PlaybackDiagnostic::from_mpd_error(message), expected);
         }
+    }
+
+    #[test]
+    fn dop_error_requires_matching_mpd_track_identity_before_association() {
+        let (socket, server) = fake_mpd_script(vec![
+            ("status".into(), Some("state: play\nsong: 0\nsongid: 7\nelapsed: 4\nerror: SONANTE_EQ_DOP_UNSUPPORTED\nOK\n".into())),
+            ("currentsong".into(), Some("file: local/faixa.flac\nPos: 0\nId: 7\nOK\n".into())),
+        ]);
+        let mut engine = engine_with_track("local/faixa.flac");
+        engine.queue[0].title = "Faixa confiável".into();
+        engine.socket_path = socket;
+        let status = engine.get_status().unwrap();
+        assert_eq!(status.playback_error, Some(PlaybackDiagnostic::DopUnsupported));
+        assert_eq!(status.title, "Faixa confiável");
+        assert!(status.current_media.is_some());
+        server.join().unwrap();
+
+        let (socket, server) = fake_mpd_script(vec![
+            ("status".into(), Some("state: play\nerror: SONANTE_EQ_DOP_UNSUPPORTED\nOK\n".into())),
+            ("currentsong".into(), Some("file: local/errada.flac\nPos: 0\nId: 7\nOK\n".into())),
+        ]);
+        let mut engine = engine_with_track("local/faixa.flac");
+        engine.queue[0].title = "Não atribuir".into();
+        engine.socket_path = socket;
+        let status = engine.get_status().unwrap();
+        assert_eq!(status.playback_error, Some(PlaybackDiagnostic::DopUnsupported));
+        assert!(status.current_media.is_none());
+        assert!(status.title.is_empty());
+        server.join().unwrap();
+
+        let (socket, server) = fake_mpd_script(vec![
+            ("status".into(), Some("state: play\nsong: 0\nsongid: 7\nerror: SONANTE_EQ_DOP_UNSUPPORTED\nOK\n".into())),
+            ("currentsong".into(), Some("Pos: 1\nId: 8\nOK\n".into())),
+        ]);
+        let mut engine = engine_with_track("local/faixa.flac");
+        engine.socket_path = socket;
+        let status = engine.get_status().unwrap();
+        assert_eq!(status.playback_error, Some(PlaybackDiagnostic::DopUnsupported));
+        assert!(!status.snapshot_consistent);
+        assert!(status.current_media.is_none());
+        assert!(status.title.is_empty());
+        server.join().unwrap();
     }
 
     #[test]
@@ -12564,7 +13111,7 @@ mod tests {
             assert_eq!(status.state, if logical_resume { "pause" } else { "stop" });
             assert_eq!(
                 status.playback_error,
-                Some(PlaybackDiagnostic::OutputUnavailable)
+                Some(PlaybackDiagnostic::PlaybackError)
             );
             let mpris = engine.get_mpris_status().unwrap();
             assert_eq!(mpris.state, "stop");
@@ -12586,6 +13133,7 @@ mod tests {
             let code = match diagnostic {
                 PlaybackDiagnostic::OutputBusy => "output_busy",
                 PlaybackDiagnostic::OutputUnavailable => "output_unavailable",
+                PlaybackDiagnostic::DopUnsupported => "dop_unsupported",
                 PlaybackDiagnostic::PlaybackError => "playback_error",
                 PlaybackDiagnostic::QueueUncertain => "queue_uncertain",
                 PlaybackDiagnostic::PersistenceFailed => "persistence_failed",
@@ -12924,6 +13472,9 @@ mod tests {
         assert!(!invalid_number.valid_for(queue.len()));
         let empty = AudioEngine::encode_queue_cache_with_resume(&[], Some(&resume)).unwrap();
         assert!(AudioEngine::decode_queue_cache_with_resume(empty.as_slice()).unwrap().1.is_none());
+        let stopped = PlaybackResumeSnapshot { queue_index: 0, elapsed: 13.75, state: PlaybackState::Stopped };
+        let bytes = AudioEngine::encode_queue_cache_with_resume(&queue, Some(&stopped)).unwrap();
+        assert_eq!(AudioEngine::decode_queue_cache_with_resume(bytes.as_slice()).unwrap().1, Some(stopped));
     }
 
     #[test]
@@ -12992,6 +13543,162 @@ mod tests {
         engine.socket_path = socket;
         engine.restore_startup_queue(&[uri]).unwrap();
         assert_eq!(engine.startup_restore, StartupQueueRestore::Ready);
+        server.join().unwrap();
+    }
+
+    fn startup_queue_fixture(count: usize) -> (AudioEngine, Vec<String>, String) {
+        let mut engine = engine_with_track("unused.flac");
+        let template = engine.queue[0].clone();
+        let uris: Vec<_> = (0..count).map(|i| format!("fixture/{i}.flac")).collect();
+        engine.queue = uris.iter().map(|uri| {
+            let mut track = template.clone();
+            track.uri = uri.clone();
+            track
+        }).collect();
+        engine.startup_restore = StartupQueueRestore::Pending;
+        engine.restored_resume = (count > 0).then_some(PlaybackResumeSnapshot {
+            queue_index: count.saturating_sub(1), elapsed: 302.111, state: PlaybackState::Playing,
+        });
+        let batch = engine.device_switch_queue_restore_commands(None, &uris).unwrap();
+        (engine, uris, batch)
+    }
+
+    fn startup_queue_observation(uris: &[String]) -> Vec<(String, Option<String>)> {
+        let status = queue_status_response(42, uris.len(), PlaybackState::Stopped, None, None);
+        let mut playlist = String::new();
+        for (index, uri) in uris.iter().enumerate() {
+            playlist.push_str(&format!("file: {uri}\nPos: {index}\nId: {}\n", index + 10));
+        }
+        playlist.push_str("OK\n");
+        vec![
+            ("status".into(), Some(status.clone())),
+            ("playlistinfo".into(), Some(playlist)),
+            ("status".into(), Some(status)),
+        ]
+    }
+
+    #[test]
+    fn startup_reconciliation_confirms_late_and_truncated_replies_without_replay() {
+        for (reply, delayed, count) in [("O", true, 22), ("OK", false, 22), ("OK\n", false, 0), ("OK\n", false, 512)] {
+            let (mut engine, uris, batch) = startup_queue_fixture(count);
+            let resume = engine.restored_resume;
+            let mut script = vec![(batch, Some(reply.into()))];
+            if reply != "OK\n" { script.extend(startup_queue_observation(&uris)); }
+            let (socket, server) = fake_mpd_script_with_delayed_first_reply(script, delayed);
+            engine.socket_path = socket;
+            let captured = engine.queue.clone();
+            engine.restore_startup_queue_references(
+                &captured, captured.clone(), &uris, std::process::id(), false,
+            ).unwrap();
+            assert_eq!(engine.restored_resume, resume);
+            assert_eq!(engine.queue.len(), count);
+            assert_eq!(engine.startup_restore, StartupQueueRestore::Ready);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn startup_reconciliation_recovery_requires_stopped_proof_and_allows_explicit_play() {
+        use crate::direct_playback::{Gate, StartupPlayback};
+        let (mut engine, uris, batch) = startup_queue_fixture(2);
+        let resume = engine.restored_resume;
+        let mut script = vec![(batch.clone(), None)];
+        script.extend(startup_queue_observation(&uris[..1]));
+        script.push(("status".into(), None)); // failed query on first retry
+        script.extend(startup_queue_observation(&uris[..1]));
+        script.push((batch, Some("OK\n".into())));
+        let play = "command_list_begin\nclear\nadd \"fixture/0.flac\"\nplay 0\ncommand_list_end";
+        script.push((play.into(), Some("OK\n".into())));
+        let (socket, server) = fake_mpd_script(script);
+        engine.socket_path = socket.clone();
+        let captured = engine.queue.clone();
+        let gate = Gate::new(Arc::new(crate::config_save_operation::Coordinator::new()));
+        gate.bind_null_output_test();
+        gate.set_eq_restore_required(true);
+        for (retry, expected) in [
+            (false, "STARTUP_QUEUE_RECONCILIATION_DIVERGENT"),
+            (true, "Conexão MPD encerrada"),
+        ] {
+            if retry { engine.retry_startup_queue_restore(); }
+            let error = engine.restore_startup_queue_references(
+                &captured, captured.clone(), &uris, std::process::id(), retry,
+            ).unwrap_err();
+            assert!(error.starts_with(expected), "{error}");
+            assert_eq!(engine.startup_restore, StartupQueueRestore::Failed);
+            assert_eq!(engine.restored_resume, resume);
+        }
+        gate.set_startup(StartupPlayback::RecoveryRequired);
+        assert!(gate.begin_startup_retry());
+        assert!(!gate.begin_startup_retry());
+        engine.retry_startup_queue_restore();
+        engine.restore_startup_queue_references(
+            &captured, captured.clone(), &uris, std::process::id(), true,
+        ).unwrap();
+        assert_eq!(engine.restored_resume, resume);
+
+        let track = captured[0].clone();
+        for (startup, expected) in [
+            (StartupPlayback::Restoring, "PLAYBACK_STARTUP_PENDING"),
+            (StartupPlayback::Ready, "EQ_RESTORE_REQUIRED"),
+        ] {
+            gate.set_startup(startup);
+            assert_eq!(engine.play_tracks_with_io(
+                vec![track.clone()], vec![uris[0].clone()], 0,
+                |command| gate.send_with(command, |_, _| panic!("must refuse before sending")),
+                |_| panic!("a refused request must not persist"),
+            ).unwrap_err(), expected);
+            assert!(engine.queue_coherent);
+            assert_eq!(engine.restored_resume, resume);
+        }
+        gate.set_eq_restore_required(false);
+        engine.play_tracks_with_io(
+            vec![track], vec![uris[0].clone()], 0,
+            |command| gate.send_with(command, |_, cmd| AudioEngine::send_command_to_socket(&socket, cmd)),
+            |_| Ok(()),
+        ).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn startup_reconciliation_retry_adopts_the_queue_without_writes_once_observable() {
+        let (mut engine, uris, batch) = startup_queue_fixture(2);
+        let resume = engine.restored_resume;
+        let mut script = vec![(batch, None), ("status".into(), None)];
+        script.extend(startup_queue_observation(&uris));
+        let (socket, server) = fake_mpd_script(script);
+        engine.socket_path = socket;
+        let captured = engine.queue.clone();
+        assert_eq!(engine.restore_startup_queue_references(
+            &captured, captured.clone(), &uris, std::process::id(), false,
+        ).unwrap_err(), "STARTUP_QUEUE_RECONCILIATION_UNCONFIRMED");
+        engine.retry_startup_queue_restore();
+        engine.restore_startup_queue_references(
+            &captured, captured.clone(), &uris, std::process::id(), true,
+        ).unwrap();
+        assert_eq!(engine.restored_resume, resume);
+        assert_eq!(engine.startup_restore, StartupQueueRestore::Ready);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn startup_reconciliation_refuses_a_different_socket_peer_before_sending() {
+        let (mut engine, uris, _) = startup_queue_fixture(1);
+        let captured = engine.queue.clone();
+        let resume = engine.restored_resume;
+        let path = PathBuf::from(format!("/tmp/sonante-peer-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        engine.socket_path = path.to_string_lossy().into_owned();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            std::fs::remove_file(path).unwrap();
+        });
+        assert_eq!(engine.restore_startup_queue_references(
+            &captured, captured.clone(), &uris, std::process::id() + 1, true,
+        ).unwrap_err(), crate::direct_volume::STALE);
+        assert_eq!(engine.startup_restore, StartupQueueRestore::Failed);
+        assert_eq!(engine.restored_resume, resume);
         server.join().unwrap();
     }
 
@@ -13140,6 +13847,30 @@ mod tests {
             })
             .unwrap();
         assert_eq!(status.state, "stop");
+    }
+
+    #[test]
+    fn coordinated_stopped_cursor_wins_over_mpd_default_song_without_transport() {
+        for state in [PlaybackState::Stopped, PlaybackState::Paused] {
+            let mut engine = engine_with_track("first.wav");
+            let mut second = engine.queue[0].clone();
+            second.uri = "second.wav".into();
+            second.title = "Second track".into();
+            engine.queue.push(second);
+            engine.restored_resume = Some(PlaybackResumeSnapshot {
+                queue_index: 1,
+                elapsed: 13.75,
+                state,
+            });
+            let status = engine.get_telemetry_status_with(|command| {
+                assert_eq!(command, "status");
+                Ok(vec!["state: stop".into(), "song: 0".into(), "elapsed: 0".into()])
+            }).unwrap();
+            assert_eq!(status.state, if state == PlaybackState::Stopped { "stop" } else { "pause" });
+            assert_eq!(status.elapsed, 13.75);
+            assert_eq!(status.title, "Second track");
+            assert_eq!(status.current_media, Some(CurrentMedia::Local { queue_index: 1, uri: "second.wav".into() }));
+        }
     }
 
     #[test]
@@ -14369,7 +15100,7 @@ mod tests {
 
     #[test]
     fn eq_restore_partial_batch_marks_actual_queue_uncertain_without_resume(){
-        let (path,server)=fake_album_mpd(vec![("command_list_begin","ACK [50@1] {add} fixture refused\n")]);let mut e=engine_with_track("fixture.wav");e.socket_path=path;let r=e.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into()]).unwrap();assert!(e.restore_eq_switch(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Playing}),&r).is_err());assert!(e.ensure_queue_coherent().is_err());server.join().unwrap();
+        let (path,server)=fake_album_mpd(vec![("command_list_begin","ACK [50@1] {add} fixture refused\n")]);let mut e=engine_with_track("fixture.wav");e.socket_path=path;let r=e.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into()]).unwrap();assert!(e.restore_eq_switch(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Playing,selected_track:true}),&r).is_err());assert!(e.ensure_queue_coherent().is_err());server.join().unwrap();
     }
 
     #[test]
@@ -14419,6 +15150,7 @@ mod tests {
                     0.
                 },
                 state: origin,
+                selected_track: true,
             });
             assert_eq!(
                 engine.restore_for_route_save(saved, &resolved).unwrap(),
@@ -14443,9 +15175,9 @@ mod tests {
         let (path,server)=fake_album_mpd(vec![("status",pause),("status",pause),("playlistinfo","file: fixture.wav\nPos: 0\nId: 7\nOK\n"),("status",pause),("pause 0","OK\n"),("status",play)]);
         let mut engine=engine_with_track("fixture.wav");engine.socket_path=path;
         let resolved=engine.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into()]).unwrap();
-        let watch=engine.watch_eq_transition();let saved=Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Playing});
+        let watch=engine.watch_eq_transition();let saved=Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Playing,selected_track:true});
         assert_eq!(engine.resume_eq_switch(saved,&resolved,&watch).unwrap(),"resumed");server.join().unwrap();
-        for origin in [PlaybackState::Paused,PlaybackState::Stopped]{let mut e=engine_with_track("fixture.wav");let r=e.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into()]).unwrap();let w=e.watch_eq_transition();assert_eq!(e.resume_eq_switch(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:origin}),&r,&w).unwrap(),if origin==PlaybackState::Paused{"paused"}else{"stopped"});}
+        for origin in [PlaybackState::Paused,PlaybackState::Stopped]{let mut e=engine_with_track("fixture.wav");let r=e.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into()]).unwrap();let w=e.watch_eq_transition();assert_eq!(e.resume_eq_switch(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:origin,selected_track:true}),&r,&w).unwrap(),if origin==PlaybackState::Paused{"paused"}else{"stopped"});}
     }
     #[test]
     fn route_save_successive_save_preserves_logical_paused_cursor_without_resume(){
@@ -14470,9 +15202,311 @@ mod tests {
                 std::fs::remove_file(path).unwrap();sent
             });
             let mut engine=engine_with_track("fixture.wav");engine.queue.push(engine.queue[0].clone());engine.socket_path=std::env::temp_dir().join(format!("route-stage-{}-{id}.sock",std::process::id())).to_string_lossy().into_owned();
-            let resolved=engine.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into();2]).unwrap();let saved=Some(DeviceSwitchSnapshot{queue_index:1,elapsed:0.,state:PlaybackState::Playing});
+            let resolved=engine.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into();2]).unwrap();let saved=Some(DeviceSwitchSnapshot{queue_index:1,elapsed:0.,state:PlaybackState::Playing,selected_track:true});
             if legacy {engine.restore_after_reserved_device_switch(saved,&resolved).unwrap();}else{engine.restore_for_route_save(saved,&resolved).unwrap();assert_eq!(engine.restored_resume,Some(PlaybackResumeSnapshot{queue_index:1,elapsed:0.,state:PlaybackState::Paused}));}
             let sent=server.join().unwrap();assert_eq!(sent.iter().any(|c|c.starts_with("play ")),legacy);if !legacy {assert!(!sent.iter().any(|c|c.starts_with("seek")||c.starts_with("pause")));}assert_eq!(sent.iter().filter(|c|c.starts_with("add ")).count(),2);
+        }
+    }
+
+    #[test]
+    fn coordinated_mode_capture_distinguishes_a_stopped_selection_from_no_selection() {
+        for (status, expected) in [
+            ("state: stop\nsong: 1\nelapsed: 13.75\nOK\n", (1, 13.75, true)),
+            ("state: stop\nOK\n", (0, 0.0, false)),
+        ] {
+            let (socket, server) = fake_mpd_script(vec![("status".into(), Some(status.into()))]);
+            let mut engine = engine_with_track("fixture.wav");
+            engine.queue.push(engine.queue[0].clone());
+            engine.socket_path = socket;
+            let resolved = engine.capture_device_switch_queue().unwrap()
+                .bind_resolved_uris(vec!["fixture.wav".into(); 2]).unwrap();
+            let snapshot = engine.capture_reserved_coordinated_mode(&resolved).unwrap();
+            match snapshot {
+                Some(snapshot) => {
+                    let (index, elapsed, selected) = expected;
+                    assert_eq!(snapshot.queue_index, index);
+                    assert_eq!(snapshot.elapsed, elapsed);
+                    assert_eq!(snapshot.state, PlaybackState::Stopped);
+                    assert_eq!(snapshot.selected_track, selected);
+                }
+                other => panic!("unexpected stopped selection capture: {other:?}"),
+            }
+            server.join().unwrap();
+        }
+
+        let (socket, server) = fake_mpd_script(vec![(
+            "status".into(),
+            Some("state: stop\nsong: 0\nelapsed: 0\nOK\n".into()),
+        )]);
+        let mut engine = engine_with_track("fixture.wav");
+        engine.queue.push(engine.queue[0].clone());
+        engine.socket_path = socket;
+        engine.restored_resume = Some(PlaybackResumeSnapshot {
+            queue_index: 1,
+            elapsed: 13.75,
+            state: PlaybackState::Stopped,
+        });
+        let resolved = engine.capture_device_switch_queue().unwrap()
+            .bind_resolved_uris(vec!["fixture.wav".into(); 2]).unwrap();
+        let saved = engine.capture_reserved_coordinated_mode(&resolved).unwrap().unwrap();
+        assert_eq!(saved.queue_index, 1);
+        assert_eq!(saved.elapsed, 13.75);
+        assert_eq!(saved.state, PlaybackState::Stopped);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn coordinated_mode_capture_is_read_only_then_refreshes_before_stop() {
+        let first = "state: play\nsong: 1\nelapsed: 17.0\nOK\n";
+        let latest = "state: play\nsong: 1\nelapsed: 18.0\nOK\n";
+        let (socket, server) = fake_mpd_script(vec![
+            ("status".into(), Some(first.into())),
+            ("status".into(), Some(latest.into())),
+            ("stop".into(), Some("OK\n".into())),
+        ]);
+        let mut engine = engine_with_track("fixture.wav");
+        engine.queue.push(engine.queue[0].clone());
+        engine.socket_path = socket;
+        let resolved = engine.capture_device_switch_queue().unwrap()
+            .bind_resolved_uris(vec!["fixture.wav".into(); 2]).unwrap();
+        let mut playback = AudioTransitionPlayback::new(
+            resolved,
+            TransitionPlaybackContract::CoordinatedMode,
+            None,
+        );
+        let captured = playback.capture(&mut engine).unwrap().unwrap();
+        assert_eq!(captured.queue_index, 1);
+        assert_eq!(captured.elapsed, 17.0);
+        assert_eq!(captured.state, PlaybackState::Playing);
+        assert!(playback.suspend_coordinated_mode(&mut engine).unwrap());
+        let suspended = playback.saved().unwrap();
+        assert_eq!(suspended.queue_index, 1);
+        assert_eq!(suspended.elapsed, 18.0);
+        assert_eq!(suspended.state, PlaybackState::Playing);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn coordinated_session_playback_and_durable_journal_compose_with_fake_mpd() {
+        let stopped = "playlist: 11\nplaylistlength: 2\nstate: stop\nOK\n";
+        let playing = "playlist: 11\nplaylistlength: 2\nsong: 1\nelapsed: 18.001\nstate: play\nOK\n";
+        let playlist = "file: fixture.wav\nPos: 0\nId: 7\nfile: fixture.wav\nPos: 1\nId: 8\nOK\n";
+        let batch = "command_list_begin\nclear\nadd \"fixture.wav\"\nadd \"fixture.wav\"\ncommand_list_end";
+        let mut responses = vec![
+            ("status".into(), Some("playlist: 10\nplaylistlength: 2\nsong: 1\nelapsed: 17.0\nstate: play\nOK\n".into())),
+            ("status".into(), Some("playlist: 10\nplaylistlength: 2\nsong: 1\nelapsed: 18.0\nstate: play\nOK\n".into())),
+            ("stop".into(), Some("OK\n".into())),
+            (batch.into(), Some("OK\n".into())),
+            ("status".into(), Some(stopped.into())),
+            ("playlistinfo".into(), Some(playlist.into())),
+            ("status".into(), Some(stopped.into())),
+            ("status".into(), Some(stopped.into())),
+            ("status".into(), Some(stopped.into())),
+            ("status".into(), Some(stopped.into())),
+            ("playlistinfo".into(), Some(playlist.into())),
+            ("status".into(), Some(stopped.into())),
+            ("status".into(), Some(stopped.into())),
+            ("playlistinfo".into(), Some(playlist.into())),
+            ("status".into(), Some(stopped.into())),
+            ("status".into(), Some(stopped.into())),
+            ("seek 1 18.000".into(), Some("OK\n".into())),
+            ("status".into(), Some(playing.into())),
+        ];
+        let (socket, server) = fake_mpd_script(std::mem::take(&mut responses));
+
+        // The same AudioEngine owns the real queue reservation and talks to
+        // the existing MPD protocol fixture. The route process itself is not
+        // started here; this composes coordinator/session/playback/journal,
+        // not the production supervisor or CamillaDSP process.
+        let mut audio = engine_with_track("fixture.wav");
+        audio.queue.push(audio.queue[0].clone());
+        audio.socket_path = socket;
+        let resolved = audio.capture_device_switch_queue().unwrap()
+            .bind_resolved_uris(vec!["fixture.wav".into(); 2]).unwrap();
+
+        let coordinator = Arc::new(crate::config_save_operation::Coordinator::new());
+        let mut transaction = coordinator.begin().unwrap();
+        let destination = crate::audio_route::AudioRoute {
+            destination: crate::audio_route::AudioDestination::SystemDefault,
+            access: crate::audio_route::AudioAccess::Shared,
+            processing: crate::audio_route::AudioProcessing::Equalizer,
+        };
+        let generation = transaction.begin_audio_transition(
+            destination.clone(),
+            crate::config_save_operation::AudioTransitionKind::Equalizer,
+        ).unwrap();
+        let handle = coordinator.audio_transition_handle(generation);
+        let mut session = crate::audio_transition::AudioTransitionSession::new(
+            &mut transaction,
+            handle.clone(),
+            crate::audio_route::AudioRoute {
+                destination: crate::audio_route::AudioDestination::Device("alsa:fixture".into()),
+                access: crate::audio_route::AudioAccess::Exclusive,
+                processing: crate::audio_route::AudioProcessing::Off,
+            },
+            destination,
+        ).unwrap();
+        let watch = audio.watch_eq_transition();
+        session.attach_playback(AudioTransitionPlayback::new(
+            resolved,
+            TransitionPlaybackContract::CoordinatedMode,
+            Some(watch),
+        )).unwrap();
+        let mut playback = session.take_playback().unwrap();
+        let captured = playback.capture(&mut audio).unwrap().unwrap();
+        assert_eq!((captured.queue_index, captured.elapsed, captured.state),
+            (1, 17.0, PlaybackState::Playing));
+
+        // Use the journal's real private-file writer and the temporary
+        // directory constructor, preserving exact originals until resume.
+        let journal_dir = tempfile::tempdir().unwrap();
+        crate::persistence::atomic_write_private_synced(
+            &journal_dir.path().join("config.json"), b"old-config", "config.json",
+        ).unwrap();
+        crate::persistence::atomic_write_private_synced(
+            &journal_dir.path().join(crate::equalizer::FILE_NAME), b"old-equalizer", crate::equalizer::FILE_NAME,
+        ).unwrap();
+        let files = crate::audio_transition_journal::AudioTransitionJournal::capture_configuration_snapshot_at(journal_dir.path()).unwrap();
+        let config_target = b"target-shared-eq-config";
+        let equalizer_target = b"target-enabled-preset";
+        let mut journal = crate::audio_transition_journal::AudioTransitionJournal::begin_expected_at(
+            journal_dir.path(), generation,
+            crate::audio_transition_journal::AudioModeTarget::Equalizer,
+            &files, config_target, equalizer_target,
+        ).unwrap();
+        assert!(journal_dir.path().join("audio-transition-journal.json").exists());
+
+        assert!(playback.suspend_coordinated_mode(&mut audio).unwrap());
+        assert_eq!(playback.saved().unwrap().elapsed, 18.0);
+        // A simulated route-confirmation boundary precedes queue staging and
+        // the first Play-capable MPD command.
+        assert_eq!(playback.restore_destination_paused(&mut audio).unwrap(), DeviceSwitchRestoreOutcome::Complete);
+        journal.persist_config_target(config_target).unwrap();
+        journal.persist_equalizer_target(equalizer_target).unwrap();
+        journal.commit().unwrap();
+
+        let shared_config = crate::config::AppConfig {
+            first_run: false,
+            audio_output_type: "pipewire".into(),
+            ..Default::default()
+        };
+        let gate = Arc::new(crate::direct_playback::Gate::new(coordinator.clone()));
+        gate.bind(&shared_config, 101, None);
+        gate.commit_choice(&shared_config);
+        audio.attach_direct_playback(gate);
+        assert_eq!(playback.resume_coordinated_route(&mut audio, &handle).unwrap(), "resumed");
+        journal.finish().unwrap();
+        assert!(!journal_dir.path().join("audio-transition-journal.json").exists());
+        assert_eq!(std::fs::read(journal_dir.path().join("config.json")).unwrap(), config_target);
+        assert_eq!(std::fs::read(journal_dir.path().join(crate::equalizer::FILE_NAME)).unwrap(), equalizer_target);
+
+        session.restore_playback(playback).unwrap();
+        session.confirm_destination();
+        assert_eq!(session.confirmed_route(), Some(session.destination()));
+        assert_eq!(session.result(), crate::audio_transition::TransitionResult::DestinationConfirmed);
+        drop(session);
+        drop(transaction);
+        assert_eq!(audio.queue_structure_reserved.load(Ordering::SeqCst), 0);
+        assert!(coordinator.begin().is_ok(), "the single admission is released after confirmation");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn coordinated_mode_suspend_refuses_changed_track_before_stop() {
+        let first = "state: play\nsong: 0\nelapsed: 17.0\nOK\n";
+        let advanced = "state: play\nsong: 1\nelapsed: 0.2\nOK\n";
+        let (socket, server) = fake_mpd_script(vec![
+            ("status".into(), Some(first.into())),
+            ("status".into(), Some(advanced.into())),
+        ]);
+        let mut engine = engine_with_track("first.wav");
+        let mut second = engine.queue[0].clone();
+        second.uri = "second.wav".into();
+        engine.queue.push(second);
+        engine.socket_path = socket;
+        let resolved = engine.capture_device_switch_queue().unwrap()
+            .bind_resolved_uris(vec!["first.wav".into(), "second.wav".into()]).unwrap();
+        let mut playback = AudioTransitionPlayback::new(
+            resolved,
+            TransitionPlaybackContract::CoordinatedMode,
+            None,
+        );
+        assert_eq!(playback.capture(&mut engine).unwrap().unwrap().queue_index, 0);
+        let error = playback.suspend_coordinated_mode(&mut engine).unwrap_err();
+        assert_eq!(error.cause, "AUDIO_TRANSITION_PLAYBACK_CHANGED");
+        assert!(!error.suspend_attempted);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn coordinated_mode_restore_retains_a_stopped_selection_without_play_or_seek() {
+        let batch = "command_list_begin\nclear\nadd \"fixture.wav\"\nadd \"fixture.wav\"\ncommand_list_end";
+        let stopped = "playlist: 9\nplaylistlength: 2\nstate: stop\nOK\n";
+        let playlist = "file: fixture.wav\nPos: 0\nId: 7\nfile: fixture.wav\nPos: 1\nId: 8\nOK\n";
+        let (socket, server) = fake_mpd_script(vec![
+            (batch.into(), Some("OK\n".into())),
+            ("status".into(), Some(stopped.into())),
+            ("playlistinfo".into(), Some(playlist.into())),
+            ("status".into(), Some(stopped.into())),
+            ("status".into(), Some(stopped.into())),
+        ]);
+        let mut engine = engine_with_track("fixture.wav");
+        engine.queue.push(engine.queue[0].clone());
+        engine.socket_path = socket;
+        let resolved = engine.capture_device_switch_queue().unwrap()
+            .bind_resolved_uris(vec!["fixture.wav".into(); 2]).unwrap();
+        let saved = Some(DeviceSwitchSnapshot {
+            queue_index: 1,
+            elapsed: 13.75,
+            state: PlaybackState::Stopped,
+            selected_track: true,
+        });
+        engine.restore_for_coordinated_mode(saved, &resolved).unwrap();
+        assert_eq!(engine.restored_resume, Some(PlaybackResumeSnapshot {
+            queue_index: 1,
+            elapsed: 13.75,
+            state: PlaybackState::Stopped,
+        }));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn coordinated_mode_restore_refuses_wrong_queue_or_non_stopped_context() {
+        let batch = "command_list_begin\nclear\nadd \"fixture.wav\"\nadd \"fixture.wav\"\ncommand_list_end";
+        let stopped = "playlist: 9\nplaylistlength: 2\nstate: stop\nOK\n";
+        let mismatched_playlist = "file: other.wav\nPos: 0\nId: 7\nfile: fixture.wav\nPos: 1\nId: 8\nOK\n";
+        for (playlist, final_status, expected) in [
+            (mismatched_playlist, None, "AUDIO_TRANSITION_QUEUE_RESTORE_UNCONFIRMED"),
+            ("file: fixture.wav\nPos: 0\nId: 7\nfile: fixture.wav\nPos: 1\nId: 8\nOK\n", Some("playlist: 9\nplaylistlength: 2\nsong: 0\nelapsed: 13.75\nstate: play\nOK\n"), "AUDIO_TRANSITION_QUEUE_NOT_STOPPED"),
+        ] {
+            let mut responses = vec![
+                (batch.into(), Some("OK\n".into())),
+                ("status".into(), Some(stopped.into())),
+                ("playlistinfo".into(), Some(playlist.into())),
+                ("status".into(), Some(stopped.into())),
+            ];
+            if let Some(final_status) = final_status {
+                responses.push(("status".into(), Some(final_status.into())));
+            }
+            let (socket, server) = fake_mpd_script(responses);
+            let mut engine = engine_with_track("fixture.wav");
+            engine.queue.push(engine.queue[0].clone());
+            engine.socket_path = socket;
+            let resolved = engine.capture_device_switch_queue().unwrap()
+                .bind_resolved_uris(vec!["fixture.wav".into(); 2]).unwrap();
+            let error = engine.restore_for_coordinated_mode(Some(DeviceSwitchSnapshot {
+                queue_index: 1,
+                elapsed: 13.75,
+                state: PlaybackState::Playing,
+                selected_track: true,
+            }), &resolved).unwrap_err();
+            assert_eq!(error, expected);
+            if expected == "AUDIO_TRANSITION_QUEUE_RESTORE_UNCONFIRMED" {
+                assert!(engine.ensure_queue_coherent().is_err());
+            } else {
+                assert!(engine.ensure_queue_coherent().is_ok());
+            }
+            server.join().unwrap();
         }
     }
 
@@ -14491,9 +15525,9 @@ mod tests {
         let operations=Arc::new(crate::config_save_operation::Coordinator::new());
         let gate=Arc::new(crate::direct_playback::Gate::new(operations.clone()));let cfg=crate::config::AppConfig::default();gate.bind(&cfg,1,None);engine.attach_direct_playback(gate);
         let resolved=engine.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into()]).unwrap();let watch=engine.watch_eq_transition();engine.restored_resume=Some(PlaybackResumeSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Paused});let owner=operations.begin().unwrap();
-        assert_eq!(engine.resume_saved_route(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Playing}),&resolved,&watch,&owner,|_|Ok(())).unwrap(),"resumed");server.join().unwrap();
+        assert_eq!(engine.resume_saved_route(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Playing,selected_track:true}),&resolved,&watch,&owner,|_|Ok(())).unwrap(),"resumed");server.join().unwrap();
         for origin in [PlaybackState::Paused,PlaybackState::Stopped] {
-            assert_eq!(engine.resume_saved_route(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:origin}),&resolved,&watch,&owner,|_|Ok(())).unwrap(),if origin==PlaybackState::Paused{"paused"}else{"stopped"});
+            assert_eq!(engine.resume_saved_route(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:origin,selected_track:true}),&resolved,&watch,&owner,|_|Ok(())).unwrap(),if origin==PlaybackState::Paused{"paused"}else{"stopped"});
         }
     }
 
@@ -14501,17 +15535,17 @@ mod tests {
     fn eq_resume_human_transport_callers_revoke_even_if_transport_refused(){
         for action in 0..8{let mut e=engine_with_track("fixture.wav");let r=e.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into()]).unwrap();let w=e.watch_eq_transition();
             let _=match action{0=>e.pause(),1=>e.seek(1.,true),2=>e.next(true),3=>e.previous(true),4=>e.play(true),5=>e.toggle_play_pause(true),6=>e.play_index(0,true),_=>e.clear_queue()};
-            assert!(!w.current(),"action {action}");assert_eq!(e.resume_eq_switch(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Playing}),&r,&w).unwrap(),"superseded");
+            assert!(!w.current(),"action {action}");assert_eq!(e.resume_eq_switch(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Playing,selected_track:true}),&r,&w).unwrap(),"superseded");
         }
     }
     #[test]
     fn eq_resume_uncertain_or_changed_queue_never_reads_or_plays(){
         for uncertain in [false,true]{let mut e=engine_with_track("fixture.wav");let r=e.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into()]).unwrap();let w=e.watch_eq_transition();if uncertain{e.mark_queue_uncertain()}else{e.queue[0].uri="other.wav".into()}
-            assert!(e.resume_eq_switch(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Playing}),&r,&w).is_err());}
+            assert!(e.resume_eq_switch(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Playing,selected_track:true}),&r,&w).is_err());}
     }
     #[test]
     fn eq_resume_position_change_refuses_before_pause_zero(){
-        let (path,server)=fake_album_mpd(vec![("status","playlist: 9\nplaylistlength: 1\nsong: 0\nelapsed: 40\nstate: pause\nOK\n")]);let mut e=engine_with_track("fixture.wav");e.socket_path=path;let r=e.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into()]).unwrap();assert_eq!(e.resume_eq_switch(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Playing}),&r,&e.watch_eq_transition()).unwrap_err(),"EQ_RESUME_CONTEXT_CHANGED");server.join().unwrap();
+        let (path,server)=fake_album_mpd(vec![("status","playlist: 9\nplaylistlength: 1\nsong: 0\nelapsed: 40\nstate: pause\nOK\n")]);let mut e=engine_with_track("fixture.wav");e.socket_path=path;let r=e.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into()]).unwrap();assert_eq!(e.resume_eq_switch(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Playing,selected_track:true}),&r,&e.watch_eq_transition()).unwrap_err(),"EQ_RESUME_CONTEXT_CHANGED");server.join().unwrap();
     }
 
     #[test]
@@ -14716,6 +15750,7 @@ mod tests {
             queue_index: 0,
             elapsed: 0.0,
             state: PlaybackState::Paused,
+            selected_track: true,
         });
         let batch = "command_list_begin\nclear\nadd \"valid.flac\"\nplay 0\ncommand_list_end";
         let (socket, server) = fake_mpd_script(vec![
@@ -15020,6 +16055,7 @@ mod tests {
                 queue_index: 1,
                 elapsed: 12.0,
                 state: PlaybackState::Playing,
+                selected_track: true,
             },
             vec![],
         );
@@ -15045,6 +16081,7 @@ mod tests {
                 queue_index: 0,
                 elapsed: 42.5,
                 state: PlaybackState::Paused,
+                selected_track: true,
             },
             vec![Ok(())],
         );
@@ -15066,6 +16103,7 @@ mod tests {
                 queue_index: 0,
                 elapsed: 0.0,
                 state: PlaybackState::Paused,
+                selected_track: true,
             },
             vec![],
         );
@@ -15085,6 +16123,7 @@ mod tests {
                 queue_index: 0,
                 elapsed: 9.0,
                 state: PlaybackState::Playing,
+                selected_track: true,
             },
             vec![
                 Err("ACK [5@0] {seekcur} Not seekable".to_string()),
@@ -15113,6 +16152,7 @@ mod tests {
                 queue_index: 0,
                 elapsed: 30.0,
                 state: PlaybackState::Playing,
+                selected_track: true,
             },
             vec![not_seekable(), not_seekable(), not_seekable()],
         );
@@ -15137,6 +16177,7 @@ mod tests {
                 queue_index: 1,
                 elapsed: 12.0,
                 state: PlaybackState::Stopped,
+                selected_track: true,
             },
             vec![],
         );
@@ -15160,6 +16201,7 @@ mod tests {
                 queue_index: 0,
                 elapsed: 12.0,
                 state: PlaybackState::Playing,
+                selected_track: true,
             },
             vec![Err("ACK [50@0] {seekcur} No such song".to_string())],
         );

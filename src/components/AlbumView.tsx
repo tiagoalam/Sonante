@@ -23,6 +23,7 @@ import { FavoriteAlbum } from "../types/favorite";
 import { plexService } from "../services/plex";
 import { audioService } from "../services/audio";
 import { PlexImage } from "./PlexImage";
+import type { PlaybackStatus } from "../types/audio";
 import { favoritesService } from "../services/favorites";
 import { PlexFileInfoModal } from "./PlexFileInfoModal";
 import { PlaylistPickerModal } from "./PlaylistPickerModal";
@@ -36,6 +37,8 @@ interface Props {
   onSelectArtist?: (artist: SelectedArtist) => void;
   onToggleFavorite?: () => void;
   isPlaybackAvailable: boolean;
+  appliance?: boolean;
+  status?: PlaybackStatus;
 }
 
 export const AlbumView: React.FC<Props> = ({
@@ -46,6 +49,8 @@ export const AlbumView: React.FC<Props> = ({
   onSelectArtist,
   onToggleFavorite,
   isPlaybackAvailable,
+  appliance = false,
+  status,
 }) => {
   const { t } = useTranslation();
   const [tracks, setTracks] = useState<PlexTrack[]>([]);
@@ -154,12 +159,19 @@ export const AlbumView: React.FC<Props> = ({
     const seconds = totalSeconds % 60;
     return `${minutes}:${seconds.toString().padStart(2, "0")}`;
   };
+  const isTrackActive = (track: PlexTrack) => {
+    const media = status?.current_media;
+    return media?.kind === "plex" && track.media_locator.kind === "plex"
+      && media.server_id === track.media_locator.server_id && media.part_key === track.media_locator.part_key;
+  };
+  const albumDuration = tracks.length ? formatDuration(tracks.reduce((sum, track) =>
+    sum + (track.duration_ms ?? (track.duration && track.duration > 1000 ? track.duration : (track.duration ?? 0) * 1000)), 0)) : null;
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-[var(--theme-surface-base,#121212)] overflow-hidden select-none">
+    <div data-appliance-detail={appliance ? "album" : undefined} className="flex-1 flex flex-col h-full bg-[var(--theme-surface-base,#121212)] overflow-hidden select-none">
       <PlaybackRequestNotice failure={request.failure} />
       {queueActions.notice}{queueActions.menu}
-      <div className="p-8 pb-4 border-b border-[color:var(--theme-border-soft,#222222)] flex items-center">
+      <div data-appliance-detail-back className="p-8 pb-4 border-b border-[color:var(--theme-border-soft,#222222)] flex items-center">
         <button
           onClick={onBack}
           className="flex items-center space-x-2 text-xs font-semibold text-[color:var(--theme-fg-muted,#888888)] hover:text-[color:var(--theme-fg-primary,#ffffff)] transition-colors cursor-pointer"
@@ -169,9 +181,9 @@ export const AlbumView: React.FC<Props> = ({
         </button>
       </div>
 
-      <div ref={viewport} onFocusCapture={event => { if (active) returnFocus.current = event.target as HTMLElement; }} onScroll={event => { if (active) scroll.current = event.currentTarget.scrollTop; }} className="flex-1 overflow-y-auto p-8 space-y-8">
-        <div className="flex items-end space-x-6">
-          <div className="w-56 h-56 rounded-xl bg-[var(--theme-surface-raised,#202020)] border border-[color:var(--theme-border-soft,#2B2B2B)] overflow-hidden shrink-0 shadow-2xl flex items-center justify-center">
+      <div data-appliance-detail-scroll ref={viewport} onFocusCapture={event => { if (active) returnFocus.current = event.target as HTMLElement; }} onScroll={event => { if (active) scroll.current = event.currentTarget.scrollTop; }} className="flex-1 overflow-y-auto p-8 space-y-8">
+        <div data-appliance-album-hero className="flex items-end space-x-6">
+          <div data-appliance-detail-art className="w-56 h-56 rounded-xl bg-[var(--theme-surface-raised,#202020)] border border-[color:var(--theme-border-soft,#2B2B2B)] overflow-hidden shrink-0 shadow-2xl flex items-center justify-center">
             {album.thumb ? (
               <PlexImage
                 image={album.thumb}
@@ -183,7 +195,7 @@ export const AlbumView: React.FC<Props> = ({
             )}
           </div>
 
-          <div className="space-y-3">
+          <div data-appliance-detail-info className="space-y-3">
             <span className="text-xs font-bold text-[color:var(--theme-fg-accent,#E5A00D)] uppercase tracking-wider flex items-center space-x-1">
               <Sparkles size={13} />
               <span>{t("albumView.plexAlbum")}</span>
@@ -219,6 +231,7 @@ export const AlbumView: React.FC<Props> = ({
 
               <span className="text-[color:var(--theme-fg-muted,#666666)]">•</span>
               <span className="text-[color:var(--theme-fg-muted,#888888)]">{t("common.trackCount", { count: tracks.length })}</span>
+              {albumDuration && <><span className="text-[color:var(--theme-fg-muted,#666666)]">•</span><span className="text-[color:var(--theme-fg-muted,#888888)]">{albumDuration}</span></>}
             </div>
 
             <div className="pt-2 flex flex-wrap items-center gap-3">
@@ -258,7 +271,7 @@ export const AlbumView: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="bg-[var(--theme-surface-base,#141414)] border border-[color:var(--theme-border-soft,#222222)] rounded-xl overflow-hidden divide-y divide-[color:var(--theme-border-soft,#1D1D1D)]">
+        <div data-appliance-detail-tracks className="bg-[var(--theme-surface-base,#141414)] border border-[color:var(--theme-border-soft,#222222)] rounded-xl overflow-hidden divide-y divide-[color:var(--theme-border-soft,#1D1D1D)]">
           <div className="grid grid-cols-12 items-center gap-2 px-4 py-2.5 text-[11px] font-bold text-[color:var(--theme-fg-muted,#666666)] uppercase tracking-wider bg-[var(--theme-surface-panel,#181818)]">
             <span className="col-span-1 text-center">#</span>
             <div className="col-span-7 flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1">
@@ -283,11 +296,14 @@ export const AlbumView: React.FC<Props> = ({
             tracks.map((track, idx) => (
               <div
                 key={track.rating_key}
+                aria-current={isTrackActive(track) ? "true" : undefined}
+                data-current-track={isTrackActive(track) ? "true" : undefined}
                 onClick={event => { if (!selection.click(event, idx)) handlePlayTracks(idx); }}
                 onContextMenu={event => queueActions.open(event, queueRequest(track))}
                 aria-disabled={!isPlaybackAvailable}
+                data-appliance-track-row="true"
                 className={`${selection.checked(idx) ? "track-selected " : ""}grid grid-cols-12 px-4 py-3 text-xs items-center transition-colors group ${
-                  isPlaybackAvailable
+                  isTrackActive(track) ? "bg-[var(--theme-surface-accent,#251E10)] text-[color:var(--theme-fg-accent,#E5A00D)]" : isPlaybackAvailable
                     ? "hover:bg-[var(--theme-surface-raised,#1E1E1E)] cursor-pointer"
                     : "opacity-60 cursor-not-allowed"
                 }`}

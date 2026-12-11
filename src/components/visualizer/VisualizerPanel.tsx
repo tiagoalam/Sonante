@@ -31,6 +31,7 @@ const initialMode = (): VisualizerMode => {
 interface VisualizerPanelProps {
   levels: AudioLevelFrame;
   active: boolean;
+  showUnavailable?: boolean;
   inactiveLabel?: string;
   inactiveHelp?: string;
   artworkTrack?: Pick<TrackMetadata, "thumb" | "plex_image">;
@@ -41,6 +42,7 @@ interface VisualizerPanelProps {
 export const VisualizerPanel: React.FC<VisualizerPanelProps> = ({
   levels,
   active,
+  showUnavailable,
   inactiveLabel,
   inactiveHelp,
   artworkTrack,
@@ -117,9 +119,7 @@ export const VisualizerPanel: React.FC<VisualizerPanelProps> = ({
         </div>
       </div>
 
-      <div className="np-visualizer-graphs flex min-h-0 flex-1 flex-col justify-center">
-        {!active ? <AnalyzerUnavailableNotice label={inactiveLabel || t("nowPlaying.vuUnavailable")}
-          help={inactiveHelp || t("nowPlaying.visualizer.helpRetry")} artworkTrack={artworkTrack} className="px-1" /> : <>
+      <div className="np-visualizer-graphs relative flex min-h-0 flex-1 flex-col justify-center">
         {mode === "combo" && <InstrumentCanvas levels={levels} active={active} mode="combo" label={modeLabel} fullscreen={fullscreen} compact={compact} />}
         {mode === "spectrum-neon" && (
           <SpectrumNeon
@@ -151,7 +151,10 @@ export const VisualizerPanel: React.FC<VisualizerPanelProps> = ({
             compact={compact}
           />
         )}
-        </>}
+        {showUnavailable && <div className="absolute inset-0 grid place-items-center">
+          <AnalyzerUnavailableNotice label={inactiveLabel || t("nowPlaying.vuUnavailable")}
+            help={inactiveHelp || t("nowPlaying.visualizer.helpRetry")} artworkTrack={artworkTrack} className="px-1" />
+        </div>}
       </div>
 
       <button

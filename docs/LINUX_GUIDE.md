@@ -4,7 +4,7 @@
 
 Sonante is a desktop music player built for people who want to **listen to, navigate, and maintain their music collections** without giving up control of playback. It combines local folders, Plex Media Server and Navidrome with a dedicated [Music Player Daemon (MPD)](https://www.musicpd.org/) instance, a native Rust backend, and a React interface.
 
-**Platform:** Linux (x86_64) · **Interface:** English / Português (Brasil) · **Stack:** React, TypeScript, Tauri, Rust, MPD, ALSA
+**Platform:** Linux x86_64 and ARM64 · **Interface:** English / Português (Brasil) · **Stack:** React, TypeScript, Tauri, Rust, MPD, ALSA
 
 [Releases](https://github.com/tiagoalam/Sonante/releases) · [Report an issue](https://github.com/tiagoalam/Sonante/issues) · [Source code](https://github.com/tiagoalam/Sonante)
 
@@ -33,21 +33,22 @@ Choose a usage mode in **Settings → General** or during the welcome wizard. Ex
 
 Switching modes preserves playback, the audio route, saved settings and collection data. An already applied EQ is preserved rather than changing the sound during a mode switch. Simple suspends advanced network services and analysis; returning to Full restores their saved settings.
 
-## Installation — 0.6.3
+## Installation — 0.8.2
 
-Download the complete package and `SHA256SUMS.txt` from [Sonante 0.6.3](https://github.com/tiagoalam/Sonante/releases/tag/v0.6.3) for your distribution:
+The prepared 0.8.2 release contains one complete package for each qualified target. Until publication, the [latest release page](https://github.com/tiagoalam/Sonante/releases/latest) continues to resolve to v0.7.4. When 0.8.2 is published, download the matching package and `SHA256SUMS.txt` from that release:
 
-- Ubuntu 22.04 or newer, and compatible derivatives: `sonante_0.6.3-1_amd64.deb` (`apt install ./sonante_0.6.3-1_amd64.deb`).
-- Fedora 43 or newer, and compatible derivatives: `sonante-0.6.3-1.x86_64.rpm` (`dnf install ./sonante-0.6.3-1.x86_64.rpm`).
-- Arch Linux / Manjaro (updated rolling releases): `sonante-0.6.3-1-x86_64.pkg.tar.zst` (`pacman -U ./sonante-0.6.3-1-x86_64.pkg.tar.zst`).
+- Ubuntu 22.04 or newer, and compatible derivatives · x86_64: `sonante_0.8.2-1_amd64.deb` (`sudo apt install ./sonante_0.8.2-1_amd64.deb`).
+- Debian 13 · ARM64: `sonante_0.8.2-2_arm64.deb` (`sudo apt install ./sonante_0.8.2-2_arm64.deb`).
+- Fedora 44 validation target · x86_64: `sonante-0.8.2-1.x86_64.rpm` (`sudo dnf install ./sonante-0.8.2-1.x86_64.rpm`).
+- Arch Linux / Manjaro · x86_64 rolling releases: `sonante-0.8.2-1-x86_64.pkg.tar.zst` (`sudo pacman -U ./sonante-0.8.2-1-x86_64.pkg.tar.zst`).
 
-These are intended package families and minimum target versions, not a promise that every version or derivative has been tested. Verify the exact native dependencies on your system; package installation alone does not establish playback compatibility.
+Verify the files with `sha256sum -c SHA256SUMS.txt` before installing. These are compatibility targets, not a promise that every version, derivative or device has been tested. Automated package installation/runtime checks and physical hardware homologation are separate evidence; the [public build provenance](../release-preparation/BUILD-PROVENANCE.md) describes the scope of the automated checks.
 
-Version 0.6.3 improves smart-playlist variety, exposes clearer online-artwork progress, adds contextual multi-track selection, and presents current playback errors. Signal Path reports observed route and format details. ALSA Direct uses the compatibility setting validated on the FiiO K17 and Astro A50. See [release notes](../RELEASE-NOTES.md) and [changelog](../CHANGELOG.md). Sources are tagged [v0.6.3](https://github.com/tiagoalam/Sonante/tree/v0.6.3).
+Sonante 0.8.2 provides Desktop and Appliance interfaces, with separate Simple and Full usage modes. Playback offers Direct, Shared and Shared with Equalizer. The optional Remote controls the desktop player over a trusted local network; it does not stream audio. See the [release notes](../RELEASE-NOTES.md) for changes since v0.7.4.
 
-Close Sonante before upgrading, and install with your distribution's package manager. Verify the supplied checksum first. Packages manage their own pinned audio runtimes and do not enable a system MPD service. Corresponding runtime source sidecars accompany the packages; they are not installed into `/usr`.
+Close Sonante before upgrading, and install with your distribution's package manager. Packages contain their pinned audio runtimes and do not enable a system MPD service. Corresponding runtime source sidecars accompany the packages; they are not installed into `/usr`.
 
-Ubuntu/Arch and Fedora intentionally use different runtime descriptors. Use the complete 0.6.3 release payload rather than ordinary Tauri bundles.
+The DEB, Arch and Fedora packages use target-specific runtime profiles. Use the complete release assets rather than ordinary Tauri bundles.
 
 ### System requirements
 
@@ -57,16 +58,16 @@ Ubuntu/Arch and Fedora intentionally use different runtime descriptors. Use the 
 - **OpenSSL 3**, `xdg-open`, and an **XDG Desktop Portal** backend for integration with the desktop and folder selection.
 - **WirePlumber / `wpctl` is optional**, used when available for Shared-mode volume control through PipeWire.
 - **Shared EQ requires PipeWire** and an available stereo output. Native PulseAudio is not supported for EQ; activation is blocked when it is detected. Normal Shared playback remains available.
-- The native Arch/Manjaro package requires the glibc version declared in its package metadata; it does not share the Ubuntu GLIBC 2.35 baseline.
+- The native Arch/Manjaro package requires the glibc version declared in its package metadata; it does not share the Ubuntu x86_64 GLIBC baseline.
 - Artwork decoding depends on the supported image loaders. Invalid images use the existing placeholder; decoder-specific validation is recorded separately.
 
 Exact native dependencies vary by distribution and are checked as part of packaging. The Ubuntu 22.04 build is additionally checked against a maximum required **GLIBC 2.35** symbol version; this does not guarantee compatibility with every distribution or device.
 
 The current DEB/RPM packaging requires WebKitGTK **2.40 or newer**: Tauri/Wry uses [`webkit_uri_scheme_request_get_http_body`, introduced in 2.40](https://webkitgtk.org/reference/webkit2gtk/2.42.1/method.URISchemeRequest.get_http_body.html). The **4.1** API/SONAME does not imply that library version. A Fedora 37 installation with WebKitGTK 2.38.2 accepted the older v0.4.9 RPM but failed at startup with this missing symbol. Versioned package requirements prevent that unsupported dependency combination; they do not establish full Fedora compatibility or replace installation/startup validation with suitable dependencies.
 
-The prepared Fedora recipe keeps the rich dependency `(webkit2gtk4.1 >= 2.40)` and the full Fedora compatibility dependency set. Final packages are assembled from the verified payload; ordinary Tauri bundler output is not a release artifact.
+The Fedora RPM requires `(webkit2gtk4.1 >= 2.40)` and the Fedora compatibility dependency set. Final packages are assembled from the verified payload; ordinary Tauri bundler output is not a release artifact.
 
-Fedora uses the separate compat3 runtime descriptor: private bzip2/sndio ABIs, system Nettle >=3.10, and no private obsolete Nettle library. Dependency names and actual ELF requirements are checked again for the final RPM.
+Fedora uses its separate runtime profile, with a private BZip2 compatibility library and sndio ABI, system Nettle >=3.10, and no private obsolete Nettle library. Dependency names and ELF requirements were checked for the final RPM.
 
 ## Getting started
 
@@ -206,12 +207,11 @@ Configuration directories and sensitive files are created with restrictive Linux
 
 Development requires **Node.js 22**, npm, a stable Rust toolchain, and the native development dependencies for Tauri 2, GTK 3, WebKitGTK 4.1, ALSA, and OpenSSL. See the [Tauri Linux prerequisites](https://v2.tauri.app/start/prerequisites/) and the [CI workflow](https://github.com/tiagoalam/Sonante/blob/main/.github/workflows/ci.yml) for the Ubuntu build environment.
 
-For a development compilation of the verified 0.6.1 source archive without installation, extract the supplied source archive and run the normal build commands. This compilation alone does not create the complete release packages.
+For an application source build, use the exact public source commit recorded for the package in the 0.8.2 provenance document. Package commits are target-specific; a development build from the current branch is not a reconstruction of any approved package. This compiles the application only and does not create a complete installer.
 
 ```bash
-# Extract the supplied, SHA-verified source archive first.
+# Check out the target's source commit from the public provenance document.
 cd sonante
-# The supplied sources already identify version 0.6.1; no unpublished tag is required.
 npm ci
 npm run tauri -- build --no-bundle -- --locked
 ```
@@ -234,13 +234,13 @@ cargo check --manifest-path src-tauri/Cargo.toml --locked
 python3 -m unittest discover -s tests -p '*packaging_test.py'
 ```
 
-Development CI now produces **`sonante-complete-linux-packages`** after both native build jobs pass. This artifact contains complete DEB, Fedora RPM and Arch installers, corresponding sources and `SHA256SUMS.txt`. The separate `sonante-compilation-*-inputs` artifacts are intermediate build inputs. See [complete-package assembly](packaging/COMPLETE_PACKAGES.md) for provenance, checks and local reproduction. The manual workflow uses the same assembly; it does not publish a release. The 0.6.1 release now uses revision-4 packages; CI rebuilds do not replace published assets. AppImage is outside this scope.
+The 0.8.2 package set contains DEB ARM64, DEB amd64, Arch x86_64 and Fedora/RPM x86_64 installers. Each has a target-specific source commit, manifest, receipt and successful installation workflow. Build and installation checks demonstrate automated compatibility for those environments; they do not replace physical testing across devices and distributions. See [release provenance](../release-preparation/BUILD-PROVENANCE.md) and [complete-package assembly](../packaging/COMPLETE_PACKAGES.md). AppImage is outside this release.
 
 ## Project status and scope
 
 Sonante prioritizes **reliable playback, conservative MPD lifecycle management, safe library changes, and clear audio reporting** over claiming support for every possible codec or audio feature. Platform and hardware behavior must be tested rather than inferred from a successful build.
 
-Local tag editing is limited to supported physical FLAC files and reports independent per-file results. Availability of codecs, network sources, and DAC capabilities depends on the configured system. The 0.6.1 release targets DEB, RPM, and Arch packages for x86_64; each requires its own final installation and startup evidence.
+Local tag editing is limited to supported physical FLAC files and reports independent per-file results. Availability of codecs, network sources, and DAC capabilities depends on the configured system. The 0.8.2 x86_64 and ARM64 targets passed their package-specific automated checks; physical hardware and audio-path validation remains limited to the systems documented in the homologation record.
 
 Bug reports and reproducible feedback can be submitted through [GitHub Issues](https://github.com/tiagoalam/Sonante/issues).
 

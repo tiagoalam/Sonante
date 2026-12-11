@@ -7,6 +7,7 @@ import {
   visibleRowRange,
   virtualGridIndexPosition,
   virtualGridMetrics,
+  virtualGridScrollOffset,
 } from "./virtualGrid.ts";
 
 const layout = (overrides = {}) => virtualGridMetrics({
@@ -125,6 +126,12 @@ test("invalid dimensions never produce NaN or an infinite range", () => {
   assert.equal(metrics.rowCount, 0);
   assert.equal(metrics.startRow, 0);
   assert.equal(metrics.endRow, 0);
+});
+
+test("cached grid origin produces a clamped scroll-relative offset", () => {
+  assert.equal(virtualGridScrollOffset(500, 300), 200);
+  assert.equal(virtualGridScrollOffset(100, 300), 0);
+  assert.equal(virtualGridScrollOffset(Number.NaN, 300), 0);
 });
 
 test("start offset corresponds to the first rendered row", () => {

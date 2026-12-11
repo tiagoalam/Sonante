@@ -3,6 +3,13 @@ name: CI
 on:
   push:
     branches-ignore:
+      - 'test/**'
+      - test/linux-0.7.1-packages
+      - test/linux-0.7.1-arch-only
+      - test/linux-0.7.2-packages
+      - test/linux-0.7.2-arch-only
+      - test/linux-0.8.1-packages
+      - test/linux-0.8.1-arch-only
       - test/linux-0.8.2-distribution
   pull_request:
   workflow_dispatch:
@@ -31,6 +38,7 @@ jobs:
     outputs:
       version: ${{ steps.product.outputs.version }}
       revision: ${{ steps.product.outputs.revision }}
+    if: ${{ github.repository != 'tiagoalam/sonante-dev-mirror' || (github.ref != 'refs/heads/test/linux-0.7.1-packages' && github.base_ref != 'test/linux-0.7.1-packages' && github.ref != 'refs/heads/test/linux-0.7.1-arch-only' && github.base_ref != 'test/linux-0.7.1-arch-only' && github.ref != 'refs/heads/test/linux-0.7.2-packages' && github.base_ref != 'test/linux-0.7.2-packages' && github.ref != 'refs/heads/test/linux-0.7.2-arch-only' && github.base_ref != 'test/linux-0.7.2-arch-only' && github.ref != 'refs/heads/test/linux-0.8.1-packages' && github.base_ref != 'test/linux-0.8.1-packages' && github.ref != 'refs/heads/test/linux-0.8.1-arch-only' && github.base_ref != 'test/linux-0.8.1-arch-only') }}
     runs-on: ubuntu-22.04
 
     steps:
@@ -189,6 +197,7 @@ jobs:
 
   arch:
     name: Arch Linux package
+    if: ${{ github.repository != 'tiagoalam/sonante-dev-mirror' || (github.ref != 'refs/heads/test/linux-0.7.1-packages' && github.base_ref != 'test/linux-0.7.1-packages' && github.ref != 'refs/heads/test/linux-0.7.1-arch-only' && github.base_ref != 'test/linux-0.7.1-arch-only' && github.ref != 'refs/heads/test/linux-0.7.2-packages' && github.base_ref != 'test/linux-0.7.2-packages' && github.ref != 'refs/heads/test/linux-0.7.2-arch-only' && github.base_ref != 'test/linux-0.7.2-arch-only' && github.ref != 'refs/heads/test/linux-0.8.1-packages' && github.base_ref != 'test/linux-0.8.1-packages' && github.ref != 'refs/heads/test/linux-0.8.1-arch-only' && github.base_ref != 'test/linux-0.8.1-arch-only') }}
     runs-on: ubuntu-22.04
     container: archlinux:base-devel
     steps:
@@ -258,6 +267,7 @@ jobs:
     outputs:
       version: ${{ needs.linux.outputs.version }}
       revision: ${{ needs.linux.outputs.revision }}
+    if: ${{ github.repository != 'tiagoalam/sonante-dev-mirror' || (github.ref != 'refs/heads/test/linux-0.7.1-packages' && github.base_ref != 'test/linux-0.7.1-packages' && github.ref != 'refs/heads/test/linux-0.7.1-arch-only' && github.base_ref != 'test/linux-0.7.1-arch-only' && github.ref != 'refs/heads/test/linux-0.7.2-packages' && github.base_ref != 'test/linux-0.7.2-packages' && github.ref != 'refs/heads/test/linux-0.7.2-arch-only' && github.base_ref != 'test/linux-0.7.2-arch-only' && github.ref != 'refs/heads/test/linux-0.8.1-packages' && github.base_ref != 'test/linux-0.8.1-packages' && github.ref != 'refs/heads/test/linux-0.8.1-arch-only' && github.base_ref != 'test/linux-0.8.1-arch-only') }}
     needs: [linux, arch]
     runs-on: ubuntu-22.04
     steps:
@@ -305,6 +315,7 @@ jobs:
 
   compatibility-ubuntu-2204:
     name: Install candidate on Ubuntu 22.04
+    if: ${{ github.repository != 'tiagoalam/sonante-dev-mirror' || (github.ref != 'refs/heads/test/linux-0.7.1-packages' && github.base_ref != 'test/linux-0.7.1-packages' && github.ref != 'refs/heads/test/linux-0.7.1-arch-only' && github.base_ref != 'test/linux-0.7.1-arch-only' && github.ref != 'refs/heads/test/linux-0.7.2-packages' && github.base_ref != 'test/linux-0.7.2-packages' && github.ref != 'refs/heads/test/linux-0.7.2-arch-only' && github.base_ref != 'test/linux-0.7.2-arch-only' && github.ref != 'refs/heads/test/linux-0.8.1-packages' && github.base_ref != 'test/linux-0.8.1-packages' && github.ref != 'refs/heads/test/linux-0.8.1-arch-only' && github.base_ref != 'test/linux-0.8.1-arch-only') }}
     needs: complete
     runs-on: ubuntu-22.04
     steps:
@@ -348,6 +359,7 @@ jobs:
 
   compatibility-ubuntu-2404:
     name: Install candidate on Ubuntu 24.04
+    if: ${{ github.repository != 'tiagoalam/sonante-dev-mirror' || (github.ref != 'refs/heads/test/linux-0.7.1-packages' && github.base_ref != 'test/linux-0.7.1-packages' && github.ref != 'refs/heads/test/linux-0.7.1-arch-only' && github.base_ref != 'test/linux-0.7.1-arch-only' && github.ref != 'refs/heads/test/linux-0.7.2-packages' && github.base_ref != 'test/linux-0.7.2-packages' && github.ref != 'refs/heads/test/linux-0.7.2-arch-only' && github.base_ref != 'test/linux-0.7.2-arch-only' && github.ref != 'refs/heads/test/linux-0.8.1-packages' && github.base_ref != 'test/linux-0.8.1-packages' && github.ref != 'refs/heads/test/linux-0.8.1-arch-only' && github.base_ref != 'test/linux-0.8.1-arch-only') }}
     needs: complete
     runs-on: ubuntu-24.04
     steps:
@@ -390,6 +402,7 @@ jobs:
 
   compatibility-fedora:
     name: Install candidate on Fedora 44
+    if: ${{ github.repository != 'tiagoalam/sonante-dev-mirror' || (github.ref != 'refs/heads/test/linux-0.7.1-packages' && github.base_ref != 'test/linux-0.7.1-packages' && github.ref != 'refs/heads/test/linux-0.7.1-arch-only' && github.base_ref != 'test/linux-0.7.1-arch-only' && github.ref != 'refs/heads/test/linux-0.7.2-packages' && github.base_ref != 'test/linux-0.7.2-packages' && github.ref != 'refs/heads/test/linux-0.7.2-arch-only' && github.base_ref != 'test/linux-0.7.2-arch-only' && github.ref != 'refs/heads/test/linux-0.8.1-packages' && github.base_ref != 'test/linux-0.8.1-packages' && github.ref != 'refs/heads/test/linux-0.8.1-arch-only' && github.base_ref != 'test/linux-0.8.1-arch-only') }}
     needs: complete
     runs-on: ubuntu-22.04
     container: fedora:44
@@ -433,6 +446,7 @@ jobs:
 
   compatibility-arch-current:
     name: Install candidate on current Arch with OpenSSL 3 compatibility
+    if: ${{ github.repository != 'tiagoalam/sonante-dev-mirror' || (github.ref != 'refs/heads/test/linux-0.7.1-packages' && github.base_ref != 'test/linux-0.7.1-packages' && github.ref != 'refs/heads/test/linux-0.7.1-arch-only' && github.base_ref != 'test/linux-0.7.1-arch-only' && github.ref != 'refs/heads/test/linux-0.7.2-packages' && github.base_ref != 'test/linux-0.7.2-packages' && github.ref != 'refs/heads/test/linux-0.7.2-arch-only' && github.base_ref != 'test/linux-0.7.2-arch-only' && github.ref != 'refs/heads/test/linux-0.8.1-packages' && github.base_ref != 'test/linux-0.8.1-packages' && github.ref != 'refs/heads/test/linux-0.8.1-arch-only' && github.base_ref != 'test/linux-0.8.1-arch-only') }}
     needs: complete
     runs-on: ubuntu-22.04
     container: archlinux:base-devel

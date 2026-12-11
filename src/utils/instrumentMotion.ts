@@ -1,5 +1,11 @@
 import type { AudioLevelFrame } from "../types/audio";
 export const INSTRUMENT_BANDS = 48;
+export const ANALYZER_FRAME_TIMEOUT_MS = 150;
+
+export function isFreshAnalyzerFrame(frame: AudioLevelFrame, now = Date.now()): boolean {
+  const readAt = frame.pcmReadAtMs;
+  return readAt === undefined || (readAt <= now && now - readAt < ANALYZER_FRAME_TIMEOUT_MS);
+}
 export const unitLevel = (v: number) => Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0;
 export const levelDbfs = (v: number) => v > 0 && Number.isFinite(v) ? Math.max(-90, Math.min(0, 20 * Math.log10(v))) : -90;
 export const meterPosition = (v: number, floor = -48) => Math.max(0, Math.min(1, (levelDbfs(v) - floor) / -floor));
@@ -19,6 +25,7 @@ export class InstrumentMotion {
   private holds = Array(INSTRUMENT_BANDS).fill(0);
   private meterHolds = [0, 0];
   setTarget(levels: AudioLevelFrame, active: boolean) {
+    if (!active) { this.meterHolds.fill(0); this.holds.fill(0); }
     this.target.rms[0] = active ? unitLevel(levels.leftRms) : 0;
     this.target.rms[1] = active ? unitLevel(levels.rightRms) : 0;
     this.target.peak[0] = active ? Math.max(this.target.rms[0], unitLevel(levels.leftPeak)) : 0;
@@ -38,7 +45,7 @@ export class InstrumentMotion {
       if (snap) {
         this.frame.peak[i] = this.target.peak[i]; this.meterHolds[i] = 0;
       } else if (this.target.peak[i] >= this.frame.peak[i]) {
-        this.frame.peak[i] = this.target.peak[i]; this.meterHolds[i] = 760;
+        this.frame.peak[i] = this.target.peak[i]; this.meterHolds[i] = this.target.peak[i] > 0 ? 760 : 0;
       } else {
         const held = Math.min(dt, this.meterHolds[i]);
         this.meterHolds[i] = Math.max(0, this.meterHolds[i] - dt);

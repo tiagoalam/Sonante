@@ -11,6 +11,7 @@ import { PlexDiscoverSession, type DiscoverScope } from "../utils/plexDiscover";
 import { discoverHubTitle, discoverItemKey } from "../utils/plexDiscoverPresentation";
 import { PlexImage } from "./PlexImage";
 import { AlbumArtworkPlaceholder } from "./AlbumArtworkPlaceholder";
+import { ApplianceExploreToolbar, type ApplianceExploreNavigation } from "./appliance/ApplianceExploreToolbar";
 
 const button = "rounded-lg px-3 py-2 text-xs text-[color:var(--theme-fg-secondary,#BBBBBB)] hover:bg-[var(--theme-surface-hover,#282828)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:opacity-40";
 const DiscoverCard: React.FC<{ item: PlexDiscoverItem; active: boolean; identity: object; showOrigin?: boolean; onPlay?: (item: PlexDiscoverItem) => void; playDisabled?: boolean; onOpen: (target: HTMLButtonElement) => void }> = ({ item, active, identity, showOrigin, onPlay, playDisabled, onOpen }) => {
@@ -75,8 +76,9 @@ interface Props {
   onPlayAlbum?: (album: PlexAlbum, current: () => boolean) => Promise<void>;
   onPlayMix?: (tracks: PlexMixTrack[]) => Promise<void>; isPlaybackAvailable?: boolean;
   onSaveMix?: (name: string, items: NewPlaylistItem[]) => Promise<unknown>;
+  applianceNavigation?: ApplianceExploreNavigation;
 }
-export const PlexDiscoverView: React.FC<Props> = ({ session, scope, active, selection, libraries, librariesLoading, librariesError, onLibraryChange, onOpenAlbum, onOpenArtist, onLibrary, onRetryLibraries, onPlayMix, onPlayAlbum, onSaveMix, isPlaybackAvailable = false }) => {
+export const PlexDiscoverView: React.FC<Props> = ({ session, scope, active, selection, libraries, librariesLoading, librariesError, onLibraryChange, onOpenAlbum, onOpenArtist, onLibrary, onRetryLibraries, onPlayMix, onPlayAlbum, onSaveMix, isPlaybackAvailable = false, applianceNavigation }) => {
   const { t } = useTranslation(); const state = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
   const viewport = useRef<HTMLDivElement>(null); const lastDetail = useRef<string | null>(null);
   const lastAlbum = useRef<{ key: string; target: HTMLButtonElement } | null>(null);
@@ -170,8 +172,19 @@ export const PlexDiscoverView: React.FC<Props> = ({ session, scope, active, sele
   const canRenew = hero.phase === "ready" && hero.candidates.some(item => !hero.item || discoverItemKey(item) !== discoverItemKey(hero.item));
   const loading = state.libraries.some(row => row.phase === "loading" || row.phase === "idle");
   const mix = state.mix;
-  return <main data-plex-discover className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--theme-surface-base,#121212)]">
-    <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[color:var(--theme-border-soft,#262626)] px-6 py-4 sm:px-8">
+  const applianceLibrarySelector = <label className="appliance-explore-native-selector"><span className="sr-only">{t("discover.library")}</span>
+    <select aria-label={t("discover.library")} value={selection} disabled={!active || librariesLoading || !libraries.length} onChange={event => onLibraryChange(event.target.value)}>
+      {!library && !all && <option value={selection}>{t(selection ? "discover.selectionUnavailable" : "discover.chooseLibrary")}</option>}
+      <option value="all">{t("discover.allLibraries")}</option>{libraries.map(item => <option key={item.key} value={item.key}>{item.title}</option>)}
+    </select>
+  </label>;
+  const applianceRenew = available && !state.detail && !mix.opened && !state.decades.opened && !state.styles.opened
+    ? <button type="button" className="appliance-explore-icon-button" aria-label={t("discover.refreshDiscover")}
+        title={t("discover.refreshDiscover")} disabled={!active || loading} onClick={() => session.retry()}><RefreshCw aria-hidden="true" /></button>
+    : null;
+  return <main data-plex-discover data-appliance-explore={applianceNavigation ? "true" : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--theme-surface-base,#121212)]">
+    {applianceNavigation ? <ApplianceExploreToolbar {...applianceNavigation} librarySelector={applianceLibrarySelector} renewAction={applianceRenew} />
+      : <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[color:var(--theme-border-soft,#262626)] px-6 py-4 sm:px-8">
       <div className="flex items-center gap-2 text-sm font-semibold"><Compass size={18} className="text-[color:var(--theme-fg-accent,#E5A00D)]" />{t("sidebar.plex")} <span className="text-[color:var(--theme-fg-faint,#555555)]">/</span> {t("explore.title")}</div>
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <label className="flex min-w-0 items-center gap-2 text-xs text-[color:var(--theme-fg-secondary,#999999)]"><Library size={15} /><span className="sr-only">{t("discover.library")}</span>
@@ -182,8 +195,8 @@ export const PlexDiscoverView: React.FC<Props> = ({ session, scope, active, sele
         </label>
         {available && !state.detail && !mix.opened && !state.decades.opened && !state.styles.opened && action(t("discover.refreshDiscover"), () => session.retry(), loading)}
       </div>
-    </header>
-    <div ref={viewport} className="min-h-0 flex-1 overflow-y-auto px-6 py-6 sm:px-8" onScroll={event => { if (active) { if (state.styles.opened) session.stylesPosition = event.currentTarget.scrollTop; else if (state.decades.opened) session.decadesPosition = event.currentTarget.scrollTop; else if (state.detail) session.detailPosition = event.currentTarget.scrollTop; else if (mix.opened) session.mixPosition = event.currentTarget.scrollTop; else session.position = event.currentTarget.scrollTop; } }}>
+    </header>}
+    <div ref={viewport} className={`min-h-0 flex-1 overflow-y-auto px-6 ${applianceNavigation ? "pt-2 pb-6" : "py-6"} sm:px-8`} onScroll={event => { if (active) { if (state.styles.opened) session.stylesPosition = event.currentTarget.scrollTop; else if (state.decades.opened) session.decadesPosition = event.currentTarget.scrollTop; else if (state.detail) session.detailPosition = event.currentTarget.scrollTop; else if (mix.opened) session.mixPosition = event.currentTarget.scrollTop; else session.position = event.currentTarget.scrollTop; } }}>
       {albumPlayError && <p role="alert" className="mb-4 text-sm text-[color:var(--theme-fg-error,#E8B0A0)]">{t("discover.albumPlayError")}</p>}
       {!available ? <div className="flex min-h-72 flex-col items-center justify-center gap-4 text-center"><Server size={36} className="text-[color:var(--theme-fg-accent,#E5A00D)]" /><p role={librariesError ? "alert" : "status"}>{t(librariesLoading ? "discover.loadingLibraries" : librariesError ? "discover.libraryError" : !libraries.length ? "discover.noLibraries" : library || all ? "discover.contextRequired" : selection ? "discover.selectionUnavailable" : "discover.chooseLibrary")}</p>{librariesError && action(t("discover.retryLibraries"), onRetryLibraries)}<button className={button} onClick={onLibrary}>{t("discover.backLibrary")}</button></div>
       : state.styles.opened ? <div className="space-y-5" onKeyDown={event=>{if(event.key==="Escape" && active){event.stopPropagation();session.closeStyles();}}}>

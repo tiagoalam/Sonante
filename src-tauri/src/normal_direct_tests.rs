@@ -8,7 +8,7 @@ fn wait(mut f:impl FnMut()->bool){let end=Instant::now()+Duration::from_secs(8);
 fn real_audioengine_normal_direct_play_and_persisted_mute(){
  assert_eq!(std::env::var("SONANTE_DIRECT_GAIN_QA").unwrap(),"owned-file-null");
  let engine=Path::new("/usr/lib/sonante/runtimes/v1/mpd-direct");
- use sha2::{Digest,Sha256};assert_eq!(format!("{:x}",Sha256::digest(fs::read(engine).unwrap())),"7bf2a6c96fad672ee6a056335c1b8054a71107975c637b76f549751b43d0d4b1");
+ use sha2::{Digest,Sha256};assert_eq!(format!("{:x}",Sha256::digest(fs::read(engine).unwrap())),"63b9906909ee2781860c2f8acbe29b527351a28d22bed89065ba942447efdacc");
  let root=Path::new("/build/app-source/normal-real-proof");fs::create_dir(root).unwrap();
  for muted in[false,true]{
   let dir=root.join(if muted{"intentional-mute"}else{"normal-play"});fs::create_dir(&dir).unwrap();let music=dir.join("music");fs::create_dir(&music).unwrap();let capture=dir.join("capture.raw");let socket=dir.join("socket");let socket=socket.to_str().unwrap();

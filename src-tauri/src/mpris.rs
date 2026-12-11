@@ -16,13 +16,7 @@ use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
-const BUS_NAME_SUFFIX: &str = if cfg!(feature = "experimental-package") {
-    "sonante-experimental065"
-} else if cfg!(debug_assertions) {
-    "sonante-dev064"
-} else {
-    "sonante"
-};
+const BUS_NAME_SUFFIX: &str = "sonante";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BasicMediaAction {
@@ -1544,11 +1538,7 @@ mod tests {
         .expect("opaque SQLite locator has a valid MPRIS TrackId");
         assert!(track_id.as_str().starts_with("/com/sonante/player/track/local_3_"));
         assert!(!track_id.as_str().contains("sqlite-track"));
-        if cfg!(debug_assertions) || cfg!(feature = "experimental-package") {
-            assert_ne!(BUS_NAME_SUFFIX, "sonante");
-        } else {
-            assert_eq!(BUS_NAME_SUFFIX, "sonante");
-        }
+        assert_eq!(BUS_NAME_SUFFIX, "sonante");
     }
 
     #[test]

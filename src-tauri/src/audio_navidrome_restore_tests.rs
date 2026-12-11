@@ -286,7 +286,7 @@ fn startup_restores_mixed_queue_only_after_ack_and_never_plays_seeks_or_changes_
         let (socket, server) = peer("OK\n");
         audio.socket_path = socket;
         audio
-            .restore_startup_queue_references(&captured, rebound.clone(), &uris)
+            .restore_startup_queue_references(&captured, rebound.clone(), &uris, std::process::id(), false)
             .unwrap();
         assert_eq!(audio.startup_restore, StartupQueueRestore::Ready);
         assert_eq!(audio.restored_resume, before);
@@ -333,7 +333,9 @@ fn restore_ack_eof_and_transport_failures_keep_saved_references_and_block_unconf
             .restore_startup_queue_references(
                 &saved,
                 rebound.clone(),
-                &["http://127.0.0.1:1234/nav/private/song-a".into()]
+                &["http://127.0.0.1:1234/nav/private/song-a".into()],
+                std::process::id(),
+                false,
             )
             .is_err());
         assert_eq!(audio.queue[0].media_locator, saved[0].media_locator);
@@ -358,7 +360,7 @@ fn stale_or_cross_account_restore_is_refused_before_socket_effects_and_newer_pla
         let mut audio = engine(saved.clone());
         assert_eq!(
             audio
-                .restore_startup_queue_references(&saved, invalid, &["url".into()])
+                .restore_startup_queue_references(&saved, invalid, &["url".into()], std::process::id(), false)
                 .unwrap_err(),
             "STARTUP_QUEUE_CONTEXT_CHANGED"
         );
@@ -367,13 +369,13 @@ fn stale_or_cross_account_restore_is_refused_before_socket_effects_and_newer_pla
     let mut audio = engine(vec![local()]);
     assert_eq!(
         audio
-            .restore_startup_queue_references(&saved, saved.clone(), &["url".into()])
+            .restore_startup_queue_references(&saved, saved.clone(), &["url".into()], std::process::id(), false)
             .unwrap_err(),
         "STARTUP_QUEUE_CONTEXT_CHANGED"
     );
     audio.startup_restore = StartupQueueRestore::Ready;
     audio
-        .restore_startup_queue_references(&saved, saved.clone(), &["url".into()])
+        .restore_startup_queue_references(&saved, saved.clone(), &["url".into()], std::process::id(), false)
         .unwrap();
     assert_eq!(audio.queue[0].media_locator, local().media_locator);
 }
@@ -439,7 +441,7 @@ fn cache_load_keeps_saved_bytes_and_reopened_navidrome_status_returns_paused_at_
     let (socket, server) = peer("OK\n");
     audio.socket_path = socket;
     audio
-        .restore_startup_queue_references(&captured, rebound, &uris)
+        .restore_startup_queue_references(&captured, rebound, &uris, std::process::id(), false)
         .unwrap();
     server.join().unwrap();
     let status = audio

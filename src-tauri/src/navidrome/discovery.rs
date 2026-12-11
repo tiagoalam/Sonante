@@ -167,6 +167,33 @@ pub(super) async fn explore(connection_id: String) -> Result<Explore, String> {
 mod tests {
     use super::*;
     #[test]
+    fn remote_starred_page_counts_only_album_addressable_children() {
+        let root=serde_json::json!({"starred2":{"song":[{"id":"stream"},{"albumId":"real","id":"first"},{"albumId":null,"id":"other"},{"albumId":"real","id":"second"}]}});
+        let playable = starred_ids(&root).unwrap();
+        assert_eq!(window(&playable,1,8).unwrap(),(vec![("real".into(),"second".into())],2));
+        assert!(window(&playable,3,8).is_err());
+    }
+    #[test]
+    fn remote_navidrome_metadata_rejects_literal_and_escaped_secrets() {
+        for field in ["artist","title","genre","name","album"] {
+            for secret in ["private-key", "%70rivate-key"] {
+                let wire = serde_json::json!([{field:format!("prefix {secret}")}]);
+                assert!(crate::remote::validate_provider_text(&wire, &["private-key"]).is_err());
+            }
+        }
+    }
+    #[test]
+    fn remote_category_pages_count_across_index_groups_and_keep_native_identity() {
+        let root = serde_json::json!({"artists":{"index":[{"artist":[{"id":"a","name":"Two"},{"id":"b","name":"Same"}]},
+            {"artist":[{"id":"c","name":"Same","albumCount":4}]}]}});
+        let (artists, total) = category_page(&root, true, 1, 2).unwrap();
+        assert_eq!(total,3);
+        assert_eq!(artists,vec![("b".into(),"Same".into(),None),("c".into(),"Same".into(),Some(4))]);
+        let genres = serde_json::json!({"genres":{"genre":[{"value":"Samba"},{"value":"Rock"}]}});
+        assert_eq!(category_page(&genres, false, 2, 2).unwrap(),(vec![],2));
+        assert!(category_page(&root,false,0,2).is_err());
+    }
+    #[test]
     fn search_payload_preserves_album_identity_and_contains_no_authenticated_urls() {
         let root = serde_json::json!({"searchResult3":{"artist":[{"id":"artist","name":"Artist","albumCount":1}],"album":[{"id":"album","name":"Album","artist":"Artist","songCount":1}],"song":[{"id":"song","title":"Track","artist":"Artist","album":"Album","albumId":"album","duration":120,"streamUrl":"https://private.invalid/?password=secret"}]}});
         let parsed = search_results("fixture-session", "a".repeat(64), &root).unwrap();
@@ -214,4 +241,137 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+}
+
+#[derive(Clone, Serialize)]
+enum SnapshotRows {
+    Categories(Vec<(String,String,Option<u32>)>),
+    Albums(Vec<Album>),
+    Starred(Vec<(String,String)>),
+}
+struct SnapshotEntry {
+    connection: std::sync::Weak<super::Connection>,
+    key: String,
+    created: std::time::Instant,
+    rows: std::sync::Arc<SnapshotRows>,
+}
+fn snapshots() -> &'static tokio::sync::Mutex<std::collections::VecDeque<SnapshotEntry>> {
+    static CACHE: std::sync::OnceLock<tokio::sync::Mutex<std::collections::VecDeque<SnapshotEntry>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+pub(super) async fn invalidate_stars(c: &std::sync::Arc<super::Connection>) {
+    let owner = std::sync::Arc::downgrade(c);
+    snapshots().lock().await.retain(|entry| !(entry.key == "getStarred2" && entry.connection.ptr_eq(&owner)));
+}
+async fn snapshot(connection_id: &str, endpoint: &'static str, artist_id: Option<&str>, offset: usize)
+    -> Result<std::sync::Arc<SnapshotRows>, String> {
+    let c = current(connection_id)?;
+    let owner = std::sync::Arc::downgrade(&c);
+    let key = artist_id.map_or_else(||endpoint.to_owned(), |id| format!("artist:{id}"));
+    let mut cache = snapshots().lock().await;
+    cache.retain(|entry| entry.connection.strong_count() > 0 && entry.created.elapsed() < std::time::Duration::from_secs(45));
+    if let Some(entry) = cache.iter().find(|entry| entry.key == key && entry.connection.ptr_eq(&owner)) {
+        if !c.active() { return Err(super::CHANGED.into()); }
+        return Ok(entry.rows.clone());
+    }
+    // Restart paging after expiration or eviction. Reusing an offset in a new
+    // provider snapshot could silently skip or repeat a changed record.
+    if offset != 0 { return Err(super::CHANGED.into()); }
+    let params: Vec<_> = artist_id.into_iter().map(|id| ("id",id.to_owned())).collect();
+    let root = c.request(endpoint, &params).await?;
+    let rows = match endpoint {
+        "getArtists" | "getGenres" => SnapshotRows::Categories(category_page(&root, endpoint == "getArtists",0,50_000)?.0),
+        "getStarred2" => SnapshotRows::Starred(starred_ids(&root)?),
+        "getArtist" => {
+            let object = root.get("artist").filter(|a| a["id"].as_str() == artist_id).ok_or(PROTOCOL)?;
+            SnapshotRows::Albums(rows(object,"album",5000)?.iter().map(api::album).collect::<Result<_,_>>()?)
+        }
+        _ => return Err(INVALID.into()),
+    };
+    let wire = super::remote_data(connection_id, &rows)?;
+    if serde_json::to_vec(&wire).map_err(|_| PROTOCOL)?.len() > 1024 * 1024 { return Err(PROTOCOL.into()); }
+    if cache.len() >= 6 { cache.pop_front(); }
+    let rows = std::sync::Arc::new(rows);
+    cache.push_back(SnapshotEntry {connection:owner,key,created:std::time::Instant::now(),rows:rows.clone()});
+    Ok(rows)
+}
+fn window<T: Clone>(rows: &[T], offset:usize, limit:usize) -> Result<(Vec<T>,usize),String> {
+    if offset > rows.len() { return Err(super::CHANGED.into()); }
+    Ok((rows[offset..rows.len().min(offset+limit)].to_vec(),rows.len()))
+}
+
+pub(crate) async fn remote_categories(connection_id: &str, artists: bool, offset: usize, limit: usize)
+    -> Result<(Vec<(String, String, Option<u32>)>, usize), String> {
+    if offset >= 100_000 || !(1..=50).contains(&limit) { return Err(INVALID.into()); }
+    let cached = snapshot(connection_id, if artists {"getArtists"} else {"getGenres"}, None, offset).await?;
+    let SnapshotRows::Categories(values) = cached.as_ref() else {return Err(PROTOCOL.into());};
+    window(values,offset,limit)
+}
+
+fn category_page(root: &Value, artists: bool, offset: usize, limit: usize)
+    -> Result<(Vec<(String, String, Option<u32>)>, usize), String> {
+    // Neither Subsonic index endpoint supports pagination. The shared reader
+    // caps the response at 2 MiB. Only one page is retained by the bridge.
+    let mut total = 0;
+    let mut page = Vec::new();
+    let mut visit = |value: &Value| -> Result<(), String> {
+        if total >= 50_000 { return Err(PROTOCOL.into()); }
+        if (offset..offset + limit).contains(&total) {
+            if artists {
+                let item = artist(value)?;
+                page.push((item.id, item.name, item.album_count));
+            } else {
+                let name = value["value"].as_str().filter(|name| !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)).ok_or(PROTOCOL)?;
+                page.push((name.into(), name.into(), None));
+            }
+        }
+        total += 1;
+        Ok(())
+    };
+    if artists {
+        let index = root.get("artists").filter(|v| v.is_object()).ok_or(PROTOCOL)?;
+        for group in rows(index, "index", 2048)? {
+            for row in rows(group, "artist", 50_000)? { visit(row)?; }
+        }
+    } else {
+        let groups = root.get("genres").filter(|v| v.is_object()).ok_or(PROTOCOL)?;
+        for row in rows(groups, "genre", 8192)? { visit(row)?; }
+    }
+    Ok((page, total))
+}
+
+pub(crate) async fn remote_filtered_albums(connection_id: &str, id: &str, artists: bool, offset: usize, limit: usize)
+    -> Result<(Vec<Album>, usize), String> {
+    if !api::id(id) || offset >= 100_000 || !(1..=50).contains(&limit) { return Err(INVALID.into()); }
+    if artists {
+        let cached = snapshot(connection_id,"getArtist",Some(id),offset).await?;
+        let SnapshotRows::Albums(values) = cached.as_ref() else {return Err(PROTOCOL.into());};
+        return window(values,offset,limit);
+    }
+    let c = current(connection_id)?;
+    let params = [("type", "byGenre".into()), ("genre", id.to_owned()), ("offset", offset.to_string()), ("size", (limit+1).to_string())];
+    let root = c.request("getAlbumList2", &params).await?;
+    current(connection_id)?;
+    let mut albums = super::album_rows(&root, "albumList2")?;
+    if albums.len() > limit+1 { return Err(PROTOCOL.into()); }
+    let end = offset + albums.len();
+    albums.truncate(limit);
+    Ok((albums, end))
+}
+
+pub(crate) async fn remote_starred(connection_id: &str, offset: usize, limit: usize) -> Result<(Vec<(String, String)>, usize), String> {
+    if offset >= 100_000 || limit != 8 { return Err(INVALID.into()); }
+    let cached = snapshot(connection_id, "getStarred2",None,offset).await?;
+    let SnapshotRows::Starred(values) = cached.as_ref() else {return Err(PROTOCOL.into());};
+    window(values,offset,limit)
+}
+fn starred_ids(root: &Value) -> Result<Vec<(String,String)>,String> {
+    let starred = root.get("starred2").filter(|v| v.is_object()).ok_or(PROTOCOL)?;
+    let mut playable = Vec::new();
+    for row in rows(starred, "song", 50_000)? {
+        if row.get("albumId").is_none_or(Value::is_null) { continue; }
+        let id = |key: &str| row[key].as_str().filter(|id| api::id(id)).map(str::to_owned).ok_or(PROTOCOL.to_owned());
+        playable.push((id("albumId")?, id("id")?));
+    }
+    Ok(playable)
 }

@@ -1,6 +1,7 @@
 //! UI/persistence and lifecycle orchestration; a saved EQ request is restored
 //! only through the existing confirmed Shared-route lifecycle.
 use crate::equalizer::{EquipmentCategory, EqPreset, EqualizerConfig, EqualizerStore, PresetRef};
+use crate::config::CoordinatedAudioMode;
 use crate::shared_dsp;
 use crate::*;
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,39 @@ struct ConfirmedRouteTransition {
     generation: u64,
     requested: crate::audio_route::AudioRoute,
     legacy_issues: Vec<crate::audio_route::LegacyRouteIssue>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EqActivationPresetError {
+    Invalid,
+    UnsafeHeadroom,
+}
+
+fn validate_eq_activation_preset(preset: &EqPreset) -> Result<(), EqActivationPresetError> {
+    crate::equalizer::validate_v1(preset).map_err(|_| EqActivationPresetError::Invalid)?;
+    shared_dsp::safety::assess(preset, 48000)
+        .map_err(|_| EqActivationPresetError::UnsafeHeadroom)?;
+    Ok(())
+}
+
+async fn require_eq_server_supported() -> Result<(), String> {
+    let availability_started = std::time::Instant::now();
+    let availability = tauri::async_runtime::spawn_blocking(shared_dsp::availability::require_supported)
+        .await;
+    match availability {
+        Ok(Ok(())) => {
+            shared_dsp::diagnostics::event("audio.server_admission", "ok", Some(availability_started.elapsed().as_millis()), serde_json::json!({"supported_server": true}));
+            Ok(())
+        }
+        Ok(Err(error)) => {
+            shared_dsp::diagnostics::event("audio.server_admission", "error", Some(availability_started.elapsed().as_millis()), serde_json::json!({"code": shared_dsp::diagnostics::safe_error_code(&error)}));
+            Err(error)
+        }
+        Err(_) => {
+            shared_dsp::diagnostics::event("audio.server_admission", "error", Some(availability_started.elapsed().as_millis()), serde_json::json!({"code": "availability_worker_failed"}));
+            Err("EQ_AVAILABILITY_UNCONFIRMED".into())
+        }
+    }
 }
 
 fn camilla_runtime_diagnostic(error: shared_dsp::Error) -> &'static str {
@@ -122,6 +156,19 @@ fn startup_restore_confirmed(snapshot: &shared_dsp::Snapshot) -> bool {
         && snapshot.in_path == Some(true)
         && matches!(snapshot.phase, shared_dsp::Phase::Active | shared_dsp::Phase::Ready)
         && (snapshot.applied.is_some() || snapshot.comparison.is_some())
+}
+
+fn coordinated_startup_preference_matches(
+    mode: CoordinatedAudioMode,
+    app_config: &AppConfig,
+    eq_enabled: bool,
+) -> bool {
+    match mode {
+        CoordinatedAudioMode::Direct => app_config.audio_output_type == "alsa"
+            && !crate::is_shared_output(app_config)
+            && !eq_enabled,
+        CoordinatedAudioMode::Equalizer => crate::is_shared_output(app_config) && eq_enabled,
+    }
 }
 
 #[derive(Clone)]
@@ -629,20 +676,7 @@ async fn apply_equalizer_inner(
     if enabled {
         // Recheck the live server; a catalog observation is not authorization
         // to activate after the system audio server changes. Bypass stays usable.
-        let availability_started = std::time::Instant::now();
-        let availability = tauri::async_runtime::spawn_blocking(shared_dsp::availability::require_supported)
-            .await;
-        match availability {
-            Ok(Ok(())) => shared_dsp::diagnostics::event("audio.server_admission", "ok", Some(availability_started.elapsed().as_millis()), serde_json::json!({"supported_server": true})),
-            Ok(Err(error)) => {
-                shared_dsp::diagnostics::event("audio.server_admission", "error", Some(availability_started.elapsed().as_millis()), serde_json::json!({"code": shared_dsp::diagnostics::safe_error_code(&error)}));
-                return Err(error);
-            }
-            Err(_) => {
-                shared_dsp::diagnostics::event("audio.server_admission", "error", Some(availability_started.elapsed().as_millis()), serde_json::json!({"code": "availability_worker_failed"}));
-                return Err("EQ_AVAILABILITY_UNCONFIRMED".into());
-            }
-        }
+        require_eq_server_supported().await?;
     }
     app.state::<AudioState>().0.lock().map_err(|_|"EQ_AUDIO_UNAVAILABLE")?.note_eq_intervention();
     if enabled {
@@ -653,13 +687,13 @@ async fn apply_equalizer_inner(
             return Err(error);
         }
         let preset = preset.as_ref().ok_or("EQ_PRESET_REQUIRED")?;
-        if crate::equalizer::validate_v1(&preset).is_err() {
-            shared_dsp::diagnostics::event("activation.preflight", "error", Some(preflight_started.elapsed().as_millis()), serde_json::json!({"stage": "preset_validation", "code": "preset_invalid"}));
-            return Err("EQ_PRESET_INVALID".into());
-        }
-        if shared_dsp::safety::assess(&preset, 48000).is_err() {
-            shared_dsp::diagnostics::event("activation.preflight", "error", Some(preflight_started.elapsed().as_millis()), serde_json::json!({"stage": "headroom_validation", "code": "headroom_rejected"}));
-            return Err("EQ_UNSAFE_HEADROOM".into());
+        if let Err(error) = validate_eq_activation_preset(preset) {
+            let (stage, diagnostic, public_error) = match error {
+                EqActivationPresetError::Invalid => ("preset_validation", "preset_invalid", "EQ_PRESET_INVALID"),
+                EqActivationPresetError::UnsafeHeadroom => ("headroom_validation", "headroom_rejected", "EQ_UNSAFE_HEADROOM"),
+            };
+            shared_dsp::diagnostics::event("activation.preflight", "error", Some(preflight_started.elapsed().as_millis()), serde_json::json!({"stage": stage, "code": diagnostic}));
+            return Err(public_error.into());
         }
         shared_dsp::diagnostics::event("activation.preflight", "ok", Some(preflight_started.elapsed().as_millis()), serde_json::json!({"stage": "shared_route_and_preset"}));
     } else {
@@ -709,22 +743,80 @@ async fn apply_equalizer_inner(
 /// One-shot startup restoration, invoked only after the already-owned MPD and
 /// its cached queue have completed startup restoration. It never starts a
 /// playback request or creates another supervisor.
-pub(crate) async fn restore_desired_on_startup(app: AppHandle) {
+pub(crate) async fn restore_desired_on_startup(app: AppHandle) -> bool {
     let loaded = tauri::async_runtime::spawn_blocking(load).await;
     let (config, saved_revision) = match loaded {
         Ok(Ok(value)) => value,
         Ok(Err(code)) => {
             shared_dsp::diagnostics::event("eq.startup_restore", "unavailable", None, serde_json::json!({"code": code}));
-            return;
+            return false;
         }
         Err(_) => {
             shared_dsp::diagnostics::event("eq.startup_restore", "unavailable", None, serde_json::json!({"code": "EQ_STORE_UNAVAILABLE"}));
-            return;
+            return false;
         }
     };
+    let audio_config = match app.state::<ConfigState>().0.lock() {
+        Ok(value) => value.clone(),
+        Err(_) => {
+            app.state::<shared_dsp::State>().record_failure(shared_dsp::Error::ControlFailed);
+            return false;
+        }
+    };
+    if let Some(mode) = audio_config.coordinated_audio_mode {
+        if coordinated_startup_preference_matches(mode, &audio_config, config.enabled) {
+            match mode {
+                CoordinatedAudioMode::Direct => {
+                    let route_confirmed = confirmed_mode_source(&app)
+                        .is_ok_and(|(route, _, _)| current_mode(&route) == Some(CoordinatedAudioMode::Direct));
+                    let dsp = runtime_snapshot(&app);
+                    let dsp_off = dsp.phase == shared_dsp::Phase::Off
+                        && dsp.applied.is_none() && dsp.comparison.is_none();
+                    if route_confirmed && dsp_off {
+                        shared_dsp::diagnostics::event("audio_mode.startup_restore", "confirmed", None,
+                            serde_json::json!({"mode": "direct"}));
+                    } else {
+                        shared_dsp::diagnostics::event("audio_mode.startup_restore", "unconfirmed", None,
+                            serde_json::json!({"mode": "direct"}));
+                    }
+                    return route_confirmed && dsp_off;
+                }
+                CoordinatedAudioMode::Equalizer => {
+                    if app.state::<ConfigTransactionState>().shutdown_requested() { return false; }
+                    shared_dsp::diagnostics::event("audio_mode.startup_restore", "started", None,
+                        serde_json::json!({"mode": "equalizer"}));
+                    return match coordinate_audio_mode(app.clone(), CoordinatedAudioMode::Equalizer, None).await {
+                        Ok(()) => {
+                            shared_dsp::diagnostics::event("audio_mode.startup_restore", "confirmed", None,
+                                serde_json::json!({"mode": "equalizer", "playback_started": false}));
+                            true
+                        }
+                        Err(error) => {
+                            shared_dsp::diagnostics::event("audio_mode.startup_restore", "error", None,
+                                serde_json::json!({"mode": "equalizer", "code": shared_dsp::diagnostics::safe_error_code(&error)}));
+                            false
+                        }
+                    };
+                }
+            }
+        }
+        // A later explicit route or EQ preference supersedes the stored mode.
+        // Continue through the legacy restore contract below.
+        shared_dsp::diagnostics::event("audio_mode.startup_restore", "superseded", None,
+            serde_json::json!({"legacy_restore_preserved": true}));
+    }
+
     if !config.enabled {
+        if audio_config.coordinated_audio_mode == Some(CoordinatedAudioMode::Equalizer)
+            && confirmed_mode_source(&app).is_ok_and(|(route, _, _)| {
+                route.access == crate::audio_route::AudioAccess::Shared
+                    && route.processing == crate::audio_route::AudioProcessing::Off
+            })
+        {
+            app.state::<Arc<crate::direct_playback::Gate>>().set_eq_restore_required(false);
+        }
         shared_dsp::diagnostics::event("eq.startup_restore", "disabled", None, serde_json::json!({}));
-        return;
+        return startup_bypass_confirmed(&app, &audio_config);
     }
 
     let shared_configured = app.state::<ConfigState>().0.lock()
@@ -734,7 +826,7 @@ pub(crate) async fn restore_desired_on_startup(app: AppHandle) {
         // Direct is a supported user choice. Keep the desired preference for a
         // later Shared session, but do not touch its device or claim EQ active.
         shared_dsp::diagnostics::event("eq.startup_restore", "deferred", None, serde_json::json!({"reason": "shared_route_required"}));
-        return;
+        return startup_bypass_confirmed(&app, &audio_config);
     }
 
     let (owned_mpd_running, confirmed_shared_route, null_output_test, eq_pipe_present) = {
@@ -743,7 +835,7 @@ pub(crate) async fn restore_desired_on_startup(app: AppHandle) {
             Ok(value) => value,
             Err(_) => {
                 app.state::<shared_dsp::State>().record_failure(shared_dsp::Error::ControlFailed);
-                return;
+                return false;
             }
         };
         let running = matches!(supervisor.observe_health(), Ok(MpdProcessObservation::Running))
@@ -792,24 +884,25 @@ pub(crate) async fn restore_desired_on_startup(app: AppHandle) {
         if !shutdown && (!owned_mpd_running || !confirmed_shared_route || !queue_ready || eq_pipe_present) {
             app.state::<shared_dsp::State>().record_failure(shared_dsp::Error::ControlFailed);
         }
-        return;
+        return !shutdown && runtime_active && confirmed_mode_source(&app)
+            .is_ok_and(|(route, _, _)| route.processing == crate::audio_route::AudioProcessing::Equalizer);
     }
 
     let preset = match config.preset(&config.active_preset) {
         Ok(value) => value,
         Err(_) => {
             app.state::<shared_dsp::State>().record_failure(shared_dsp::Error::ApplyFailed);
-            return;
+            return false;
         }
     };
     if crate::equalizer::validate_v1(&preset).is_err()
         || shared_dsp::safety::assess(&preset, 48000).is_err()
     {
         app.state::<shared_dsp::State>().record_failure(shared_dsp::Error::ApplyFailed);
-        return;
+        return false;
     }
     if !app.state::<shared_dsp::State>().begin_restore() {
-        return;
+        return false;
     }
 
     shared_dsp::diagnostics::event("eq.startup_restore", "started", None, serde_json::json!({"preset_present": true}));
@@ -824,20 +917,30 @@ pub(crate) async fn restore_desired_on_startup(app: AppHandle) {
     {
         Ok(result) if startup_restore_confirmed(&result.runtime) => {
             shared_dsp::diagnostics::event("eq.startup_restore", "confirmed", None, serde_json::json!({"revision": result.runtime.revision}));
+            true
         }
         Ok(_) => {
             shared_dsp::diagnostics::event("eq.startup_restore", "unconfirmed", None, serde_json::json!({"code": "EQ_RUNTIME_UNCONFIRMED"}));
             app.state::<shared_dsp::State>().record_failure(shared_dsp::Error::ControlFailed);
+            false
         }
         Err(error) if error == "EQ_STARTUP_RESTORE_SUPERSEDED" => {
             shared_dsp::diagnostics::event("eq.startup_restore", "cancelled", None, serde_json::json!({"reason": "preference_changed"}));
             app.state::<shared_dsp::State>().cancel_restore();
+            false
         }
         Err(error) => {
             shared_dsp::diagnostics::event("eq.startup_restore", "error", None, serde_json::json!({"code": shared_dsp::diagnostics::safe_error_code(&error)}));
             app.state::<shared_dsp::State>().record_failure(shared_dsp::Error::ControlFailed);
+            false
         }
     }
+}
+
+fn startup_bypass_confirmed(app: &AppHandle, config: &AppConfig) -> bool {
+    let expected = crate::configured_audio_route(config, crate::audio_route::AudioProcessing::Off);
+    expected.is_ok_and(|expected| confirmed_mode_source(app)
+        .is_ok_and(|(route, _, _)| route == expected))
 }
 
 /// Live DSP configuration only; never calls a queue, playback or output-switch method.
@@ -1040,11 +1143,1285 @@ fn confirmed_route_projection_from_observation(
         applied: Some(applied),
         evidence,
         diagnostic: None,
+        coordinated_mode: None,
         pcm_acquired: None,
         exclusive_access_confirmed: None,
         legacy_issues: transition.legacy_issues,
     })
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoordinatedFlowOutcome {
+    DestinationConfirmed,
+    OriginRestored,
+    FailedBeforeMutation,
+    Uncertain,
+}
+
+#[derive(Debug)]
+struct CoordinatedFlowFailure {
+    stage: &'static str,
+    error: String,
+}
+
+fn requested_mode_label(mode: CoordinatedAudioMode) -> &'static str {
+    match mode {
+        CoordinatedAudioMode::Direct => "direct",
+        CoordinatedAudioMode::Equalizer => "equalizer",
+    }
+}
+
+fn coordinated_flow_error(stage: &'static str, error: String) -> CoordinatedFlowFailure {
+    shared_dsp::diagnostics::event(
+        stage,
+        "error",
+        None,
+        serde_json::json!({
+            "code": shared_dsp::diagnostics::safe_error_code(&error),
+            "error_hint": crate::diagnostics::error_summary(&error),
+        }),
+    );
+    CoordinatedFlowFailure { stage, error }
+}
+
+fn coordinated_flow_step<T>(
+    stage: &'static str,
+    operation: impl FnOnce() -> Result<T, String>,
+) -> Result<T, CoordinatedFlowFailure> {
+    let started = std::time::Instant::now();
+    shared_dsp::diagnostics::event(stage, "started", Some(0), serde_json::json!({}));
+    match operation() {
+        Ok(value) => {
+            shared_dsp::diagnostics::event(
+                stage,
+                "ok",
+                Some(started.elapsed().as_millis()),
+                serde_json::json!({}),
+            );
+            Ok(value)
+        }
+        Err(error) => Err(coordinated_flow_error(stage, error)),
+    }
+}
+
+fn coordinated_rollback_result(
+    primary: &CoordinatedFlowFailure,
+    recovery_errors: &[CoordinatedFlowFailure],
+    route_changed: bool,
+    playback_suspended: bool,
+) {
+    let errors = recovery_errors
+        .iter()
+        .map(|failure| {
+            serde_json::json!({
+                "stage": failure.stage,
+                "code": shared_dsp::diagnostics::safe_error_code(&failure.error),
+                "error_hint": crate::diagnostics::error_summary(&failure.error),
+            })
+        })
+        .collect::<Vec<_>>();
+    shared_dsp::diagnostics::event(
+        "audio_mode.rollback.result",
+        if errors.is_empty() { "ok" } else { "error" },
+        None,
+        serde_json::json!({
+            "primary_stage": primary.stage,
+            "primary_code": shared_dsp::diagnostics::safe_error_code(&primary.error),
+            "route_changed": route_changed,
+            "playback_suspended": playback_suspended,
+            "recovery_errors": errors,
+        }),
+    );
+}
+
+trait CoordinatedFlowDriver {
+    fn capture_playback(&mut self) -> Result<(), String>;
+    fn begin_pending(&mut self) -> Result<(), String>;
+    fn suspend_playback(&mut self) -> Result<(), String>;
+    fn stop_origin(&mut self) -> Result<(), String>;
+    fn start_destination(&mut self) -> Result<(), String>;
+    fn confirm_destination(&mut self) -> Result<(), String>;
+    fn restore_destination_paused(&mut self) -> Result<(), String>;
+    fn persist_targets(&mut self) -> Result<(), String>;
+    fn should_resume(&self) -> bool;
+    fn resume_if_playing(&mut self) -> Result<(), String>;
+    fn finish_pending(&mut self) -> Result<(), String>;
+    fn route_may_have_changed(&self) -> bool;
+    fn playback_was_suspended(&self) -> bool;
+    fn resume_was_attempted(&self) -> bool;
+    fn pause_after_failed_resume(&mut self) -> Result<(), String>;
+    fn stop_partial_destination(&mut self) -> Result<(), String>;
+    fn preserve_pending_for_recovery(&mut self) -> Result<(), String>;
+    fn rollback_configuration(&mut self) -> Result<(), String>;
+    fn restore_origin(&mut self) -> Result<(), String>;
+    fn restore_origin_paused(&mut self) -> Result<(), String>;
+    fn confirm_origin(&mut self) -> Result<(), String>;
+}
+
+fn execute_coordinated_flow(
+    driver: &mut impl CoordinatedFlowDriver,
+) -> (CoordinatedFlowOutcome, Option<CoordinatedFlowFailure>) {
+    if let Err(error) = coordinated_flow_step(
+        "audio_mode.capture_playback",
+        || driver.capture_playback(),
+    ) {
+        return (CoordinatedFlowOutcome::FailedBeforeMutation, Some(error));
+    }
+    if let Err(error) = coordinated_flow_step(
+        "audio_mode.begin_pending",
+        || driver.begin_pending(),
+    ) {
+        return (CoordinatedFlowOutcome::FailedBeforeMutation, Some(error));
+    }
+    let forward = (|| -> Result<(), CoordinatedFlowFailure> {
+        coordinated_flow_step("audio_mode.suspend_playback", || driver.suspend_playback())?;
+        coordinated_flow_step("audio_mode.stop_origin", || driver.stop_origin())?;
+        coordinated_flow_step("audio_mode.start_destination", || driver.start_destination())?;
+        coordinated_flow_step("audio_mode.confirm_destination", || driver.confirm_destination())?;
+        coordinated_flow_step("audio_mode.restore_destination_paused", || driver.restore_destination_paused())?;
+        coordinated_flow_step("audio_mode.persist_targets", || driver.persist_targets())?;
+        if driver.should_resume() {
+            coordinated_flow_step("audio_mode.resume_playback", || driver.resume_if_playing())?;
+        }
+        coordinated_flow_step("audio_mode.finish_pending", || driver.finish_pending())?;
+        Ok(())
+    })();
+    let primary = match forward {
+        Ok(()) => return (CoordinatedFlowOutcome::DestinationConfirmed, None),
+        Err(primary) => primary,
+    };
+
+    shared_dsp::diagnostics::event(
+        "audio_mode.primary_failure",
+        "error",
+        None,
+        serde_json::json!({
+            "stage": primary.stage,
+            "code": shared_dsp::diagnostics::safe_error_code(&primary.error),
+            "error_hint": crate::diagnostics::error_summary(&primary.error),
+        }),
+    );
+    shared_dsp::diagnostics::event(
+        "audio_mode.rollback",
+        "started",
+        None,
+        serde_json::json!({
+            "primary_stage": primary.stage,
+            "primary_code": shared_dsp::diagnostics::safe_error_code(&primary.error),
+            "route_changed": driver.route_may_have_changed(),
+            "playback_suspended": driver.playback_was_suspended(),
+        }),
+    );
+    let mut recovery_errors = Vec::new();
+    let pause_error = if driver.resume_was_attempted() {
+        coordinated_flow_step(
+            "audio_mode.rollback.pause_after_failed_resume",
+            || driver.pause_after_failed_resume(),
+        ).err()
+    } else { None };
+    let destination_stopped = if driver.route_may_have_changed() {
+        match coordinated_flow_step(
+            "audio_mode.rollback.stop_destination",
+            || driver.stop_partial_destination(),
+        ) {
+            Ok(()) => true,
+            Err(error) => {
+                recovery_errors.push(error);
+                false
+            }
+        }
+    } else { false };
+    if driver.route_may_have_changed() && !destination_stopped {
+        if let Err(error) = coordinated_flow_step(
+            "audio_mode.rollback.preserve_pending",
+            || driver.preserve_pending_for_recovery(),
+        ) {
+            recovery_errors.push(error);
+        }
+        if let Some(error) = pause_error {
+            recovery_errors.push(error);
+        }
+        coordinated_rollback_result(
+            &primary,
+            &recovery_errors,
+            driver.route_may_have_changed(),
+            driver.playback_was_suspended(),
+        );
+        return (CoordinatedFlowOutcome::Uncertain, Some(primary));
+    }
+    if let Some(error) = pause_error.filter(|_| !destination_stopped) {
+        recovery_errors.push(error);
+    }
+    if let Err(error) = coordinated_flow_step(
+        "audio_mode.rollback.configuration",
+        || driver.rollback_configuration(),
+    ) {
+        recovery_errors.push(error);
+    }
+    if recovery_errors.is_empty() && driver.route_may_have_changed() {
+        if let Err(error) = coordinated_flow_step(
+            "audio_mode.rollback.restore_origin",
+            || driver.restore_origin(),
+        ) {
+            recovery_errors.push(error);
+        }
+    }
+    if recovery_errors.is_empty() && (driver.route_may_have_changed() || driver.playback_was_suspended()) {
+        if let Err(error) = coordinated_flow_step(
+            "audio_mode.rollback.restore_origin_paused",
+            || driver.restore_origin_paused(),
+        ) {
+            recovery_errors.push(error);
+        }
+    }
+    if recovery_errors.is_empty() {
+        if let Err(error) = coordinated_flow_step(
+            "audio_mode.rollback.confirm_origin",
+            || driver.confirm_origin(),
+        ) {
+            recovery_errors.push(error);
+        }
+    }
+    coordinated_rollback_result(
+        &primary,
+        &recovery_errors,
+        driver.route_may_have_changed(),
+        driver.playback_was_suspended(),
+    );
+    if recovery_errors.is_empty() {
+        if driver.route_may_have_changed() || driver.playback_was_suspended() {
+            (CoordinatedFlowOutcome::OriginRestored, Some(primary))
+        } else {
+            (CoordinatedFlowOutcome::FailedBeforeMutation, Some(primary))
+        }
+    } else {
+        (CoordinatedFlowOutcome::Uncertain, Some(primary))
+    }
+}
+
+fn same_dsp_observation(a: &shared_dsp::Snapshot, b: &shared_dsp::Snapshot) -> bool {
+    let same_comparison = match (&a.comparison, &b.comparison) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.token == b.token
+                && a.side == b.side
+                && a.source == b.source
+                && a.effective_gain_db == b.effective_gain_db
+                && a.interrupted == b.interrupted
+        }
+        _ => false,
+    };
+    a.revision == b.revision
+        && a.phase == b.phase
+        && a.in_path == b.in_path
+        && a.applied == b.applied
+        && same_comparison
+        && a.error == b.error
+        && a.pcm_rate == b.pcm_rate
+        && a.pcm_channels == b.pcm_channels
+        && a.verified == b.verified
+}
+
+fn confirmed_mode_source(
+    app: &AppHandle,
+) -> Result<(crate::audio_route::AudioRoute, u32, crate::supervisor::AudioRouteObservation), String> {
+    let supervisor_state = app.state::<SupervisorState>();
+    let (before, pid) = {
+        let supervisor = supervisor_state.0.lock().map_err(|_| "AUDIO_TRANSITION_SUPERVISOR_UNAVAILABLE")?;
+        (supervisor.audio_route_observation(), supervisor.observed_process_pid().ok_or("AUDIO_TRANSITION_MPD_UNAVAILABLE")?)
+    };
+    let dsp_before = app.state::<shared_dsp::State>().snapshot();
+    let (after, after_pid) = {
+        let supervisor = supervisor_state.0.lock().map_err(|_| "AUDIO_TRANSITION_SUPERVISOR_UNAVAILABLE")?;
+        (supervisor.audio_route_observation(), supervisor.observed_process_pid().ok_or("AUDIO_TRANSITION_MPD_UNAVAILABLE")?)
+    };
+    let dsp_after = app.state::<shared_dsp::State>().snapshot();
+    if pid != after_pid
+        || before.generation != after.generation
+        || before.operation != after.operation
+        || before.applied != after.applied
+        || before.eq_pipe_configured != after.eq_pipe_configured
+        || !same_dsp_observation(&dsp_before, &dsp_after)
+    {
+        return Err("AUDIO_TRANSITION_SOURCE_CHANGED".into());
+    }
+    let route = crate::audio_transition::confirmed_effective_route(&after, &dsp_after)?;
+    Ok((route, pid, after))
+}
+
+fn route_without_processing(route: &crate::audio_route::AudioRoute) -> crate::audio_route::AudioRoute {
+    let mut route = route.clone();
+    route.processing = crate::audio_route::AudioProcessing::Off;
+    route
+}
+
+fn playback_state(value: &str) -> Result<audio::PlaybackState, String> {
+    match value {
+        "play" => Ok(audio::PlaybackState::Playing),
+        "pause" => Ok(audio::PlaybackState::Paused),
+        "stop" => Ok(audio::PlaybackState::Stopped),
+        _ => Err("AUDIO_TRANSITION_PLAYBACK_STATE_UNKNOWN".into()),
+    }
+}
+
+fn playback_queue_index(status: &audio::PlaybackStatus) -> Option<usize> {
+    match status.current_media.as_ref()? {
+        audio::CurrentMedia::Navidrome { queue_index, .. }
+        | audio::CurrentMedia::Radio { queue_index, .. }
+        | audio::CurrentMedia::Upnp { queue_index, .. }
+        | audio::CurrentMedia::Local { queue_index, .. }
+        | audio::CurrentMedia::Plex { queue_index, .. } => Some(*queue_index),
+    }
+}
+
+fn validate_selected_eq_input(
+    status: &audio::PlaybackStatus,
+    transport: Option<&crate::signal_processing::OutputTransport>,
+    dsd_to_pcm_authorized: bool,
+) -> Result<(), String> {
+    if !status.snapshot_consistent {
+        return Err("AUDIO_TRANSITION_PLAYBACK_CONTEXT_UNCONFIRMED".into());
+    }
+    let state = playback_state(&status.state)?;
+    if state != audio::PlaybackState::Playing {
+        // No samples are in flight. The EQ motor rechecks the decoder format
+        // before converting or forwarding a later track, including MPD's
+        // autonomous queue advances.
+        return Ok(());
+    }
+    let selected = status.current_media.is_some();
+    use crate::audio_transition::EqInputCompatibility as Input;
+    match crate::audio_transition::classify_eq_input(state, selected, &status.audio_format, transport) {
+        Input::Pcm | Input::NoSelectedTrack | Input::Unknown => Ok(()),
+        Input::NativeDsd if dsd_to_pcm_authorized => Ok(()),
+        Input::NativeDsd => Err("EQ_DSD_CONVERSION_REQUIRES_AUTHORIZATION".into()),
+        Input::Dop => Err("EQ_DOP_REQUIRES_DIRECT".into()),
+    }
+}
+
+fn observe_mode_preflight(
+    app: &AppHandle,
+    route: &crate::audio_route::AudioRoute,
+    pid: u32,
+    dsd_to_pcm_authorized: bool,
+) -> Result<audio::PlaybackStatus, String> {
+    let audio_state = app.state::<AudioState>();
+    let audio = audio_state.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+    audio.ensure_queue_persisted()?;
+    audio.ensure_startup_queue_ready()?;
+    let status = audio.get_telemetry_status()?;
+    if !status.snapshot_consistent || !status.elapsed.is_finite() || status.elapsed < 0.0 {
+        return Err("AUDIO_TRANSITION_PLAYBACK_CONTEXT_UNCONFIRMED".into());
+    }
+    let state = playback_state(&status.state)?;
+    if state != audio::PlaybackState::Stopped && status.current_media.is_none() {
+        return Err("AUDIO_TRANSITION_TRACK_SELECTION_UNCONFIRMED".into());
+    }
+    let tracks = audio.get_queue();
+    let actual = audio::AudioEngine::capture_mpd_queue_structure(&audio.local_album_socket_path())
+        .map_err(|_| "AUDIO_TRANSITION_QUEUE_UNCONFIRMED")?;
+    if actual.entries.len() != tracks.len()
+        || tracks.iter().zip(&actual.entries).any(|(track, entry)| !audio::queue_entry_matches_track(entry, track))
+    {
+        return Err("AUDIO_TRANSITION_QUEUE_CHANGED".into());
+    }
+    if status.current_media.as_ref().is_some_and(|_| playback_queue_index(&status).is_none_or(|index| index >= tracks.len())) {
+        return Err("AUDIO_TRANSITION_QUEUE_CONTEXT_UNCONFIRMED".into());
+    }
+    let socket = audio.local_album_socket_path();
+    drop(audio);
+
+    if route.processing != crate::audio_route::AudioProcessing::Equalizer && status.current_media.is_some() {
+        let transport = crate::signal_processing::read_output_transport(std::path::Path::new(&socket), pid);
+        validate_selected_eq_input(&status, transport.as_ref(), dsd_to_pcm_authorized)?;
+    }
+    Ok(status)
+}
+
+fn observe_source_mute(
+    app: &AppHandle,
+    route: &crate::audio_route::AudioRoute,
+    config: &AppConfig,
+) -> Result<bool, String> {
+    if route.access == crate::audio_route::AudioAccess::Exclusive {
+        return Ok(config.direct_muted);
+    }
+    let backend = app.state::<SupervisorState>().0.lock()
+        .map_err(|_| "AUDIO_TRANSITION_VOLUME_UNAVAILABLE")?
+        .shared_volume_backend();
+    if backend == Some(crate::shared_volume::SharedVolumeBackend::PipeWire) {
+        let status = crate::shared_volume::read_pipewire_volume()?;
+        Ok(status.muted || status.value == 0)
+    } else {
+        let audio_state = app.state::<AudioState>();
+        let audio = audio_state.0.lock().map_err(|_| "AUDIO_TRANSITION_VOLUME_UNAVAILABLE")?;
+        Ok(audio.observed_software_volume()? == 0)
+    }
+}
+
+fn target_mode_configuration(
+    mode: CoordinatedAudioMode,
+    origin_config: &AppConfig,
+    mut equalizer: EqualizerConfig,
+) -> Result<(AppConfig, EqualizerConfig, crate::audio_route::AudioRoute), String> {
+    let mut config = origin_config.clone();
+    config.coordinated_audio_mode = Some(mode);
+    let processing = match mode {
+        CoordinatedAudioMode::Direct => {
+            if !crate::alsa_preflight::is_physical_address(&config.alsa_device) {
+                return Err("AUDIO_TRANSITION_DIRECT_DEVICE_NOT_SELECTED".into());
+            }
+            config.audio_output_type = "alsa".into();
+            config.direct_volume_choice = config.direct_context();
+            config.validate_direct_choice()?;
+            equalizer.set_enabled(false).map_err(|_| "EQ_PRESET_INVALID")?;
+            crate::audio_route::AudioProcessing::Off
+        }
+        CoordinatedAudioMode::Equalizer => {
+            config.audio_output_type = "pipewire".into();
+            // Keep the selected Direct endpoint, while clearing its active authorization on Shared.
+            config.direct_volume_choice = None;
+            config.validate_direct_choice()?;
+            equalizer.set_enabled(true).map_err(|_| "EQ_PRESET_INVALID")?;
+            crate::audio_route::AudioProcessing::Equalizer
+        }
+    };
+    let route = crate::configured_audio_route(&config, processing)?;
+    Ok((config, equalizer, route))
+}
+
+fn current_mode(route: &crate::audio_route::AudioRoute) -> Option<CoordinatedAudioMode> {
+    match (route.access, route.processing) {
+        (crate::audio_route::AudioAccess::Exclusive, crate::audio_route::AudioProcessing::Off) => Some(CoordinatedAudioMode::Direct),
+        (crate::audio_route::AudioAccess::Shared, crate::audio_route::AudioProcessing::Equalizer) => Some(CoordinatedAudioMode::Equalizer),
+        _ => None,
+    }
+}
+
+fn persist_idempotent_mode(
+    app: &AppHandle,
+    route: &config_save_operation::AudioTransitionHandle,
+    mode: CoordinatedAudioMode,
+    origin_config: &AppConfig,
+    target_config: &AppConfig,
+    target_eq: &EqualizerConfig,
+    expected_files: &crate::audio_transition_journal::ConfigurationSnapshot,
+) -> Result<(), String> {
+    crate::audio_transition_journal::AudioTransitionJournal::ensure_no_recovery_pending()?;
+    let config_bytes = serde_json::to_vec_pretty(target_config)
+        .map_err(|_| "AUDIO_TRANSITION_CONFIG_SERIALIZE_FAILED")?;
+    let equalizer_bytes = serde_json::to_vec_pretty(target_eq)
+        .map_err(|_| "AUDIO_TRANSITION_EQ_SERIALIZE_FAILED")?;
+    let target = match mode {
+        CoordinatedAudioMode::Direct => crate::audio_transition_journal::AudioModeTarget::Direct,
+        CoordinatedAudioMode::Equalizer => crate::audio_transition_journal::AudioModeTarget::Equalizer,
+    };
+    let mut journal = crate::audio_transition_journal::AudioTransitionJournal::begin_expected(
+        route.generation(), target, expected_files, &config_bytes, &equalizer_bytes,
+    )?;
+    let mut published = false;
+    let result = (|| {
+        journal.persist_config_target(&config_bytes)?;
+        journal.persist_equalizer_target(&equalizer_bytes)?;
+        journal.commit()?;
+        let config_state = app.state::<ConfigState>();
+        let mut config = config_state.0.lock().map_err(|_| "EQ_CONFIG_UNAVAILABLE")?;
+        if *config != *origin_config { return Err("AUDIO_TRANSITION_CONFIG_DIVERGED".into()); }
+        *config = target_config.clone();
+        published = true;
+        app.state::<Arc<direct_playback::Gate>>().commit_choice(target_config);
+        journal.finish()
+    })();
+    match result {
+        Ok(()) => Ok(()),
+        Err(primary) => {
+            match journal.rollback_configuration() {
+                Ok(()) => {
+                    if published {
+                        if let Ok(mut config) = app.state::<ConfigState>().0.lock() {
+                            *config = origin_config.clone();
+                        }
+                        app.state::<Arc<direct_playback::Gate>>().commit_choice(origin_config);
+                    }
+                    Err(primary)
+                }
+                Err(recovery) => {
+                    route.mark_uncertain();
+                    Err(format!("{primary}; recuperação da configuração não confirmada: {recovery}"))
+                }
+            }
+        }
+    }
+}
+
+fn resume_mode_analyzer(app: AppHandle, capture: Option<analyzer::AnalyzerOwner>) {
+    let Some(capture) = capture else { return; };
+    let transactions = app.state::<ConfigTransactionState>();
+    let Some(_restart) = transactions.try_begin_restart() else { return; };
+    let result = app.state::<AnalyzerState>().0.lock()
+        .map_err(|_| "EQ_ANALYZER_UNAVAILABLE".to_string())
+        .and_then(|mut analyzer| analyzer.resume_after_output_switch(
+            &capture, &app, || transactions.shutdown_requested(),
+        ));
+    if let Err(error) = result {
+        eprintln!("[Analyzer] Confirmed audio mode, but capture could not resume: {}", crate::diagnostics::error_summary(&error));
+    }
+}
+
+/// Internal operation for future Appliance, Desktop and Remote callers. It is
+/// Uses the same lifecycle admission as the other audio mutations.
+#[tauri::command]
+pub(crate) async fn coordinate_audio_mode(
+    app: AppHandle,
+    mode: CoordinatedAudioMode,
+    dsd_to_pcm_authorized: Option<bool>,
+) -> Result<(), String> {
+    let mut trace = shared_dsp::diagnostics::Attempt::begin_audio_mode();
+    let started = std::time::Instant::now();
+    let requested_mode = match mode {
+        CoordinatedAudioMode::Direct => "direct",
+        CoordinatedAudioMode::Equalizer => "equalizer",
+    };
+    shared_dsp::diagnostics::event(
+        "audio_mode.requested",
+        "started",
+        Some(0),
+        serde_json::json!({"requested_mode": requested_mode}),
+    );
+    let result = coordinate_audio_mode_inner(app.clone(), mode, dsd_to_pcm_authorized).await;
+    if result.is_ok() {
+        let _ = app.emit_to("main", "audio-mode-changed", ());
+    }
+    let code = result
+        .as_ref()
+        .err()
+        .map(|error| shared_dsp::diagnostics::safe_error_code(error));
+    let hint = result
+        .as_ref()
+        .err()
+        .map(crate::diagnostics::error_summary);
+    shared_dsp::diagnostics::event(
+        "audio_mode.result",
+        if result.is_ok() { "ok" } else { "error" },
+        Some(started.elapsed().as_millis()),
+        serde_json::json!({"requested_mode": requested_mode, "code": code, "error_hint": hint}),
+    );
+    trace.finish(
+        if result.is_ok() { "ok" } else { "error" },
+        code.unwrap_or("ok"),
+    );
+    result
+}
+
+async fn coordinate_audio_mode_inner(
+    app: AppHandle,
+    mode: CoordinatedAudioMode,
+    dsd_to_pcm_authorized: Option<bool>,
+) -> Result<(), String> {
+    let profile_owner = app.state::<profile_lease::State>().lease()?;
+    profile_owner.validate()?;
+    let transactions = app.state::<ConfigTransactionState>();
+    let mut transaction = transactions.operations.try_begin_background().map_err(|admission| match admission {
+        config_save_operation::BackgroundAdmission::Busy => config_save_operation::BUSY.to_owned(),
+        config_save_operation::BackgroundAdmission::Blocked => transactions.operations.reject_active()
+            .err().unwrap_or_else(|| "AUDIO_TRANSITION_UNAVAILABLE".into()),
+    })?;
+    if transaction.shutdown_requested() { return Err("AUDIO_TRANSITION_CANCELLED".into()); }
+    app.state::<AudioState>().0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?.note_eq_intervention();
+    managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
+    crate::audio_transition_journal::AudioTransitionJournal::ensure_no_recovery_pending()?;
+
+    let origin_config = app.state::<ConfigState>().0.lock()
+        .map_err(|_| "EQ_CONFIG_UNAVAILABLE")?.clone();
+    if origin_config.first_run || AppConfig::load()? != origin_config {
+        return Err("AUDIO_TRANSITION_CONFIG_DIVERGED".into());
+    }
+    origin_config.validate_direct_choice()?;
+    let equalizer_store = EqualizerStore::default();
+    let origin_eq = equalizer_store.load().map_err(|_| "EQ_STORE_UNAVAILABLE_PRESERVED")?;
+    let expected_files = crate::audio_transition_journal::AudioTransitionJournal::capture_configuration_snapshot()?;
+    // Bind the model snapshots to those exact file bytes. begin_expected
+    // repeats the hash check while capturing Pending, closing edits made
+    // during preflight without copying configuration contents into the token.
+    if AppConfig::load()? != origin_config
+        || equalizer_store.load().map_err(|_| "EQ_STORE_UNAVAILABLE_PRESERVED")? != origin_eq
+    {
+        return Err("AUDIO_TRANSITION_CONFIG_DIVERGED".into());
+    }
+    let (origin, source_pid, _) = confirmed_mode_source(&app)?;
+    // The selected library preset can differ from the sound currently in use.
+    // Rollback restores the confirmed live preset and the original preference.
+    let origin_preset = if origin.processing == crate::audio_route::AudioProcessing::Equalizer {
+        Some(app.state::<shared_dsp::State>().snapshot().applied
+            .ok_or("AUDIO_TRANSITION_EQ_CONFIGURATION_DIVERGED")?)
+    } else {
+        None
+    };
+    if route_without_processing(&origin) != crate::configured_audio_route(
+        &origin_config, crate::audio_route::AudioProcessing::Off,
+    )? {
+        return Err("AUDIO_TRANSITION_EFFECTIVE_CONFIG_DIVERGED".into());
+    }
+    let currently_active = current_mode(&origin);
+    if mode == CoordinatedAudioMode::Equalizer {
+        require_eq_server_supported().await?;
+        if let Some(error) = runtime_diagnostic() { return Err(error.into()); }
+        let engine = crate::mpd_engine::MpdEngine::resolve_eq().map_err(|_| "EQ_MPD_RUNTIME_UNAVAILABLE")?;
+        if !engine.supports_coordinated_eq() {
+            return Err("EQ_MPD_COORDINATED_MODE_UNSUPPORTED".into());
+        }
+    }
+    let (mut target_config, target_eq, destination) =
+        target_mode_configuration(mode, &origin_config, origin_eq.clone())?;
+    if mode == CoordinatedAudioMode::Equalizer {
+        if let Some(explicit_choice) = dsd_to_pcm_authorized {
+            target_config.dsd_to_pcm_authorized = Some(explicit_choice);
+        }
+    }
+    if currently_active == Some(CoordinatedAudioMode::Equalizer)
+        && target_config.dsd_to_pcm_authorized != origin_config.dsd_to_pcm_authorized
+    {
+        return Err("EQ_DSD_POLICY_CHANGE_REQUIRES_MODE_CYCLE".into());
+    }
+
+    let target_preset = if mode == CoordinatedAudioMode::Equalizer {
+        let preset = target_eq.preset(&target_eq.active_preset).map_err(|_| "EQ_PRESET_INVALID")?;
+        validate_eq_activation_preset(&preset).map_err(|error| match error {
+            EqActivationPresetError::Invalid => "EQ_PRESET_INVALID",
+            EqActivationPresetError::UnsafeHeadroom => "EQ_UNSAFE_HEADROOM",
+        })?;
+        Some(preset)
+    } else {
+        if currently_active != Some(CoordinatedAudioMode::Direct) {
+            crate::mpd_engine::MpdEngine::resolve().map_err(|_| "AUDIO_TRANSITION_MPD_RUNTIME_UNAVAILABLE")?;
+        }
+        None
+    };
+
+    let preflight_status = observe_mode_preflight(
+        &app, &origin, source_pid, target_config.dsd_to_pcm_authorized == Some(true),
+    )?;
+    let source_muted = observe_source_mute(&app, &origin, &origin_config)?;
+    if mode == CoordinatedAudioMode::Direct {
+        target_config.direct_muted = source_muted;
+    }
+    let origin_identity = if origin.access == crate::audio_route::AudioAccess::Exclusive {
+        Some(crate::alsa_observation::capture_device_identity(&origin_config.alsa_device)
+            .map_err(|reason| crate::alsa_transition_error("coordinated_origin_identity", reason))?)
+    } else { None };
+    let destination_identity = if mode == CoordinatedAudioMode::Direct {
+        Some(crate::alsa_observation::capture_device_identity(&target_config.alsa_device)
+            .map_err(|reason| crate::alsa_transition_error("coordinated_destination_identity", reason))?)
+    } else { None };
+    if origin.access == crate::audio_route::AudioAccess::Exclusive
+        && playback_state(&preflight_status.state)? == audio::PlaybackState::Playing
+    {
+        crate::verify_direct_pcm_owned(
+            &app.state::<SupervisorState>().0,
+            &origin_config,
+            origin_identity.as_ref().ok_or("ALSA_DIRECT_ENDPOINT_IDENTITY_MISSING")?,
+        )?;
+    }
+
+    let generation = transaction.begin_audio_transition(
+        destination.clone(), config_save_operation::AudioTransitionKind::Equalizer,
+    )?;
+    let route = transactions.operations.audio_transition_handle(generation);
+    if currently_active == Some(mode) {
+        let result = persist_idempotent_mode(
+            &app, &route, mode, &origin_config, &target_config, &target_eq, &expected_files,
+        );
+        if result.is_ok() {
+            transaction.confirm_audio_transition();
+            app.state::<Arc<crate::direct_playback::Gate>>().set_eq_restore_required(false);
+        } else if !route.is_current() {
+            route.mark_uncertain();
+        } else {
+            route.fail();
+        }
+        return result;
+    }
+
+    let plex = app.state::<PlexState>().0.lock()
+        .map_err(|_| "EQ_QUEUE_UNAVAILABLE")?.clone();
+    let sqlite_library = app.state::<SqliteLibraryState>().clone();
+    let roots = origin_config.local_folders.clone();
+    let resolved = resolve_device_switch_queue(
+        &app.state::<AudioState>().0, &plex, Some(&sqlite_library), &roots,
+    ).await?;
+    let watch = app.state::<AudioState>().0.lock()
+        .map_err(|_| "EQ_AUDIO_UNAVAILABLE")?.watch_eq_transition();
+    let playback = audio::AudioTransitionPlayback::new(
+        resolved, audio::TransitionPlaybackContract::CoordinatedMode, Some(watch),
+    );
+    let mut session = crate::audio_transition::AudioTransitionSession::new(
+        &mut transaction, route.clone(), origin.clone(), destination.clone(),
+    )?;
+    session.attach_playback(playback)?;
+    let playback = session.take_playback()?;
+    shared_dsp::diagnostics::event(
+        "audio_mode.preflight",
+        "ok",
+        None,
+        serde_json::json!({"requested_mode": requested_mode_label(mode)}),
+    );
+    let app_worker = app.clone();
+    let origin_config_worker = origin_config.clone();
+    let target_config_worker = target_config.clone();
+    let target_eq_worker = target_eq.clone();
+    let expected_files_worker = expected_files.clone();
+    let route_worker = route.clone();
+    let origin_worker = origin.clone();
+    let destination_worker = destination.clone();
+    let mode_worker = mode;
+    let worker = tauri::async_runtime::spawn_blocking(move || {
+        let transactions = app_worker.state::<ConfigTransactionState>();
+        let Some(_restart) = transactions.try_begin_restart() else {
+            let failure = coordinated_flow_error(
+                "audio_mode.restart_admission",
+                "AUDIO_TRANSITION_CANCELLED".into(),
+            );
+            return (CoordinatedFlowOutcome::FailedBeforeMutation,
+                Some(failure), None, playback);
+        };
+        let mut driver = CoordinatedAudioModeDriver {
+            app: app_worker.clone(),
+            mode: mode_worker,
+            origin: origin_worker,
+            destination: destination_worker,
+            origin_config: origin_config_worker,
+            target_config: target_config_worker,
+            origin_preset,
+            target_preset,
+            target_eq: target_eq_worker,
+            expected_files: expected_files_worker,
+            source_muted,
+            route: route_worker,
+            playback,
+            origin_identity,
+            destination_identity,
+            journal: None,
+            analyzer_capture: None,
+            route_changed: false,
+            playback_suspended: false,
+            resume_attempted: false,
+        };
+        let (outcome, primary_error) = execute_coordinated_flow(&mut driver);
+        let capture = driver.analyzer_capture.take();
+        let playback = driver.playback;
+        (outcome, primary_error, capture, playback)
+    }).await;
+
+    let worker_result = match worker {
+        Ok(result) => result,
+        Err(_) => {
+            session.mark_uncertain();
+            return Err("AUDIO_TRANSITION_WORKER_INTERRUPTED".into());
+        }
+    };
+    match worker_result {
+        (CoordinatedFlowOutcome::DestinationConfirmed, None, capture, playback) => {
+            app.state::<Arc<crate::direct_playback::Gate>>().set_eq_restore_required(false);
+            session.restore_playback(playback)?;
+            session.confirm_destination();
+            resume_mode_analyzer(app.clone(), capture);
+            Ok(())
+        }
+        (flow_outcome, primary_error, capture, playback) => {
+            let primary_error = primary_error.unwrap_or_else(|| {
+                coordinated_flow_error("audio_mode.result", "AUDIO_TRANSITION_FAILED".into())
+            });
+            let restore_required = flow_outcome == CoordinatedFlowOutcome::Uncertain
+                || (mode == CoordinatedAudioMode::Equalizer
+                    && flow_outcome == CoordinatedFlowOutcome::OriginRestored
+                    && origin.access == crate::audio_route::AudioAccess::Shared
+                    && origin.processing == crate::audio_route::AudioProcessing::Off);
+            if restore_required {
+                app.state::<Arc<crate::direct_playback::Gate>>().set_eq_restore_required(true);
+            }
+            let saved_state = playback.saved().map(|saved| saved.state)
+                .unwrap_or_else(|| playback_state(&preflight_status.state).unwrap_or(audio::PlaybackState::Stopped));
+            session.restore_playback(playback)?;
+            match flow_outcome {
+                CoordinatedFlowOutcome::FailedBeforeMutation => {
+                    session.fail_before_mutation();
+                }
+                CoordinatedFlowOutcome::OriginRestored => {
+                    session.confirm_origin_restored(saved_state);
+                    resume_mode_analyzer(app.clone(), capture);
+                }
+                CoordinatedFlowOutcome::Uncertain => {
+                    session.mark_partial_recovery();
+                }
+                CoordinatedFlowOutcome::DestinationConfirmed => unreachable!("handled above"),
+            }
+            Err(primary_error.error)
+        }
+    }
+}
+
+struct CoordinatedAudioModeDriver {
+    app: AppHandle,
+    mode: CoordinatedAudioMode,
+    origin: crate::audio_route::AudioRoute,
+    destination: crate::audio_route::AudioRoute,
+    origin_config: AppConfig,
+    target_config: AppConfig,
+    origin_preset: Option<EqPreset>,
+    target_preset: Option<EqPreset>,
+    target_eq: EqualizerConfig,
+    expected_files: crate::audio_transition_journal::ConfigurationSnapshot,
+    source_muted: bool,
+    route: config_save_operation::AudioTransitionHandle,
+    playback: audio::AudioTransitionPlayback,
+    origin_identity: Option<crate::alsa_observation::DeviceIdentity>,
+    destination_identity: Option<crate::alsa_observation::DeviceIdentity>,
+    journal: Option<crate::audio_transition_journal::AudioTransitionJournal>,
+    analyzer_capture: Option<analyzer::AnalyzerOwner>,
+    route_changed: bool,
+    playback_suspended: bool,
+    resume_attempted: bool,
+}
+
+impl CoordinatedAudioModeDriver {
+    fn check_current(&self) -> Result<(), String> {
+        let tx = self.app.state::<ConfigTransactionState>();
+        if tx.shutdown_requested() { return Err("AUDIO_TRANSITION_CANCELLED".into()); }
+        if self.playback.watch().is_some_and(|watch| !watch.current()) {
+            return Err("AUDIO_TRANSITION_SUPERSEDED".into());
+        }
+        Ok(())
+    }
+
+    fn stop_supervisor_and_dsp(&self) -> Result<(), String> {
+        let supervisor_state = self.app.state::<SupervisorState>();
+        {
+            let mut supervisor = supervisor_state.0.lock().map_err(|_| "EQ_SUPERVISOR_UNAVAILABLE")?;
+            supervisor.stop()?;
+            supervisor.confirm_eq_fifo_release()?;
+            if supervisor.process_may_use_shared_eq_pipe() {
+                return Err("EQ_FIFO_USE_UNCONFIRMED".into());
+            }
+        }
+        self.app.state::<shared_dsp::State>()
+            .for_route(&self.route)
+            .stop()
+            .map_err(|error| error.to_string())
+    }
+
+    fn wait_for_released_direct_device(&self, identity: Option<&crate::alsa_observation::DeviceIdentity>) -> Result<(), String> {
+        if let Some(identity) = identity {
+            crate::alsa_observation::wait_for_pcm_release(identity, std::time::Duration::from_secs(10))
+                .map_err(|reason| crate::alsa_transition_error("coordinated_pcm_release", reason))?;
+        }
+        Ok(())
+    }
+
+    fn start_eq_pipeline(&self, config: &AppConfig, preset: &EqPreset) -> Result<(), String> {
+        if !crate::is_shared_output(config) { return Err("EQ_SHARED_ONLY".into()); }
+        validate_eq_activation_preset(preset).map_err(|error| match error {
+            EqActivationPresetError::Invalid => "EQ_PRESET_INVALID",
+            EqActivationPresetError::UnsafeHeadroom => "EQ_UNSAFE_HEADROOM",
+        })?;
+        let dsp = self.app.state::<shared_dsp::State>();
+        let admitted = dsp.for_route(&self.route);
+        let prepared = coordinated_flow_step("audio_mode.eq_dsp_prepare", || {
+            admitted.prepare(preset.clone(), failure_callback(&self.app))
+                .map_err(|error| error.to_string())
+        }).map_err(|failure| failure.error)?;
+        coordinated_flow_step("audio_mode.eq_dsp_prepared_verify", || {
+            if dsp.verify_prepared(&prepared) && self.route.is_current() {
+                Ok(())
+            } else {
+                Err("EQ_CANCELLED".into())
+            }
+        }).map_err(|failure| failure.error)?;
+        let reservation = coordinated_flow_step("audio_mode.eq_fifo_reserve", || {
+            admitted.reserve(&prepared, self.route.generation())
+                .map_err(|error| error.to_string())
+        }).map_err(|failure| failure.error)?;
+        coordinated_flow_step("audio_mode.eq_check_before_mpd_start", || self.check_current())
+            .map_err(|failure| failure.error)?;
+        coordinated_flow_step("audio_mode.eq_mpd_start", || {
+            self.app.state::<SupervisorState>().0
+                .lock().map_err(|_| "EQ_SUPERVISOR_UNAVAILABLE".to_string())?
+                .start_reserved_eq_output(config, reservation, self.source_muted)
+                .map(|_| ())
+        }).map_err(|failure| failure.error)?;
+        coordinated_flow_step("audio_mode.eq_check_after_mpd_start", || self.check_current())
+            .map_err(|failure| failure.error)?;
+        coordinated_flow_step("audio_mode.eq_dsp_commit", || {
+            admitted.commit().map_err(|error| error.to_string())
+        }).map_err(|failure| failure.error)?;
+        coordinated_flow_step("audio_mode.eq_route_confirm", || {
+            self.confirm_route(if config == &self.target_config {
+                &self.destination
+            } else {
+                &self.origin
+            })
+        }).map_err(|failure| failure.error)
+    }
+
+    fn confirm_route(&self, expected: &crate::audio_route::AudioRoute) -> Result<(), String> {
+        let (route, _, _) = confirmed_mode_source(&self.app)?;
+        if &route != expected {
+            return Err("AUDIO_TRANSITION_ROUTE_CONFIRMATION_FAILED".into());
+        }
+        Ok(())
+    }
+
+    fn capture_analyzer(&mut self) -> Result<(), String> {
+        let analyzer_state = self.app.state::<AnalyzerState>();
+        let (capture, result) = analyzer_state.0.lock()
+            .map_err(|_| "EQ_ANALYZER_UNAVAILABLE")?
+            .suspend_for_output_switch(&self.app);
+        self.analyzer_capture = capture;
+        result.map_err(|_| "EQ_ANALYZER_UNAVAILABLE".into())
+    }
+
+    fn current_status_and_input(&self) -> Result<audio::PlaybackStatus, String> {
+        self.check_current()?;
+        let (route, pid, observation) = confirmed_mode_source(&self.app)?;
+        if route != self.origin { return Err("AUDIO_TRANSITION_SOURCE_CHANGED".into()); }
+        if self.origin_preset.is_some()
+            && self.app.state::<shared_dsp::State>().snapshot().applied != self.origin_preset
+        {
+            return Err("AUDIO_TRANSITION_EQ_CONFIGURATION_DIVERGED".into());
+        }
+        let audio_state = self.app.state::<AudioState>();
+        let audio = audio_state.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+        audio.ensure_queue_persisted()?;
+        audio.ensure_startup_queue_ready()?;
+        let status = audio.get_telemetry_status()?;
+        let tracks = audio.get_queue();
+        let actual = audio::AudioEngine::capture_mpd_queue_structure(&audio.local_album_socket_path())
+            .map_err(|_| "AUDIO_TRANSITION_QUEUE_UNCONFIRMED")?;
+        if actual.entries.len() != tracks.len()
+            || tracks.iter().zip(&actual.entries).any(|(track, entry)| !audio::queue_entry_matches_track(entry, track))
+        {
+            return Err("AUDIO_TRANSITION_QUEUE_CHANGED".into());
+        }
+        if status.current_media.as_ref().is_some_and(|_| playback_queue_index(&status).is_none_or(|index| index >= tracks.len())) {
+            return Err("AUDIO_TRANSITION_QUEUE_CONTEXT_UNCONFIRMED".into());
+        }
+        let socket = audio.local_album_socket_path();
+        drop(audio);
+        if self.destination.processing == crate::audio_route::AudioProcessing::Equalizer
+            && self.origin.processing != crate::audio_route::AudioProcessing::Equalizer
+            && status.current_media.is_some()
+        {
+            let transport = crate::signal_processing::read_output_transport(std::path::Path::new(&socket), pid);
+            validate_selected_eq_input(&status, transport.as_ref(),
+                self.target_config.dsd_to_pcm_authorized == Some(true))?;
+        }
+        if observation.operation != crate::audio_route::RouteOperationState::Stable {
+            return Err("AUDIO_TRANSITION_SOURCE_CHANGED".into());
+        }
+        Ok(status)
+    }
+
+    fn publish_target_configuration(&self) -> Result<(), String> {
+        let config_state = self.app.state::<ConfigState>();
+        let mut config = config_state.0.lock()
+            .map_err(|_| "EQ_CONFIG_UNAVAILABLE")?;
+        if *config != self.origin_config {
+            return Err("AUDIO_TRANSITION_CONFIG_DIVERGED".into());
+        }
+        *config = self.target_config.clone();
+        self.app.state::<Arc<direct_playback::Gate>>().commit_choice(&self.target_config);
+        Ok(())
+    }
+
+    fn restore_published_origin_configuration(&self) {
+        if let Ok(mut config) = self.app.state::<ConfigState>().0.lock() {
+            *config = self.origin_config.clone();
+        }
+        self.app.state::<Arc<direct_playback::Gate>>().commit_choice(&self.origin_config);
+    }
+
+    fn preserve_mute_on_route(&self, route: &crate::audio_route::AudioRoute) -> Result<(), String> {
+        if !self.source_muted || route.access != crate::audio_route::AudioAccess::Shared {
+            return Ok(());
+        }
+        let backend = self.app.state::<SupervisorState>().0.lock()
+            .map_err(|_| "AUDIO_TRANSITION_VOLUME_UNAVAILABLE")?
+            .shared_volume_backend();
+        if backend == Some(crate::shared_volume::SharedVolumeBackend::PipeWire) {
+            let status = crate::shared_volume::read_pipewire_volume()?;
+            if !status.muted && status.value != 0 {
+                return Err("AUDIO_TRANSITION_CANNOT_PRESERVE_MUTE_ON_SHARED_OUTPUT".into());
+            }
+        } else {
+            let audio_state = self.app.state::<AudioState>();
+            let audio = audio_state.0.lock().map_err(|_| "AUDIO_TRANSITION_VOLUME_UNAVAILABLE")?;
+            audio.set_volume(0)?;
+            if audio.observed_software_volume()? != 0 {
+                return Err("AUDIO_TRANSITION_MUTE_UNCONFIRMED".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl CoordinatedFlowDriver for CoordinatedAudioModeDriver {
+    fn begin_pending(&mut self) -> Result<(), String> {
+        self.check_current()?;
+        crate::audio_transition_journal::AudioTransitionJournal::ensure_no_recovery_pending()?;
+        let config_bytes = serde_json::to_vec_pretty(&self.target_config)
+            .map_err(|_| "AUDIO_TRANSITION_CONFIG_SERIALIZE_FAILED")?;
+        let equalizer_bytes = serde_json::to_vec_pretty(&self.target_eq)
+            .map_err(|_| "AUDIO_TRANSITION_EQ_SERIALIZE_FAILED")?;
+        let target = match self.mode {
+            CoordinatedAudioMode::Direct => crate::audio_transition_journal::AudioModeTarget::Direct,
+            CoordinatedAudioMode::Equalizer => crate::audio_transition_journal::AudioModeTarget::Equalizer,
+        };
+        self.journal = Some(crate::audio_transition_journal::AudioTransitionJournal::begin_expected(
+            self.route.generation(), target, &self.expected_files, &config_bytes, &equalizer_bytes,
+        )?);
+        Ok(())
+    }
+
+    fn capture_playback(&mut self) -> Result<(), String> {
+        self.check_current()?;
+        let status = self.current_status_and_input()?;
+        let audio_state = self.app.state::<AudioState>();
+        let mut audio = audio_state.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+        let captured = self.playback.capture(&mut audio);
+        if let Err(error) = captured { return Err(error.cause); }
+        if let Some(saved) = self.playback.saved() {
+            if playback_state(&status.state)? != saved.state {
+                return Err("AUDIO_TRANSITION_PLAYBACK_CHANGED".into());
+            }
+            if status.current_media.is_some() != saved.selected_track {
+                return Err("AUDIO_TRANSITION_TRACK_SELECTION_CHANGED".into());
+            }
+            if status.current_media.is_some()
+                && playback_queue_index(&status) != Some(saved.queue_index)
+            {
+                return Err("AUDIO_TRANSITION_TRACK_CHANGED".into());
+            }
+            if status.current_media.is_some() && saved.elapsed + 0.25 < status.elapsed {
+                return Err("AUDIO_TRANSITION_TRACK_CHANGED".into());
+            }
+        } else if playback_state(&status.state)? != audio::PlaybackState::Stopped {
+            return Err("AUDIO_TRANSITION_PLAYBACK_CONTEXT_UNAVAILABLE".into());
+        }
+        drop(audio);
+        self.check_current()
+    }
+
+    fn suspend_playback(&mut self) -> Result<(), String> {
+        self.check_current()?;
+        // Pending is durable now. Revalidate the selected track and refresh
+        // elapsed immediately before the stop, since MPD may advance naturally
+        // while the journal write is synced.
+        let status = self.current_status_and_input()?;
+        if let Some(mut saved) = self.playback.saved() {
+            if playback_state(&status.state)? != saved.state {
+                return Err("AUDIO_TRANSITION_PLAYBACK_CHANGED".into());
+            }
+            if status.current_media.is_some() != saved.selected_track {
+                return Err("AUDIO_TRANSITION_TRACK_SELECTION_CHANGED".into());
+            }
+            if status.current_media.is_some()
+                && playback_queue_index(&status) != Some(saved.queue_index)
+            {
+                return Err("AUDIO_TRANSITION_TRACK_CHANGED".into());
+            }
+            if saved.state == audio::PlaybackState::Playing {
+                if status.elapsed + 0.25 < saved.elapsed {
+                    return Err("AUDIO_TRANSITION_TRACK_CHANGED".into());
+                }
+            } else if (saved.elapsed - status.elapsed).abs() > 0.25 {
+                return Err("AUDIO_TRANSITION_PLAYBACK_CHANGED".into());
+            }
+            saved.elapsed = status.elapsed;
+            self.playback.update_coordinated_snapshot(saved)?;
+        } else if playback_state(&status.state)? != audio::PlaybackState::Stopped {
+            return Err("AUDIO_TRANSITION_PLAYBACK_CONTEXT_UNAVAILABLE".into());
+        }
+
+        let audio_state = self.app.state::<AudioState>();
+        let mut audio = audio_state.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+        self.playback.mark_resources_mutating();
+        match self.playback.suspend_coordinated_mode(&mut audio) {
+            Ok(attempted) => self.playback_suspended = attempted,
+            Err(error) => {
+                self.playback_suspended = error.suspend_attempted;
+                return Err(error.cause);
+            }
+        }
+        drop(audio);
+        self.capture_analyzer()?;
+        self.check_current()
+    }
+
+    fn stop_origin(&mut self) -> Result<(), String> {
+        self.check_current()?;
+        self.route_changed = true; // start/stop may take effect before returning an error.
+        self.stop_supervisor_and_dsp()?;
+        let release_identity = if self.origin.access == crate::audio_route::AudioAccess::Exclusive {
+            self.origin_identity.as_ref()
+        } else {
+            self.destination_identity.as_ref()
+        };
+        self.wait_for_released_direct_device(release_identity)
+    }
+
+    fn start_destination(&mut self) -> Result<(), String> {
+        self.check_current()?;
+        match self.mode {
+            CoordinatedAudioMode::Direct => {
+                self.app.state::<SupervisorState>().0
+                    .lock().map_err(|_| "AUDIO_TRANSITION_SUPERVISOR_UNAVAILABLE")?
+                    .start(&self.target_config)?;
+            }
+            CoordinatedAudioMode::Equalizer => {
+                self.start_eq_pipeline(&self.target_config, self.target_preset.as_ref().ok_or("EQ_PRESET_INVALID")?)?;
+            }
+        }
+        self.check_current()
+    }
+
+    fn confirm_destination(&mut self) -> Result<(), String> {
+        self.check_current()?;
+        self.confirm_route(&self.destination)
+    }
+
+    fn restore_destination_paused(&mut self) -> Result<(), String> {
+        self.check_current()?;
+        let audio_state = self.app.state::<AudioState>();
+        let mut audio = audio_state.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+        match self.playback.restore_destination_paused(&mut audio)? {
+            audio::DeviceSwitchRestoreOutcome::Complete => {
+                drop(audio);
+                self.preserve_mute_on_route(&self.destination)
+            }
+            audio::DeviceSwitchRestoreOutcome::PositionNotRestored => Err("EQ_POSITION_NOT_RESTORED".into()),
+        }
+    }
+
+    fn persist_targets(&mut self) -> Result<(), String> {
+        self.check_current()?;
+        let journal = self.journal.as_mut().ok_or("AUDIO_TRANSITION_JOURNAL_UNAVAILABLE")?;
+        let config_bytes = serde_json::to_vec_pretty(&self.target_config)
+            .map_err(|_| "AUDIO_TRANSITION_CONFIG_SERIALIZE_FAILED")?;
+        let equalizer_bytes = serde_json::to_vec_pretty(&self.target_eq)
+            .map_err(|_| "AUDIO_TRANSITION_EQ_SERIALIZE_FAILED")?;
+        journal.persist_config_target(&config_bytes)?;
+        journal.persist_equalizer_target(&equalizer_bytes)?;
+        journal.commit()?;
+        self.publish_target_configuration()
+    }
+
+    fn should_resume(&self) -> bool {
+        self.playback.saved().is_some_and(|saved| saved.state == audio::PlaybackState::Playing)
+    }
+
+    fn resume_if_playing(&mut self) -> Result<(), String> {
+        self.check_current()?;
+        self.resume_attempted = true;
+        let result = {
+            let audio_state = self.app.state::<AudioState>();
+            let mut audio = audio_state.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+            self.playback.resume_coordinated_route(&mut audio, &self.route)?
+        };
+        if result != "resumed" { return Err("AUDIO_TRANSITION_RESUME_NOT_CONFIRMED".into()); }
+        match self.mode {
+            CoordinatedAudioMode::Direct => {
+                crate::verify_direct_pcm_owned(
+                    &self.app.state::<SupervisorState>().0,
+                    &self.target_config,
+                    self.destination_identity.as_ref().ok_or("ALSA_DIRECT_ENDPOINT_IDENTITY_MISSING")?,
+                )?;
+            }
+            CoordinatedAudioMode::Equalizer => self.confirm_route(&self.destination)?,
+        }
+        self.check_current()
+    }
+
+    fn finish_pending(&mut self) -> Result<(), String> {
+        self.check_current()?;
+        self.journal.as_mut().ok_or("AUDIO_TRANSITION_JOURNAL_UNAVAILABLE")?.finish()?;
+        self.journal = None;
+        Ok(())
+    }
+
+    fn route_may_have_changed(&self) -> bool { self.route_changed }
+    fn playback_was_suspended(&self) -> bool { self.playback_suspended }
+    fn resume_was_attempted(&self) -> bool { self.resume_attempted }
+
+    fn pause_after_failed_resume(&mut self) -> Result<(), String> {
+        let audio_state = self.app.state::<AudioState>();
+        let mut audio = audio_state.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+        audio.pause_coordinated_route(&self.route)
+    }
+
+    fn stop_partial_destination(&mut self) -> Result<(), String> {
+        self.stop_supervisor_and_dsp()?;
+        let identity = if self.destination.access == crate::audio_route::AudioAccess::Exclusive {
+            self.destination_identity.as_ref()
+        } else if self.origin.access == crate::audio_route::AudioAccess::Exclusive {
+            self.origin_identity.as_ref()
+        } else {
+            None
+        };
+        self.wait_for_released_direct_device(identity)?;
+        Ok(())
+    }
+
+    fn preserve_pending_for_recovery(&mut self) -> Result<(), String> {
+        self.journal.as_mut()
+            .ok_or("AUDIO_TRANSITION_JOURNAL_UNAVAILABLE")?
+            .preserve_pending_for_recovery()
+    }
+
+    fn rollback_configuration(&mut self) -> Result<(), String> {
+        let Some(journal) = self.journal.as_ref() else { return Ok(()); };
+        journal.rollback_configuration()?;
+        self.restore_published_origin_configuration();
+        self.journal = None;
+        Ok(())
+    }
+
+    fn restore_origin(&mut self) -> Result<(), String> {
+        self.check_current()?;
+        match self.origin.access {
+            crate::audio_route::AudioAccess::Exclusive => {
+                self.wait_for_released_direct_device(self.origin_identity.as_ref())?;
+                self.app.state::<Arc<direct_playback::Gate>>().commit_choice(&self.origin_config);
+                self.app.state::<SupervisorState>().0
+                    .lock().map_err(|_| "AUDIO_TRANSITION_SUPERVISOR_UNAVAILABLE")?
+                    .start(&self.origin_config)?;
+            }
+            crate::audio_route::AudioAccess::Shared
+                if self.origin.processing == crate::audio_route::AudioProcessing::Equalizer =>
+            {
+                self.start_eq_pipeline(&self.origin_config, self.origin_preset.as_ref().ok_or("EQ_PRESET_INVALID")?)?;
+            }
+            crate::audio_route::AudioAccess::Shared => {
+                self.app.state::<SupervisorState>().0
+                    .lock().map_err(|_| "AUDIO_TRANSITION_SUPERVISOR_UNAVAILABLE")?
+                    .start_shared_eq_output(&self.origin_config, None, false)?;
+            }
+        }
+        self.confirm_route(&self.origin)?;
+        self.preserve_mute_on_route(&self.origin)
+    }
+
+    fn restore_origin_paused(&mut self) -> Result<(), String> {
+        let audio_state = self.app.state::<AudioState>();
+        let mut audio = audio_state.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+        match self.playback.restore_origin_paused(&mut audio)? {
+            audio::DeviceSwitchRestoreOutcome::Complete => Ok(()),
+            audio::DeviceSwitchRestoreOutcome::PositionNotRestored => Err("EQ_POSITION_NOT_RESTORED".into()),
+        }
+    }
+
+    fn confirm_origin(&mut self) -> Result<(), String> {
+        self.confirm_route(&self.origin)
+    }
+}
+
 async fn set_route_admitted(
     app: &AppHandle,
     preset: Option<EqPreset>,
@@ -1127,7 +2504,12 @@ async fn set_route_admitted(
     let worker = app.clone();
     let switch_started = std::time::Instant::now();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let result = switch_output(&worker, &config, &resolved, preset, watch, &route);
+        let mut playback = audio::AudioTransitionPlayback::new(
+            resolved,
+            audio::TransitionPlaybackContract::Equalizer,
+            watch,
+        );
+        let result = switch_output(&worker, &config, &mut playback, preset, &route);
         if result.is_ok() {
             route.confirm();
         } else {
@@ -1169,12 +2551,37 @@ fn prepare_eq_after_playback_suspension<T>(
     }
 }
 
+fn restore_transition_destination_paused(
+    app: &AppHandle,
+    playback: &mut audio::AudioTransitionPlayback,
+) -> Result<(), String> {
+    let state = app.state::<AudioState>();
+    let mut audio = state.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+    let outcome = playback.restore_destination_paused(&mut audio)?;
+    match outcome {
+        audio::DeviceSwitchRestoreOutcome::Complete => Ok(()),
+        audio::DeviceSwitchRestoreOutcome::PositionNotRestored => Err("EQ_POSITION_NOT_RESTORED".into()),
+    }
+}
+
+fn restore_transition_origin_paused(
+    app: &AppHandle,
+    playback: &mut audio::AudioTransitionPlayback,
+) -> Result<(), String> {
+    let state = app.state::<AudioState>();
+    let mut audio = state.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+    let outcome = playback.restore_origin_paused(&mut audio)?;
+    match outcome {
+        audio::DeviceSwitchRestoreOutcome::Complete => Ok(()),
+        audio::DeviceSwitchRestoreOutcome::PositionNotRestored => Err("EQ_POSITION_NOT_RESTORED".into()),
+    }
+}
+
 fn switch_output(
     app: &AppHandle,
     config: &AppConfig,
-    queue: &ResolvedDeviceSwitchQueue,
+    playback: &mut audio::AudioTransitionPlayback,
     preset: Option<EqPreset>,
-    watch: Option<audio::EqTransitionWatch>,
     route: &config_save_operation::AudioTransitionHandle,
 ) -> Result<(), String> {
     let switch_started = std::time::Instant::now();
@@ -1190,7 +2597,7 @@ fn switch_output(
         failure_stage.set("shared_route_validation");
         shared_config(app)?;
         failure_stage.set("transition_superseded_check");
-        if watch.as_ref().is_some_and(|w| !w.current()) {
+        if playback.watch().is_some_and(|watch| !watch.current()) {
             return Err("EQ_SUPERSEDED".into());
         }
         let audio = app.state::<AudioState>();
@@ -1202,11 +2609,11 @@ fn switch_output(
             .invalidate_playback_intents();
         let preparation = {
             failure_stage.set("playback_suspension");
-            audio
+            let mut audio = audio
                 .0
                 .lock()
-                .map_err(|_| "EQ_AUDIO_UNAVAILABLE")?
-                .prepare_reserved_device_switch(queue)
+                .map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+            playback.capture(&mut audio)
         };
         let snapshot = match preparation {
             Ok(s) => {
@@ -1218,33 +2625,11 @@ fn switch_output(
                 if error.snapshot.is_some() {
                     return Err(error_with_rollback(
                         error.cause,
-                        restore_prepared_playback(error.snapshot, Some(queue), &audio),
+                        restore_prepared_playback(error.snapshot, Some(playback.queue()), &audio),
                     ));
                 }
                 return Err(error.cause);
             }
-        };
-        let restore_paused = |saved| -> Result<(), String> {
-            let outcome = audio
-                .0
-                .lock()
-                .map_err(|_| "EQ_AUDIO_UNAVAILABLE")?
-                .restore_eq_switch(saved, queue)?;
-            if outcome != audio::DeviceSwitchRestoreOutcome::Complete {
-                return Err("EQ_POSITION_NOT_RESTORED".into());
-            }
-            Ok(())
-        };
-        let restore_failed_transition_paused = |saved| -> Result<(), String> {
-            let outcome = audio
-                .0
-                .lock()
-                .map_err(|_| "EQ_AUDIO_UNAVAILABLE")?
-                .restore_for_route_save(saved, queue)?;
-            if outcome != audio::DeviceSwitchRestoreOutcome::Complete {
-                return Err("EQ_POSITION_NOT_RESTORED".into());
-            }
-            Ok(())
         };
         let analyzer_state = app.state::<AnalyzerState>();
         let suspended = {
@@ -1263,7 +2648,7 @@ fn switch_output(
             Err(_) => {
                 return Err(error_with_rollback(
                     "EQ_ANALYZER_UNAVAILABLE".into(),
-                        restore_failed_transition_paused(snapshot),
+                    restore_transition_origin_paused(app, playback),
                 ))
             }
         };
@@ -1301,7 +2686,7 @@ fn switch_output(
                         .for_route(route).prepare(preset, callback)
                         .map_err(|error| error.to_string())
                 },
-                &restore_failed_transition_paused,
+                |_| restore_transition_origin_paused(app, playback),
             ) {
                 Ok(prepared) => {
                     shared_dsp::diagnostics::event(
@@ -1367,8 +2752,8 @@ fn switch_output(
             let mpd_started = std::time::Instant::now();
             let output_result = {
                 let mut supervisor=supervisor.0.lock().map_err(|_| "EQ_SUPERVISOR_UNAVAILABLE")?;
-                if let Some(reservation)=reservation.take(){supervisor.start_reserved_eq_output(config,reservation)}
-                else {supervisor.start_shared_eq_output(config,None)}
+                if let Some(reservation)=reservation.take(){supervisor.start_reserved_eq_output(config,reservation,false)}
+                else {supervisor.start_shared_eq_output(config,None,false)}
             };
             if let Err(error) = output_result {
                 shared_dsp::diagnostics::event("mpd.eq_output_start", "error", Some(mpd_started.elapsed().as_millis()), serde_json::json!({"code": shared_dsp::diagnostics::safe_error_code(&error), "enabling": is_enabling}));
@@ -1385,23 +2770,22 @@ fn switch_output(
             }
             failure_stage.set("playback_position_restore");
             let restore_started = std::time::Instant::now();
-            restore_paused(snapshot)?;
+            restore_transition_destination_paused(app, playback)?;
             shared_dsp::diagnostics::event("playback.position_restored", "ok", Some(restore_started.elapsed().as_millis()), serde_json::json!({}));
             if is_enabling {
                 failure_stage.set("dsp_commit");
                 dsp.for_route(route).commit().map_err(|e| e.to_string())?;
                 shared_dsp::diagnostics::event("dsp.route_committed", "ok", Some(switch_started.elapsed().as_millis()), serde_json::json!({}));
             }
-            if let Some(watch) = &watch {
+            if playback.watch().is_some() {
                 failure_stage.set("playback_resume");
                 if tx.shutdown_requested() {
                     return Err("EQ_CANCELLED".into());
                 }
-                let result = audio
-                    .0
-                    .lock()
-                    .map_err(|_| "EQ_AUDIO_UNAVAILABLE")?
-                    .resume_eq_switch(snapshot, queue, watch);
+                let result = {
+                    let mut audio = audio.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+                    playback.resume_eq(&mut audio)
+                };
                 match result {
                     Ok(outcome) => {
                         dsp.record_transition(outcome);
@@ -1434,7 +2818,7 @@ fn switch_output(
                         .0
                         .lock()
                         .map_err(|_| "EQ_SUPERVISOR_UNAVAILABLE")?
-                        .start_shared_eq_output(config, None);
+                        .start_shared_eq_output(config, None, false);
                     let cleanup = stop_dsp_after_mpd_release(&dsp, &supervisor.0);
                     if let Err(cleanup_error) = cleanup {
                         return Err(match output_rollback {
@@ -1444,7 +2828,7 @@ fn switch_output(
                     }
                     output_rollback?;
                 }
-                restore_failed_transition_paused(snapshot)
+                restore_transition_origin_paused(app, playback)
             })();
             if changed.get() {
                 if rollback.is_ok() {
@@ -1585,6 +2969,297 @@ pub(crate) fn stop_for_output_switch(app: &AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coordinated_mode_targets_change_only_route_and_explicit_eq_intent() {
+        let mut source = AppConfig::default();
+        source.first_run = false;
+        source.audio_output_type = "pipewire".into();
+        source.alsa_device = "hw:CARD=Fixture,DEV=0".into();
+        source.dop_enabled = false;
+        source.dsd_to_pcm_authorized = Some(true);
+        let mut origin_eq = EqualizerConfig::default();
+        let mut saved_preset = crate::equalizer::flat_preset();
+        saved_preset.id = "fixture".into();
+        saved_preset.name = "Fixture".into();
+        saved_preset.bands[0].enabled = true;
+        saved_preset.bands[0].gain_db = 1.5;
+        origin_eq.active_preset = PresetRef::User { id: saved_preset.id.clone() };
+        origin_eq.user_presets.push(saved_preset);
+
+        let (direct, direct_eq, direct_route) = target_mode_configuration(
+            CoordinatedAudioMode::Direct, &source, origin_eq.clone(),
+        ).unwrap();
+        assert_eq!(direct.audio_output_type, "alsa");
+        assert_eq!(direct.coordinated_audio_mode, Some(CoordinatedAudioMode::Direct));
+        assert_eq!(direct.dsd_to_pcm_authorized, Some(true));
+        assert_eq!(direct.direct_volume_choice, direct.direct_context());
+        assert_eq!(direct_route.access, crate::audio_route::AudioAccess::Exclusive);
+        assert_eq!(direct_route.processing, crate::audio_route::AudioProcessing::Off);
+        assert_eq!(current_mode(&direct_route), Some(CoordinatedAudioMode::Direct));
+        assert!(!direct_eq.enabled);
+        assert_eq!(direct_eq.active_preset, origin_eq.active_preset);
+        assert_eq!(direct_eq.user_presets, origin_eq.user_presets);
+        assert_eq!(direct_eq.equipment_profiles, origin_eq.equipment_profiles);
+
+        let (shared, eq, eq_route) = target_mode_configuration(
+            CoordinatedAudioMode::Equalizer, &source, origin_eq.clone(),
+        ).unwrap();
+        assert_eq!(shared.audio_output_type, "pipewire");
+        assert_eq!(shared.coordinated_audio_mode, Some(CoordinatedAudioMode::Equalizer));
+        assert_eq!(shared.dsd_to_pcm_authorized, Some(true));
+        assert!(shared.direct_volume_choice.is_none());
+        assert_eq!(eq_route.access, crate::audio_route::AudioAccess::Shared);
+        assert_eq!(eq_route.processing, crate::audio_route::AudioProcessing::Equalizer);
+        assert_eq!(current_mode(&eq_route), Some(CoordinatedAudioMode::Equalizer));
+        assert!(eq.enabled);
+        assert_eq!(eq.active_preset, origin_eq.active_preset);
+        assert_eq!(eq.user_presets, origin_eq.user_presets);
+        assert_eq!(eq.equipment_profiles, origin_eq.equipment_profiles);
+
+        let shared_off = crate::configured_audio_route(&source, crate::audio_route::AudioProcessing::Off).unwrap();
+        assert_eq!(current_mode(&shared_off), None, "Shared without EQ stays a distinct state");
+    }
+
+    #[test]
+    fn coordinated_startup_marker_is_used_only_while_route_and_eq_intent_match() {
+        let mut config = AppConfig::default();
+        config.first_run = false;
+        config.audio_output_type = "alsa".into();
+        config.alsa_device = "hw:CARD=Fixture,DEV=0".into();
+        assert!(coordinated_startup_preference_matches(CoordinatedAudioMode::Direct, &config, false));
+        assert!(!coordinated_startup_preference_matches(CoordinatedAudioMode::Direct, &config, true));
+        config.audio_output_type = "pipewire".into();
+        assert!(coordinated_startup_preference_matches(CoordinatedAudioMode::Equalizer, &config, true));
+        assert!(!coordinated_startup_preference_matches(CoordinatedAudioMode::Equalizer, &config, false));
+        config.audio_output_type = "alsa".into();
+        assert!(!coordinated_startup_preference_matches(CoordinatedAudioMode::Equalizer, &config, true));
+    }
+
+    struct FakeCoordinatedFlow {
+        events: Vec<&'static str>,
+        fail_at: Option<&'static str>,
+        fail_recovery: bool,
+        fail_recovery_at: Option<&'static str>,
+        fail_pause: bool,
+        state: audio::PlaybackState,
+        route_changed: bool,
+        playback_suspended: bool,
+        resume_attempted: bool,
+    }
+
+    impl Default for FakeCoordinatedFlow {
+        fn default() -> Self {
+            Self {
+                events: Vec::new(),
+                fail_at: None,
+                fail_recovery: false,
+                fail_recovery_at: None,
+                fail_pause: false,
+                state: audio::PlaybackState::Stopped,
+                route_changed: false,
+                playback_suspended: false,
+                resume_attempted: false,
+            }
+        }
+    }
+
+    impl FakeCoordinatedFlow {
+        fn phase(&mut self, phase: &'static str) -> Result<(), String> {
+            self.events.push(phase);
+            if self.fail_at == Some(phase) { Err(format!("injected {phase}")) } else { Ok(()) }
+        }
+        fn recovery(&mut self, phase: &'static str) -> Result<(), String> {
+            self.events.push(phase);
+            if self.fail_recovery || self.fail_recovery_at == Some(phase) {
+                Err(format!("injected {phase}"))
+            } else { Ok(()) }
+        }
+    }
+
+    impl CoordinatedFlowDriver for FakeCoordinatedFlow {
+        fn capture_playback(&mut self) -> Result<(), String> { self.phase("capture") }
+        fn begin_pending(&mut self) -> Result<(), String> { self.phase("pending") }
+        fn suspend_playback(&mut self) -> Result<(), String> {
+            self.playback_suspended = self.state != audio::PlaybackState::Stopped;
+            self.phase("suspend")
+        }
+        fn stop_origin(&mut self) -> Result<(), String> {
+            self.route_changed = true;
+            self.phase("stop_origin")
+        }
+        fn start_destination(&mut self) -> Result<(), String> { self.phase("start_destination") }
+        fn confirm_destination(&mut self) -> Result<(), String> { self.phase("confirm_destination") }
+        fn restore_destination_paused(&mut self) -> Result<(), String> { self.phase("restore_queue") }
+        fn persist_targets(&mut self) -> Result<(), String> { self.phase("persist") }
+        fn should_resume(&self) -> bool { self.state == audio::PlaybackState::Playing }
+        fn resume_if_playing(&mut self) -> Result<(), String> {
+            self.resume_attempted = true;
+            self.phase("resume")
+        }
+        fn finish_pending(&mut self) -> Result<(), String> { self.phase("finish") }
+        fn route_may_have_changed(&self) -> bool { self.route_changed }
+        fn playback_was_suspended(&self) -> bool { self.playback_suspended }
+        fn resume_was_attempted(&self) -> bool { self.resume_attempted }
+        fn pause_after_failed_resume(&mut self) -> Result<(), String> {
+            self.events.push("pause_after_resume_error");
+            if self.fail_pause { Err("injected pause_after_resume_error".into()) } else { Ok(()) }
+        }
+        fn stop_partial_destination(&mut self) -> Result<(), String> { self.recovery("stop_partial_destination") }
+        fn preserve_pending_for_recovery(&mut self) -> Result<(), String> { self.recovery("preserve_pending") }
+        fn rollback_configuration(&mut self) -> Result<(), String> { self.recovery("rollback_config") }
+        fn restore_origin(&mut self) -> Result<(), String> { self.recovery("restore_origin") }
+        fn restore_origin_paused(&mut self) -> Result<(), String> { self.recovery("restore_origin_queue") }
+        fn confirm_origin(&mut self) -> Result<(), String> { self.recovery("confirm_origin") }
+    }
+
+    #[test]
+    fn coordinated_flow_orders_play_after_confirmed_route_and_persisted_context() {
+        let mut driver = FakeCoordinatedFlow { state: audio::PlaybackState::Playing, ..Default::default() };
+        let (outcome, error) = execute_coordinated_flow(&mut driver);
+        assert_eq!(outcome, CoordinatedFlowOutcome::DestinationConfirmed);
+        assert!(error.is_none());
+        assert_eq!(driver.events, [
+            "capture", "pending", "suspend", "stop_origin", "start_destination", "confirm_destination",
+            "restore_queue", "persist", "resume", "finish",
+        ]);
+    }
+
+    #[test]
+    fn coordinated_flow_capture_failure_precedes_journal_and_audio_effects() {
+        let mut driver = FakeCoordinatedFlow {
+            fail_at: Some("capture"),
+            ..Default::default()
+        };
+        let (outcome, error) = execute_coordinated_flow(&mut driver);
+        assert_eq!(outcome, CoordinatedFlowOutcome::FailedBeforeMutation);
+        let error = error.unwrap();
+        assert_eq!(error.stage, "audio_mode.capture_playback");
+        assert!(error.error.contains("capture"));
+        assert_eq!(driver.events, ["capture"]);
+    }
+
+    #[test]
+    fn coordinated_flow_pending_failure_has_no_audio_effects() {
+        let mut driver = FakeCoordinatedFlow {
+            fail_at: Some("pending"),
+            ..Default::default()
+        };
+        let (outcome, error) = execute_coordinated_flow(&mut driver);
+        assert_eq!(outcome, CoordinatedFlowOutcome::FailedBeforeMutation);
+        let error = error.unwrap();
+        assert_eq!(error.stage, "audio_mode.begin_pending");
+        assert!(error.error.contains("pending"));
+        assert_eq!(driver.events, ["capture", "pending"]);
+    }
+
+    #[test]
+    fn coordinated_flow_keeps_paused_and_stopped_origins_from_resuming() {
+        for state in [audio::PlaybackState::Paused, audio::PlaybackState::Stopped] {
+            let mut driver = FakeCoordinatedFlow { state, ..Default::default() };
+            let (outcome, _) = execute_coordinated_flow(&mut driver);
+            assert_eq!(outcome, CoordinatedFlowOutcome::DestinationConfirmed);
+            assert!(!driver.events.contains(&"resume"));
+            assert_eq!(driver.events.last(), Some(&"finish"));
+        }
+    }
+
+    #[test]
+    fn coordinated_flow_faults_restore_the_origin_without_replaying_it() {
+        for phase in ["suspend", "stop_origin", "start_destination", "confirm_destination", "restore_queue", "persist", "resume", "finish"] {
+            let mut driver = FakeCoordinatedFlow { state: audio::PlaybackState::Playing, fail_at: Some(phase), ..Default::default() };
+            let (outcome, error) = execute_coordinated_flow(&mut driver);
+            assert_eq!(outcome, CoordinatedFlowOutcome::OriginRestored, "failed at {phase}: {error:?}");
+            assert!(error.is_some());
+            assert!(driver.events.contains(&"rollback_config"), "failed at {phase}: {:?}", driver.events);
+            assert!(driver.events.contains(&"restore_origin_queue"), "failed at {phase}: {:?}", driver.events);
+            assert_eq!(driver.events.last(), Some(&"confirm_origin"));
+            if phase == "resume" || phase == "finish" {
+                assert!(driver.events.contains(&"pause_after_resume_error"));
+            }
+            assert_eq!(driver.events.iter().filter(|event| **event == "resume").count(), usize::from(phase == "resume" || phase == "finish"));
+        }
+    }
+
+    #[test]
+    fn coordinated_flow_restores_stopped_queue_after_origin_motor_was_stopped() {
+        let mut driver = FakeCoordinatedFlow {
+            state: audio::PlaybackState::Stopped,
+            fail_at: Some("start_destination"),
+            ..Default::default()
+        };
+        let (outcome, _) = execute_coordinated_flow(&mut driver);
+        assert_eq!(outcome, CoordinatedFlowOutcome::OriginRestored);
+        assert!(driver.events.contains(&"restore_origin_queue"));
+        assert!(!driver.events.contains(&"resume"));
+    }
+
+    #[test]
+    fn coordinated_flow_retains_uncertainty_when_origin_recovery_cannot_be_confirmed() {
+        let mut driver = FakeCoordinatedFlow {
+            state: audio::PlaybackState::Playing,
+            fail_at: Some("start_destination"),
+            fail_recovery: true,
+            ..Default::default()
+        };
+        let (outcome, error) = execute_coordinated_flow(&mut driver);
+        assert_eq!(outcome, CoordinatedFlowOutcome::Uncertain);
+        let error = error.unwrap();
+        assert_eq!(error.stage, "audio_mode.start_destination");
+        assert_eq!(error.error, "injected start_destination");
+        assert!(!driver.events.contains(&"restore_origin_queue"));
+    }
+
+    #[test]
+    fn coordinated_flow_never_starts_origin_when_destination_release_is_unconfirmed() {
+        let mut driver = FakeCoordinatedFlow {
+            state: audio::PlaybackState::Playing,
+            fail_at: Some("start_destination"),
+            fail_recovery_at: Some("stop_partial_destination"),
+            ..Default::default()
+        };
+        let (outcome, error) = execute_coordinated_flow(&mut driver);
+        assert_eq!(outcome, CoordinatedFlowOutcome::Uncertain);
+        let error = error.unwrap();
+        assert_eq!(error.stage, "audio_mode.start_destination");
+        assert_eq!(error.error, "injected start_destination");
+        assert!(driver.events.contains(&"preserve_pending"));
+        assert!(!driver.events.contains(&"rollback_config"));
+        assert!(!driver.events.contains(&"restore_origin"));
+        assert!(!driver.events.contains(&"restore_origin_queue"));
+    }
+
+    #[test]
+    fn coordinated_flow_marks_uncertain_for_each_recovery_failure() {
+        for phase in ["rollback_config", "restore_origin", "restore_origin_queue", "confirm_origin"] {
+            let mut driver = FakeCoordinatedFlow {
+                state: audio::PlaybackState::Paused,
+                fail_at: Some("start_destination"),
+                fail_recovery_at: Some(phase),
+                ..Default::default()
+            };
+            let (outcome, error) = execute_coordinated_flow(&mut driver);
+            assert_eq!(outcome, CoordinatedFlowOutcome::Uncertain, "{phase}: {error:?}");
+            assert_eq!(error.unwrap().stage, "audio_mode.start_destination");
+            assert!(!driver.events.contains(&"resume"));
+            assert_eq!(driver.events.last(), Some(&phase));
+        }
+    }
+
+    #[test]
+    fn confirmed_destination_shutdown_allows_origin_recovery_after_pause_command_failure() {
+        let mut driver = FakeCoordinatedFlow {
+            state: audio::PlaybackState::Playing,
+            fail_at: Some("resume"),
+            fail_pause: true,
+            ..Default::default()
+        };
+        let (outcome, error) = execute_coordinated_flow(&mut driver);
+        assert_eq!(outcome, CoordinatedFlowOutcome::OriginRestored, "{error:?}");
+        assert_eq!(error.unwrap().stage, "audio_mode.resume_playback");
+        assert!(driver.events.contains(&"stop_partial_destination"));
+        assert!(driver.events.contains(&"restore_origin"));
+    }
 
     #[test]
     fn dsp_cleanup_is_deferred_while_an_owned_mpd_may_use_the_fifo() {
@@ -1913,6 +3588,7 @@ mod tests {
                 queue_index: 2,
                 elapsed: 31.25,
                 state: origin,
+                selected_track: true,
             });
             let prepare_playback = playback.clone();
             let prepare_effects = effects.clone();

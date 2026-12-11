@@ -1,7 +1,11 @@
 export type MusicSource = "local" | "plex" | "navidrome";
 export type EnabledSources = Record<MusicSource, boolean>;
 
+export type CoordinatedAudioMode = "direct" | "equalizer";
+
 export interface AppConfig {
+  coordinated_audio_mode?: CoordinatedAudioMode | null;
+  dsd_to_pcm_authorized?: boolean | null;
   usage_mode?: import("../utils/usageMode").UsageMode;
   experimental_features?: boolean;
   sources?: EnabledSources | null;

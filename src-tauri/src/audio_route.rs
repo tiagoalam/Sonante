@@ -154,6 +154,8 @@ pub enum RouteDiagnostic {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioRouteProjection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) coordinated_mode: Option<CoordinatedModeObservation>,
     pub generation: u64,
     pub operation_id: Option<String>,
     pub operation: RouteOperationState,
@@ -190,6 +192,19 @@ pub struct RouteProjectionInput {
 /// Builds the common route status without performing I/O or interpreting
 /// platform-specific device names. Adapters provide only already-collected
 /// evidence and the current persisted/applied route descriptions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CoordinatedModeObservation {
+    pub confirmed: Option<EffectiveAudioMode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EffectiveAudioMode {
+    Direct,
+    Equalizer,
+    Shared,
+}
+
 pub fn project_audio_route(input: RouteProjectionInput) -> AudioRouteProjection {
     let Some(persisted) = input.persisted else {
         return empty_projection(
@@ -222,6 +237,7 @@ pub fn project_audio_route(input: RouteProjectionInput) -> AudioRouteProjection 
             .contains(&LegacyRouteIssue::InvalidDeviceIdentifier)
     {
         return AudioRouteProjection {
+            coordinated_mode: None,
             generation: input.generation,
             operation_id: input.operation_id,
             operation: RouteOperationState::Uncertain,
@@ -411,6 +427,7 @@ pub fn project_audio_route(input: RouteProjectionInput) -> AudioRouteProjection 
     }
 
     AudioRouteProjection {
+        coordinated_mode: None,
         generation: input.generation,
         operation_id: input.operation_id,
         operation,
@@ -431,6 +448,7 @@ fn empty_projection(
     diagnostic: RouteDiagnostic,
 ) -> AudioRouteProjection {
     AudioRouteProjection {
+        coordinated_mode: None,
         generation,
         operation_id,
         operation,
@@ -749,6 +767,24 @@ mod tests {
 
     fn direct_interpretation() -> LegacyRouteInterpretation {
         interpret_legacy_route("alsa", "hw:CARD=Fixture,DEV=0")
+    }
+
+    #[test]
+    fn coordinated_mode_ipc_keeps_effective_mode_separate_from_physical_evidence() {
+        let requested = direct_interpretation();
+        let mut value = project_audio_route(projection_input(
+            requested.clone(),
+            Some(requested.route.clone()),
+            RouteDspState::Off,
+        ));
+        assert!(serde_json::to_value(&value).unwrap().get("coordinatedMode").is_none());
+        value.coordinated_mode = Some(CoordinatedModeObservation {
+            confirmed: Some(EffectiveAudioMode::Direct),
+        });
+        let response = serde_json::to_value(&value).unwrap();
+        assert_eq!(response["coordinatedMode"]["confirmed"], "direct");
+        assert!(response["pcmAcquired"].is_null());
+        assert_eq!(serde_json::from_value::<AudioRouteProjection>(response).unwrap(), value);
     }
 
     #[test]

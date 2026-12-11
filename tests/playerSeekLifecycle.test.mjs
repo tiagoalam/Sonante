@@ -5,6 +5,7 @@ import React from "react";
 import * as jsx from "react/jsx-runtime";
 import * as icons from "lucide-react";
 import ts from "typescript";
+import * as playbackNoticeHelpers from "../src/utils/playbackNoticePresentation.ts";
 
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 const iconsStub = new Proxy({}, { get: () => () => null });
@@ -38,6 +39,7 @@ function fixture() {
     },
   };
   const dependencies = {
+    "../utils/playbackNoticePresentation": playbackNoticeHelpers,
     react: hooks,
     "react/jsx-runtime": jsx,
     "react-i18next": { useTranslation: () => ({ t: key => key }) },

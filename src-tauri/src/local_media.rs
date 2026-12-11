@@ -614,7 +614,7 @@ fn validate_local_uri(uri: &str) -> Result<PathBuf, LocalPathResolveError> {
     Ok(path.to_path_buf())
 }
 
-// MEDIA-1B infrastructure is deliberately dormant until the production cutover in MEDIA-1C.
+// Managed mirror generations support publication, recovery, and read-only startup admission.
 #[allow(dead_code)]
 pub(crate) mod mirror {
     use super::{classify_path, is_safe_relative_mpd_uri, LocalMediaClass};
@@ -902,6 +902,49 @@ pub(crate) mod mirror {
     // FF06-I1a additive readonly snapshot; no read_manifest/check_manifest call,
     // no physical source traversal, no reservation or cleanup side effects.
     type ReadonlyTopology = BTreeMap<PathBuf, (crate::source_identity::ReadonlyStamp, Option<PathBuf>)>;
+    #[derive(Default)]
+    struct SnapshotCaptureCounts {
+        entry_count: u64,
+        directory_count: u64,
+        symlink_count: u64,
+        metadata_observations: u64,
+        link_checks: u64,
+        directory_listings: u64,
+        directory_revalidations: u64,
+    }
+    #[derive(Default)]
+    struct WatchOpenCounts {
+        attempted: u64,
+        registered: u64,
+    }
+    struct WatchRegistration {
+        result: Result<MirrorChanges, ()>,
+        counts: WatchOpenCounts,
+    }
+
+    struct VerificationMeasure {
+        started: Option<std::time::Instant>,
+        checks: u64,
+    }
+    impl VerificationMeasure {
+        fn new(startup: bool) -> Self {
+            Self { started: startup.then(std::time::Instant::now), checks: 0 }
+        }
+        fn check(&mut self) {
+            if self.started.is_some() {
+                self.checks = self.checks.saturating_add(1);
+            }
+        }
+    }
+    impl Drop for VerificationMeasure {
+        fn drop(&mut self) {
+            if let Some(started) = self.started {
+                crate::local_diagnostics::add_startup_mirror_verification(
+                    self.checks, started.elapsed(),
+                );
+            }
+        }
+    }
     // One process-owned, nonblocking notification descriptor. No thread or
     // polling task: each actual read checks the kernel queue before publishing.
     struct MirrorChanges {
@@ -912,8 +955,35 @@ pub(crate) mod mirror {
     }
     impl MirrorChanges {
         fn open(snapshot:&ReadonlyMirrorSnapshot)->Result<Self,()> {
+            Self::open_with_counts(snapshot).result
+        }
+        fn open_for_startup(snapshot:&ReadonlyMirrorSnapshot)->Result<Self,()> {
+            let attempt=Self::open_with_counts(snapshot);
+            if snapshot.startup_diagnostics {
+                crate::local_diagnostics::set_startup_mirror_summary(crate::local_diagnostics::MirrorSummary {
+                    source_count: snapshot.startup_source_count,
+                    entry_count: snapshot.startup_capture_counts.entry_count,
+                    directory_count: snapshot.startup_capture_counts.directory_count,
+                    symlink_count: snapshot.startup_capture_counts.symlink_count,
+                    capture_metadata_observations: snapshot.startup_capture_counts.metadata_observations,
+                    capture_link_checks: snapshot.startup_capture_counts.link_checks,
+                    capture_directory_listings: snapshot.startup_capture_counts.directory_listings,
+                    capture_directory_revalidations: snapshot.startup_capture_counts.directory_revalidations,
+                    watcher_result: Some(if attempt.result.is_ok() { "installed" } else { "unavailable" }),
+                    watch_paths_attempted: attempt.counts.attempted,
+                    watch_paths_registered: attempt.counts.registered,
+                    full_scan_fallback: Some(attempt.result.is_err()),
+                    verification_checks: 0,
+                    verification_elapsed_us: 0,
+                });
+            }
+            attempt.result
+        }
+        fn open_with_counts(snapshot:&ReadonlyMirrorSnapshot)->WatchRegistration {
             use std::os::unix::ffi::OsStrExt;
             use crate::source_identity::ReadonlyDirectory;
+            let mut counts = WatchOpenCounts::default();
+            let result = (|| {
             let raw=unsafe {libc::inotify_init1(libc::IN_NONBLOCK|libc::IN_CLOEXEC)};
             if raw<0 {return Err(());}
             let fd=unsafe {OwnedFd::from_raw_fd(raw)};
@@ -924,8 +994,10 @@ pub(crate) mod mirror {
                     |libc::IN_MOVED_FROM|libc::IN_MOVED_TO|libc::IN_DELETE_SELF
                     |libc::IN_MOVE_SELF|libc::IN_CLOSE_WRITE|libc::IN_MASK_ADD
                     |if directory {libc::IN_ONLYDIR} else {libc::IN_DONT_FOLLOW};
+                counts.attempted = counts.attempted.saturating_add(1);
                 let watch=unsafe {libc::inotify_add_watch(fd.as_raw_fd(),name.as_ptr(),mask)};
                 if watch<0 {return Err(());}
+                counts.registered = counts.registered.saturating_add(1);
                 watches.push(watch);Ok(())
             };
             if !snapshot.directory.supports_local_change_events() {return Err(());}
@@ -946,6 +1018,8 @@ pub(crate) mod mirror {
                 }
             }
             Ok(Self {fd,dirty:std::sync::Mutex::new(false),#[cfg(test)] watches})
+            })();
+            WatchRegistration { result, counts }
         }
         fn check(&self)->Result<(),()> {
             let mut dirty=self.dirty.lock().map_err(|_|())?;
@@ -966,6 +1040,9 @@ pub(crate) mod mirror {
         topology: ReadonlyTopology,
         changes: Option<MirrorChanges>,
         startup_names: Option<BTreeMap<PathBuf, Vec<OsString>>>,
+        startup_capture_counts: SnapshotCaptureCounts,
+        startup_source_count: u64,
+        startup_diagnostics: bool,
     }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum ReadonlyMirrorOpenError { Unconfirmed, UnsupportedSchema }
@@ -1027,6 +1104,12 @@ pub(crate) mod mirror {
         // An unvalidated capture never escapes this impl. Public open() retains
         // its strict validation; startup validates after installing its watches.
         fn capture(library: &Path) -> Result<Self, ReadonlyMirrorOpenError> {
+            Self::capture_inner(library, false)
+        }
+        fn capture_for_startup(library: &Path) -> Result<Self, ReadonlyMirrorOpenError> {
+            Self::capture_inner(library, true)
+        }
+        fn capture_inner(library: &Path, startup_diagnostics: bool) -> Result<Self, ReadonlyMirrorOpenError> {
             use crate::source_identity::{ReadonlyBoundedFile, ReadonlyDirectory, readonly_unique_json};
             let directory=ReadonlyDirectory::open(library)?;
             let marker=ReadonlyBoundedFile::open(&directory, MANIFEST_NAME, 16*1024*1024, false)?;
@@ -1042,8 +1125,10 @@ pub(crate) mod mirror {
             if manifest.schema_version!=2 || manifest.sources.len()>65_536 {
                 return Err(ReadonlyMirrorOpenError::Unconfirmed);
             }
-            let topology=Self::topology(&directory, &manifest)?;
-            Ok(Self {directory,marker,manifest,topology,changes:None,startup_names:None})
+            let (topology, startup_capture_counts)=Self::topology_with_counts(&directory, &manifest)?;
+            let startup_source_count = manifest.sources.len() as u64;
+            Ok(Self {directory,marker,manifest,topology,changes:None,startup_names:None,
+                startup_capture_counts,startup_source_count,startup_diagnostics})
         }
         pub(crate) fn open_cached(library:&Path)->Result<Self,ReadonlyMirrorOpenError> {
             let mut result=Self::open(library)?;
@@ -1061,10 +1146,10 @@ pub(crate) mod mirror {
         // verification too. All later admission boundaries remain unchanged.
         pub(crate) fn open_for_startup(library:&Path)->Result<Self,ReadonlyMirrorOpenError> {
             let clock=std::time::Instant::now();
-            let result=Self::capture(library);
+            let result=Self::capture_for_startup(library);
             crate::local_diagnostics::record(crate::local_diagnostics::Stage::StartupSourceCapture,clock.elapsed(),
                 result.as_ref().err().map(|_|"SOURCE_STARTUP_UNCONFIRMED"));
-            Self::finish_startup(result?,MirrorChanges::open)
+            Self::finish_startup(result?,MirrorChanges::open_for_startup)
         }
         fn finish_startup(mut result:Self,register:impl FnOnce(&Self)->Result<MirrorChanges,()>)->Result<Self,ReadonlyMirrorOpenError> {
             let clock=std::time::Instant::now();
@@ -1077,7 +1162,12 @@ pub(crate) mod mirror {
                 // A pre-watch addition can share its directory's timestamp.
                 result.startup_names=Some(result.captured_entry_names()?);
                 result.revalidate_full()?;
-                if let Ok(changes)=changes {changes.check()?;result.changes=Some(changes);}
+                if let Ok(changes)=changes {
+                    let mut measure=VerificationMeasure::new(result.startup_diagnostics);
+                    measure.check();
+                    changes.check()?;
+                    result.changes=Some(changes);
+                }
                 // Unsupported notifications keep full validation at every later
                 // admission; never turn a failed watch into cached authority.
                 Ok(())
@@ -1098,8 +1188,15 @@ pub(crate) mod mirror {
             Ok(names)
         }
         fn revalidate_startup_names(&self)->Result<(),()> {
+            self.revalidate_startup_names_counted(None)
+        }
+        fn revalidate_startup_names_counted(
+            &self,
+            mut measure: Option<&mut VerificationMeasure>,
+        )->Result<(),()> {
             let Some(expected)=&self.startup_names else {return Ok(());};
             for (relative,names) in expected {
+                if let Some(measure)=measure.as_deref_mut() { measure.check(); }
                 let observed=if relative.as_os_str().is_empty() {self.directory.names(131_072)?}
                     else {crate::source_identity::ReadonlyDirectory::open(&self.directory.descendant(relative)?)?.names(131_072)?};
                 if &observed!=names {return Err(());}
@@ -1118,48 +1215,67 @@ pub(crate) mod mirror {
         }
         pub(crate) fn revalidate(&self) -> Result<(), ()> {
             let Some(changes)=&self.changes else {return self.revalidate_full();};
+            let mut measure=VerificationMeasure::new(self.startup_diagnostics);
             let result=(|| {
+                measure.check();
                 changes.check()?;
+                measure.check();
                 self.marker.revalidate(&self.directory)?;
                 // Mount-over is not reported by inotify. Keep original stamps
                 // for EVERY directory, including dev/inode, between checks.
                 for (relative,(stamp,target)) in &self.topology {
-                    if target.is_none() && crate::source_identity::ReadonlyStamp::of(
-                        &fs::symlink_metadata(self.directory.descendant(relative)?).map_err(|_|())?)!=*stamp {
-                        return Err(());
+                    if target.is_none() {
+                        measure.check();
+                        if crate::source_identity::ReadonlyStamp::of(
+                            &fs::symlink_metadata(self.directory.descendant(relative)?).map_err(|_|())?)!=*stamp {
+                            return Err(());
+                        }
                     }
                 }
+                measure.check();
                 self.marker.revalidate(&self.directory)?;
+                measure.check();
                 changes.check()
             })();
             if result.is_err() {changes.invalidate();}
             result
         }
         fn revalidate_full(&self) -> Result<(), ()> {
+            let mut measure=VerificationMeasure::new(self.startup_diagnostics);
+            let result=(|| {
+            measure.check();
             self.marker.revalidate(&self.directory)?;
             // The retained snapshot already contains every published entry.
             // Recheck all of their stamps and link targets without rebuilding,
             // sorting and reopening the same tree for each cover. Additions and
             // removals change the containing directory's retained ctime/mtime.
             for (relative,(stamp,target)) in &self.topology {
+                measure.check();
                 let path=self.directory.descendant(relative)?;
                 if crate::source_identity::ReadonlyStamp::of(&fs::symlink_metadata(&path).map_err(|_| ())?)!=*stamp {
                     return Err(());
                 }
                 if let Some(expected)=target {
+                    measure.check();
                     if fs::read_link(&path).map_err(|_| ())?.as_os_str()!=expected.as_os_str() {return Err(());}
                 }
             }
             // A directory changed during the entry reads must still refuse the
             // result, even when the changed entry sorted before our last read.
             for (relative,(stamp,target)) in &self.topology {
-                if target.is_none() && crate::source_identity::ReadonlyStamp::of(
-                    &fs::symlink_metadata(self.directory.descendant(relative)?).map_err(|_| ())?)!=*stamp {
-                    return Err(());
+                if target.is_none() {
+                    measure.check();
+                    if crate::source_identity::ReadonlyStamp::of(
+                        &fs::symlink_metadata(self.directory.descendant(relative)?).map_err(|_| ())?)!=*stamp {
+                        return Err(());
+                    }
                 }
             }
-            self.revalidate_startup_names()?;
+            self.revalidate_startup_names_counted(Some(&mut measure))?;
+            measure.check();
             self.marker.revalidate(&self.directory)
+            })();
+            result
         }
         #[cfg(test)]
         pub(crate) fn revalidate_by_rebuilding_for_comparison(&self) -> Result<(), ()> {
@@ -1168,17 +1284,26 @@ pub(crate) mod mirror {
             self.marker.revalidate(&self.directory)
         }
         fn topology(root:&crate::source_identity::ReadonlyDirectory, manifest:&MirrorManifest) -> Result<ReadonlyTopology, ()> {
+            Self::topology_with_counts(root, manifest).map(|(topology, _)| topology)
+        }
+        fn topology_with_counts(
+            root:&crate::source_identity::ReadonlyDirectory,
+            manifest:&MirrorManifest,
+        ) -> Result<(ReadonlyTopology, SnapshotCaptureCounts), ()> {
             use crate::source_identity::{ReadonlyDirectory,ReadonlyStamp};
             const LIMIT:usize=131_072;
             fn walk(dir:&ReadonlyDirectory, relative:&Path, physical:&Path, depth:usize,
-                result:&mut ReadonlyTopology) -> Result<(), ()> {
+                result:&mut ReadonlyTopology, counts:&mut SnapshotCaptureCounts) -> Result<(), ()> {
                 if depth>128 { return Err(()); }
+                counts.directory_listings=counts.directory_listings.saturating_add(1);
                 for name in dir.names(LIMIT)? {
                     if result.len()>=LIMIT { return Err(()); }
                     let path=dir.entry(&name)?;
+                    counts.metadata_observations=counts.metadata_observations.saturating_add(1);
                     let m=fs::symlink_metadata(&path).map_err(|_| ())?;
                     let rel=relative.join(&name);
                     let target=if m.file_type().is_symlink() {
+                        counts.link_checks=counts.link_checks.saturating_add(1);
                         let target=fs::read_link(&path).map_err(|_| ())?;
                         // The existing publisher emits absolute root/relative links.
                         // Exact target comparison is structural, NOT origin proof.
@@ -1187,31 +1312,46 @@ pub(crate) mod mirror {
                     } else if m.is_dir() { None } else { return Err(()); };
                     let stamp=ReadonlyStamp::of(&m);
                     result.insert(rel.clone(),(stamp.clone(),target));
+                    counts.entry_count=counts.entry_count.saturating_add(1);
                     if m.is_dir() {
-                        let child=ReadonlyDirectory::open(&path)?;
-                        walk(&child,&rel,&physical.join(&name),depth+1,result)?;
+                        counts.directory_count=counts.directory_count.saturating_add(1);
+                        let child=ReadonlyDirectory::open_from_observation(&path,&m)?;
+                        walk(&child,&rel,&physical.join(&name),depth+1,result,counts)?;
+                        counts.directory_revalidations=counts.directory_revalidations.saturating_add(1);
                         child.revalidate()?;
+                    } else {
+                        counts.symlink_count=counts.symlink_count.saturating_add(1);
                     }
+                    counts.metadata_observations=counts.metadata_observations.saturating_add(1);
                     if ReadonlyStamp::of(&fs::symlink_metadata(&path).map_err(|_| ())?)!=stamp { return Err(()); }
                 }
+                counts.directory_revalidations=counts.directory_revalidations.saturating_add(1);
                 dir.revalidate()
             }
             let mut result=BTreeMap::new();
+            let mut counts=SnapshotCaptureCounts::default();
+            counts.directory_listings=counts.directory_listings.saturating_add(1);
             for name in root.names(LIMIT)? {
                 if name==OsStr::new(MANIFEST_NAME) { continue; }
                 let id=name.to_str().ok_or(())?;
                 let physical=manifest.sources.get(id).ok_or(())?;
-                let path=root.entry(&name)?; let m=fs::symlink_metadata(&path).map_err(|_| ())?;
+                let path=root.entry(&name)?;
+                counts.metadata_observations=counts.metadata_observations.saturating_add(1);
+                let m=fs::symlink_metadata(&path).map_err(|_| ())?;
                 if !m.is_dir() { return Err(()); }
                 if result.len()>=LIMIT { return Err(()); }
                 result.insert(PathBuf::from(&name),(ReadonlyStamp::of(&m),None));
-                let child=ReadonlyDirectory::open(&path)?;
-                walk(&child,Path::new(&name),physical,1,&mut result)?;
+                counts.entry_count=counts.entry_count.saturating_add(1);
+                counts.directory_count=counts.directory_count.saturating_add(1);
+                let child=ReadonlyDirectory::open_from_observation(&path,&m)?;
+                walk(&child,Path::new(&name),physical,1,&mut result,&mut counts)?;
+                counts.directory_revalidations=counts.directory_revalidations.saturating_add(1);
                 child.revalidate()?;
             }
             // Empty published sources can legitimately have no mirror directory.
             // Their IDs still remain in manifest.sources, never derived from entries.
-            root.revalidate()?; Ok(result)
+            counts.directory_revalidations=counts.directory_revalidations.saturating_add(1);
+            root.revalidate()?; Ok((result,counts))
         }
     }
 

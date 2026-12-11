@@ -1,6 +1,7 @@
 //! Optional first-phase source. Initialized only on explicit Navidrome navigation.
 mod api;
 mod discovery;
+pub(crate) use discovery::{remote_categories, remote_filtered_albums, remote_starred};
 mod library;
 pub(crate) use library::{bind_tracks, with_bound_tracks, storage_locator, valid_account, account, smart_catalog, smart_favorites, available, resolve_saved};
 mod favorites;
@@ -388,6 +389,34 @@ pub(crate) async fn navidrome_albums(
 }
 // Favorites belong to a durable server/account identity, never to a temporary
 // playback connection. No favorites are written to the remote server.
+/// Reject credential-bearing provider metadata before it is projected or
+/// retained by Remote. The configured origin and loopback proxy stay private.
+pub(crate) fn remote_data(connection_id: &str, value: impl Serialize) -> Result<Value, String> {
+    let c = current(connection_id)?;
+    let value = serde_json::to_value(value).map_err(|_| PROTOCOL)?;
+    crate::remote::validate_provider_text(&value, &[&c.credentials.password, &c.secret, &c.credentials.server])?;
+    Ok(value)
+}
+/// Called on a Remote HTTP worker. Reconnection is serialized with dispatch;
+/// the bounded authenticated provider request shares the revocation commit gate.
+pub(crate) fn set_remote_song_star(connection_id: &str, account_id: &str, id: &str, enabled: bool, guard: &crate::remote::Guard) -> Result<(), String> {
+    if !api::id(id) { return Err(INVALID.into()); }
+    let _serial = tauri::async_runtime::block_on(state().serial.lock());
+    let c = current(connection_id)?;
+    if favorites::scope(&c.credentials) != account_id { return Err(CHANGED.into()); }
+    let result = crate::remote::authorized_effect(guard, || {
+        tauri::async_runtime::block_on(async {
+            if !c.active() { return Err(CHANGED.into()); }
+            tokio::time::timeout(std::time::Duration::from_secs(5),
+                api::set_song_star(&c.client, &c.credentials, id, enabled, || c.active() && guard()),
+            ).await.map_err(|_| UNAVAILABLE)??;
+            Ok(())
+        })
+    });
+    tauri::async_runtime::block_on(discovery::invalidate_stars(&c));
+    result
+}
+
 #[tauri::command]
 pub(crate) async fn navidrome_favorites(app: AppHandle, connection_id: String) -> Result<Vec<Album>, String> {
     let _serial = state().serial.lock().await;
@@ -402,19 +431,46 @@ pub(crate) async fn navidrome_favorites(app: AppHandle, connection_id: String) -
 }
 #[tauri::command]
 pub(crate) async fn navidrome_set_favorite(app: AppHandle, connection_id: String, id: String, enabled: bool) -> Result<Vec<Album>, String> {
+    set_favorite_guarded(app, connection_id, id, enabled, Arc::new(|| true)).await
+}
+
+pub(crate) async fn navidrome_set_favorite_guarded(
+    app: AppHandle,
+    connection_id: String,
+    id: String,
+    enabled: bool,
+    current_remote: crate::remote::Guard,
+) -> Result<Vec<Album>, String> {
+    set_favorite_guarded(app, connection_id, id, enabled, current_remote).await
+}
+
+async fn set_favorite_guarded(
+    app: AppHandle,
+    connection_id: String,
+    id: String,
+    enabled: bool,
+    current_remote: crate::remote::Guard,
+) -> Result<Vec<Album>, String> {
     if !api::id(&id) { return Err(INVALID.into()); }
+    if !current_remote() { return Err(CHANGED.into()); }
     let _serial = state().serial.lock().await;
     owner(&app)?;
     let c = current(&connection_id)?;
     // Removing remains possible while offline. Adding uses native server metadata.
     let album = if enabled { Some(detail(&c, &id).await?.album) } else { None };
+    if !current_remote() { return Err(CHANGED.into()); }
     current(&connection_id)?;
     owner(&app)?;
     let scope = favorites::scope(&c.credentials);
-    let albums = tauri::async_runtime::spawn_blocking(move || favorites::set(&path().with_file_name("navidrome-favorites.json"), &scope, &id, album))
+    let write_guard = current_remote.clone();
+    let albums = tauri::async_runtime::spawn_blocking(move || {
+        if !write_guard() { return Err(CHANGED.into()); }
+        favorites::set(&path().with_file_name("navidrome-favorites.json"), &scope, &id, album)
+    })
         .await.map_err(|_| STORAGE)??;
     owner(&app)?;
     current(&connection_id)?;
+    if !current_remote() { return Err(CHANGED.into()); }
     Ok(albums)
 }
 #[derive(Clone, Serialize)]
@@ -923,11 +979,13 @@ mod lifetime_tests {
                 id: id.into(),
                 title: "Album".into(),
                 artist: "Artist".into(),
+                artist_id: Some("artist".into()),
                 year: None,
                 cover_id: None,
                 song_count: Some(1),
             },
             songs: vec![Song {
+                starred: false,
                 id: "song".into(),
                 title: "Track".into(),
                 artist: "Artist".into(),
@@ -1272,6 +1330,7 @@ mod collection_reference_tests {
             id: "album/?#β".into(),
             title: "Album".into(),
             artist: "Artist".into(),
+            artist_id: Some("artist".into()),
             year: None,
             cover_id: None,
             song_count: None,

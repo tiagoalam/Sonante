@@ -36,7 +36,7 @@ function compile(artwork, IntersectionObserver = class {}) {
   const exports = {};
   const dependencies = {
     react: { __esModule: true, ...hooks, default: hooks }, "react/jsx-runtime": jsx, "lucide-react": icons,
-    "./PlexImage": { PlexImage: function PlexImage() {} }, "./NavidromeView": { Artwork: function NavArtwork() {} },
+    "./PlexImage": { PlexImage: function PlexImage() {} }, "./NavidromeArtwork": { Artwork: function NavArtwork() {} },
     "../utils/localArtworkSession": artwork,
     "../utils/frontendDiagnostics": { logError: (...args) => artwork.errors.push(args) },
   };

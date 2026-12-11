@@ -19,7 +19,7 @@ const local = (id, artist = id) => ({ id, title: "Same title", artist, folder_pa
 const plex = (id, artist = id) => ({ rating_key: id, title: "Same title", artist, thumb: { server_id: "server", path: `/covers/${id}` } });
 const context = (n = 8) => ({ local: { albums: Array.from({ length: n }, (_, i) => local(`L${i}`)), state: "ready" },
   plex: { albums: Array.from({ length: n }, (_, i) => plex(`P${i}`)), state: "ready", identity: {}, serverId: "server", libraryId: "library" } });
-const flush = async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); };
+const flush = async () => { for (let i = 0; i < 64; i++) await Promise.resolve(); };
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
 const source = path => readFileSync(new URL(path, import.meta.url), "utf8");
 const dataModule = text => `data:text/javascript;base64,${Buffer.from(text).toString("base64")}`;
@@ -70,6 +70,7 @@ const artworkUrl = dataModule('export const localArtworkResolver = { get: id => 
 const plexImageUrl = dataModule('export const PlexImage = () => null;');
 const genreSliceUrl = dataModule('export const ExploreGenreSlice = () => null;');
 const placeholderUrl = dataModule('export const AlbumArtworkPlaceholder = () => null;');
+const applianceToolbarUrl = dataModule('export const ApplianceExploreToolbar = () => null;');
 const componentUrl = dataModule(compile(source("../components/ExploreView.tsx"))
   .replace('from "./QueueInsertionMenu"', `from ${JSON.stringify(dataModule('export const useQueueInsertion = () => ({open(){},trigger:()=>null,menu:null,notice:null});'))}`)
   .replace('from "../utils/queueAlbumLoader"', `from ${JSON.stringify(dataModule('export const loadLocalAlbumQueue = async () => { throw new Error("unexpected album read in Explore fixture"); };'))}`)
@@ -84,7 +85,8 @@ const componentUrl = dataModule(compile(source("../components/ExploreView.tsx"))
   .replace('from "../utils/localArtworkSession"', `from ${JSON.stringify(artworkUrl)}`)
   .replace('from "./PlexImage"', `from ${JSON.stringify(plexImageUrl)}`)
   .replace('from "./ExploreGenreSlice"', `from ${JSON.stringify(genreSliceUrl)}`)
-  .replace('from "./AlbumArtworkPlaceholder"', `from ${JSON.stringify(placeholderUrl)}`));
+  .replace('from "./AlbumArtworkPlaceholder"', `from ${JSON.stringify(placeholderUrl)}`)
+  .replace('from "./appliance/ApplianceExploreToolbar"', `from ${JSON.stringify(applianceToolbarUrl)}`));
 const { ExploreGenreSlice } = await import(genreSliceUrl);
 const { ExploreView, ExploreAlbumCard, ExploreArtistArtwork: ExploreArtistPortrait, ExploreAlbumShelf } = await import(componentUrl);
 function host(Component, props) {
@@ -462,9 +464,11 @@ test("initial configuration waits before onboarding, and source configuration is
     assert.ok(renderToStaticMarkup(shallowMarkup(tree)).includes(t("explore.localScope")));assert.equal(h.slots[0].value.getSnapshot().preparing,false);h.close();
   }
   // The actual App bootstrap blocks all screens until both persisted config and section have loaded.
-  let bootstrap;const visit=n=>{if(ts.isIfStatement(n)&&n.expression.getText(appAst)==="!config || mediaSource === null")bootstrap=n.expression.getText(appAst);ts.forEachChild(n,visit);};visit(appAst);assert.ok(bootstrap);
-  const check=new Function("config","mediaSource",`return (${bootstrap});`);
-  assert.equal(check(null,"explore"),true);assert.equal(check({first_run:false,local_folders:[],plex_token:""},"explore"),false);
+  let bootstrap;const visit=n=>{if(ts.isIfStatement(n)&&n.expression.getText(appAst)==="!config || mediaSource === null || awaitingAudioStartup")bootstrap=n.expression.getText(appAst);ts.forEachChild(n,visit);};visit(appAst);assert.ok(bootstrap);
+  const check=new Function("config","mediaSource","awaitingAudioStartup",`return (${bootstrap});`);
+  assert.equal(check(null,"explore",false),true);assert.equal(check({},null,false),true);
+  assert.equal(check({first_run:false,local_folders:[],plex_token:""},"explore",false),false);
+  assert.equal(check({first_run:false},"explore",true),true);
 });
 
 test("configured empty or failed sources retain configuration actions and useful retries, with loading distinct from empty",()=>{

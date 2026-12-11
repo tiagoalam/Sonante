@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 import React from "react";
 import * as jsx from "react/jsx-runtime";
 import ts from "typescript";
-import { sqliteFavoriteArtworkIdentity, localAlbumArtworkIdentity } from "../src/utils/favoriteArtwork.ts";
+import * as icons from "lucide-react";
+import { localAlbumForFavorite, sqliteFavoriteArtworkIdentity, localAlbumArtworkIdentity } from "../src/utils/favoriteArtwork.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const equalDeps = (left, right) => left && right && left.length === right.length && left.every((value, index) => Object.is(value, right[index]));
@@ -174,9 +175,52 @@ test("missing SQLite artwork keeps the fallback, while legacy Local artwork uses
 test("FavoritesView passes exact SQLite identity and keeps Plex artwork on its existing path", () => {
   const view = readFileSync(path.join(root, "src/components/FavoritesView.tsx"), "utf8");
   const app = readFileSync(path.join(root, "src/App.tsx"), "utf8");
-  assert.match(view, /sqliteFavoriteArtworkIdentity\(favorite, sqliteBacked\)/);
-  assert.match(view, /FavoriteLocalArtwork favorite=\{fav\} album=\{sqliteAlbumForFavorite\(fav\)\}/);
-  assert.match(view, /fav\.source === "plex" && fav\.plex_image \? \(/);
+  const exports = {};
+  const FavoriteLocalArtwork = () => null, PlexImage = () => null;
+  const item = album(), local = favorite(item);
+  const sameIdOtherLocator = { ...item, folder_path: "sqlite-album://sqlite:8:other" };
+  const plex = { ...local, source: "plex", plex_image: { path: "/fixture/plex-cover" } };
+  let cursor = 0, tab = "local";
+  const rows = [local, plex];
+  const react = { ...React, useState: initial => {
+    const i = cursor++;
+    return [i === 0 ? rows : i === 1 ? tab : i === 5 ? false : typeof initial === "function" ? initial() : initial, () => {}];
+  }, useMemo: fn => fn(), useRef: value => ({ current: value }), useEffect() {} };
+  const dependencies = {
+    react: { ...react, default: react, __esModule: true }, "react/jsx-runtime": jsx,
+    "lucide-react": icons, "react-i18next": { useTranslation: () => ({ t: key => key }) },
+    "../utils/musicSources": { MUSIC_SOURCES: ["local", "plex"], sourceEnabled: () => true },
+    "./TrackSelection": { useTrackSelection: () => ({}) },
+    "./QueueInsertionMenu": { useQueueInsertion: () => ({ trigger: () => null }) },
+    "../utils/usePlaybackAttempt": { usePlaybackAttempt: () => ({}) },
+    "../utils/favoriteArtwork": { localAlbumForFavorite },
+    "./FavoriteLocalArtwork": { FavoriteLocalArtwork }, "./PlexImage": { PlexImage },
+    "./LibrarySourceTabs": { LibrarySourceTabs: () => null },
+    "./PlaybackRequestNotice": { PlaybackRequestNotice: () => null },
+    "./PlaylistPickerModal": { PlaylistPickerModal: () => null },
+    "./deferredViews": { NavidromeView: () => null },
+    "../utils/frontendDiagnostics": { logError: assert.fail },
+    "../utils/favoriteTracks": {},
+    "../services/audio": { audioService: {} }, "../services/plex": { plexService: {} },
+    "../services/navidrome": { navidromeService: {} }, "../services/favorites": { favoritesService: {} },
+  };
+  const js = ts.transpileModule(view, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2020 } }).outputText;
+  new Function("require", "exports", js)(name => {
+    assert.ok(Object.hasOwn(dependencies, name), `Unexpected FavoritesView import: ${name}`);
+    return dependencies[name];
+  }, exports);
+  const render = localAlbums => {
+    cursor = 0;
+    return exports.FavoritesView({ config: {}, isPlaybackAvailable: false, sqliteBacked: true, localAlbums, sqliteArtworkReady: true });
+  };
+  let tree = render([sameIdOtherLocator, item]);
+  assert.equal(nodes(tree, node => node.type === FavoriteLocalArtwork)[0].props.album, item);
+  tree = render([sameIdOtherLocator]);
+  assert.equal(nodes(tree, node => node.type === FavoriteLocalArtwork)[0].props.album, null);
+  tab = "plex";
+  tree = render([item]);
+  assert.equal(nodes(tree, node => node.type === FavoriteLocalArtwork).length, 0);
+  assert.equal(nodes(tree, node => node.type === PlexImage)[0].props.image, plex.plex_image);
   assert.match(app, /localAlbums=\{sqliteMode \? localCatalog\.albums : undefined\}/);
   assert.match(app, /sqliteArtworkReady=\{sqliteMode && sqliteSourcesLoaded && localCatalog\.loaded/);
 });

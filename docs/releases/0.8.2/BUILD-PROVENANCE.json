@@ -1,0 +1,154 @@
+{
+  "schema": 1,
+  "release": "0.8.2",
+  "targets": {
+    "arch-x86_64": {
+      "package": {
+        "filename": "sonante-0.8.2-1-x86_64.pkg.tar.zst",
+        "size_bytes": 109425463,
+        "sha256": "a66d00bfa7e08515ce488cdebeb50cbb5dcd61f16a5a0aa7925536d637cc4919"
+      },
+      "source": {
+        "commit": "bd89b1c45f5ae5c5a291de07bfccd67c6a683473",
+        "url": "https://github.com/tiagoalam/Sonante/commit/bd89b1c45f5ae5c5a291de07bfccd67c6a683473",
+        "public_branch_at_preparation": "test/jammy-0.8.2-images"
+      },
+      "application_sha256": "583cad36924c111f033224f174d0553a6db7cd09e511584dd821e00759fb2b87",
+      "probe_sha256": "f8cd40df50f7b4ba227bf2c2032db516a1b25f78cdbee5e2c9370391ded1876d",
+      "engines_sha256": {
+        "camilladsp": "820dc36491dfffb6ccf02afe1b804add6968095bf5e649918c5d523fdabfeb85",
+        "mpd-direct": "63b9906909ee2781860c2f8acbe29b527351a28d22bed89065ba942447efdacc",
+        "mpd-eq": "55da6c03c4907261815ed40046a195be5e847e9a068bcdc6ff97d6443b0bac74"
+      },
+      "manifest_sha256": "4a1ade72cbb4bb83193d2aaac56b82b85fb5c6c2d3342fea5c439b4363c92918",
+      "receipt_sha256": "c11c65417951f56635f0d84be9555685e4f8d32e51c2b4374b31e065e51f6f49",
+      "phase_a": {
+        "workflow_run_id": 48663983992,
+        "artifact_id": 16465059189,
+        "build_image": "ghcr.io/tiagoalam/sonante-arch-x86_64-build@sha256:e18c9e79b36c32410cfd8e29155ae513dc27e498667e9a93027e4509c1a5fd31"
+      },
+      "phase_b": {
+        "workflow_run_id": 48673326891,
+        "artifact_id": 16468462448,
+        "conclusion": "success"
+      },
+      "sources_and_notices": {
+        "sonante-0.8.2-runtime-sources.tar.zst": "a05898e2abb647b3977a80ea4d49b61f8bfff53f6c5b3445fb4fb53c30239538",
+        "sonante-runtime-third-party-copyrights.txt": "5d5dfc1147671f5259056d6c31e822da673c141c3976d18a30efd40c28156d98"
+      }
+    },
+    "deb-amd64": {
+      "package": {
+        "filename": "sonante_0.8.2-1_amd64.deb",
+        "size_bytes": 96770246,
+        "sha256": "8fd2a612d57df423947a8604a011acf0c04001e4a4d1785f914587615dd03a4f"
+      },
+      "source": {
+        "commit": "8014fcbd0d95991dfa5526115f0d038823c3d683",
+        "url": "https://github.com/tiagoalam/Sonante/commit/8014fcbd0d95991dfa5526115f0d038823c3d683",
+        "public_branch_at_preparation": "test/jammy-0.8.2-images"
+      },
+      "application_sha256": "d029942e86f9e67eefaa4e18082c124e625519083be20f1f64a7f45b0376e85a",
+      "probe_sha256": "1ff3cce20bf8216434a5581039f10d0da43a39e08b61ee436f6514fe96b6bdb6",
+      "engines_sha256": {
+        "camilladsp": "820dc36491dfffb6ccf02afe1b804add6968095bf5e649918c5d523fdabfeb85",
+        "mpd-direct": "63b9906909ee2781860c2f8acbe29b527351a28d22bed89065ba942447efdacc",
+        "mpd-eq": "55da6c03c4907261815ed40046a195be5e847e9a068bcdc6ff97d6443b0bac74"
+      },
+      "manifest_sha256": "59c3c4158331cdd13a54a4963b4659249d3c66b6546df710554773346e33d0c6",
+      "receipt_sha256": "e0cbc55b6363021c1c24200dd7e71235b06f0fcf2902bd6a3bf000ab72a58b92",
+      "phase_a": {
+        "workflow_run_id": 48668790749,
+        "artifact_id": 16465979796,
+        "build_image": "ghcr.io/tiagoalam/sonante-jammy-amd64-build@sha256:6f59317ec76e14c2baa5a41045bcfaba535ff8f21bbff9b7557462237f800ef5"
+      },
+      "phase_b": {
+        "workflow_run_id": 48679790850,
+        "artifact_id": 16471217686,
+        "conclusion": "success"
+      },
+      "sources_and_notices": {
+        "sonante-0.8.2-runtime-sources.tar.zst": "a05898e2abb647b3977a80ea4d49b61f8bfff53f6c5b3445fb4fb53c30239538",
+        "sonante-runtime-third-party-copyrights.txt": "5d5dfc1147671f5259056d6c31e822da673c141c3976d18a30efd40c28156d98"
+      }
+    },
+    "deb-arm64": {
+      "package": {
+        "filename": "sonante_0.8.2-2_arm64.deb",
+        "size_bytes": 43965424,
+        "sha256": "0b220cde7030259ecd53205e1f5713b81d3ccb19bc54578e3ff2b61bf01e70a8"
+      },
+      "source": {
+        "commit": "d6d8e201eea66cf52c863caa8e9b4518060a4378",
+        "url": "https://github.com/tiagoalam/Sonante/commit/d6d8e201eea66cf52c863caa8e9b4518060a4378",
+        "public_branch_at_preparation": "test/jammy-0.8.2-images"
+      },
+      "application_sha256": "4a5e299f1fe082dc122526d361419dc46f06a2e32f14dc0ac25c9a6533ac434f",
+      "probe_sha256": "b3f4d5f105c6c47e8d086b64f812ae0695314834604fadf8476fd910d8615919",
+      "engines_sha256": {
+        "camilladsp": "9ef7245210ed3155afa06754f97aff15be56b8f53d15e4381a9a9fb47291c488",
+        "mpd-direct": "4a9c83261d16d97823c37cf1dfc5fdac42137e77b18947d9dc410ec2db110c5a",
+        "mpd-eq": "6dffe4d120833581ff0b5a4ec14019a60c0b43c725a209b6c7bd4e70ad6e6019"
+      },
+      "manifest_sha256": "99956a01a0ca549fbce8360ea452d273eb18204c656c489535930d01cfe6978d",
+      "receipt_sha256": "9ecb3cf20c7de1d5044c0d0848f9ba4dfad7769c46aa2d7e88b4de3e0981c92b",
+      "phase_a": {
+        "workflow_run_id": 48654593833,
+        "artifact_id": 16461771328,
+        "build_image": "ghcr.io/tiagoalam/sonante-deb-arm64-build@sha256:7b8b05849d6520a6c6f5beead968a492512ef8af930b4fe4679c7e927e78cce9"
+      },
+      "phase_b": {
+        "workflow_run_id": 48659925969,
+        "artifact_id": 16461134168,
+        "conclusion": "success"
+      },
+      "sources_and_notices": {
+        "sonante-0.8.2-runtime-sources.tar.zst": "a05898e2abb647b3977a80ea4d49b61f8bfff53f6c5b3445fb4fb53c30239538",
+        "sonante-runtime-third-party-copyrights.txt": "5d5dfc1147671f5259056d6c31e822da673c141c3976d18a30efd40c28156d98"
+      }
+    },
+    "rpm-x86_64": {
+      "package": {
+        "filename": "sonante-0.8.2-1.x86_64.rpm",
+        "size_bytes": 88244433,
+        "sha256": "61f4840a1c84beebf64dd53b0963584c61a96dfa99200c987e1edebd5ba779b4"
+      },
+      "source": {
+        "commit": "c0b1969ec6e29ee64532e44037383229d0a9095f",
+        "url": "https://github.com/tiagoalam/Sonante/commit/c0b1969ec6e29ee64532e44037383229d0a9095f",
+        "public_branch_at_preparation": "test/linux-0.8.2-rpm-ci-distribution-30"
+      },
+      "application_sha256": "130ff4af12ea4270d7561b337284e72945ae7672d4442c68da1f5d2c56ccf5c5",
+      "probe_sha256": "f964f57055775300516960e4627cd9dbadd9108d29ac370c7ee6f592ee0523ea",
+      "engines_sha256": {
+        "camilladsp": "820dc36491dfffb6ccf02afe1b804add6968095bf5e649918c5d523fdabfeb85",
+        "mpd-direct": "63b9906909ee2781860c2f8acbe29b527351a28d22bed89065ba942447efdacc",
+        "mpd-eq": "55da6c03c4907261815ed40046a195be5e847e9a068bcdc6ff97d6443b0bac74"
+      },
+      "manifest_sha256": "9efc6ab7a92e7250657bb4864e290f9f84cc504bd6ec261eab96ded55556c027",
+      "receipt_sha256": "ecef62405051a7dcd21c15c263762e67ce09475d533980abb78a37be49c0457e",
+      "phase_a": {
+        "workflow_run_id": 48763720067,
+        "artifact_id": 16512747487,
+        "build_image": "ghcr.io/tiagoalam/sonante-jammy-amd64-build@sha256:6f59317ec76e14c2baa5a41045bcfaba535ff8f21bbff9b7557462237f800ef5"
+      },
+      "phase_b": {
+        "workflow_run_id": 48807274189,
+        "artifact_id": 16534604493,
+        "conclusion": "success"
+      },
+      "sources_and_notices": {
+        "fedora-compat-source-materials-20261020.3.tar.zst": "b6ed25e1c11614ab5e07c3112710f9309a1ad211a321d05220dc18c187880533",
+        "sonante-0.8.2-runtime-sources.tar.zst": "a05898e2abb647b3977a80ea4d49b61f8bfff53f6c5b3445fb4fb53c30239538",
+        "sonante-bzip2-copyright.txt": "832ed535ff3c3d025a8d2348eb1b697b89addcf2eaadbc17650262040b9145e2",
+        "sonante-runtime-third-party-copyrights.txt": "5d5dfc1147671f5259056d6c31e822da673c141c3976d18a30efd40c28156d98"
+      }
+    }
+  },
+  "shared_materials": {
+    "sonante-0.8.2-runtime-sources.tar.zst": "a05898e2abb647b3977a80ea4d49b61f8bfff53f6c5b3445fb4fb53c30239538",
+    "sonante-runtime-third-party-copyrights.txt": "5d5dfc1147671f5259056d6c31e822da673c141c3976d18a30efd40c28156d98",
+    "fedora-compat-source-materials-20261020.3.tar.zst": "b6ed25e1c11614ab5e07c3112710f9309a1ad211a321d05220dc18c187880533",
+    "sonante-bzip2-copyright.txt": "832ed535ff3c3d025a8d2348eb1b697b89addcf2eaadbc17650262040b9145e2"
+  }
+}

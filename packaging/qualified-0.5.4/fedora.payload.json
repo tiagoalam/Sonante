@@ -480,14 +480,14 @@
     "bytes": 72048
   },
   "usr/lib/sonante/runtimes/v1/manifest.json": {
-    "sha256": "c93f1ac2dc06a8dcee5101858381efc265c3907e50dc2a334a11d293a21cf02f",
+    "sha256": "d6ac0c69f22c1c2dfba168a3cac208acc73962f01cbbb3eba666333bd17f5300",
     "mode": 420,
     "bytes": 17829
   },
   "usr/lib/sonante/runtimes/v1/mpd-direct": {
-    "sha256": "7bf2a6c96fad672ee6a056335c1b8054a71107975c637b76f549751b43d0d4b1",
+    "sha256": "63b9906909ee2781860c2f8acbe29b527351a28d22bed89065ba942447efdacc",
     "mode": 493,
-    "bytes": 60186832
+    "bytes": 59940640
   },
   "usr/lib/sonante/runtimes/v1/mpd-eq": {
     "sha256": "6b9cb9820c1704175af312377fae6f20ad80486f69ee17cd190bc6390bc1d5ff",
@@ -595,9 +595,9 @@
     "bytes": 94
   },
   "usr/share/doc/sonante/PRIVATE_RUNTIME_SOURCES.txt": {
-    "sha256": "4ea558b2e4ed38f5157e07254325c45889d9df533d8168827450023192a8e003",
+    "sha256": "1ae9e49933eaf8b65710d9f31ac1f97ec0b761acd662b4e3a60a886b91d0c2a9",
     "mode": 420,
-    "bytes": 2382
+    "bytes": 3077
   },
   "usr/share/doc/sonante/PRIVATE_TEST_BUILD.txt": {
     "sha256": "bd9742228ee0ba82e8235e711971369456aae86d1d2d1ae3e739841e5da168b9",
@@ -620,9 +620,9 @@
     "bytes": 2229
   },
   "usr/share/doc/sonante/runtime-inventory.json": {
-    "sha256": "56d93c1eb86f9c6de10fcb236f1fca5f0483fb165edee3be16d5d5a350159f85",
+    "sha256": "a455948c3d844c98d67c7d817086ef035af61a001d3ea5484118650ac5e62969",
     "mode": 420,
-    "bytes": 5330
+    "bytes": 5002
   },
   "usr/share/icons/hicolor/128x128/apps/sonante.png": {
     "sha256": "f1b7ef439447b970089a9872c972b73f86faa5f205b35fecef2dcbc9d0686930",

@@ -27,6 +27,6 @@ test("EqualizerView exposes the sanitized operation/runtime diagnostic", () => {
   const source = readFileSync(new URL("../components/EqualizerView.tsx", import.meta.url), "utf8");
   assert.match(source, /equalizerErrorCode\(reason\)/);
   assert.match(source, /data-eq-diagnostic/);
-  assert.match(source, /error\?\?current\?\.error/);
+  assert.match(source, /error\?\?observationError/);
   assert.match(source, /data-eq-runtime-diagnostic/);
 });

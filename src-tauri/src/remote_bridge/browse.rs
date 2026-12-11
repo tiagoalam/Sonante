@@ -1,0 +1,394 @@
+use super::*;
+use serde_json::{json, Value};
+
+type Categories = Vec<(String, String, Option<u32>)>;
+
+#[derive(Default)]
+pub(super) struct CategoryIndex(Mutex<HashMap<String, String>>);
+
+impl CategoryIndex {
+    fn key(scope: &str, kind: &str, value: &str) -> String {
+        remote::digest(
+            &serde_json::to_vec(&("remote-category-v1", scope, kind, value)).unwrap_or_default(),
+        )
+    }
+
+    fn remember(&self, scope: &str, kind: &str, id: &str, label: &str) -> Result<String, String> {
+        // Legacy genre rows are strings. Bind their exact displayed label to
+        // the native key; artists use native identity even for duplicate names.
+        let value = if kind == "genre" { label } else { id };
+        let key = Self::key(scope, kind, value);
+        let mut map = self.0.lock().map_err(|_| "REMOTE_BUSY")?;
+        if map.len() >= 4096 && !map.contains_key(&key) {
+            if let Some(old) = map.keys().next().cloned() {
+                map.remove(&old);
+            }
+        }
+        map.insert(key.clone(), id.to_owned());
+        Ok(key)
+    }
+
+    fn resolve(&self, scope: &str, kind: &str, selection: &str) -> Result<String, String> {
+        let key = if kind == "genre" {
+            Self::key(scope, kind, selection)
+        } else {
+            selection.to_owned()
+        };
+        let map = self.0.lock().map_err(|_| "REMOTE_BUSY")?;
+        let id = map.get(&key).ok_or("REMOTE_CHANGED")?;
+        if kind == "artist" && Self::key(scope, kind, id) != key {
+            return Err("REMOTE_CHANGED".into());
+        }
+        Ok(id.clone())
+    }
+
+    pub(super) fn resolve_local_artist(
+        &self,
+        selection: &str,
+        requested_source: Option<&str>,
+    ) -> Result<(String, String), String> {
+        let id = self.0.lock().map_err(|_| "REMOTE_BUSY")?
+            .get(selection).cloned().ok_or("REMOTE_CHANGED")?;
+        let (source, normalized) = id.split_once('|').ok_or("REMOTE_CHANGED")?;
+        if !source.starts_with("sqlite-") || normalized.is_empty()
+            || requested_source.is_some_and(|requested| requested != source)
+            || Self::key(source, "artist", &id) != selection
+        {
+            return Err("REMOTE_CHANGED".into());
+        }
+        Ok((source.to_owned(), normalized.to_owned()))
+    }
+}
+
+pub(super) fn artist_hit(
+    media: &MediaState,
+    scope: &str,
+    id: &str,
+    name: &str,
+    count: Option<u32>,
+) -> Result<Value, String> {
+    Ok(
+        json!({"id":remember_artist(media, scope, id, name)?, "name":clean(name,256), "albumCount":count.unwrap_or(0)}),
+    )
+}
+
+pub(super) fn remember_artist(media: &MediaState, scope: &str, id: &str, name: &str) -> Result<String, String> {
+    let key = media.categories.remember(scope, "artist", id, name)?;
+    let mut refs = media.artist_refs.lock().map_err(|_| "REMOTE_BUSY")?;
+    if refs.len() >= 4096 && !refs.contains_key(&key) {
+        if let Some(old) = refs.keys().next().cloned() { refs.remove(&old); }
+    }
+    refs.insert(key.clone(), (scope.to_owned(), id.to_owned()));
+    Ok(key)
+}
+
+fn categories(
+    media: &MediaState,
+    scope: &str,
+    artist: bool,
+    page: (Categories, usize),
+    offset: usize,
+    limit: usize,
+) -> Result<Value, String> {
+    let (rows, total) = page;
+    let items = rows
+        .into_iter()
+        .map(|(id, name, count)| {
+            if artist {
+                artist_hit(media, scope, &id, &name, count)
+            } else {
+                media.categories.remember(scope, "genre", &id, &name)?;
+                Ok(json!(name))
+            }
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(json!({"items":items, "offset":offset, "limit":limit, "total":total}))
+}
+
+pub(super) fn plex_album_page(
+    media: &MediaState,
+    client: &plex::PlexClient,
+    server_id: &str,
+    section_id: &str,
+    source: &str,
+    offset: usize,
+    limit: usize,
+    artist: Option<&str>,
+    genre: Option<&str>,
+) -> Result<super::RemotePage<super::RemoteLibraryAlbum>, String> {
+    if artist.is_some() && genre.is_some() {
+        return Err("REMOTE_INVALID".into());
+    }
+    let filter = artist
+        .map(|value| ("artist", value))
+        .or_else(|| genre.map(|value| ("genre", value)));
+    let page = if let Some((kind, value)) = filter {
+        let id = media.categories.resolve(source, kind, value)?;
+        tauri::async_runtime::block_on(client.remote_filtered_albums(
+            server_id,
+            section_id,
+            kind == "artist",
+            &id,
+            offset,
+            limit,
+        ))?
+    } else {
+        tauri::async_runtime::block_on(client.get_albums_page(section_id, offset, limit))?
+    };
+    client.validate_remote_metadata(server_id, &page.albums)?;
+    let items = page
+        .albums
+        .iter()
+        .map(|album| super::remember_plex_album(media, album))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(super::RemotePage {
+        items,
+        total: page.total,
+        offset,
+        limit,
+    })
+}
+
+impl Adapter {
+    pub(super) fn provider_browse(
+        &self,
+        source: &str,
+        endpoint: &str,
+        offset: usize,
+        limit: usize,
+        artist: Option<&str>,
+        genre: Option<&str>,
+        current: &Guard,
+    ) -> Result<Value, String> {
+        let media = self.0.state::<MediaState>();
+        let listing = match endpoint {
+            "/api/v1/library/albums" => None,
+            "/api/v1/library/artists" => Some(true),
+            "/api/v1/library/genres" => Some(false),
+            _ => return Err("REMOTE_INVALID".into()),
+        };
+        if artist.is_some() && genre.is_some() {
+            return Err("REMOTE_INVALID".into());
+        }
+        let filter = artist
+            .map(|v| ("artist", v))
+            .or_else(|| genre.map(|v| ("genre", v)));
+        let (mut items, total) = if source == "navidrome" {
+            let (connection, account) =
+                navidrome_context(&self.0)?.ok_or("REMOTE_SOURCE_DISABLED")?;
+            if let Some(artists) = listing {
+                let page = tauri::async_runtime::block_on(navidrome::remote_categories(
+                    &connection,
+                    artists,
+                    offset,
+                    limit,
+                ))?;
+                return categories(&media, &connection, artists, page, offset, limit);
+            }
+            let Some((kind, value)) = filter else {
+                return navidrome_album_page(&self.0, &media, &connection, &account, offset, limit);
+            };
+            let id = media.categories.resolve(&connection, kind, value)?;
+            let (albums, total) =
+                tauri::async_runtime::block_on(navidrome::remote_filtered_albums(
+                    &connection,
+                    &id,
+                    kind == "artist",
+                    offset,
+                    limit,
+                ))?;
+            let items = albums
+                .iter()
+                .map(|album| {
+                    remember_navidrome_album(
+                        &media,
+                        &connection,
+                        &account,
+                        &navidrome::remote_data(&connection, album)?,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            (items, total)
+        } else {
+            let (client, section) = plex_source(&self.0, &media, source)?;
+            if let Some(artists) = listing {
+                let page = tauri::async_runtime::block_on(client.remote_categories(
+                    &section.server_id,
+                    &section.section_id,
+                    artists,
+                    offset,
+                    limit,
+                ))?;
+                return categories(&media, source, artists, page, offset, limit);
+            }
+            let mut page = plex_album_page(
+                &media,
+                &client,
+                &section.server_id,
+                &section.section_id,
+                source,
+                offset,
+                limit,
+                artist,
+                genre,
+            )?;
+            if !current() { return Err("REMOTE_CHANGED".into()); }
+            mark_remote_favorites(&self.0, &media, &mut page.items);
+            return Ok(serde_json::to_value(page).unwrap_or_default());
+        };
+        if !current() {
+            return Err("REMOTE_CHANGED".into());
+        }
+        mark_remote_favorites(&self.0, &media, &mut items);
+        Ok(json!(RemotePage {
+            items,
+            total,
+            offset,
+            limit
+        }))
+    }
+
+    pub(super) fn explore_added(&self, source: &str, current: &Guard) -> Result<Value, String> {
+        let media = self.0.state::<MediaState>();
+        let mut added = if source.starts_with("sqlite-") && music_sources::local() {
+            let albums = local_album_snapshot(&self.0, &media)?;
+            let mut recent = albums
+                .iter()
+                .filter(|album| album.source_id.as_deref() == Some(source))
+                .filter_map(|album| {
+                    Some((
+                        crate::smart_playlists::local_added(album.added_at.as_deref())?,
+                        album,
+                    ))
+                })
+                .collect::<Vec<_>>();
+            recent.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+            recent
+                .into_iter()
+                .take(18)
+                .map(|(_, album)| project_album(&media, album))
+                .collect::<Result<Vec<_>, _>>()?
+        } else if source.starts_with("plex-") {
+            let (client, section) = plex_source(&self.0, &media, source)?;
+            let recent = tauri::async_runtime::block_on(client.get_discover_recent(
+                &section.server_id,
+                &section.section_id,
+                "en",
+                20,
+            ))?;
+            recent
+                .items
+                .iter()
+                .filter(|item| item.kind == "album" && item.added_at.is_some())
+                .filter_map(|item| item.album.as_ref())
+                .take(18)
+                .map(|album| remember_plex_album(&media, album))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            return Err("REMOTE_SOURCE_DISABLED".into());
+        };
+        if !current() {
+            return Err("REMOTE_CHANGED".into());
+        }
+        mark_remote_favorites(&self.0, &media, &mut added);
+        Ok(json!({"suggested":[],"added":added}))
+    }
+}
+
+pub(super) fn signal_path(snapshot: &MpdStatusSnapshot) -> Option<Value> {
+    if snapshot.health != MpdHealth::Available {
+        return None;
+    }
+    let playback = snapshot
+        .playback
+        .as_ref()
+        .filter(|p| p.snapshot_consistent && p.playback_error.is_none() && p.state == "play")?;
+    let mut stages = serde_json::Map::new();
+    if !playback.audio_format.trim().is_empty() {
+        stages.insert(
+            "inputFormat".into(),
+            json!(clean(&playback.audio_format, 100)),
+        );
+    }
+    if let Some(transport) = playback
+        .processing
+        .as_ref()
+        .and_then(|p| p.transport.as_ref())
+    {
+        stages.insert("transport".into(), json!(transport));
+    }
+    if let Some(route) = snapshot
+        .audio_route
+        .as_ref()
+        .filter(|p| p.operation == audio_route::RouteOperationState::Stable)
+        .and_then(|p| p.route.as_ref())
+        .filter(|r| r.state == audio_route::AudioRouteState::Confirmed)
+        .and_then(|r| r.confirmed.as_ref())
+    {
+        stages.insert("confirmedAccess".into(), json!(route.access));
+        stages.insert(
+            "confirmedDestination".into(),
+            json!(match route.destination {
+                audio_route::AudioDestination::SystemDefault => "system_default",
+                _ => "device",
+            }),
+        );
+    }
+    if snapshot
+        .shared_dsp
+        .as_ref()
+        .is_some_and(|dsp| dsp.verified && dsp.in_path == Some(true))
+    {
+        stages.insert("equalizer".into(), json!(true));
+    }
+    if let Some(alsa_observation::Observation::Observed {
+        format,
+        rate,
+        channels,
+        ..
+    }) = &snapshot.output_observation
+    {
+        stages.insert(
+            "output".into(),
+            json!({"format":clean(format,32),"rate":rate,"channels":channels}),
+        );
+    }
+    (!stages.is_empty()).then_some(Value::Object(stages))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_artist_tokens_bind_catalog_identity_and_source_scope() {
+        let media = MediaState::default();
+        let first = artist_hit(&media, "sqlite-2", "sqlite-2|artist name", "Artist Name", Some(3)).unwrap();
+        let second = artist_hit(&media, "sqlite-9", "sqlite-9|artist name", "Artist Name", Some(4)).unwrap();
+        let first_id = first["id"].as_str().unwrap();
+        let second_id = second["id"].as_str().unwrap();
+        assert_ne!(first_id, second_id);
+        assert_eq!(media.categories.resolve_local_artist(first_id, None).unwrap(), ("sqlite-2".into(), "artist name".into()));
+        assert!(media.categories.resolve_local_artist(first_id, Some("sqlite-9")).is_err());
+        assert!(media.categories.resolve_local_artist("Artist Name", None).is_err());
+        let first_source = media.artist_refs.lock().unwrap().get(first_id).cloned().unwrap();
+        assert_eq!(first_source, ("sqlite-2".into(), "sqlite-2|artist name".into()));
+    }
+
+    #[test]
+    fn plex_artist_references_bind_native_identity_and_server_library_scope() {
+        let media = MediaState::default();
+        let first_source = super::super::plex_source_key("server_01", "7");
+        let second_source = super::super::plex_source_key("server_01", "9");
+        let first = remember_artist(&media, &first_source, "101", "Homonymous artist").unwrap();
+        let second = remember_artist(&media, &second_source, "202", "Homonymous artist").unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(media.categories.resolve(&first_source, "artist", &first).unwrap(), "101");
+        assert_eq!(media.categories.resolve(&second_source, "artist", &second).unwrap(), "202");
+        assert_eq!(media.artist_refs.lock().unwrap().get(&first), Some(&(first_source.clone(), "101".into())));
+        assert_eq!(media.artist_refs.lock().unwrap().get(&second), Some(&(second_source.clone(), "202".into())));
+        assert!(media.categories.resolve(&second_source, "artist", &first).is_err());
+        assert!(media.categories.resolve(&first_source, "artist", "Homonymous artist").is_err());
+    }
+}

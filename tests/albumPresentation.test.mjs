@@ -34,7 +34,8 @@ test('catalog uses the existing virtual grid or list, preserves album objects an
  const Catalog=compile('AlbumCatalog',{react:hooks,'react/jsx-runtime':jsx,'./VirtualAlbumGrid':{VirtualAlbumGrid:Grid},'./VirtualList':{VirtualList:List},'./AlbumCarousel':{AlbumCarousel:Carousel},'../utils/albumPresentation':model});
  const items=[{id:'opaque-source/album'}],props={items,getItemKey:album=>album.id,renderItem:()=>null,scrollContainer:{},resetKey:'same'};
  const paint=(layout,coverSize='medium')=>{cursor=0;const tree=Catalog({...props,presentation:{layout,coverSize}},null);effects.splice(0).forEach(fn=>fn());return tree};
- let tree=paint('grid');assert.equal(tree.type,Grid);assert.equal(tree.props.minimumCardWidth,170);assert.equal(tree.props.items,items);
+ let tree=paint('grid');assert.equal(tree.type,Grid);assert.equal(tree.props.minimumCardWidth,170);assert.equal(tree.props.items,items);assert.equal(tree.props.diagnosticMode,undefined);
+ cursor=0;tree=Catalog({...props,presentation:{layout:'grid',coverSize:'medium'},diagnosticMode:'persisted'},null);assert.equal(tree.type,Grid);assert.equal(tree.props.diagnosticMode,'persisted');
  const scroll=[];slots[0].current={scrollToIndex:index=>scroll.push(index)};tree=paint('list');assert.equal(tree.type,List);assert.equal(tree.props.rowHeight,80);assert.equal(tree.props.items[0],items[0]);handle.scrollToIndex(9);assert.deepEqual(scroll,[0,9]);
  tree=paint('details');assert.equal(tree.type,List);assert.equal(tree.props.rowHeight,96);tree=paint('carousel');assert.equal(tree.type,Carousel);tree=paint('shelf');assert.equal(tree.type,Grid);assert.equal(tree.props.shelf,true);tree=paint('grid','large');assert.equal(tree.props.minimumCardWidth,230);
 });

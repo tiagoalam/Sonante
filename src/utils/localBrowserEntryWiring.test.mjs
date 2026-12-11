@@ -11,7 +11,7 @@ test("all Local album detail routes use the required catalog-context entry", () 
   const search = source("../components/UnifiedSearchView.tsx");
 
   assert.match(app, /const localBrowserCatalogContext: LocalBrowserCatalogContext = \{[\s\S]*?sqliteBacked: sqliteMode,[\s\S]*?sqliteSources,[\s\S]*?onSqliteVerifySource: verifySqliteSource/);
-  assert.equal((app.match(/<LocalBrowserEntry catalogContext=\{localBrowserCatalogContext\}/g) ?? []).length, 3,
+  assert.equal((app.match(/<LocalBrowserEntry\b(?=[^>]*\bcatalogContext=\{localBrowserCatalogContext\})[^>]*>/g) ?? []).length, 3,
     "main Local, player navigation, and Explore detail share the Local catalog state");
   assert.match(app, /localBrowserCatalogContext=\{localBrowserCatalogContext\}/g);
   assert.match(history, /<LocalBrowserEntry catalogContext=\{localBrowserCatalogContext\} initialAlbumId=\{currentDetail\.local\}/);

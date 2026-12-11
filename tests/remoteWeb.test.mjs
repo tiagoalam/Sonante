@@ -1,39 +1,183 @@
-import test from 'node:test';
-import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import {createRemoteClient,stateFrame,queuePage,queuePresentationState,seconds,deviceLabel,createArtworkLoader,createQueueArtworkLoader} from '../src-tauri/remote-web/app.js';
-test('remote pairing guidance points to Network and Services in both language fallbacks',()=>{const html=readFileSync(new URL('../src-tauri/remote-web/index.html',import.meta.url),'utf8'),app=readFileSync(new URL('../src-tauri/remote-web/app.js',import.meta.url),'utf8'),copy=`${html}\n${app}`;assert.doesNotMatch(copy,/Preferências → Geral|Preferences → General/);assert.match(copy,/Preferências → Rede e serviços → Controle remoto/);assert.match(copy,/Preferences → Network & Services → Remote control/) });
-const frame=()=>({schema:1,available:true,state:'play',elapsed:12,duration:180,media:'a'.repeat(64),title:'Song',artist:'Artist',album:'Album',source:'Local',audio_format:'48000:24:2',index:0,volume:40,muted:false,volume_writable:true});
-test('remote web client uses same-origin bearer headers, never URL credentials or browser cookies',async()=>{const calls=[],client=createRemoteClient(async(path,options)=>{calls.push([path,options]);return{ok:true,json:async()=>frame()}});client.setToken('a'.repeat(64));assert.equal(stateFrame(await client.request('/api/v1/state')).title,'Song');assert.equal(calls[0][0],'/api/v1/state');assert.equal(calls[0][1].headers.Authorization,`Bearer ${'a'.repeat(64)}`);assert.equal(calls[0][1].credentials,'omit');assert.equal(calls[0][1].redirect,'error');assert.equal(calls[0][1].cache,'no-store');client.close()});
-test('pairing and mutations send bounded JSON; a failed command is never automatically retried',async()=>{const calls=[],client=createRemoteClient(async(path,options)=>{calls.push([path,options]);return{ok:false,status:409,json:async()=>({error:'changed',private:'must not display'})}});await assert.rejects(client.request('/api/v1/control',{request_id:'fixture-id',command:{action:'next',media:'a'.repeat(64)}}),e=>e.code==='changed'&&!e.message.includes('private'));assert.equal(calls.length,1);assert.equal(calls[0][1].method,'POST');assert.equal(calls[0][1].headers['Content-Type'],'application/json');client.close()});
-test('remote client refuses arbitrary paths and maps private or malformed errors to safe messages',async()=>{let calls=0;const client=createRemoteClient(async()=>{calls++;return{ok:false,status:500,json:async()=>({error:'private/path?token=secret'})}});await assert.rejects(client.request('http://other/private'),e=>e.code==='invalid');assert.equal(calls,0);await assert.rejects(client.request('/api/v1/state'),e=>e.code==='unavailable'&&!e.message.includes('secret'));client.close()});
-test('revoked credentials are actionable; leaving aborts outstanding requests and prevents new ones',async()=>{let signal;const client=createRemoteClient((_path,options)=>new Promise((_yes,no)=>{signal=options.signal;signal.addEventListener('abort',()=>no(new Error('aborted')))}));const pending=client.request('/api/v1/state');client.close();assert.equal(signal.aborted,true);await assert.rejects(pending,e=>e.code==='unavailable');await assert.rejects(client.request('/api/v1/state'),e=>e.code==='closed');const revoked=createRemoteClient(async()=>({ok:false,status:401,json:async()=>({error:'anything'})}));await assert.rejects(revoked.request('/api/v1/state'),e=>e.code==='unauthorized');revoked.close()});
-test('raster artwork uses the same authenticated fetch and validated state cannot publish malformed media fields',async()=>{let path;const client=createRemoteClient(async value=>{path=value;return{ok:true,blob:async()=>new Blob(['fixture'],{type:'image/png'})}});const blob=await client.request('/api/v1/artwork/'+'a'.repeat(64));assert.equal(blob.type,'image/png');assert.ok(!path.includes('token'));for(const change of [{volume:101},{elapsed:NaN},{media:'http://private/'},{available:'yes'},{index:-1},{title:'x'.repeat(3000)}])assert.throws(()=>stateFrame({...frame(),...change}),e=>e.code==='unavailable');assert.equal(seconds(90),'1:30');assert.equal(seconds(NaN),'0:00');client.close()});
-test('queue artwork uses the authenticated opaque endpoint and a failure remains isolated from queue metadata',async()=>{let seen;const client=createRemoteClient(async(path,options)=>{seen={path,options};return{ok:true,blob:async()=>new Blob(['cover'],{type:'image/jpeg'})}});client.setToken('b'.repeat(64));const image=await client.request('/api/v1/queue-artwork/'+'c'.repeat(64));assert.equal(image.type,'image/jpeg');assert.equal(seen.options.headers.Authorization,`Bearer ${'b'.repeat(64)}`);assert.equal(seen.options.headers.Accept,'image/png,image/jpeg,image/webp');assert.ok(!seen.path.includes('token'));const page=queuePage({revision:'q1:'+'d'.repeat(64),total:12,offset:0,tracks:Array.from({length:12},(_,i)=>({index:i,title:`Track ${i}`,artist:'Artist',album:'Album',duration:90,artwork:i===4?'c'.repeat(64):null}))});assert.equal(page.tracks.length,12);assert.equal(page.tracks[4].artwork,'c'.repeat(64));client.close()});
-test('queue paging validates the opaque remote revision, artwork keys, total, exact positions and forward progress',()=>{const page={revision:'q1:'+'a'.repeat(64),offset:0,total:1,tracks:[{index:0,title:'Song',artist:'Artist',album:'Album',duration:120,artwork:'b'.repeat(64)}]};assert.equal(queuePage(page).tracks[0].title,'Song');for(const change of [{revision:'obsolete'},{tracks:[]},{tracks:[{...page.tracks[0],index:1}]},{total:0},{tracks:[{...page.tracks[0],duration:NaN}]},{tracks:[{...page.tracks[0],artwork:'http://private/cover'}]}])assert.throws(()=>queuePage({...page,...change}),e=>e.code==='unavailable')});
-test('queue view distinguishes loading, a valid empty queue and HTTP failure without inventing a zero count',()=>{assert.equal(queuePresentationState('loading',null,0),'loading');assert.equal(queuePresentationState('ready',null,0),'empty');assert.equal(queuePresentationState('loading','unavailable',0),'error');assert.equal(queuePresentationState('ready',null,12),'ready');assert.equal(queuePresentationState('ready','unavailable',12),'error');});
-test('an unavailable queue cover does not change a successfully loaded twelve-track queue',async()=>{const client=createRemoteClient(async()=>({ok:false,status:404,json:async()=>({error:'artwork_missing'})}));client.setToken('e'.repeat(64));const tracks=Array.from({length:12},(_,index)=>({index,title:`Track ${index}`,artist:'Artist',album:'Album',duration:60}));assert.equal(queuePage({revision:'q1:'+'f'.repeat(64),total:12,offset:0,tracks}).tracks.length,12);await assert.rejects(client.request('/api/v1/queue-artwork/'+'1'.repeat(64)),error=>error.code==='artwork_missing');assert.equal(queuePresentationState('ready',null,12),'ready');client.close()});
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import ts from "typescript";
 
-test('remote queue retries a transient per-track artwork failure while retaining twelve rows and capping concurrency at three',async()=>{
- const keys=Array.from({length:12},(_,i)=>`${i.toString(16).padStart(2,'0')}${'a'.repeat(62)}`),images=keys.map(()=>({src:''})),attempts=new Map(),timers=[],urls=[];let active=0,maxActive=0;
- const loader=createQueueArtworkLoader(async key=>{active++;maxActive=Math.max(maxActive,active);const attempt=(attempts.get(key)||0)+1;attempts.set(key,attempt);await Promise.resolve();active--;if(key===keys[4]&&attempt===1)throw Error('temporary 503');return new Blob(['same synthetic album artwork'],{type:'image/jpeg'});},{retryDelays:[1,2],createURL:()=>{const url=`blob:fixture-${urls.length}`;urls.push(url);return url;},revokeURL:url=>urls.splice(urls.indexOf(url),1),schedule:fn=>{timers.push(fn);return fn;},cancel:fn=>{const index=timers.indexOf(fn);if(index>=0)timers.splice(index,1);}});
- keys.forEach((key,index)=>{loader.attach(key,images[index]);loader.request(key,images[index]);});
- const flush=async()=>{for(let i=0;i<30;i++)await Promise.resolve()};
- for(let round=0;round<5;round++){await flush();const retry=timers.splice(0);retry.forEach(run=>run());}
- await flush();
- assert.equal(queuePage({revision:'q1:'+'9'.repeat(64),offset:0,total:12,tracks:keys.map((artwork,index)=>({index,title:`Track ${index}`,artist:'Los Hermanos',album:'Fixture album',duration:180,artwork}))}).tracks.length,12);
- assert.ok(maxActive<=3);assert.equal(attempts.get(keys[4]),2,'a transient failure retries once and succeeds');assert.ok(images.every(image=>image.src.startsWith('blob:')),'all eligible tracks, including six same-album tracks, receive artwork');
- loader.retain(keys.slice(0,6));assert.equal(urls.length,6,'reordering or refreshing prunes artwork outside the retained page');loader.clear();assert.equal(urls.length,0);
+const appSource = readFileSync(new URL("../src-tauri/remote-web-ui/src/App.tsx", import.meta.url), "utf8");
+const styles = readFileSync(new URL("../src-tauri/remote-web-ui/src/styles.css", import.meta.url), "utf8");
+
+test("Remote pairing guidance uses the current desktop settings location in both locales", () => {
+  assert.match(appSource, /Preferences → Network & Services → Remote control/u);
+  assert.match(appSource, /Preferências → Rede e serviços → Controle remoto/u);
 });
 
-const flushArtwork=async()=>{for(let i=0;i<30;i++)await Promise.resolve()};
-test('suggested remote names describe the browser and device without reading a hostname',()=>{for(const [ua,pt,en] of [
- ['Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/123.0.0.0 Mobile Safari/537.36','Chrome no Android','Chrome on Android'],
- ['Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0','Firefox no Linux','Firefox on Linux'],
- ['Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1','Safari no iPhone','Safari on iPhone'],
- ['Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0','Edge no Windows','Edge on Windows'],
- ]){assert.equal(deviceLabel(ua,'pt-BR'),pt);assert.equal(deviceLabel(ua,'en'),en)}assert.equal(deviceLabel('','pt-BR'),'Navegador no dispositivo')});
-test('artwork retries transient absence through the existing poll, stops after success, and has a finite failure budget',async()=>{let clock=0,calls=0;const shown=[];const loader=createArtworkLoader(async()=>{if(++calls<3)throw Error('temporary');return new Blob(['png'],{type:'image/png'})},blob=>shown.push(blob),{now:()=>clock,delays:[10,20]});loader.update('a');await flushArtwork();loader.update('a');await flushArtwork();assert.equal(calls,1);clock=10;loader.update('a');await flushArtwork();clock=30;loader.update('a');await flushArtwork();assert.equal(calls,3);assert.ok(shown.at(-1) instanceof Blob);clock=1000;loader.update('a');await flushArtwork();assert.equal(calls,3);
- let failures=0;const failing=createArtworkLoader(async()=>{failures++;throw Error('missing')},()=>{},{now:()=>clock,delays:[1,2]});for(let i=0;i<8;i++){clock+=10;failing.update('a');await flushArtwork()}assert.equal(failures,3);failing.clear();loader.clear()});
-test('replacing a track aborts its cover and discards late artwork, while disconnect aborts the current cover',async()=>{const pending=[],shown=[];const loader=createArtworkLoader((key,signal)=>new Promise(resolve=>pending.push({key,signal,resolve})),(blob,key)=>shown.push([key,blob]));loader.update('old');await flushArtwork();loader.update('new');await flushArtwork();assert.equal(pending[0].signal.aborted,true);pending[0].resolve(new Blob(['old'],{type:'image/png'}));await flushArtwork();assert.ok(!shown.some(([key,blob])=>key==='old'&&blob));loader.clear();assert.equal(pending[1].signal.aborted,true);pending[1].resolve(new Blob(['new'],{type:'image/png'}));await flushArtwork();assert.equal(shown.at(-1)[0],'');assert.equal(shown.at(-1)[1],null)});
-test('a current-track cover that fails browser decoding becomes retryable without retrying transport commands',async()=>{let clock=0,calls=0;const loader=createArtworkLoader(async()=>{calls++;return new Blob(['bad'],{type:'image/png'})},()=>{},{now:()=>clock,delays:[1]});loader.update('a');await flushArtwork();loader.failed('obsolete');clock=1;loader.update('a');await flushArtwork();assert.equal(calls,1);loader.failed('a');clock=2;loader.update('a');await flushArtwork();assert.equal(calls,2);loader.clear()});
+const deviceNameStart = appSource.indexOf("function suggestedDeviceName");
+const deviceNameEnd = appSource.indexOf("\n\nfunction errorCode", deviceNameStart);
+assert.ok(deviceNameStart >= 0 && deviceNameEnd > deviceNameStart, "suggestedDeviceName remains a local, testable helper");
+const deviceNameModule = ts.transpileModule(
+  `type Locale = "en" | "pt-BR";\n${appSource.slice(deviceNameStart, deviceNameEnd)}\nexport { suggestedDeviceName };`,
+  { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const { suggestedDeviceName } = await import(
+  `data:text/javascript;base64,${Buffer.from(deviceNameModule).toString("base64")}`
+);
+
+test("suggested Remote device names use browser and platform labels without a hostname", () => {
+  for (const [agent, portuguese, english] of [
+    ["Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/123.0.0.0 Mobile Safari/537.36", "Chrome no Android", "Chrome on Android"],
+    ["Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0", "Firefox no Linux", "Firefox on Linux"],
+    ["Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1", "Safari no iPhone", "Safari on iPhone"],
+    ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0", "Edge no Windows", "Edge on Windows"],
+  ]) {
+    assert.equal(suggestedDeviceName(agent, "pt-BR"), portuguese);
+    assert.equal(suggestedDeviceName(agent, "en"), english);
+  }
+  assert.equal(suggestedDeviceName("", "pt-BR"), "Navegador no dispositivo");
+});
+
+test("Remote navigation keeps the primary destinations and exposes settings and audio", () => {
+  assert.match(appSource, /<nav className="bottom-nav"/u);
+  assert.match(appSource, /onClick=\{\(\) => setViewMode\("settings"\)\}/u);
+  assert.match(appSource, /audio: t\.signalPath/u);
+  assert.match(appSource, /setViewMode\("audio"\)/u);
+  assert.match(appSource, /<HomeDashboard[\s\S]*?searchTerm=\{searchTerm\}/u);
+  assert.doesNotMatch(appSource, /<footer className="app-footer">/u);
+});
+
+test("Home search preserves the all-local collection scope", () => {
+  assert.match(appSource, /searchSources\(/u);
+  assert.match(appSource, /searchTerm=\{searchTerm\}/u);
+  assert.match(appSource, /setViewMode\("search"\)/u);
+  assert.match(appSource, /group\.name/u);
+});
+
+test("Remote touch layout keeps navigation and the mini player in the viewport grid", () => {
+  assert.match(styles, /grid-template-rows:\s*auto minmax\(0,\s*1fr\) auto/u);
+  assert.match(appSource, /<footer className="remote-dock">[\s\S]*?<nav className="bottom-nav"/u);
+  assert.doesNotMatch(styles, /\.bottom-nav\s*\{[^}]*position:\s*fixed/u);
+  assert.doesNotMatch(styles, /\.mini-player\s*\{[^}]*position:\s*fixed/u);
+  assert.match(styles, /env\(safe-area-inset-bottom/u);
+  assert.match(styles, /\.bottom-nav button\s*\{[\s\S]*?min-height:\s*57px/u);
+  assert.match(styles, /\.home-search,[\s\S]*?min-height:\s*49px/u);
+  assert.doesNotMatch(styles, /overflow-x:\s*scroll/u);
+});
+
+test("album actions use one high-contrast overlay and artist links keep opaque identities", () => {
+  assert.match(appSource, /function AlbumCard\(/u);
+  assert.match(appSource, /className="cover-more"/u);
+  assert.match(styles, /\.cover-action\s*\{[\s\S]*?width:\s*48px;[\s\S]*?height:\s*48px;[\s\S]*?background:\s*transparent/u);
+  assert.match(styles, /\.cover-action::before[\s\S]*?inset:\s*7px;[\s\S]*?background:\s*rgb\(8 9 12 \/ 84%\)/u);
+  assert.match(appSource, /<Heart size=\{19\}/u);
+  assert.match(appSource, /<Ellipsis size=\{19\}/u);
+  assert.match(styles, /\.cover-more\s*\{[^}]*top:\s*4px/u);
+  assert.match(styles, /\.cover-more \.action-menu-items\s*\{[^}]*top:\s*52px/u);
+  assert.match(appSource, /\{ label: t\.openAlbum, run: onOpen \}/u);
+  assert.match(appSource, /label: t\.goToArtist/u);
+  assert.match(appSource, /album\.queueable !== false/u);
+  assert.match(appSource, /function ArtistPage\(/u);
+  assert.match(appSource, /sonante-remote-open-artist/u);
+  assert.match(appSource, /getCurrentNavigation\(media\)/u);
+  assert.match(appSource, /album\.artistRefs\?\.\[0\]/u);
+});
+
+test("collection tabs keep full labels in their own horizontal scroll area", () => {
+  assert.match(appSource, /\["albums", "artists", "genres", "folders", "years"\]/u);
+  assert.match(styles, /\.catalog-tabs\s*\{[^}]*overflow-x:\s*auto/u);
+  assert.match(styles, /\.catalog-tabs button\s*\{[^}]*flex:\s*0 0 auto;[^}]*white-space:\s*nowrap/u);
+  assert.match(styles, /\.catalog-tabs\s*\{[^}]*max-width:\s*100%;[^}]*min-width:\s*0/u);
+});
+
+test("SACD feedback uses the Remote request and confirmed media identity", () => {
+  const bridge = readFileSync(new URL("../src-tauri/src/remote_bridge.rs", import.meta.url), "utf8");
+  const http = readFileSync(new URL("../src-tauri/src/remote_http.rs", import.meta.url), "utf8");
+  assert.match(bridge, /preparation: remote_sacd_stereo_playable\(album\)\.then\(\|\| "sacd"/u);
+  assert.match(bridge, /expected_sacd_media_key\(track, play_index\)/u);
+  assert.match(http, /"accepted":true,"media":media/u);
+  assert.match(appSource, /\}, 400\)/u);
+  assert.match(appSource, /type: "snapshot"[\s\S]*?media: snapshot\.media[\s\S]*?available: snapshot\.available/u);
+  assert.match(appSource, /transitionSacdPlaybackFeedback/u);
+});
+
+test("Now Playing keeps opt-in development grid diagnostics and distinct presentations", () => {
+  assert.match(appSource, /sonante\.remote\.layoutDiagnostics/u);
+  assert.match(appSource, /import\.meta as ImportMeta & \{ env: \{ DEV: boolean \} \}\)\.env\.DEV/u);
+  assert.match(appSource, /sonanteRemoteLayoutDiagnostics/u);
+  assert.match(appSource, /gridTemplateColumns: style\.gridTemplateColumns, gridAutoColumns: style\.gridAutoColumns/u);
+  assert.doesNotMatch(appSource, /window\.innerWidth|copyNowPlayingLayout|layout-diagnostic-copy|ClipboardCopy/u);
+  assert.doesNotMatch(styles, /layout-diagnostic-copy/u);
+  assert.match(styles, /grid-template-columns:\s*minmax\(0,\s*1fr\)/u);
+  assert.match(styles, /\.app-shell > \.topbar,[\s\S]*?\.app-shell > \.main-content,[\s\S]*?\.app-shell > \.remote-dock\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/u);
+  assert.match(styles, /\.screen-heading \{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0/u);
+  assert.match(styles, /\.screen-heading h1 \{ flex:\s*1 1 0; \}/u);
+  assert.match(styles, /\.track-title-row h2 \{ flex:\s*1 1 0; min-width:\s*0/u);
+  assert.match(styles, /\.track-favorite \{ flex:\s*0 0 44px; width:\s*44px; min-height:\s*44px; \}/u);
+  assert.match(styles, /\.now-view\.layout-cover \.album-art \{ aspect-ratio: 1/u);
+  assert.match(styles, /\.now-view\.layout-poster \.art-slot::after/u);
+  assert.match(styles, /\.now-view\.layout-poster \.track-info \{[^}]*text-align:\s*left/u);
+  assert.match(styles, /\.timeline \{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)[^}]*min-width:\s*0/u);
+  assert.match(styles, /\.timeline > input\[type="range"\][\s\S]*?width:\s*100%;[\s\S]*?min-width:\s*0;[\s\S]*?max-width:\s*100%;[\s\S]*?margin:\s*0;[\s\S]*?padding:\s*0;/u);
+  assert.match(styles, /\.time-labels \{[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*max-width:\s*100%/u);
+  assert.match(styles, /\.now-view > \* \{ min-width:\s*0; max-width:\s*100%; box-sizing:\s*border-box; \}/u);
+  assert.match(styles, /\.controller\.now-controller \{[\s\S]*?grid-template-columns:\s*minmax\(0,\s*1fr\);[\s\S]*?min-width:\s*0;[\s\S]*?box-sizing:\s*border-box/u);
+  assert.match(styles, /\.transport \{[\s\S]*?width:\s*100%;[\s\S]*?min-width:\s*0;[\s\S]*?box-sizing:\s*border-box;[\s\S]*?padding-inline:\s*var\(--gutter\);/u);
+  assert.match(styles, /\.volume-control \{ width:\s*100%; min-width:\s*0; max-width:\s*100%; box-sizing:\s*border-box; \}/u);
+  assert.match(styles, /\.volume-control input \{ flex:\s*1 1 0; width:\s*0; min-width:\s*0; max-width:\s*100%/u);
+  assert.match(styles, /\.now-view\.layout-poster \.track-info \{[^}]*margin:\s*-36px 18px 0/u);
+  assert.match(styles, /\.now-view\.layout-cover \.art-slot \{ width:\s*min\(100%, clamp\(224px, 42dvh, 420px\)\)/u);
+});
+
+test("Now Playing layouts share an inset control region sized inside the viewport", () => {
+  assert.match(styles, /\.transport \{[\s\S]*?width:\s*100%;[\s\S]*?min-width:\s*0;[\s\S]*?max-width:\s*100%;[\s\S]*?box-sizing:\s*border-box;[\s\S]*?padding-inline:\s*var\(--gutter\);/u);
+  assert.doesNotMatch(styles, /\.now-view\.layout-(?:cover|poster) \.transport \{[^}]*margin-inline/u);
+  assert.match(styles, /\.now-view \{[\s\S]*?width:\s*100%;[\s\S]*?min-width:\s*0;[\s\S]*?max-width:\s*560px/u);
+  assert.match(styles, /\.now-view\.layout-poster \{[\s\S]*?width:\s*100%;[\s\S]*?max-width:\s*100%;/u);
+  assert.match(styles, /\.now-view\.layout-poster \.art-slot::after \{ position:\s*absolute; inset:\s*0/u);
+  assert.match(styles, /\.now-view\.layout-poster \.track-info \{[^}]*margin:\s*-36px 18px 0/u);
+  assert.equal((appSource.match(/function SeekSlider\(/gu) || []).length, 1, "both compositions use one seek component");
+  assert.equal((appSource.match(/<div className="transport">/gu) || []).length, 1, "both compositions use one transport component");
+});
+
+test("outer Remote grid children are constrained by its single explicit column", () => {
+  assert.match(styles, /\.app-shell\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);[^}]*grid-template-rows:\s*auto minmax\(0,\s*1fr\) auto/u);
+  assert.match(styles, /\.app-shell\.android-remote\s*\{[^}]*padding-top:\s*0/u);
+  assert.match(styles, /\.app-shell > \.topbar,[\s\S]*?\.app-shell > \.main-content,[\s\S]*?\.app-shell > \.remote-dock\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*box-sizing:\s*border-box/u);
+});
+
+test("Local collection library choices use one selector and scope folder browsing", () => {
+  const bridge = readFileSync(new URL("../src-tauri/src/remote_bridge.rs", import.meta.url), "utf8");
+  assert.match(appSource, /function LibrarySelector\(/u);
+  assert.match(appSource, /allLibraries:\s*"All libraries"/u);
+  assert.match(appSource, /allLibraries:\s*"Todas as bibliotecas"/u);
+  assert.match(appSource, /const localLibraries = sources\.filter\(\(item\) => item\.id\.startsWith\("sqlite-"\)\)/u);
+  assert.match(appSource, /includeAll[\s\S]*?allLabel=\{t\.allLibraries\}/u);
+  assert.match(appSource, /client\.getLocalFolders\(folderTrail\.at\(-1\)\?\.id, offset, signal, id\)/u);
+  assert.match(appSource, /client\.getLibraryAlbums\(id, albumOffset, signal/u);
+  assert.match(bridge, /validate_local_source_available\(&library, source_key\.as_deref\(\)\)/u);
+  assert.match(bridge, /validate_local_source_available\(&library, Some\(&source\)\)/u);
+});
+
+test("Remote source labels follow the Desktop Subsonic abstraction but retain Navidrome ids", () => {
+  const bridge = readFileSync(new URL("../src-tauri/src/remote_bridge.rs", import.meta.url), "utf8");
+  assert.match(appSource, /<h2>Subsonic<\/h2>/u);
+  assert.match(appSource, /No Subsonic favorites/u);
+  assert.doesNotMatch(appSource, /Navidrome favorites|favorite tracks in Navidrome|<h2>Navidrome/u);
+  assert.match(bridge, /"id":"navidrome","name":"Subsonic"/u);
+  assert.match(bridge, /source_name: Some\("Subsonic"\.into\(\)\)/u);
+});
+
+test("settings use one equipment row and one Signal Path row without a scrolling header overlap", () => {
+  assert.match(appSource, /row\(Server, t\.serverName[\s\S]*?setDialog\("connection"\)/u);
+  assert.doesNotMatch(appSource, /row\(Info, t\.connectionDetails/u);
+  assert.equal((appSource.match(/row\(AudioLines, t\.signalPath/g) || []).length, 1);
+  assert.doesNotMatch(appSource, /row\(AudioLines, t\.essentialAudio/u);
+  assert.match(appSource, /layout: "Player layout"/u);
+  assert.match(appSource, /layout: "Layout do player"/u);
+  assert.match(styles, /\.main-content\s*\{[^}]*overflow-y:\s*auto/u);
+  assert.doesNotMatch(styles, /\.topbar\s*\{[^}]*position:\s*(?:fixed|sticky)/u);
+});
+
+test("state restoration does not reset the Remote route and unauthorized state clears the session", () => {
+  assert.match(appSource, /setSnapshot\(next\);\s*setConnection\("connected"\)/u);
+  assert.match(appSource, /if \(code === "unauthorized"\) stopSession\(code\)/u);
+  assert.match(appSource, /stateFailureCount\.current >= 3|remoteConnectionFailureState\(stateFailureCount\.current\)/u);
+});
