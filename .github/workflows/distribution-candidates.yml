@@ -125,7 +125,13 @@ jobs:
           ' "$WORK/origin.json"
           source=$(jq -er '.head_sha | select(test("^[a-f0-9]{40}$"))' "$WORK/origin.json")
           git merge-base --is-ancestor "$source" HEAD
-          git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.2/redistribution.json'
+          # The reviewed RPM build predates a delivery-only workflow repair.
+          # No source or packaging script changes are allowed for that build.
+          if [[ "$TARGET" == rpm-x86_64 && "$BUILD_RUN" == 48763720067 && "$source" == c0b1969ec6e29ee64532e44037383229d0a9095f ]]; then
+            git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.2/redistribution.json' ':(exclude).github/workflows/distribution-candidates.yml'
+          else
+            git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.2/redistribution.json'
+          fi
           printf 'source=%s\n' "$source" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         if: inputs.phase == 'package'
@@ -142,6 +148,9 @@ jobs:
           BUILD_RUN: ${{ inputs.build_run }}
         run: |
           set -eu
+          if [[ "$TARGET" == rpm-x86_64 && "$BUILD_RUN" == 48763720067 && "$SOURCE" == c0b1969ec6e29ee64532e44037383229d0a9095f ]]; then
+            printf "%s  %s\n" e5bad5e803ce8c1e4e99eb1e48d6650a020b734158d21e0fe628b029cb0472f9 "$WORK/candidate.tar" | sha256sum -c
+          fi
           python3 scripts/ci-distribution.py unpack "$WORK/candidate.tar" "$WORK/candidate"
           [[ $(cat "$WORK/candidate/image.txt") == "$BUILD_IMAGE" ]]
           [[ $(cat "$WORK/candidate/run-id.txt") == "$BUILD_RUN" ]]
@@ -160,7 +169,7 @@ jobs:
           packages=(*.deb *.rpm *.pkg.tar.zst)
           [[ ${#packages[@]} -eq 1 ]]
           cp -- "${packages[@]}" "$WORK/installation-report.txt" "$WORK/delivery/"
-          python3 scripts/ci-distribution.py deliver-materials \
+          python3 "$GITHUB_WORKSPACE/scripts/ci-distribution.py" deliver-materials \
             "$WORK/candidate/materials/receipt.json" "$WORK/packages" "$WORK/delivery"
           cd "$WORK/delivery"
           sha256sum -- * > SHA256SUMS
