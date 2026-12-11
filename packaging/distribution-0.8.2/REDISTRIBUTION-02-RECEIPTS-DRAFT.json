@@ -39,16 +39,34 @@
       ]
     },
     "rpm-x86_64": {
+      "assembly_eligible": false,
+      "binaries": {
+        "camilladsp": "820dc36491dfffb6ccf02afe1b804add6968095bf5e649918c5d523fdabfeb85",
+        "mpd-direct": "63b9906909ee2781860c2f8acbe29b527351a28d22bed89065ba942447efdacc",
+        "mpd-eq": "55da6c03c4907261815ed40046a195be5e847e9a068bcdc6ff97d6443b0bac74"
+      },
+      "manifest_sha256": "9efc6ab7a92e7250657bb4864e290f9f84cc504bd6ec261eab96ded55556c027",
       "materials": {
+        "fedora-compat-source-materials-20261020.3.tar.zst": "b6ed25e1c11614ab5e07c3112710f9309a1ad211a321d05220dc18c187880533",
+        "sonante-bzip2-copyright.txt": "832ed535ff3c3d025a8d2348eb1b697b89addcf2eaadbc17650262040b9145e2",
         "sonante-0.8.2-runtime-sources.tar.zst": "a05898e2abb647b3977a80ea4d49b61f8bfff53f6c5b3445fb4fb53c30239538",
         "sonante-runtime-third-party-copyrights.txt": "5d5dfc1147671f5259056d6c31e822da673c141c3976d18a30efd40c28156d98"
       },
+      "missing_final_receipt_fields": [
+        "application_sha256",
+        "application_elf",
+        "fedora_baseline",
+        "rpm_requires"
+      ],
       "notices": [
+        "sonante-bzip2-copyright.txt",
         "sonante-runtime-third-party-copyrights.txt"
       ],
       "source_archives": [
-        "sonante-0.8.2-runtime-sources.tar.zst"
-      ]
+        "sonante-0.8.2-runtime-sources.tar.zst",
+        "fedora-compat-source-materials-20261020.3.tar.zst"
+      ],
+      "status": "DRAFT_NOT_APPROVED"
     }
   }
 }

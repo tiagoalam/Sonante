@@ -447,6 +447,9 @@ def main():
                               ('app', Path), ('probe', Path), ('commit', str)]),
         ('verify', verify, [('target', str), ('candidate', Path), ('source_commit', str)]),
         ('installed', lambda root: print(json.dumps(loader_report(root), indent=2)), [('root', Path)]),
+        ('deliver-materials', lambda receipt, packages, delivery:
+         distribution.copy_delivery_materials(receipt, packages, delivery, legacy),
+         [('receipt', Path), ('packages', Path), ('delivery', Path)]),
     ):
         command = commands.add_parser(name)
         command.set_defaults(function=function, names=[key for key, _ in arguments])

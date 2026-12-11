@@ -54,8 +54,12 @@ jobs:
           set -eu
           image_pin='^[a-zA-Z0-9./:_-]+@sha256:[0-9a-f]{64}$'
           [[ "$BUILD_IMAGE" =~ $image_pin ]]
-          if [[ "$PHASE" == package ]]; then
+          if [[ "$PHASE" == package || ( "$PHASE" == preflight-only && "$TARGET" == rpm-x86_64 ) ]]; then
             [[ "$TEST_IMAGE" =~ $image_pin && "$TEST_IMAGE" != "$BUILD_IMAGE" ]]
+          fi
+          if [[ "$PHASE" == preflight-only && "$TARGET" == rpm-x86_64 ]]; then
+            [[ "$BUILD_IMAGE" == 'ghcr.io/tiagoalam/sonante-jammy-amd64-build@sha256:6f59317ec76e14c2baa5a41045bcfaba535ff8f21bbff9b7557462237f800ef5' ]]
+            [[ "$TEST_IMAGE" == 'ghcr.io/tiagoalam/sonante-jammy-amd64-rpm-test@sha256:f3d91b932eaa1133feb1d5b1840ab68df908dc1ce380cbf5b62659b74cc65671' ]]
           fi
           mkdir -p "$WORK"
           df -h .
@@ -81,6 +85,35 @@ jobs:
             "$BUILD_IMAGE" "$GITHUB_RUN_ID"
           [[ "$PHASE" != preflight-only ]] || exit 0
           test -s "$WORK/candidate.tar"
+      - name: Verify RPM runtime in independent Fedora 44 image
+        if: inputs.phase == 'preflight-only' && inputs.target == 'rpm-x86_64'
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -v "$WORK:/work" -w /repo "$TEST_IMAGE" \
+            bash -euo pipefail -c '
+              . /etc/os-release
+              [[ $ID == fedora && $VERSION_ID == 44 && $(uname -m) == x86_64 ]]
+              dnf -y install curl python3 binutils tar
+              rpm=/work/sonante-0.7.4-1.x86_64.rpm
+              curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" \
+                --max-time 600 --max-filesize 200000000 --output "$rpm" \
+                https://github.com/tiagoalam/Sonante/releases/download/v0.7.4/sonante-0.7.4-1.x86_64.rpm
+              printf "%s  %s\n" ca53742ffa4911f97bcfe015251e75e93763defd91dc7a0b45baf5207640ee79 "$rpm" | sha256sum -c
+              dnf -y install "$rpm"
+              test "$(rpm -q --qf "%{VERSION}-%{RELEASE}.%{ARCH}" sonante)" = 0.7.4-1.x86_64
+              python3 scripts/ci-distribution.py preflight rpm-x86_64 /work/inputs /work/preflight-fedora44
+              runtime=/work/preflight-fedora44/staged/layout/usr/lib/sonante/runtimes/v1
+              printf "%s  %s\n" 54d16979912ab62282350dd2dc5dceb5b73b13e27bb02792087aff752d16f6e9 "$runtime/lib/libbz2.so.1.0" | sha256sum -c
+              ldd -r "$runtime/mpd-direct" | tee /work/mpd-direct-fedora44.ldd
+              ldd -r "$runtime/mpd-eq" | tee /work/mpd-eq-fedora44.ldd
+              LD_LIBRARY_PATH="$runtime/lib/camilla" ldd -r "$runtime/camilladsp" | tee /work/camilladsp-fedora44.ldd
+              ! grep -E "not found|undefined symbol" /work/mpd-direct-fedora44.ldd /work/mpd-eq-fedora44.ldd /work/camilladsp-fedora44.ldd
+              receipt=/work/preflight-fedora44/staged/materials/receipt.json
+              mkdir -p /work/material-delivery/packages
+              cp /work/inputs/materials/*.tar.zst /work/material-delivery/packages/
+              python3 scripts/ci-distribution.py deliver-materials "$receipt" \
+                /work/material-delivery/packages /work/material-delivery/delivery
+              (cd /work/material-delivery/delivery && sha256sum -- *)
+            '
       - uses: actions/upload-artifact@v4
         if: inputs.phase == 'build'
         with:
@@ -150,8 +183,9 @@ jobs:
           cd "$WORK/packages"
           packages=(*.deb *.rpm *.pkg.tar.zst)
           [[ ${#packages[@]} -eq 1 ]]
-          cp -- "${packages[@]}" sonante-0.8.2-runtime-sources.tar.zst \
-            "$WORK/installation-report.txt" "$WORK/delivery/"
+          cp -- "${packages[@]}" "$WORK/installation-report.txt" "$WORK/delivery/"
+          python3 scripts/ci-distribution.py deliver-materials \
+            "$WORK/candidate/materials/receipt.json" "$WORK/packages" "$WORK/delivery"
           cd "$WORK/delivery"
           sha256sum -- * > SHA256SUMS
       - uses: actions/upload-artifact@v4

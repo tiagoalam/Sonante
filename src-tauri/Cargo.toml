@@ -22,6 +22,7 @@ default = []
 # Ordinary builds use the public Sonante identity; development overlays remain isolated.
 experimental-package = []
 arch-runtime-profile = []
+rpm-runtime-profile = []
 # A release package must load embedded frontend assets through Tauri's app protocol.
 custom-protocol = ["tauri/custom-protocol"]
 # Disposable, x86_64 Linux-only profile for controlled CachyOS homologation.

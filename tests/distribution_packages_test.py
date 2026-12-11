@@ -97,6 +97,59 @@ class DistributionPackagesTest(unittest.TestCase):
                 self.assertEqual('lib/libnettle.so.8' in manifest['resources']['mpd-direct'],
                                  profile == 'arch')
 
+    def test_fedora_profile_isolated_and_pins_bzip_for_both_mpd_engines(self):
+        base_path = distribution.ROOT / 'packaging/distribution-0.8.2/x86_64.runtime.json'
+        base_bytes = base_path.read_bytes()
+        descriptor, manifest = distribution.runtime.descriptor('x86_64', 'fedora')
+        self.assertEqual(hashlib.sha256(descriptor).hexdigest(),
+                         '9efc6ab7a92e7250657bb4864e290f9f84cc504bd6ec261eab96ded55556c027')
+        self.assertEqual(base_path.read_bytes(), base_bytes)
+        base_manifest = json.loads(base_bytes)
+        self.assertEqual(manifest['distribution_profile'], 'fedora')
+        bzip = '54d16979912ab62282350dd2dc5dceb5b73b13e27bb02792087aff752d16f6e9'
+        for engine in ('mpd-direct', 'mpd-eq'):
+            self.assertEqual(manifest['resources'][engine]['lib/libbz2.so.1.0'], bzip)
+            self.assertEqual(manifest['binaries'][engine], base_manifest['binaries'][engine])
+            self.assertNotIn('lib/libbz2.so.1.0', base_manifest['resources'][engine])
+        self.assertEqual(manifest['resources']['camilladsp'], base_manifest['resources']['camilladsp'])
+
+    def test_delivery_copies_every_receipt_archive_and_notice(self):
+        with tempfile.TemporaryDirectory(prefix='sonante-distribution-delivery-') as directory:
+            root = Path(directory)
+            materials = root / 'materials'
+            packages = root / 'packages'
+            delivery = root / 'delivery'
+            materials.mkdir()
+            packages.mkdir()
+            files = {
+                'runtime.tar.zst': b'runtime source archive',
+                'fedora-source.tar.zst': b'fedora source archive',
+                'common-copyright.txt': b'common copyright',
+                'bzip-copyright.txt': b'bzip copyright',
+            }
+            for name, data in files.items():
+                (materials / name).write_bytes(data)
+            for name in ('runtime.tar.zst', 'fedora-source.tar.zst'):
+                shutil.copyfile(materials / name, packages / name)
+            receipt = {
+                'schema': 1, 'target': 'rpm-x86_64', 'manifest_sha256': 'fixture',
+                'binaries': {'mpd-direct': 'engine-pin'},
+                'materials': {name: hashlib.sha256(data).hexdigest()
+                              for name, data in files.items()},
+                'source_archives': ['runtime.tar.zst', 'fedora-source.tar.zst'],
+                'notices': ['common-copyright.txt', 'bzip-copyright.txt'],
+            }
+            receipt_path = materials / 'receipt.json'
+            receipt_path.write_text(json.dumps(receipt))
+            copied = distribution.copy_delivery_materials(receipt_path, packages, delivery, legacy)
+            self.assertEqual(set(copied), set(files))
+            self.assertEqual({p.name for p in delivery.iterdir()}, set(files))
+            for name, data in files.items():
+                self.assertEqual((delivery / name).read_bytes(), data)
+            (packages / 'fedora-source.tar.zst').write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'source archive hash mismatch'):
+                distribution.copy_delivery_materials(receipt_path, packages, root / 'bad', legacy)
+
     def test_layout_dispatch_is_architecture_specific(self):
         with patch.object(distribution.runtime, 'stage') as stage:
             distribution.stage_runtime('deb-arm64', Path('in'), Path('out'))
