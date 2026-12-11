@@ -16,6 +16,40 @@ ci = importlib.import_module('ci-distribution')
 
 
 class DistributionCITest(unittest.TestCase):
+    def test_eq_system_ssh2_accepts_usr_lib64_only_when_owned_by_rpm(self):
+        runtime_root = Path('/work/preflight/staged/runtime')
+        library = Path('/usr/lib64/libssh2.so.1.1.0')
+        owned = subprocess.CompletedProcess([], 0, 'libssh2\n', '')
+        with patch.object(ci.Path, 'is_file', return_value=True), \
+             patch.object(ci.subprocess, 'run', return_value=owned) as run:
+            self.assertTrue(ci.eq_system_ssh2_from_system_rpm(
+                True, 'libssh2.so.1', library, runtime_root))
+            self.assertEqual(run.call_args.args[0], [
+                'rpm', '-qf', '--qf', '%{NAME}\\n', str(library)])
+
+        with patch.object(ci.Path, 'is_file', return_value=False), \
+             patch.object(ci.subprocess, 'run', return_value=owned) as run:
+            self.assertFalse(ci.eq_system_ssh2_from_system_rpm(
+                True, 'libssh2.so.1', library, runtime_root))
+            run.assert_not_called()
+
+        with patch.object(ci.subprocess, 'run', return_value=owned) as run:
+            self.assertFalse(ci.eq_system_ssh2_from_system_rpm(
+                False, 'libssh2.so.1', library, runtime_root))
+            self.assertFalse(ci.eq_system_ssh2_from_system_rpm(
+                True, 'libcurl.so.4', library, runtime_root))
+            self.assertFalse(ci.eq_system_ssh2_from_system_rpm(
+                True, 'libssh2.so.1', runtime_root / 'lib/libssh2.so.1', runtime_root))
+            run.assert_not_called()
+
+        unowned = subprocess.CompletedProcess([], 1, '', 'file is not owned by any package')
+        wrong_owner = subprocess.CompletedProcess([], 0, 'sonante\n', '')
+        with patch.object(ci.Path, 'is_file', return_value=True):
+            for result in (unowned, wrong_owner):
+                with self.subTest(owner=result.stdout), patch.object(ci.subprocess, 'run', return_value=result):
+                    self.assertFalse(ci.eq_system_ssh2_from_system_rpm(
+                        True, 'libssh2.so.1', library, runtime_root))
+
     @unittest.skipUnless(os.geteuid() == 0, 'Container-root ownership check requires root')
     def test_container_finalization_is_readable_without_runner_write_access(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -60,6 +94,9 @@ class DistributionCITest(unittest.TestCase):
     def test_loader_checks_private_contexts_and_reports_all_failures(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / 'manifest.json').write_text(json.dumps({
+                'target': 'x86_64-unknown-linux-gnu',
+            }))
             soname = 'libpipewire-0.3.so.0'
             mpd_provider = root / 'lib' / soname
             camilla_provider = root / 'lib/camilla' / soname
@@ -75,11 +112,17 @@ class DistributionCITest(unittest.TestCase):
                 path.write_bytes(b'\x7fELF')
             contexts = {}
             failures = set()
+            undefined_symbols = set()
+            loader_flags = {}
 
             def ldd(args, *, env, **kwargs):
-                path = args[1].relative_to(root).as_posix()
+                path_arg = next(arg for arg in args[1:] if isinstance(arg, Path))
+                path = path_arg.relative_to(root).as_posix()
                 contexts[path] = env.get('LD_LIBRARY_PATH')
+                loader_flags[path] = args[1:-1]
                 provider = (mpd_provider if path in paths[:4] else camilla_provider)
+                if path in undefined_symbols:
+                    return subprocess.CompletedProcess(args, 0, 'undefined symbol: fixture\n')
                 resolved = 'not found' if path in failures else str(provider)
                 return subprocess.CompletedProcess(args, 0, f'  {soname} => {resolved}\n')
 
@@ -87,13 +130,21 @@ class DistributionCITest(unittest.TestCase):
                 self.assertEqual(set(ci.loader_report(root)), set(paths))
                 self.assertEqual([contexts[name] for name in paths],
                                  [None, None, str(camilla_provider.parent), str(mpd_provider.parent),
-                                  str(camilla_provider.parent), str(camilla_provider.parent)])
+                                  f"{camilla_provider.parent}:{root / 'lib/pipewire-0.3'}",
+                                  str(camilla_provider.parent)])
+                self.assertEqual([loader_flags[name] for name in paths[:3]],
+                                 [['-r'], ['-r'], ['-r']])
                 failures.update(paths[-2:])
                 with self.assertRaises(ValueError) as caught:
                     ci.loader_report(root)
                 for name in failures:
                     self.assertIn(name, str(caught.exception))
                 failures.clear()
+                undefined_symbols.add('mpd-eq')
+                with self.assertRaises(ValueError) as caught:
+                    ci.loader_report(root)
+                self.assertIn('undefined symbol: fixture', str(caught.exception))
+                undefined_symbols.clear()
                 camilla_provider.write_bytes(b'different provider')
                 with self.assertRaisesRegex(ValueError, 'camilladsp: .* expected'):
                     ci.loader_report(root)

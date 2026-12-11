@@ -221,10 +221,9 @@ def loader_report(root, runtime_root=None):
                 equivalent_pipewire = (camilla and name == 'libpipewire-0.3.so.0'
                     and actual == runtime_root / 'lib' / name and expected is not None
                     and legacy.digest(actual) == legacy.digest(expected))
-                # The EQ curl's own RUNPATH selects the system SSH2 provider.
-                eq_system_ssh2 = (eq and name == 'libssh2.so.1'
-                                  and actual.is_relative_to(Path('/usr/lib'))
-                                  and not actual.is_relative_to(runtime_root))
+                # The EQ curl's own RUNPATH selects Fedora's system SSH2 provider.
+                eq_system_ssh2 = eq_system_ssh2_from_system_rpm(
+                    eq, name, actual, runtime_root)
                 if (expected is not None and actual != expected.resolve()
                         and not equivalent_pipewire and not eq_system_ssh2):
                     errors.append(f'{path}: {name} resolved to {resolved}, expected {expected}')
@@ -239,6 +238,30 @@ def loader_report(root, runtime_root=None):
     if errors:
         raise ValueError('ELF dependency validation failed:\n' + '\n'.join(errors))
     return report
+
+
+def rpm_owns_system_libssh2(actual):
+    try:
+        owner = subprocess.run(
+            ['rpm', '-qf', '--qf', '%{NAME}\\n', str(actual)], text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    except OSError:
+        return False
+    return owner.returncode == 0 and set(owner.stdout.splitlines()) == {'libssh2'}
+
+
+def eq_system_ssh2_from_system_rpm(eq, name, actual, runtime_root):
+    if not eq or name != 'libssh2.so.1' or actual.is_relative_to(runtime_root):
+        return False
+    in_usr_lib = actual.is_relative_to(Path('/usr/lib'))
+    in_usr_lib64 = actual.is_relative_to(Path('/usr/lib64'))
+    if not (in_usr_lib or in_usr_lib64):
+        return False
+    # Jammy retains the existing /usr/lib exception. Fedora paths must be
+    # owned by the system libssh2 RPM; private Sonante files never qualify.
+    if Path('/etc/fedora-release').is_file():
+        return rpm_owns_system_libssh2(actual)
+    return in_usr_lib and not in_usr_lib64
 
 
 RUNTIME_PATH = Path('usr/lib/sonante/runtimes/v1')
