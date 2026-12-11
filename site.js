@@ -11,9 +11,10 @@
   const releasesUrl = 'https://github.com/tiagoalam/Sonante/releases/latest';
   const assetPrefix = 'https://github.com/tiagoalam/Sonante/releases/download/';
   const packageTypes = [
-    { title: 'Ubuntu', description: 'Ubuntu 22.04 · amd64', type: 'DEB PACKAGE', extension: '.deb', pattern: /^sonante_[0-9][A-Za-z0-9.+_~-]*_amd64\.deb$/, installer: 'sudo apt install' },
-    { title: 'Fedora', description: 'Fedora 44 · x86_64', type: 'RPM PACKAGE', extension: '.rpm', pattern: /^sonante-[0-9][A-Za-z0-9.+_~-]*\.x86_64\.rpm$/, installer: 'sudo dnf install' },
-    { title: 'Arch / Manjaro', description: 'Arch Linux & Manjaro · x86_64', type: 'ARCH PACKAGE', extension: '.pkg.tar.zst', pattern: /^sonante-[0-9][A-Za-z0-9.+_~-]*-x86_64\.pkg\.tar\.zst$/, installer: 'sudo pacman -U' }
+    { title: 'Ubuntu', description: 'Ubuntu 22.04+ · x86_64', architecture: 'x86_64', type: 'DEB PACKAGE', extension: '.deb', pattern: /^sonante_[0-9][A-Za-z0-9.+_~-]*_amd64\.deb$/, installer: 'sudo apt install' },
+    { title: 'Debian', description: 'Debian 13 · ARM64', architecture: 'ARM64', type: 'DEB PACKAGE', extension: '.deb', pattern: /^sonante_[0-9][A-Za-z0-9.+_~-]*_arm64\.deb$/, installer: 'sudo apt install' },
+    { title: 'Fedora', description: 'Fedora 44 · x86_64', architecture: 'x86_64', type: 'RPM PACKAGE', extension: '.rpm', pattern: /^sonante-[0-9][A-Za-z0-9.+_~-]*\.x86_64\.rpm$/, installer: 'sudo dnf install' },
+    { title: 'Arch / Manjaro', description: 'Rolling release · x86_64', architecture: 'x86_64', type: 'ARCH PACKAGE', extension: '.pkg.tar.zst', pattern: /^sonante-[0-9][A-Za-z0-9.+_~-]*-x86_64\.pkg\.tar\.zst$/, installer: 'sudo pacman -U' }
   ];
   const renderDownloads = async () => {
     const controller = new AbortController();
@@ -44,7 +45,7 @@
         const link = element('a', 'button', `Download ${item.extension}  ↓`);
         link.href = asset.browser_download_url;
         link.setAttribute('aria-label', `Download Sonante for ${item.title}`);
-        article.append(type, element('h3', '', item.title), element('p', '', item.description), link, element('small', '', 'Complete installer · x86_64'));
+        article.append(type, element('h3', '', item.title), element('p', '', item.description), link, element('small', '', `Complete installer · ${item.architecture}`));
         const install = element('details');
         const command = element('code', '', `${item.installer} ./${asset.name}`);
         command.style.cssText = 'display:block;font-size:10px;overflow-wrap:anywhere;padding-bottom:12px;color:#c4cfb6';
