@@ -6,7 +6,14 @@ target=$2
 case "$target" in
     deb-arm64) expected=aarch64; . /etc/os-release; [[ $ID == debian && $VERSION_ID == 13 ]] ;;
     deb-amd64) expected=x86_64; . /etc/os-release; [[ $ID == ubuntu && $VERSION_ID == 22.04 ]] ;;
-    rpm-x86_64) expected=x86_64; . /etc/os-release; [[ $ID == fedora ]] ;;
+    rpm-x86_64)
+        expected=x86_64; . /etc/os-release
+        if [[ $phase == preflight-only ]]; then
+            [[ ($ID == ubuntu && $VERSION_ID == 22.04) || $ID == fedora ]]
+        else
+            [[ $ID == fedora ]]
+        fi
+        ;;
     arch-x86_64) expected=x86_64; . /etc/os-release; [[ $ID == arch ]] ;;
     *) exit 2 ;;
 esac

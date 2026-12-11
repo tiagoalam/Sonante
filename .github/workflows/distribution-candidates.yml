@@ -81,6 +81,14 @@ jobs:
             "$BUILD_IMAGE" "$GITHUB_RUN_ID"
           [[ "$PHASE" != preflight-only ]] || exit 0
           test -s "$WORK/candidate.tar"
+      - name: Verify RPM payload in Fedora 44
+        if: inputs.phase == 'preflight-only' && inputs.target == 'rpm-x86_64'
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -v "$WORK:/work" -w /repo fedora:44 \
+            bash -euo pipefail -c '
+              dnf -y install python3 binutils tar
+              python3 scripts/ci-distribution.py preflight rpm-x86_64 /work/inputs /work/preflight-fedora44
+            '
       - uses: actions/upload-artifact@v4
         if: inputs.phase == 'build'
         with:
