@@ -88,6 +88,12 @@ jobs:
             bash -euo pipefail -c '
               dnf -y install python3 binutils tar
               python3 scripts/ci-distribution.py preflight rpm-x86_64 /work/inputs /work/preflight-fedora44
+              receipt=/work/preflight-fedora44/staged/materials/receipt.json
+              mkdir -p /work/material-delivery/packages
+              cp /work/inputs/materials/*.tar.zst /work/material-delivery/packages/
+              python3 scripts/ci-distribution.py deliver-materials "$receipt" \
+                /work/material-delivery/packages /work/material-delivery/delivery
+              (cd /work/material-delivery/delivery && sha256sum -- *)
             '
       - uses: actions/upload-artifact@v4
         if: inputs.phase == 'build'
