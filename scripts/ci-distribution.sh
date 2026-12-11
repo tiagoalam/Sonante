@@ -18,6 +18,7 @@ case "$phase" in
         git config --global --add safe.directory /repo
         features=custom-protocol
         if [[ $target == arch-x86_64 ]]; then features+=,arch-runtime-profile; fi
+        if [[ $target == rpm-x86_64 ]]; then features+=,rpm-runtime-profile; fi
         export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/repo/src-tauri/target
         for tool in git cargo rustc node npm pkg-config cc python3 readelf ldd tar; do
             command -v "$tool" >/dev/null

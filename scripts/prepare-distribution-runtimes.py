@@ -13,16 +13,19 @@ MACHINES = {'x86_64': 62, 'aarch64': 183}
 
 
 def descriptor(architecture, profile):
-    if architecture not in MACHINES or profile not in ('linux', 'arch'):
+    if architecture not in MACHINES or profile not in ('linux', 'arch', 'fedora'):
         raise ValueError('Unsupported runtime target or profile')
-    if profile == 'arch' and architecture != 'x86_64':
-        raise ValueError('Arch runtime profile is only qualified for x86_64')
-    suffix = '-arch' if profile == 'arch' else ''
+    if profile in ('arch', 'fedora') and architecture != 'x86_64':
+        raise ValueError('Arch and Fedora runtime profiles are only qualified for x86_64')
+    suffix = {'arch': '-arch', 'fedora': '-fedora'}.get(profile, '')
     path = PROFILES / f'{architecture}{suffix}.runtime.json'
     data = path.read_bytes()
     manifest = json.loads(data)
     if manifest['target'] != f'{architecture}-unknown-linux-gnu' or manifest['install_root'] != '/' + INSTALL_ROOT.as_posix():
         raise ValueError('Runtime descriptor does not match target or installation root')
+    expected_profile = 'fedora' if profile == 'fedora' else profile
+    if architecture == 'x86_64' and manifest.get('distribution_profile') != expected_profile:
+        raise ValueError('Runtime descriptor profile does not match selected target')
     return data, manifest
 
 

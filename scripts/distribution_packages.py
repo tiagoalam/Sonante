@@ -13,7 +13,7 @@ runtime = importlib.import_module('prepare-distribution-runtimes')
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {
     'deb-amd64': ('x86_64', 'linux'),
-    'rpm-x86_64': ('x86_64', 'linux'),
+    'rpm-x86_64': ('x86_64', 'fedora'),
     'arch-x86_64': ('x86_64', 'arch'),
     'deb-arm64': ('aarch64', 'linux'),
 }
@@ -44,6 +44,31 @@ def validate_materials(receipt, materials, target, descriptor, binaries, legacy)
         legacy.checked_file(materials / name)
         require(legacy.digest(materials / name) == digest, 'Material hash mismatch: ' + name)
     return archives, notices
+
+
+def copy_delivery_materials(receipt_path, packages, delivery, legacy):
+    receipt_path = Path(receipt_path)
+    packages = Path(packages)
+    delivery = Path(delivery)
+    receipt = json.loads(receipt_path.read_bytes())
+    archives, notices = validate_materials(
+        receipt, receipt_path.parent, receipt['target'], receipt['manifest_sha256'],
+        receipt['binaries'], legacy)
+    delivery.mkdir(parents=True, exist_ok=True)
+    copied = []
+    for name in archives:
+        source = legacy.checked_file(packages / name)
+        if legacy.digest(source) != receipt['materials'][name]:
+            raise ValueError('Delivered source archive hash mismatch: ' + name)
+        destination = delivery / name
+        shutil.copyfile(source, destination)
+        copied.append(name)
+    for name in notices:
+        source = legacy.checked_file(receipt_path.parent / name)
+        destination = delivery / name
+        shutil.copyfile(source, destination)
+        copied.append(name)
+    return copied
 
 
 def validate_application(app, architecture, descriptor, reviewed, legacy):

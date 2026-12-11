@@ -150,8 +150,9 @@ jobs:
           cd "$WORK/packages"
           packages=(*.deb *.rpm *.pkg.tar.zst)
           [[ ${#packages[@]} -eq 1 ]]
-          cp -- "${packages[@]}" sonante-0.8.2-runtime-sources.tar.zst \
-            "$WORK/installation-report.txt" "$WORK/delivery/"
+          cp -- "${packages[@]}" "$WORK/installation-report.txt" "$WORK/delivery/"
+          python3 scripts/ci-distribution.py deliver-materials \
+            "$WORK/candidate/materials/receipt.json" "$WORK/packages" "$WORK/delivery"
           cd "$WORK/delivery"
           sha256sum -- * > SHA256SUMS
       - uses: actions/upload-artifact@v4
