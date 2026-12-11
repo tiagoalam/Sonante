@@ -16,6 +16,33 @@ ci = importlib.import_module('ci-distribution')
 
 
 class DistributionCITest(unittest.TestCase):
+    def test_preflight_writes_a_distinct_materials_only_receipt(self):
+        receipt = {
+            'schema': 1, 'target': 'rpm-x86_64', 'manifest_sha256': 'fixture',
+            'binaries': {'mpd-direct': 'engine-pin'},
+            'materials': {'sources.tar.zst': 'a' * 64, 'notice.txt': 'b' * 64},
+            'source_archives': ['sources.tar.zst'], 'notices': ['notice.txt'],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def stage_inputs(target, inputs, output):
+                (output / 'materials').mkdir(parents=True)
+                (output / 'layout/usr/lib/sonante/runtimes/v1').mkdir(parents=True)
+                return 'x86_64', 'fedora', b'fixture', receipt.copy()
+
+            with patch.object(ci, 'stage_inputs', side_effect=stage_inputs), \
+                 patch.object(ci, 'loader_report', return_value={}):
+                ci.preflight('rpm-x86_64', root / 'inputs', root / 'preflight')
+
+            materials = root / 'preflight/staged/materials'
+            self.assertTrue((materials / 'preflight-receipt.json').is_file())
+            self.assertFalse((materials / 'receipt.json').exists())
+            written = json.loads((materials / 'preflight-receipt.json').read_text())
+            self.assertEqual(written['receipt_kind'], 'preflight-materials-only')
+            self.assertNotIn('application_sha256', written)
+            self.assertNotIn('source_commit', written)
+
     def test_eq_system_ssh2_accepts_usr_lib64_only_when_owned_by_rpm(self):
         runtime_root = Path('/work/preflight/staged/runtime')
         library = Path('/usr/lib64/libssh2.so.1.1.0')

@@ -329,7 +329,12 @@ def stage_inputs(target, inputs, output):
 def preflight(target, inputs, output):
     output.mkdir()
     staged = output / 'staged'
-    stage_inputs(target, inputs, staged)
+    _, _, _, receipt = stage_inputs(target, inputs, staged)
+    # Material delivery is checked before any application exists. Keep this
+    # explicitly distinct from the final phase-A approval receipt.
+    receipt['receipt_kind'] = 'preflight-materials-only'
+    (staged / 'materials/preflight-receipt.json').write_text(
+        json.dumps(receipt, indent=2, sort_keys=True) + '\n')
     report = loader_report(staged / 'layout' / RUNTIME_PATH)
     (staged / 'elf-report.json').write_text(json.dumps(report, indent=2) + '\n')
     archive = output / 'transport.tar'

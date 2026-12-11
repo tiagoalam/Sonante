@@ -116,11 +116,15 @@ jobs:
               ldd -r "$runtime/mpd-direct" | tee /work/mpd-direct-fedora44.ldd
               ldd -r "$runtime/mpd-eq" | tee /work/mpd-eq-fedora44.ldd
               LD_LIBRARY_PATH="$runtime/lib/camilla" ldd -r "$runtime/camilladsp" | tee /work/camilladsp-fedora44.ldd
-              ! grep -E "not found|undefined symbol" /work/mpd-direct-fedora44.ldd /work/mpd-eq-fedora44.ldd /work/camilladsp-fedora44.ldd
+              if grep -E "not found|undefined symbol" /work/mpd-direct-fedora44.ldd /work/mpd-eq-fedora44.ldd /work/camilladsp-fedora44.ldd; then
+                echo "Fedora runtime contains unresolved libraries or symbols" >&2
+                exit 1
+              fi
               "$runtime/mpd-direct" --version >/work/mpd-direct-fedora44.version
               "$runtime/mpd-eq" --version >/work/mpd-eq-fedora44.version
               LD_LIBRARY_PATH="$runtime/lib/camilla" "$runtime/camilladsp" --version >/work/camilladsp-fedora44.version
-              receipt=/work/preflight-fedora44/staged/materials/receipt.json
+              receipt=/work/preflight-fedora44/staged/materials/preflight-receipt.json
+              test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["receipt_kind"])' "$receipt")" = preflight-materials-only
               mkdir -p /work/material-delivery/packages
               cp /work/inputs/materials/*.tar.zst /work/material-delivery/packages/
               python3 scripts/ci-distribution.py deliver-materials "$receipt" \
