@@ -147,6 +147,24 @@ ok 'checksum parsing rejects malformed, duplicate, missing, and mismatching pack
 expect_bad compare_versions unknown 0.8.3-1
 ok 'installed-version checks distinguish current, upgrade, downgrade, and unknown versions'
 
+# RPM query failures mean absent; successful queries return the installed version.
+(
+  MANAGER=dnf
+  rpm() {
+    case "${MOCK_RPM_QUERY:-missing}" in
+      missing) return 1 ;;
+      present) printf 'sonante\t0:0.8.2-1\n' ;;
+      error) printf 'rpm database unavailable\n' >&2; return 2 ;;
+    esac
+  }
+  [[ -z "$(installed_version)" ]] || fail 'missing RPM package was reported installed'
+  MOCK_RPM_QUERY=present
+  [[ "$(installed_version)" == 0.8.2-1 ]] || fail 'present RPM version was not detected'
+  MOCK_RPM_QUERY=error
+  [[ -z "$(installed_version)" ]] || fail 'RPM query error produced a version'
+)
+ok 'RPM installed-version query handles absent, present, and failed queries safely'
+
 # Rolling CachyOS does not publish VERSION_ID.
 printf 'ID=cachyos\nBUILD_ID=rolling\n' > "$tmp/rolling"
 read_os_release "$tmp/rolling" || fail 'rolling os-release'
