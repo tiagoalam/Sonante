@@ -45,41 +45,22 @@ class PackagingTests(unittest.TestCase):
         self.assertNotIn('libappindicator', required)
         self.assertEqual(optional.count('libappindicator'), 1)
 
-    def test_release_workflow_requires_a_fixed_candidate_commit(self):
-        release = Path('.github/workflows/release.yml').read_text()
-        ci = Path('.github/workflows/ci.yml').read_text()
-        self.assertRegex(release, r'candidate_sha:[\s\S]{0,180}required: true')
-        self.assertIn('candidate_sha: ${{ inputs.candidate_sha }}', release)
-        self.assertEqual(ci.count('ref: ${{ inputs.candidate_sha || github.sha }}'), 3)
-        self.assertEqual(ci.count('scripts/verify-candidate-source.py'), 3)
-        for checkout in ci.split('uses: actions/checkout@v4')[1:]:
-            block = checkout.split('      - name:', 1)[0]
-            self.assertIn('ref: ${{ inputs.candidate_sha || github.sha }}', block)
-            self.assertIn('fetch-depth: 0', block)
-        self.assertIn('sonante-${{ needs.linux.outputs.version }}-candidate-${{ inputs.candidate_sha || github.sha }}', ci)
-        self.assertIn('sonante-${{ needs.complete.outputs.version }}-candidate-${{ inputs.candidate_sha || github.sha }}', ci)
-        self.assertIn('sonante_${SONANTE_VERSION}-${SONANTE_REVISION}_amd64.deb', ci)
-        self.assertIn('sonante-${SONANTE_VERSION}-${SONANTE_REVISION}.x86_64.rpm', ci)
-        self.assertIn('sonante-${SONANTE_VERSION}-${SONANTE_REVISION}-x86_64.pkg.tar.zst', ci)
-        self.assertNotIn('actions/create-release', release + ci)
+    def test_distribution_requires_a_verified_originating_commit(self):
+        workflow = Path('.github/workflows/distribution-candidates.yml').read_text()
+        self.assertIn('.conclusion == "success"', workflow)
+        self.assertIn('.head_repository.full_name == $repo', workflow)
+        self.assertIn('git merge-base --is-ancestor "$source" HEAD', workflow)
+        self.assertIn('git diff --exit-code "$source" HEAD', workflow)
+        self.assertIn('package "$TARGET" "$SOURCE" "$REVISION"', workflow)
 
-    def test_arch_container_trust_is_scoped_to_workspace_before_source_gate(self):
-        ci = Path('.github/workflows/ci.yml').read_text()
-        arch = ci.split('\n  arch:\n', 1)[1]
-        bootstrap = 'run: pacman -Syu --noconfirm --needed git'
-        checkout = 'uses: actions/checkout@v4'
-        trust = 'run: git config --global --add safe.directory "$GITHUB_WORKSPACE"'
-        gate = 'run: python3 scripts/verify-candidate-source.py'
-        self.assertEqual(arch.count(bootstrap), 1)
-        self.assertLess(arch.index(bootstrap), arch.index(checkout))
-        self.assertEqual(arch.count(trust), 1)
-        self.assertLess(arch.index(trust), arch.index(gate))
-        self.assertNotIn('safe.directory=*', arch)
-        self.assertIn('chown -R builder:builder "$GITHUB_WORKSPACE"', arch)
-        self.assertIn('runuser -u builder -- makepkg', arch)
-        self.assertIn('runuser -u builder -- git -C .. rev-parse HEAD', arch)
-        self.assertLess(arch.index('chown -R builder:builder'), arch.index('runuser -u builder -- makepkg'))
-        self.assertNotIn('pacman -Sy --noconfirm git', arch)
+    def test_distribution_container_trust_is_scoped_before_candidate_verification(self):
+        script = Path('scripts/ci-distribution.sh').read_text()
+        package = script.split('    package)\n', 1)[1].split('    install-check)', 1)[0]
+        trust = 'git config --global --add safe.directory /repo'
+        verify = 'python3 scripts/ci-distribution.py verify'
+        self.assertLess(package.index(trust), package.index(verify))
+        self.assertLess(package.index(verify), package.index('scripts/complete-packages.py'))
+        self.assertNotRegex(script, r'safe\.directory\s+["\']?\*')
 
     def test_arch_pkgbuild_is_marked_as_an_intermediate_input(self):
         recipe = Path('sonante-arch/PKGBUILD').read_text()
@@ -131,30 +112,26 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("[[ \"$libc\" == 'glibc 2.43' ]]", helper)
         self.assertIn(r'OpenSSL\ 3\.6\.', helper)
 
-    def test_arch_ci_pins_glibc_floor_and_tests_openssl3_installability(self):
-        ci = Path('.github/workflows/ci.yml').read_text()
-        arch = ci.split('\n  arch:\n', 1)[1].split('\n  complete:\n', 1)[0]
-        self.assertIn('prepare-arch-abi-build.sh', arch)
-        self.assertIn("'libcrypto.so=3-64'", arch)
-        self.assertIn("'libssl.so=3-64'", arch)
-        self.assertIn('inspect-elf.sh src/sonante/src-tauri/target/release/sonante 2.43 openssl3', arch)
-        self.assertIn('grep -Fx "depend = $dep" package-info.txt', arch)
-        self.assertIn('compatibility-ubuntu-2204:', ci)
-        self.assertIn('compatibility-fedora:', ci)
-        self.assertIn('compatibility-arch-current:', ci)
-        self.assertIn('openssl-3', ci)
-        self.assertIn('openssl-3.6.5-1-x86_64.pkg.tar.zst', ci)
+    def test_distribution_selects_the_arch_runtime_profile(self):
+        script = Path('scripts/ci-distribution.sh').read_text()
+        self.assertIn('if [[ $target == arch-x86_64 ]]; then features+=,arch-runtime-profile; fi', script)
+        workflow = Path('.github/workflows/distribution-candidates.yml').read_text()
+        self.assertIn('[[ "$TEST_IMAGE" =~ $image_pin && "$TEST_IMAGE" != "$BUILD_IMAGE" ]]', workflow)
+        self.assertIn('install-check "$TARGET"', workflow)
 
-    def test_candidate_artifacts_avoid_unconsumed_rpm_and_expire_after_assembly_window(self):
-        ci = Path('.github/workflows/ci.yml').read_text()
-        linux = ci.split('\n  linux:\n', 1)[1].split('\n  arch:\n', 1)[0]
-        self.assertIn('Build DEB and RPM packages', linux)
-        self.assertIn('tests/rpm_solver_check.py', linux)
-        self.assertIn('cp src-tauri/target/release/bundle/deb/*.deb artifacts/', linux)
-        self.assertNotIn('bundle/rpm/*.rpm artifacts/', linux)
-        self.assertEqual(sum(line.strip() == 'retention-days: 1' for line in ci.splitlines()), 3)
-        self.assertIn('compression-level: 0', ci)
-        self.assertIn('retention-days: 14', ci)
+    def test_candidate_artifacts_follow_the_distribution_phase(self):
+        workflow = Path('.github/workflows/distribution-candidates.yml').read_text()
+        build, diagnostics, package = workflow.split('uses: actions/upload-artifact@v4')[1:]
+        for block, phase, payload in [
+            (build, 'build', '/candidate.tar'),
+            (package, 'package', '/delivery/'),
+        ]:
+            self.assertIn(f"if: inputs.phase == '{phase}'", block)
+            self.assertIn(payload, block)
+            self.assertIn('retention-days: 14', block)
+            self.assertIn('if-no-files-found: error', block)
+        self.assertIn('retention-days: 3', diagnostics)
+        self.assertIn('sha256sum -- * > SHA256SUMS', workflow)
 
     def test_complete_artifact_uses_pinned_external_source_manifest(self):
         assembler = Path('scripts/complete-packages.py').read_text()
@@ -263,26 +240,12 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('libwebkit2gtk-4.1-0 (>= 2.40)', cfg['bundle']['linux']['deb']['depends'])
         self.assertIn('(webkit2gtk4.1 >= 2.40)', cfg['bundle']['linux']['rpm']['depends'])
 
-    def test_compatibility_jobs_check_private_runtime_loaders(self):
-        ci = Path('.github/workflows/ci.yml').read_text()
-        jobs = ['compatibility-ubuntu-2204', 'compatibility-ubuntu-2404',
-                'compatibility-fedora', 'compatibility-arch-current']
-        for name in jobs:
-            with self.subTest(job=name):
-                block = re.search(r'(?ms)^  ' + re.escape(name) + r':\n(.*?)(?=^  [a-z][a-z0-9-]*:|\Z)', ci)
-                self.assertIsNotNone(block)
-                body = block.group(1)
-                for runtime in ['mpd-direct', 'mpd-eq', 'camilladsp']:
-                    self.assertIn('check_private_runtime ' + runtime, body)
-                self.assertIn('ldd -r "$binary"', body)
-                self.assertIn('timeout 15s "$binary" --version', body)
-                self.assertIn('LD_LIBRARY_PATH="$runtime_root/lib/camilla"', body)
-                self.assertIn('libpipewire-0.3.so.0 => $runtime_root/lib/camilla/libpipewire-0.3.so.0', body)
-                self.assertIn("grep -E 'not found|undefined symbol", body)
-        ubuntu_2404 = re.search(
-            r'(?ms)^  compatibility-ubuntu-2404:\n(.*?)(?=^  [a-z][a-z0-9-]*:|\Z)', ci)
-        self.assertIn('runs-on: ubuntu-24.04', ubuntu_2404.group(1))
-        self.assertIn('dpkg-deb -f "$deb" Version', ubuntu_2404.group(1))
+    def test_distribution_install_check_verifies_runtime_and_application_loader(self):
+        script = Path('scripts/ci-distribution.sh').read_text().split('    install-check)\n', 1)[1]
+        self.assertIn('grep -F SONANTE_RUNTIME_UNTRUSTED', script)
+        self.assertIn('scripts/ci-distribution.py installed "/$runtime"', script)
+        self.assertIn('ldd /usr/bin/sonante', script)
+        self.assertIn("! grep -F 'not found'", script)
 
     def test_about_and_update_checker_use_the_installed_version_contract(self):
         about = Path('src/components/AboutModal.tsx').read_text()
@@ -656,16 +619,15 @@ else: raise SystemExit(2)
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn('Expected OpenSSL 3 SONAME pair', rejected.stderr)
 
-    def test_release_manual_dispatch_has_no_upload(self):
-        release = Path('.github/workflows/release.yml').read_text()
-        self.assertIn('workflow_dispatch:', release)
-        self.assertIn('uses: ./.github/workflows/ci.yml', release)
-        self.assertIn('contents: read', release)
-        for publishing_capability in ['release:', 'contents: write', 'gh release', 'GH_TOKEN:', 'GH_REPO:', '--clobber']:
-            self.assertNotIn(publishing_capability, release)
+    def test_public_development_ci_keeps_validation_separate_from_distribution(self):
         ci = Path('.github/workflows/ci.yml').read_text()
-        for check in ['npm run test:frontend', 'cargo test', 'cargo check', '--locked', 'inspect-elf.sh', 'inspect-packages.sh', 'makepkg', 'sha256sum -c']:
+        for check in ['npm run test:frontend', 'cargo test', 'cargo check', '--locked',
+                      'verify-packaging.mjs', '*packaging_test.py', '-k manifest_contract']:
             self.assertIn(check, ci)
+        self.assertNotIn('actions/upload-artifact', ci)
+        workflow = Path('.github/workflows/distribution-candidates.yml').read_text()
+        self.assertIn('workflow_dispatch:', workflow)
+        self.assertNotRegex(workflow, r'contents:\s*write|gh release|actions/create-release')
 
 
 if __name__ == '__main__':

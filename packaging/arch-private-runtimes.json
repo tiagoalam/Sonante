@@ -8,7 +8,7 @@
     "webkit_minimum": "2.40"
   },
   "binaries": {
-    "mpd-direct": "7bf2a6c96fad672ee6a056335c1b8054a71107975c637b76f549751b43d0d4b1",
+    "mpd-direct": "63b9906909ee2781860c2f8acbe29b527351a28d22bed89065ba942447efdacc",
     "mpd-eq": "6b9cb9820c1704175af312377fae6f20ad80486f69ee17cd190bc6390bc1d5ff",
     "camilladsp": "820dc36491dfffb6ccf02afe1b804add6968095bf5e649918c5d523fdabfeb85"
   },
