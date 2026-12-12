@@ -1,4 +1,4 @@
-"""Prepare and assemble Sonante 0.8.2 distribution payloads."""
+"""Prepare and assemble Sonante distribution payloads."""
 import argparse
 import importlib
 import hashlib
@@ -11,6 +11,7 @@ import subprocess
 
 runtime = importlib.import_module('prepare-distribution-runtimes')
 ROOT = Path(__file__).resolve().parents[1]
+VERSION = runtime.VERSION
 TARGETS = {
     'deb-amd64': ('x86_64', 'linux'),
     'rpm-x86_64': ('x86_64', 'fedora'),
@@ -124,10 +125,15 @@ def assemble(args, legacy):
     if args.layout_only:
         return {'runtime_manifest_sha256': stage_runtime(args.target, args.runtime, args.output)}
     require(args.receipt and args.app, 'A final redistribution receipt and target Tauri executable are required')
-    approved = json.loads((ROOT / 'packaging/distribution-0.8.2/redistribution.json').read_text())
+    profiles = ROOT / 'packaging' / f'distribution-{VERSION}'
+    approved = json.loads((profiles / 'redistribution.json').read_text())
+    require(approved.get('schema') == 1 and approved.get('version') == VERSION,
+            'Redistribution approval ledger version mismatch')
     require(approved['approved_receipts'].get(args.target) == legacy.digest(args.receipt),
             'No matching reviewed redistribution receipt for this target')
     receipt = json.loads(args.receipt.read_bytes())
+    require(receipt.get('version') == VERSION and receipt.get('receipt_kind') == 'phase-a-build',
+            'A phase A build receipt for this release is required')
     archives, notices = validate_materials(receipt, args.receipt.parent, args.target,
                                            hashlib.sha256(descriptor).hexdigest(),
                                            manifest['binaries'], legacy)
@@ -167,7 +173,7 @@ def assemble(args, legacy):
         require(legacy.digest(licenses / name) == receipt['materials'][name], 'Notice changed during copy')
     for directory in [stage, *(p for p in stage.rglob('*') if p.is_dir())]:
         directory.chmod(0o755)
-    version = '0.8.2'
+    version = VERSION
     release = version + '-' + args.revision
     epoch = int(legacy.run('git', '-C', ROOT, 'log', '-1', '--format=%ct').strip())
     if args.target.startswith('deb-'):
@@ -185,7 +191,7 @@ def assemble(args, legacy):
         )
         (control / 'control').chmod(0o644)
         preinst = control / 'preinst'
-        shutil.copyfile(ROOT / 'packaging/distribution-0.8.2/deb-runtime-preinst', preinst)
+        shutil.copyfile(profiles / 'deb-runtime-preinst', preinst)
         preinst.chmod(0o755)
         subprocess.run(['dpkg-deb', '--build', '--root-owner-group', stage, output],
                        env={**os.environ, 'SOURCE_DATE_EPOCH': str(epoch)}, check=True)

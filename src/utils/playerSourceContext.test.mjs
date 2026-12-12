@@ -83,13 +83,12 @@ test('global configuration/health/lifecycle guards still reject obsolete work; S
 });
 
 
-test('Simple stops optional technical source reads and returning to Full restores them',async()=>{
- const f=mount();f.scope.config={...f.scope.config,usage_mode:'simple'};await settle(f);
- assert.equal(f.calls.length,0);assert.equal(f.info,null);assert.equal(f.snapshot().usageMode,'simple');
- f.scope.config={...f.scope.config,usage_mode:'full'};await settle(f);assert.equal(f.calls.length,1);badges(f,true);
- f.scope.config={...f.scope.config,usage_mode:'simple'};assert.equal(f.render(),null);await settle(f);assert.equal(f.calls.length,1);f.close();
+test('legacy Simple and Full profiles both retain technical source information', async () => {
+ const f=mount(); f.scope.config={...f.scope.config,usage_mode:'simple'};
+ await settle(f); assert.equal(f.calls.length,1); badges(f,true);
+ f.scope.config={...f.scope.config,usage_mode:'full'};
+ await settle(f); assert.equal(f.calls.length,1); badges(f,true); f.close();
 });
-
 test('playback diagnostics stay consistent in the bar and both Now Playing hosts',async()=>{
  for(const lng of ['en','pt-BR']) {
   await i18n.changeLanguage(lng);

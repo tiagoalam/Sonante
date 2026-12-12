@@ -13,17 +13,17 @@ const MANIFEST: &[u8] = include_bytes!("../../packaging/private-runtimes.json");
 #[cfg(target_arch = "aarch64")]
 const MANIFEST: &[u8] = include_bytes!("../../packaging/aarch64-private-runtimes.json");
 #[cfg(all(not(debug_assertions), not(any(feature = "homologation-package", feature = "experimental-package")), target_arch = "x86_64", not(any(feature = "arch-runtime-profile", feature = "rpm-runtime-profile"))))]
-const DISTRIBUTION_MANIFEST: &[u8] = include_bytes!("../../packaging/distribution-0.8.2/x86_64.runtime.json");
+const DISTRIBUTION_MANIFEST: &[u8] = include_bytes!("../../packaging/distribution-0.8.3/x86_64.runtime.json");
 #[cfg(all(not(debug_assertions), not(any(feature = "homologation-package", feature = "experimental-package")), target_arch = "x86_64", feature = "arch-runtime-profile"))]
-const DISTRIBUTION_MANIFEST: &[u8] = include_bytes!("../../packaging/distribution-0.8.2/x86_64-arch.runtime.json");
+const DISTRIBUTION_MANIFEST: &[u8] = include_bytes!("../../packaging/distribution-0.8.3/x86_64-arch.runtime.json");
 #[cfg(all(not(debug_assertions), not(any(feature = "homologation-package", feature = "experimental-package")), target_arch = "x86_64", feature = "rpm-runtime-profile"))]
-const DISTRIBUTION_MANIFEST: &[u8] = include_bytes!("../../packaging/distribution-0.8.2/x86_64-fedora.runtime.json");
+const DISTRIBUTION_MANIFEST: &[u8] = include_bytes!("../../packaging/distribution-0.8.3/x86_64-fedora.runtime.json");
 #[cfg(all(feature = "arch-runtime-profile", feature = "rpm-runtime-profile"))]
 compile_error!("Arch and Fedora runtime profiles are mutually exclusive");
 #[cfg(all(feature = "rpm-runtime-profile", not(target_arch = "x86_64")))]
 compile_error!("The Fedora runtime profile is qualified only for x86_64");
 #[cfg(all(not(debug_assertions), not(any(feature = "homologation-package", feature = "experimental-package")), target_arch = "aarch64"))]
-const DISTRIBUTION_MANIFEST: &[u8] = include_bytes!("../../packaging/distribution-0.8.2/aarch64.runtime.json");
+const DISTRIBUTION_MANIFEST: &[u8] = include_bytes!("../../packaging/distribution-0.8.3/aarch64.runtime.json");
 
 #[cfg(all(feature = "homologation-package", target_arch = "x86_64"))]
 const HOMOLOGATION_MANIFEST: &[u8] = include_bytes!("../../packaging/homologation-runtimes.json");

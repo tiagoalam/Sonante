@@ -25,6 +25,7 @@ const operations = [
   "queue.play-index", "settings.load", "settings.local-folders-save", "sqlite-library.add-index",
   "sqlite-library.legacy-import", "sqlite-library.legacy-migration-status",
   "settings.pick-folder", "settings.reload", "settings.reload-confirmed",
+  "remote.screen-listener", "remote.screen-publish", "remote.interface-publish",
   "settings.save", "settings.save-status", "sqlite-library.progress-listener", "sqlite-library.verify", "sqlite-library.shortcut-refresh", "sqlite-library.trash", "sqlite-library.purge-trash", "sqlite-library.trash-refresh",
   "sqlite-library.reindex", "sqlite-library.remove-source", "wizard.pick-folder", "wizard.save"
 ] as const;

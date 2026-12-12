@@ -29,10 +29,7 @@ import { RemoteControlSetting } from "./RemoteControlSetting";
 import { UpnpSetting } from "./UpnpSetting";
 import { ScrobblingSetting } from "./ScrobblingSetting";
 import { LyricsOnlinePreference } from "./LyricsOnlinePreference";
-import { UsageModeSetting } from "./UsageModeSetting";
 import { UpdateCheckPreference } from "./UpdateCheckPreference";
-import { fullModeEnabled } from "../utils/usageMode";
-import { ExperimentalFeaturesSetting } from "./ExperimentalFeatures";
 import { AppearanceSetting } from "./AppearanceSetting";
 import type { InterfaceMode } from "../utils/interfaceMode";
 import { EqualizerToggle } from "./EqualizerToggle";
@@ -592,7 +589,6 @@ export const SettingsModal: React.FC<Props> = ({
         <SettingsPages
           initialPage={initialPage}
           readOnly={readOnly}
-          disabledPages={fullModeEnabled(config) ? [] : ["experimental"]}
           interfacePage={<>
             <div className="settings-section-list" data-settings-interface-primary>
               <fieldset className="settings-section" data-settings-section="language">
@@ -625,7 +621,14 @@ export const SettingsModal: React.FC<Props> = ({
                   </button>
                 </div>
               </fieldset>
-              <UsageModeSetting value={config.usage_mode} disabled={saving} onChange={usage_mode => setConfig({ ...config, usage_mode })} />
+              <label className="settings-section text-sm">
+                <span className="settings-section-title">{t("remote.equipmentName")}</span>
+                <input type="text" maxLength={48} placeholder="Sonante" value={config.equipment_name ?? ""}
+                  disabled={readOnly || saving}
+                  onChange={event => setConfig({ ...config, equipment_name: event.target.value })}
+                  className="max-w-sm rounded-lg border border-[color:var(--theme-border-soft,#333)] bg-[var(--theme-surface-base,#121212)] px-3 py-2" />
+                <span className="settings-section-note">{t("remote.equipmentNameHelp")}</span>
+              </label>
               <UpdateCheckPreference disabled={readOnly || saving} />
             </div>
             <div className="settings-section-list" data-settings-interface-mode>
@@ -645,23 +648,9 @@ export const SettingsModal: React.FC<Props> = ({
             </div>
           </>}
           appearance={<AppearanceSetting />}
-          experimental={fullModeEnabled(config)
-            ? <ExperimentalFeaturesSetting enabled={config.experimental_features === true} disabled={saving || connectionBusy} onChange={enabled => setConfig({ ...config, experimental_features: enabled })} />
-            : null}
           network={<>
             <LyricsOnlinePreference disabled={readOnly || nullOutputTestMode} />
-            {fullModeEnabled(config) && (readOnly
-              ? <p className="settings-section-note text-[color:var(--theme-fg-muted,#888)]">{t("sqliteLibrary.settingsUnavailable")}</p>
-              : nullOutputTestMode
-                ? <p role="status" className="settings-section-note text-[color:var(--theme-fg-muted,#888)]">{t("sqliteLibrary.nullOutputServicesUnavailable")}</p>
-                : fullModeEnabled(originalConfigRef.current)
-                  ? <UpnpSetting />
-                  : <p className="settings-section-note text-[color:var(--theme-fg-muted,#888)]">{t("usageMode.saveFirst")}</p>)}
-            {fullModeEnabled(config) && config.experimental_features === true && !readOnly && (nullOutputTestMode
-              ? <p role="status" className="settings-section-note text-[color:var(--theme-fg-muted,#888)]">{t("sqliteLibrary.nullOutputServicesUnavailable")}</p>
-              : fullModeEnabled(originalConfigRef.current) && originalConfigRef.current?.experimental_features === true
-                ? <RemoteControlSetting />
-                : <p className="settings-section-note text-[color:var(--theme-fg-muted,#888888)]">{t("remote.saveBetaFirst")}</p>)}
+            {!readOnly && !nullOutputTestMode && <><UpnpSetting /><RemoteControlSetting /></>}
             {readOnly
               ? <p className="settings-section-note text-[color:var(--theme-fg-muted,#888)]">{t("sqliteLibrary.settingsUnavailable")}</p>
               : nullOutputTestMode
@@ -696,9 +685,9 @@ export const SettingsModal: React.FC<Props> = ({
                   <AudioModeSelector selected={selectedAudioMode} pendingSave={routeDraftChanged}
                     availableModes={["direct"]} presentation="appliance" onSelect={mode => { if (mode !== "equalized") requestOutputMode(mode); }}
                     disabled={readOnly || saving || nullOutputTestMode} />
-                  {fullModeEnabled(config) && <EqualizerToggle applianceCard shared={equalizerShared && !isDirect} available={equalizerAvailable}
+                  <EqualizerToggle applianceCard shared={equalizerShared && !isDirect} available={equalizerAvailable}
                     runtime={equalizerRuntime} audioRoute={audioRoute} disabled={readOnly || saving || nullOutputTestMode}
-                    onAudioRouteConfirmed={onAudioRouteConfirmed} />}
+                    onAudioRouteConfirmed={onAudioRouteConfirmed} />
                 </div>
                 {!isDirect && <p role="status" data-appliance-current-audio-state={selectedAudioMode}
                   className="mt-2 text-xs text-[color:var(--theme-fg-secondary,#AAAAAA)]">
@@ -804,7 +793,7 @@ export const SettingsModal: React.FC<Props> = ({
               {isDirect && !pendingDirect && <p className="text-xs text-[color:var(--theme-fg-muted,#888888)]">{t("audioExperience.directAvailabilityNotice")}</p>}
             <AudioRouteStatus projection={audioRoute} selectedMode={selectedAudioMode} pendingSave={routeDraftChanged}
               playing={isPlaying} outputObservation={outputObservation} />
-            {!coordinatedAudio && interfaceMode !== "appliance" && fullModeEnabled(config) && <EqualizerToggle shared={equalizerShared && !isDirect} available={equalizerAvailable}
+            {!coordinatedAudio && interfaceMode !== "appliance" && <EqualizerToggle shared={equalizerShared && !isDirect} available={equalizerAvailable}
               runtime={equalizerRuntime} audioRoute={audioRoute} disabled={readOnly || saving || nullOutputTestMode}
               onAudioRouteConfirmed={onAudioRouteConfirmed} />}
 

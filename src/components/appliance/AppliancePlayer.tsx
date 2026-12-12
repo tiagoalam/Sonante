@@ -8,12 +8,15 @@ import { audioModeForRoute, equalizerIsActive } from "../../utils/audioExperienc
 import { logError } from "../../utils/frontendDiagnostics";
 import { currentMediaKey } from "../../utils/playerNavigation";
 import { observedAlsaOutput, observedDsdTransport } from "../../utils/signalPath";
-import { applianceAnalyzerDemand as getAnalyzerDemand, formatApplianceMpdAudio, formatApplianceObservedOutput, formatApplianceSourceAudio, readAppliancePlayerView, saveAppliancePlayerView, type AppliancePlayerView } from "../../utils/appliancePlayerPresentation";
+import { applianceAnalyzerDemand as getAnalyzerDemand, formatApplianceMpdAudio, formatApplianceObservedOutput, formatApplianceSourceAudio, type AppliancePlayerView } from "../../utils/appliancePlayerPresentation";
 import { repeatMode } from "../PlaybackOptionsControls";
 import { TrackArtwork } from "../TrackArtwork";
+import { TrackLyrics } from "../TrackLyrics";
 import { ApplianceAnalyzerVisual } from "./ApplianceAnalyzerVisual";
 
 export interface AppliancePlayerProps {
+  immersiveView: AppliancePlayerView;
+  onChooseImmersiveView: (view: AppliancePlayerView) => void;
   status: PlaybackStatus;
   health: MpdHealth;
   route: ConfiguredSignalRoute | null;
@@ -29,14 +32,13 @@ const formatTime = (seconds: number) => {
   return String(Math.floor(total / 60)) + ":" + String(total % 60).padStart(2, "0");
 };
 
-export function AppliancePlayer({ status, health, route, selectedOutputName, sourceInfo, onOpenLibrary, onAnalyzerDemandChange = () => {} }: AppliancePlayerProps) {
+export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, health, route, selectedOutputName, sourceInfo, onOpenLibrary, onAnalyzerDemandChange = () => {} }: AppliancePlayerProps) {
   const { t, i18n } = useTranslation();
   const available = health.state === "available";
   const hasTrack = Boolean(status.current_media);
   const [seekPreview, setSeekPreview] = useState(status.elapsed);
   const [optionBusy, setOptionBusy] = useState(false);
   const [optionFailed, setOptionFailed] = useState(false);
-  const [immersiveView, setImmersiveView] = useState<AppliancePlayerView>(readAppliancePlayerView);
   const seeking = useRef(false);
   const optionPending = useRef(false);
 
@@ -92,15 +94,12 @@ export function AppliancePlayer({ status, health, route, selectedOutputName, sou
     { id: "vu", label: t("appliance.views.vu"), Icon: Activity },
     { id: "spectrum", label: t("appliance.views.spectrum"), Icon: BarChart3 },
     { id: "technical", label: t("appliance.views.technical"), Icon: Info },
+    { id: "lyrics", label: t("appliance.views.lyrics"), Icon: ListMusic },
   ];
-  const chooseImmersiveView = (view: AppliancePlayerView) => {
-    setImmersiveView(view);
-    saveAppliancePlayerView(view);
-  };
   const analyzerView = immersiveView === "vu" || immersiveView === "spectrum";
   const viewSelector = <div className="appliance-view-selector" role="group" aria-label={t("appliance.views.label")}>
     {viewOptions.map(({ id, label, Icon }) => <button key={id} type="button" aria-pressed={immersiveView === id}
-      aria-label={label} onClick={() => chooseImmersiveView(id)} title={label}><Icon aria-hidden="true" /><span>{label}</span></button>)}
+      aria-label={label} onClick={() => onChooseImmersiveView(id)} title={label}><Icon aria-hidden="true" /><span>{label}</span></button>)}
   </div>;
 
   const sourceFacts = sourceInfo && currentMediaKey(sourceInfo.media) === currentMediaKey(status.current_media)
@@ -147,11 +146,12 @@ export function AppliancePlayer({ status, health, route, selectedOutputName, sou
     <div className="appliance-immersive-toolbar">
       {viewSelector}
     </div>
-    <div className={hasTrack || analyzerView ? "appliance-player-art" : "appliance-idle-art"} aria-label={immersiveView === "cover" ? status.album || status.title || t("appliance.nowPlaying") : t(`appliance.views.${immersiveView}`)} aria-hidden={!hasTrack && !analyzerView ? true : undefined}>
+    <div className={hasTrack || analyzerView || immersiveView === "lyrics" ? "appliance-player-art" : "appliance-idle-art"} aria-label={immersiveView === "cover" ? status.album || status.title || t("appliance.nowPlaying") : t(`appliance.views.${immersiveView}`)} aria-hidden={!hasTrack && !analyzerView && immersiveView !== "lyrics" ? true : undefined}>
       {immersiveView === "cover" && (hasTrack
         ? <TrackArtwork track={status} alt={status.album || status.title || t("appliance.nowPlaying")} />
         : <Disc3 aria-hidden="true" />)}
       {(immersiveView === "vu" || immersiveView === "spectrum") && <ApplianceAnalyzerVisual view={immersiveView} active={analyzerDemand} status={status} health={health} route={route} />}
+      {immersiveView === "lyrics" && <div className="appliance-lyrics-panel"><TrackLyrics track={hasTrack ? status : null} presentation="appliance" /></div>}
       {immersiveView === "technical" && <div className="appliance-technical-hero" data-appliance-technical-hero={hasTrack || undefined}>
         <span>{t("appliance.format")}</span>
         <strong>{(hasTrack && engineFacts?.primary) || t("appliance.formatUnavailable")}</strong>

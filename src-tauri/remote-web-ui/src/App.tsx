@@ -1,3 +1,4 @@
+import { reconcileScreen, type ScreenSelection } from "./screenSelection";
 import {
   createContext,
   useContext,
@@ -26,12 +27,16 @@ import {
   Compass,
   Disc3,
   Heart,
+  Equal,
+  Menu,
+  X,
   GripVertical,
   Ellipsis,
   House,
   Library,
   ListMusic,
   Maximize2,
+  Monitor,
   Pause,
   Play,
   Radio,
@@ -65,10 +70,15 @@ import {
   type LibraryTrack,
   type RadioFilters,
   type RadioStation,
+  type AudioPresetRef,
   type RemoteAudioInfo,
+  type RemoteAudioControls,
+  type RemoteAudioMode,
   type RemoteCapabilities,
   type RemotePlaylist,
   type RemotePlaylistDetail,
+  screenLayouts,
+  type ScreenLayout,
   type RemoteCommand,
   type RemoteErrorCode,
   type RemoteSnapshot,
@@ -87,6 +97,11 @@ import {
   type QueueViewState,
 } from "./remoteAsync.ts";
 import { albumCardOpenHandler, artistNavigationDetail, beginAlbumNavigation, libraryDetailSurface, returnFromAlbum, type RemoteView } from "./remoteNavigation.ts";
+import { defaultRemoteHomeShortcuts, homeSuggestions, parseRemoteHomeShortcuts, reorderRemoteHomeShortcut, updateRemoteHomeShortcut, type RemoteHomeShortcut } from "./remoteHome.ts";
+import { EqNumberInput } from "../../../src/components/EqNumberInput.tsx";
+import type { EqFilterType, EqPreset } from "../../../src/types/equalizer";
+import { flatPreset, responseDb, sameSettings, validDraft } from "../../../src/utils/equalizer";
+import { buildRemoteEqApplyDraftCommand, buildRemoteEqCompareCommand, buildRemoteEqEquipmentPresetCommand, buildRemoteEqSaveCommand, cloneRemoteEqPreset, reconcileRemotePresetApply, remoteBuiltInPresetGroups, remoteEqAppliedPreset, remoteEqAppliedPresetReference, remoteEqApplyDraftConfirmed, remoteEqBandPage, remoteEqCompareConfirmed, remoteEqDraftProtection, remoteEqEquipmentPresetConfirmed, remoteEqPresetReferenceMatches, remoteEqSaveConfirmed, remoteEqSaveFailureDisposition, type RemoteEqEquipmentPresetCommand, type RemoteEqSaveCommand, type RemoteEqEditorTarget, type RemotePresetApplyIntent } from "./remoteEqualizer.ts";
 import {
   formatAudioFormat,
   formatNowPlayingArtist,
@@ -124,7 +139,7 @@ const copy = {
     code: "6-digit pairing code",
     device: "Name this device",
     connect: "Pair and connect",
-    pairNote: "Audio stays on Sonante Desktop. Keep both devices on the same trusted local network.",
+    pairNote: "Audio stays on your Sonante. Keep both devices on the same trusted local network.",
     now: "Now playing",
     queue: "Queue",
     collection: "Collection",
@@ -158,6 +173,109 @@ const copy = {
     settings: "Settings",
     homeTitle: "Your listening room",
     homeSubtitle: "Control Sonante from anywhere on your local network.",
+    menu: "Menu",
+    closeMenu: "Close menu",
+    musicGroup: "Music",
+    musicSourcesGroup: "Music sources",
+    myCollectionGroup: "My collection",
+    playbackGroup: "Audio & playback",
+    settingsGroup: "Settings",
+    deviceTypeDesktop: "Desktop",
+    deviceTypeAppliance: "Appliance",
+    customizeHome: "Customize Home",
+    homeShortcuts: "Home shortcuts",
+    restoreDefaults: "Restore defaults",
+    done: "Done",
+    moveShortcutUp: "Move up",
+    moveShortcutDown: "Move down",
+    removeShortcut: "Remove shortcut",
+    addShortcutHint: "Choose and arrange up to six shortcuts.",
+    equalizer: "Equalizer",
+    equalizerTitle: "Equalizer",
+    equalizerActive: "Equalizer active",
+    equalizerInactive: "Inactive",
+    currentlyApplied: "NOW PLAYING THROUGH",
+    noPresetApplied: "No preset applied",
+    customApplied: "Custom EQ settings",
+    comparisonReference: "A/B · Reference",
+    confirmedResponse: "Confirmed frequency response",
+    referenceResponse: "Reference response",
+    yourPresets: "Your presets",
+    factoryPresets: "Sonante presets",
+    presetSearch: "Find a preset",
+    groupReference: "Reference",
+    groupStyles: "Styles",
+    groupMoods: "Moods",
+    groupTonal: "Tonal options",
+    groupOther: "Other",
+    associatedWith: "For {equipment}",
+    preferredBadge: "Preferred",
+    advancedEditor: "Advanced Equalizer",
+    backToPresets: "Back to presets",
+    presetSelectOnly: "The Equalizer is off. Choosing a preset saves your selection without changing playback.",
+    presetApplyPending: "Applying preset…",
+    presetBusy: "Finish the A/B comparison before choosing another preset.",
+    equalizerLocalModes: "Other audio modes and output selection remain on the equipment.",
+    confirmed: "Confirmed by the equipment",
+    directMode: "Direct",
+    sharedMode: "Shared",
+    presetApplied: "DSP-applied preset",
+    appliedDiffers: "The selected preset differs from the preset currently applied by the DSP.",
+    createPreset: "Create preset",
+    editPreset: "Edit selected preset",
+    newPreset: "New preset",
+    presetName: "Preset name",
+    copyFrom: "Start from a saved preset",
+    flatStart: "Flat settings",
+    draftOnly: "Changes stay in this draft until you save. Saving does not apply DSP settings.",
+    savePreset: "Save preset",
+    cancelDraft: "Cancel editing",
+    presetSaving: "Saving preset…",
+    presetAwaiting: "Waiting for the equipment to confirm the saved preset…",
+    presetConflict: "The preset list changed before confirmation. Review the draft and save again if needed.",
+    presetSaveFailed: "The preset could not be saved. The draft is still available.",
+    presetSaved: "Preset saved and selected. Apply it separately to change the DSP.",
+    currentDraft: "Unsaved draft",
+    selectedSavedPreset: "Selected saved preset",
+    equipmentProfiles: "Equipment profiles",
+    preferredPreset: "Preferred",
+    appliedPreset: "Applied preset",
+    filterType: "Filter type",
+    peakFilter: "Peak",
+    lowShelfFilter: "Low shelf",
+    highShelfFilter: "High shelf",
+    frequency: "Frequency",
+    gain: "Gain",
+    qFactor: "Q factor",
+    band: "Band",
+    bandPage: "Bands {start}–{end} of {total}",
+    previousBandPage: "Previous bands",
+    nextBandPage: "Next bands",
+    addFilter: "Add filter",
+    removeFilter: "Remove filter",
+    editorBack: "Back",
+    discardDraftConfirm: "Discard this unsaved preset draft?",
+    bandEnabled: "Filter enabled",
+    preamp: "Preamp",
+    dbUnit: "dB",
+    hzUnit: "Hz",
+    draftProtection: "Protected preamp: requested {requested} dB · effective {effective} dB · automatic reduction {attenuation} dB.",
+    protectionUnavailable: "This draft does not pass the Equalizer safety validation.",
+    responsePreview: "Draft response using the protected preamp.",
+    applySavedPreset: "Apply selected saved preset",
+    applyDraft: "Apply draft to Equalizer",
+    draftApplied: "The draft is confirmed in the signal path.",
+    compareReference: "Hear reference",
+    compareEqualized: "Hear equalized",
+    finishComparison: "Finish comparison",
+    comparisonInterrupted: "A/B comparison was interrupted. Apply a preset to return to normal Equalizer playback.",
+    equipmentPresetLink: "Link preset",
+    addEquipmentPreset: "Add link",
+    removeEquipmentPreset: "Remove link",
+    clearPreferredPreset: "No preferred preset",
+    presetNameCopy: " copy",
+    suggestedAlbums: "A place to start",
+    screenPanelTitle: "Appliance display",
     serverName: "Connected equipment",
     connectionLabel: "Connection",
     outputSummary: "Output summary",
@@ -183,7 +301,7 @@ const copy = {
     anyGenre: "Any genre",
     searchStations: "Search stations",
     radioFavorites: "Favorite stations",
-    playStation: "Play station on Sonante Desktop",
+    playStation: "Play station on your Sonante",
     addStationFavorite: "Save station",
     removeStationFavorite: "Remove station favorite",
     moreStations: "Load more stations",
@@ -204,6 +322,16 @@ const copy = {
     shuffle: "Shuffle",
     signalPathInfo: "The full Signal Path is not available through the remote interface yet.",
     signalPath: "Signal Path",
+    audioControls: "Audio controls",
+    activeMode: "Active mode",
+    selectedPreset: "Selected preset",
+    enableEqualizer: "Activate Equalizer",
+    applyPreset: "Apply selected preset",
+    audioLocalModes: "Use Sonante on the equipment to switch to Direct or Shared or change outputs.",
+    audioPauseFirst: "Pause playback before changing the audio mode.",
+    audioChangeLocal: "This change needs confirmation on the equipment.",
+    audioAwaiting: "The equipment has not confirmed this change yet.",
+    audioRejected: "The equipment could not apply this change.",
     audioUnknown: "Not available or not confirmed",
     refreshInfo: "Refresh information",
     sourceCapabilities: "Available functions",
@@ -266,7 +394,9 @@ const copy = {
     preparingSacd: "Preparing SACD…",
     sacdPreparationFailed: "Could not prepare SACD playback.",
     sacdPreparationCancelled: "SACD preparation was cancelled.",
-    emptyArtist: "Choose a track in the queue or on Sonante Desktop.",
+    dsdConversionRejected: "The Equalizer engine rejected DSD-to-PCM conversion.",
+    dsdConversion: "DSD converted to PCM for Equalizer",
+    emptyArtist: "Choose a track in the queue or on your Sonante.",
     source: "SOURCE",
     audioFormat: "AUDIO FORMAT",
     position: "Playback position",
@@ -288,17 +418,24 @@ const copy = {
     queueUnavailable: "The queue could not be loaded.",
     loading: "Loading…",
     noArtwork: "Album artwork",
-    pairAgain: "Pair again using a code generated on Sonante Desktop.",
-    footer: "The phone is a controller. Audio continues to play on Sonante Desktop.",
+    pairAgain: "Pair again using a code generated on your Sonante.",
+    screen: "Screen",
+    screenConflict: "The Appliance screen changed. Select the layout again.",
+    screenUnconfirmed: "The Appliance has not confirmed the layout.",
+    screenCommunication: "Could not confirm the layout because communication was interrupted.",
+    screenRefused: "The Appliance refused the layout change.",
+    screenUnavailable: "Open Appliance on Sonante to control its screen.",
+    screenLayouts: { cover: "Cover", vu: "VU Meter", spectrum: "Spectrum", technical: "Technical", lyrics: "Lyrics" },
+    footer: "The phone is a controller. Audio continues to play on your Sonante.",
     httpWarning: "Use Sonante Remote on a trusted local network. HTTP communication is not encrypted.",
-    errorUnauthorized: "This access expired or was revoked. Generate a new pairing code on Sonante Desktop.",
+    errorUnauthorized: "This access expired or was revoked. Generate a new pairing code on your Sonante.",
     errorInvalid: "Check the pairing code and try again.",
     errorPairingClosed: "Generate a new pairing code in Sonante preferences.",
-    errorPairingFailed: "The code did not match. Check the code shown on Sonante Desktop.",
+    errorPairingFailed: "The code did not match. Check the code shown on your Sonante.",
     errorDeviceLimit: "The device limit was reached. Review paired devices in Sonante preferences.",
     errorBusy: "Sonante is busy. Wait a moment and try again.",
     errorChanged: "The track or queue changed. Refresh the queue and try again.",
-    errorDesktopRequired: "Confirm the output and volume policy on Sonante Desktop before continuing.",
+    errorDesktopRequired: "Confirm the output and volume policy on your Sonante before continuing.",
     errorOrigin: "Open the remote using the IP address shown in Sonante preferences.",
     errorArtwork: "Artwork is unavailable for this track.",
     errorUnavailable: "The request could not be completed. Check the connection and try again.",
@@ -313,7 +450,7 @@ const copy = {
     albumDetail: "Album",
     noCatalogItems: "Nothing to show in this source.",
     searchSourceUnavailable: "These sources couldn't be searched:",
-    changeServer: "Change server",
+    changeServer: "Choose equipment",
     moreActions: "More actions",
     moveUp: "Move up",
     moveDown: "Move down",
@@ -354,7 +491,7 @@ const copy = {
     code: "Código de pareamento de 6 dígitos",
     device: "Nome deste dispositivo",
     connect: "Parear e conectar",
-    pairNote: "O áudio continua no Sonante Desktop. Mantenha os dois dispositivos na mesma rede local confiável.",
+    pairNote: "O áudio continua no seu Sonante. Mantenha os dois dispositivos na mesma rede local confiável.",
     now: "Tocando agora",
     queue: "Fila",
     collection: "Coleção",
@@ -388,6 +525,109 @@ const copy = {
     settings: "Configurações",
     homeTitle: "Sua sala de música",
     homeSubtitle: "Controle o Sonante pela sua rede local.",
+    menu: "Menu",
+    closeMenu: "Fechar menu",
+    musicGroup: "Música",
+    musicSourcesGroup: "Fontes de música",
+    myCollectionGroup: "Minha coleção",
+    playbackGroup: "Áudio e reprodução",
+    settingsGroup: "Configurações",
+    deviceTypeDesktop: "Desktop",
+    deviceTypeAppliance: "Appliance",
+    customizeHome: "Personalizar Início",
+    homeShortcuts: "Atalhos do Início",
+    restoreDefaults: "Restaurar padrões",
+    done: "Concluir",
+    moveShortcutUp: "Mover para cima",
+    moveShortcutDown: "Mover para baixo",
+    removeShortcut: "Remover atalho",
+    addShortcutHint: "Escolha e organize até seis atalhos.",
+    equalizer: "Equalizador",
+    equalizerTitle: "Equalizador",
+    equalizerActive: "Equalizador ativo",
+    equalizerInactive: "Inativo",
+    currentlyApplied: "TOCANDO COM",
+    noPresetApplied: "Nenhum preset aplicado",
+    customApplied: "Equalização personalizada",
+    comparisonReference: "A/B · Referência",
+    confirmedResponse: "Resposta em frequência confirmada",
+    referenceResponse: "Resposta da referência",
+    yourPresets: "Seus presets",
+    factoryPresets: "Presets Sonante",
+    presetSearch: "Buscar preset",
+    groupReference: "Referência",
+    groupStyles: "Estilos",
+    groupMoods: "Climas",
+    groupTonal: "Ajustes tonais",
+    groupOther: "Outros",
+    associatedWith: "Para {equipment}",
+    preferredBadge: "Preferido",
+    advancedEditor: "Equalizador avançado",
+    backToPresets: "Voltar aos presets",
+    presetSelectOnly: "O Equalizador está inativo. Escolher um preset salva sua seleção sem alterar a reprodução.",
+    presetApplyPending: "Aplicando preset…",
+    presetBusy: "Encerre a comparação A/B antes de escolher outro preset.",
+    equalizerLocalModes: "Os outros modos de áudio e a seleção da saída permanecem no equipamento.",
+    confirmed: "Confirmado pelo equipamento",
+    directMode: "Direct",
+    sharedMode: "Shared",
+    presetApplied: "Preset aplicado pelo DSP",
+    appliedDiffers: "O preset selecionado difere daquele que está aplicado no DSP.",
+    createPreset: "Criar preset",
+    editPreset: "Editar preset selecionado",
+    newPreset: "Novo preset",
+    presetName: "Nome do preset",
+    copyFrom: "Começar de um preset salvo",
+    flatStart: "Configuração Flat",
+    draftOnly: "As mudanças ficam neste rascunho até serem salvas. Salvar não aplica o DSP.",
+    savePreset: "Salvar preset",
+    cancelDraft: "Cancelar edição",
+    presetSaving: "Salvando preset…",
+    presetAwaiting: "Aguardando confirmação do preset salvo pelo equipamento…",
+    presetConflict: "A lista de presets mudou antes da confirmação. Revise o rascunho e salve novamente se necessário.",
+    presetSaveFailed: "Não foi possível salvar o preset. O rascunho continua disponível.",
+    presetSaved: "Preset salvo e selecionado. Aplique-o separadamente para alterar o DSP.",
+    currentDraft: "Rascunho não salvo",
+    selectedSavedPreset: "Preset salvo selecionado",
+    equipmentProfiles: "Perfis de equipamento",
+    preferredPreset: "Preferido",
+    appliedPreset: "Preset aplicado",
+    filterType: "Tipo de filtro",
+    peakFilter: "Pico",
+    lowShelfFilter: "Prateleira baixa",
+    highShelfFilter: "Prateleira alta",
+    frequency: "Frequência",
+    gain: "Ganho",
+    qFactor: "Fator Q",
+    band: "Banda",
+    bandPage: "Bandas {start}–{end} de {total}",
+    previousBandPage: "Bandas anteriores",
+    nextBandPage: "Próximas bandas",
+    addFilter: "Adicionar filtro",
+    removeFilter: "Remover filtro",
+    editorBack: "Voltar",
+    discardDraftConfirm: "Descartar este rascunho de preset?",
+    bandEnabled: "Filtro habilitado",
+    preamp: "Pré-amplificação",
+    dbUnit: "dB",
+    hzUnit: "Hz",
+    draftProtection: "Pré-amplificação protegida: solicitada {requested} dB · efetiva {effective} dB · redução automática {attenuation} dB.",
+    protectionUnavailable: "Este rascunho não passou pela validação de segurança do Equalizador.",
+    responsePreview: "Resposta do rascunho com a pré-amplificação protegida.",
+    applySavedPreset: "Aplicar preset salvo selecionado",
+    applyDraft: "Aplicar rascunho ao Equalizador",
+    draftApplied: "O rascunho foi confirmado no caminho do sinal.",
+    compareReference: "Ouvir referência",
+    compareEqualized: "Ouvir equalizado",
+    finishComparison: "Encerrar comparação",
+    comparisonInterrupted: "A comparação A/B foi interrompida. Aplique um preset para retornar à reprodução normal do Equalizador.",
+    equipmentPresetLink: "Vincular preset",
+    addEquipmentPreset: "Adicionar vínculo",
+    removeEquipmentPreset: "Remover vínculo",
+    clearPreferredPreset: "Sem preset preferido",
+    presetNameCopy: " cópia",
+    suggestedAlbums: "Um bom começo",
+    screenPanelTitle: "Visor do Appliance",
     serverName: "Equipamento conectado",
     connectionLabel: "Conexão",
     outputSummary: "Resumo da saída",
@@ -413,7 +653,7 @@ const copy = {
     anyGenre: "Qualquer gênero",
     searchStations: "Pesquisar estações",
     radioFavorites: "Estações favoritas",
-    playStation: "Tocar estação no Sonante Desktop",
+    playStation: "Tocar estação no seu Sonante",
     addStationFavorite: "Salvar estação",
     removeStationFavorite: "Remover estação favorita",
     moreStations: "Carregar mais estações",
@@ -434,6 +674,16 @@ const copy = {
     shuffle: "Aleatório",
     signalPathInfo: "O Signal Path completo ainda não está disponível na interface remota.",
     signalPath: "Signal Path",
+    audioControls: "Controles de áudio",
+    activeMode: "Modo ativo",
+    selectedPreset: "Preset selecionado",
+    enableEqualizer: "Ativar Equalizador",
+    applyPreset: "Aplicar preset selecionado",
+    audioLocalModes: "Use o Sonante no equipamento para mudar para Direct ou Shared ou trocar a saída.",
+    audioPauseFirst: "Pause a reprodução antes de alterar o áudio.",
+    audioChangeLocal: "Esta mudança precisa ser confirmada no equipamento.",
+    audioAwaiting: "O equipamento ainda não confirmou esta mudança.",
+    audioRejected: "O equipamento não conseguiu aplicar esta mudança.",
     audioUnknown: "Indisponível ou não confirmado",
     refreshInfo: "Atualizar informações",
     sourceCapabilities: "Funções disponíveis",
@@ -496,7 +746,9 @@ const copy = {
     preparingSacd: "Preparando SACD…",
     sacdPreparationFailed: "Não foi possível preparar a reprodução do SACD.",
     sacdPreparationCancelled: "A preparação do SACD foi cancelada.",
-    emptyArtist: "Escolha uma faixa na fila ou no Sonante Desktop.",
+    dsdConversionRejected: "O motor do Equalizador rejeitou a conversão de DSD para PCM.",
+    dsdConversion: "DSD convertido para PCM pelo Equalizador",
+    emptyArtist: "Escolha uma faixa na fila ou no seu Sonante.",
     source: "FONTE",
     audioFormat: "FORMATO DE ÁUDIO",
     position: "Posição da reprodução",
@@ -518,17 +770,24 @@ const copy = {
     queueUnavailable: "Não foi possível carregar a fila.",
     loading: "Carregando…",
     noArtwork: "Capa do álbum",
-    pairAgain: "Conecte-se novamente usando um código gerado no Sonante Desktop.",
-    footer: "O celular funciona como controle. O áudio continua no Sonante Desktop.",
+    pairAgain: "Conecte-se novamente usando um código gerado no seu Sonante.",
+    screen: "Tela",
+    screenConflict: "A tela do Appliance mudou. Selecione o layout novamente.",
+    screenUnconfirmed: "O Appliance ainda não confirmou o layout.",
+    screenCommunication: "Não foi possível confirmar o layout porque a comunicação foi interrompida.",
+    screenRefused: "O Appliance recusou a mudança de layout.",
+    screenUnavailable: "Abra o Appliance no Sonante para controlar a tela.",
+    screenLayouts: { cover: "Capa", vu: "VU Meter", spectrum: "Espectro", technical: "Informações técnicas", lyrics: "Letras" },
+    footer: "O celular funciona como controle. O áudio continua no seu Sonante.",
     httpWarning: "Utilize o Sonante Remote em uma rede local confiável. A comunicação HTTP não é criptografada.",
-    errorUnauthorized: "Este acesso expirou ou foi revogado. Gere outro código no Sonante Desktop.",
+    errorUnauthorized: "Este acesso expirou ou foi revogado. Gere outro código no seu Sonante.",
     errorInvalid: "Confira o código de pareamento e tente novamente.",
     errorPairingClosed: "Gere um novo código de pareamento nas preferências do Sonante.",
-    errorPairingFailed: "O código não confere. Confira o código exibido no Sonante Desktop.",
+    errorPairingFailed: "O código não confere. Confira o código exibido no seu Sonante.",
     errorDeviceLimit: "O limite de dispositivos foi atingido. Revise os dispositivos pareados nas preferências do Sonante.",
     errorBusy: "O Sonante está ocupado. Aguarde um instante e tente novamente.",
     errorChanged: "A faixa ou a fila mudou. Atualize a fila e tente novamente.",
-    errorDesktopRequired: "Confirme a saída e a política de volume no Sonante Desktop antes de continuar.",
+    errorDesktopRequired: "Confirme a saída e a política de volume no seu Sonante antes de continuar.",
     errorOrigin: "Acesse o controle remoto pelo IP exibido nas preferências do Sonante.",
     errorArtwork: "A capa desta faixa está indisponível.",
     errorUnavailable: "Não foi possível concluir. Confira a conexão e tente novamente.",
@@ -543,7 +802,7 @@ const copy = {
     albumDetail: "Álbum",
     noCatalogItems: "Não há itens nesta fonte.",
     searchSourceUnavailable: "Não foi possível pesquisar nestas fontes:",
-    changeServer: "Trocar servidor",
+    changeServer: "Escolher equipamento",
     moreActions: "Mais ações",
     moveUp: "Mover para cima",
     moveDown: "Mover para baixo",
@@ -570,7 +829,7 @@ const copy = {
 } as const;
 
 type Locale = keyof typeof copy;
-type TextKey = keyof (typeof copy)["en"];
+type TextKey = Exclude<keyof (typeof copy)["en"], "screenLayouts">;
 type View = RemoteView;
 type Connection = "connecting" | "connected" | "reconnecting" | "disconnected";
 
@@ -585,6 +844,8 @@ const ERROR_KEYS: Partial<Record<RemoteErrorCode, TextKey>> = {
   device_limit: "errorDeviceLimit",
   busy: "errorBusy",
   changed: "errorChanged",
+  screen_changed: "screenConflict",
+  screen_communication: "screenCommunication",
   desktop_required: "errorDesktopRequired",
   unavailable: "errorUnavailable",
   artwork_missing: "errorArtwork",
@@ -1067,6 +1328,7 @@ function NowPlaying({
         {snapshot?.album ? <p className="album-name">{snapshot.media && ["Local", "Plex", "Subsonic"].includes(snapshot.source)
           ? <button type="button" className="artist-inline" onClick={() => onOpenCurrentNavigation(snapshot.media, "album")}>{snapshot.album}</button> : snapshot.album}
           {snapshot.audio_format ? ` · ${formatAudioFormat(snapshot.audio_format, locale) || snapshot.audio_format}` : ""}</p> : null}
+        {snapshot?.playback_error?.code === "dsd_conversion_requires_authorization" ? <p className="remote-dsd-consent-notice" role="status">{t.dsdConversionRejected}</p> : null}
         {trackFavoriteError ? <p className="track-favorite-error" role="status">{errorText(locale, trackFavoriteError) || t.actionUnavailable}</p> : null}
       </div>
 
@@ -2069,6 +2331,9 @@ function HomeDashboard({
   currentMedia,
   onAddToQueue,
   playlistEdit,
+  shortcuts,
+  onShortcutsChange,
+  onOpenScreen,
 }: {
   client: RemoteApiClient;
   capabilities: RemoteCapabilities | null;
@@ -2084,24 +2349,34 @@ function HomeDashboard({
   currentMedia: string;
   onAddToQueue?: (album: string, selection: TrackSelection, placement: "end" | "next") => void;
   playlistEdit: boolean;
+  shortcuts: RemoteHomeShortcut[];
+  onShortcutsChange: (shortcuts: RemoteHomeShortcut[]) => void;
+  onOpenScreen: () => void;
 }) {
   const t = copy[locale];
   const hasSource = (capability: string) => capabilities?.sources.some((source) => source.capabilities?.includes(capability)) ?? false;
   const feature = (name: string) => capabilities?.features[name] === true;
-  const cards: Array<{ view: View; label: string; icon: typeof Library; available: boolean }> = [
+  const cards: Array<{ view: RemoteHomeShortcut; label: string; icon: typeof Library; available: boolean }> = [
     { view: "library", label: t.collection, icon: Library, available: feature("collection") },
     { view: "explore", label: t.explore, icon: Compass, available: hasSource("explore") },
     { view: "favorites", label: t.favorites, icon: Heart, available: feature("favorites") },
     { view: "playlists", label: t.playlists, icon: ListMusic, available: feature("playlists") },
     { view: "radio", label: t.radio, icon: Radio, available: feature("radio") },
     { view: "sources", label: t.sources, icon: Server, available: (capabilities?.sources.length ?? 0) > 0 },
+    { view: "equalizer", label: t.equalizer, icon: Equal, available: feature("audio") },
+    { view: "audio", label: t.signalPath, icon: AudioLines, available: feature("audio") },
+    { view: "now", label: t.player, icon: Disc3, available: feature("queue") },
+    { view: "queue", label: t.queue, icon: ListMusic, available: feature("queue") },
+    { view: "screen", label: t.screen, icon: Monitor, available: capabilities?.equipmentMode === "appliance" },
   ];
   const recentSource = capabilities?.sources.find((source) => source.capabilities?.includes("explore"))?.id;
   const favoritesAvailable = feature("favorites");
   const [recent, setRecent] = useState<LibraryAlbum[]>([]);
   const [favorites, setFavorites] = useState<LibraryAlbum[]>([]);
+  const [suggested, setSuggested] = useState<LibraryAlbum[]>([]);
   const [listening, setListening] = useState<RecentListening[]>([]);
   const [favoriteBusy, setFavoriteBusy] = useState<string | null>(null);
+  const [customizing, setCustomizing] = useState(false);
   const toggleHomeFavorite = async (id: string, favorite: boolean) => {
     if (favoriteBusy || !enabled) return;
     setFavoriteBusy(id);
@@ -2119,10 +2394,12 @@ function HomeDashboard({
   useEffect(() => {
     setRecent([]);
     setFavorites([]);
+    setSuggested([]);
     if (!recentSource && !favoritesAvailable) return;
     const controller = new AbortController();
-    if (recentSource) void client.getLibraryExplore(controller.signal, recentSource).then(({ added }) => {
+    if (recentSource) void client.getLibraryExplore(controller.signal, recentSource).then(({ added, suggested: recommendations }) => {
       if (!controller.signal.aborted) setRecent(added.slice(0, 6));
+      if (!controller.signal.aborted) setSuggested(recommendations.slice(0, 6));
     }).catch((reason: unknown) => { if (!controller.signal.aborted && errorCode(reason) === "unauthorized") onUnauthorized(); });
     if (favoritesAvailable) void client.getLibraryFavorites(0, controller.signal, "all").then(({ items }) => {
       if (!controller.signal.aborted) setFavorites(items.slice(0, 6));
@@ -2138,6 +2415,7 @@ function HomeDashboard({
     });
     return () => controller.abort();
   }, [client, currentMedia, onUnauthorized]);
+  const visibleSuggestions = homeSuggestions(listening.length > 0, recent, suggested);
   return (
     <section className="home-view" aria-label={t.openHome}>
       <form className="home-search" onSubmit={(event) => { event.preventDefault(); onSearchSubmit(); }}>
@@ -2146,10 +2424,13 @@ function HomeDashboard({
         <input id="remote-global-search" type="search" value={searchTerm} onChange={(event) => onSearchChange(event.currentTarget.value)} placeholder={t.searchMusic} maxLength={120} />
         <button type="submit" aria-label={t.searchNav} title={t.searchNav}><ChevronRight size={20} aria-hidden="true" /></button>
       </form>
-      <div className="home-section-heading"><h2>{t.library}</h2></div>
+      <div className="section-heading home-shortcuts-heading"><h2>{t.homeShortcuts}</h2><button className="text-action" type="button" onClick={() => setCustomizing(true)}>{t.customizeHome}</button></div>
       <div className="home-card-grid">
-        {cards.filter((card) => card.available).map(({ view, label, icon: Icon }) => (
-          <button className="home-action-card" type="button" key={view} onClick={() => onNavigate(view)}>
+        {shortcuts.flatMap((shortcut) => {
+          const card = cards.find((item) => item.view === shortcut);
+          return card?.available ? [card] : [];
+        }).map(({ view, label, icon: Icon }) => (
+          <button className="home-action-card" type="button" key={view} onClick={() => view === "screen" ? onOpenScreen() : onNavigate(view)}>
             <span className="home-card-icon"><Icon size={30} strokeWidth={1.7} aria-hidden="true" /></span>
             <strong>{label}</strong>
           </button>
@@ -2170,6 +2451,13 @@ function HomeDashboard({
           <time dateTime={new Date(item.playedAt).toISOString()}>{new Date(item.playedAt).toLocaleDateString(locale, { month: "short", day: "numeric" })}</time>
         </li>)}</ol>
       </section> : null}
+      {visibleSuggestions.length ? <section className="remote-subsection">
+        <h2>{t.suggestedAlbums}</h2>
+        <div className="recent-grid">{visibleSuggestions.map((album) => <AlbumCard key={album.id}
+          client={client} album={album} t={t} onOpen={albumCardOpenHandler(album.id, onOpenAlbum)} onPlay={onPlay}
+          onFavorite={toggleHomeFavorite} favoriteBusy={favoriteBusy === album.id} enabled={enabled} locale={locale}
+          onUnauthorized={onUnauthorized} onAddToQueue={onAddToQueue} playlistEdit={playlistEdit} />)}</div>
+      </section> : null}
       {favorites.length ? <section className="remote-subsection">
         <div className="section-heading"><h2>{t.favorites}</h2><button type="button" className="text-action" onClick={() => onNavigate("favorites")}>{t.moreActions}</button></div>
         <div className="recent-grid">{favorites.map((album) => <AlbumCard key={album.id}
@@ -2177,6 +2465,33 @@ function HomeDashboard({
           onFavorite={toggleHomeFavorite} favoriteBusy={favoriteBusy === album.id} enabled={enabled} locale={locale}
           onUnauthorized={onUnauthorized} onAddToQueue={onAddToQueue} playlistEdit={playlistEdit} />)}</div>
       </section> : null}
+      {customizing ? <RemoteDialog title={t.customizeHome} onClose={() => setCustomizing(false)}>
+        <p className="shortcut-help">{t.addShortcutHint}</p>
+        <p className="shortcut-count">{shortcuts.length} / 6</p>
+        <ol className="shortcut-order">{shortcuts.map((shortcut, index) => {
+          const card = cards.find((item) => item.view === shortcut);
+          if (!card?.available) return null;
+          const Icon = card.icon;
+          return <li key={shortcut}><span className="shortcut-order-name"><Icon size={18} aria-hidden="true" />{card.label}</span>
+            <span className="shortcut-order-actions">
+              <button type="button" className="icon-button" disabled={index === 0} onClick={() => onShortcutsChange(reorderRemoteHomeShortcut(shortcuts, shortcut, -1))} aria-label={t.moveShortcutUp}><ChevronLeft size={18} aria-hidden="true" /></button>
+              <button type="button" className="icon-button" disabled={index === shortcuts.length - 1} onClick={() => onShortcutsChange(reorderRemoteHomeShortcut(shortcuts, shortcut, 1))} aria-label={t.moveShortcutDown}><ChevronRight size={18} aria-hidden="true" /></button>
+              <button type="button" className="icon-button shortcut-remove" onClick={() => onShortcutsChange(updateRemoteHomeShortcut(shortcuts, shortcut, false))} aria-label={`${t.removeShortcut}: ${card.label}`}><X size={17} aria-hidden="true" /></button>
+            </span>
+          </li>;
+        })}</ol>
+        <div className="shortcut-add-list">{cards.filter((card) => card.available && !shortcuts.includes(card.view)).map((card) => {
+          const Icon = card.icon;
+          return <button type="button" className="shortcut-add" key={card.view} disabled={shortcuts.length >= 6}
+            onClick={() => onShortcutsChange(updateRemoteHomeShortcut(shortcuts, card.view, true))}>
+            <Icon size={18} aria-hidden="true" /><span>{card.label}</span><span aria-hidden="true">+</span>
+          </button>;
+        })}</div>
+        <div className="shortcut-dialog-actions">
+          <button type="button" className="text-action" onClick={() => onShortcutsChange([...defaultRemoteHomeShortcuts])}>{t.restoreDefaults}</button>
+          <button type="button" className="primary-button" onClick={() => setCustomizing(false)}>{t.done}</button>
+        </div>
+      </RemoteDialog> : null}
     </section>
   );
 }
@@ -2746,38 +3061,162 @@ function RadioPanel({ client, locale, enabled, busy, onPlay, onUnauthorized }: {
   </section>;
 }
 
-function AudioPanel({ client, locale, snapshot, onUnauthorized }: {
+type RemoteAudioMutationCommand = Extract<RemoteCommand, { action: "audio_preset" | "audio_equalizer" | "audio_apply_preset" | "audio_apply_draft" | "audio_compare" | "audio_equipment_preset" | "audio_preset_create" | "audio_preset_update" }>;
+type RemoteAudioOutcome = {
+  command: RemoteAudioMutationCommand;
+  failure: RemoteErrorCode | null;
+  presetRevision?: string;
+  applyRevision?: string | null;
+  compareRevision?: string | null;
+  baselineSource?: EqPreset | null;
+  baselineUserPresetIds?: string[];
+};
+
+function AudioPanel({ client, locale, snapshot, onUnauthorized, showControls }: {
   client: RemoteApiClient;
   locale: Locale;
   snapshot: RemoteSnapshot | null;
   onUnauthorized: () => void;
+  showControls: boolean;
 }) {
   const t = copy[locale];
   const [info, setInfo] = useState<RemoteAudioInfo | null>(null);
   const [error, setError] = useState<RemoteErrorCode | null>(null);
   const [loading, setLoading] = useState(true);
   const [attempt, setAttempt] = useState(0);
+  const [pending, setPending] = useState(false);
+  const commandRef = useRef(false);
+  const [outcome, setOutcome] = useState<RemoteAudioOutcome | null>(null);
+  const [presetApplyIntent, setPresetApplyIntent] = useState<RemotePresetApplyIntent | null>(null);
+  const presetApplyIntentRef = useRef<RemotePresetApplyIntent | null>(null);
+  const updatePresetApplyIntent = (value: RemotePresetApplyIntent | null) => {
+    presetApplyIntentRef.current = value;
+    setPresetApplyIntent(value);
+  };
+
+  const changeAudio = async (command: RemoteAudioMutationCommand, currentControls = info?.controls): Promise<boolean> => {
+    if (commandRef.current) return false;
+    const controls = currentControls;
+    const baselineUserPresetIds = controls?.userPresets?.map(({ id }) => id) ?? [];
+    const baselineSource = controls?.runtime?.comparison?.source ?? remoteEqAppliedPreset(controls);
+    const baseline = {
+      presetRevision: controls?.presetRevision,
+      applyRevision: controls?.applyRevision,
+      compareRevision: controls?.compareRevision,
+      baselineSource,
+      baselineUserPresetIds,
+    };
+    commandRef.current = true;
+    setPending(true);
+    setOutcome(null);
+    let failure: RemoteErrorCode | null = null;
+    let accepted = false;
+    try {
+      await client.sendControl(command, requestId());
+      accepted = true;
+    } catch (reason) {
+      failure = errorCode(reason);
+      connectionDiagnostic("audio-command", { code: failure });
+      if (failure === "unauthorized") onUnauthorized();
+    } finally {
+      commandRef.current = false;
+      setOutcome({ command, failure, ...baseline });
+      setLoading(true);
+      setPending(false);
+      setAttempt(value => value + 1);
+    }
+    return accepted;
+  };
+
+  const choosePreset = async (reference: AudioPresetRef): Promise<boolean> => {
+    const controls = info?.controls;
+    if (!controls || commandRef.current || pending || loading || presetApplyIntentRef.current) return false;
+    const selected = remoteEqPresetReferenceMatches(controls.selectedPreset, reference);
+    if (info?.mode === "equalizer") {
+      const activeAndConfirmed = controls.runtime?.verified === true && controls.runtime.inPath === true;
+      if (!activeAndConfirmed || controls.runtime?.comparison || !controls.applyRevision) return false;
+      if (selected) {
+        if (controls.appliedSelected) return true;
+        return changeAudio({ action: "audio_apply_preset", revision: controls.applyRevision }, controls);
+      }
+      const intent: RemotePresetApplyIntent = {
+        reference,
+        selectionRevision: controls.presetRevision,
+        phase: "selecting",
+      };
+      updatePresetApplyIntent(intent);
+      const accepted = await changeAudio({ action: "audio_preset", revision: controls.presetRevision, reference }, controls);
+      if (!accepted) updatePresetApplyIntent(null);
+      return accepted;
+    }
+    if (selected) return true;
+    return changeAudio({ action: "audio_preset", revision: controls.presetRevision, reference }, controls);
+  };
   const media = snapshot?.media;
   const hasMedia = Boolean(media) && snapshot?.state !== "stop";
   const transportEpoch = snapshot?.output_transport?.epoch;
 
   useEffect(() => {
+    if (pending) return;
     const controller = new AbortController();
-    setLoading(true);
-    setInfo(null);
-    setError(null);
-    void client.getAudioInfo(controller.signal).then((value) => {
-      if (!controller.signal.aborted) setInfo(value);
-    }).catch((reason: unknown) => {
-      if (controller.signal.aborted) return;
-      const code = errorCode(reason);
-      if (code === "unauthorized") onUnauthorized();
-      else if (code !== "cancelled") setError(code);
-    }).finally(() => {
-      if (!controller.signal.aborted) setLoading(false);
-    });
-    return () => controller.abort();
-  }, [attempt, client, media, onUnauthorized, snapshot?.state, transportEpoch]);
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      try {
+        const value = await client.getAudioInfo(controller.signal);
+        if (controller.signal.aborted || commandRef.current) return;
+        setInfo(value);
+        setError(null);
+        const presetIntent = presetApplyIntentRef.current;
+        if (presetIntent) {
+          const reconciliation = reconcileRemotePresetApply(presetIntent, value.mode, value.controls);
+          if (reconciliation.state === "apply" && reconciliation.command && reconciliation.intent) {
+            updatePresetApplyIntent(reconciliation.intent);
+            void changeAudio(reconciliation.command, value.controls).then((accepted) => {
+              if (!accepted) updatePresetApplyIntent(null);
+            });
+          } else if (reconciliation.state === "confirmed" || reconciliation.state === "cancelled") {
+            updatePresetApplyIntent(null);
+          }
+        }
+        setOutcome(previous => {
+          if (!previous) return null;
+          const { command } = previous;
+          const selected = value.controls?.selectedPreset;
+          const confirmed = command.action === "audio_equalizer" ? value.mode === "equalizer"
+            : command.action === "audio_apply_preset" ? value.controls?.presetRevision === previous.presetRevision && value.controls?.appliedSelected === true
+            : command.action === "audio_preset" ? !!selected && remoteEqPresetReferenceMatches(selected, command.reference)
+            : command.action === "audio_apply_draft" ? remoteEqApplyDraftConfirmed(command, value.controls)
+            : command.action === "audio_compare" ? remoteEqCompareConfirmed(command, value.controls, previous.baselineSource ?? null)
+            : command.action === "audio_equipment_preset" ? remoteEqEquipmentPresetConfirmed(command, value.controls)
+            : command.action === "audio_preset_create" || command.action === "audio_preset_update"
+              ? !!value.controls && remoteEqSaveConfirmed(command, value.controls, previous.baselineUserPresetIds)
+              : false;
+          const revisionsMoved = command.action === "audio_apply_preset" || command.action === "audio_apply_draft"
+            ? value.controls?.applyRevision !== command.revision
+            : command.action === "audio_compare" ? value.controls?.compareRevision !== command.revision
+              : command.action === "audio_equipment_preset" || command.action === "audio_preset_create" || command.action === "audio_preset_update"
+                ? value.controls?.presetRevision !== previous.presetRevision
+                : command.action === "audio_preset" ? value.controls?.presetRevision !== previous.presetRevision
+                  : false;
+          if (previous.failure === "audio_changed") return null;
+          return confirmed || revisionsMoved ? null : previous;
+        });
+      } catch (reason) {
+        if (controller.signal.aborted) return;
+        const code = errorCode(reason);
+        if (code === "unauthorized") onUnauthorized();
+        else if (code !== "cancelled") setError(code);
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+          // Refresh only within this view, with no overlapping requests.
+          timer = setTimeout(refresh, 8_000);
+        }
+      }
+    };
+    void refresh();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [attempt, client, media, onUnauthorized, pending, snapshot?.state, transportEpoch]);
 
   const details = info?.signalPathDetails;
   const transport = details?.transport;
@@ -2790,6 +3229,11 @@ function AudioPanel({ client, locale, snapshot, onUnauthorized }: {
     [t.playbackEngine, hasMedia ? "MPD" : null],
     [t.mpdFormat, (snapshot?.audio_format || details?.inputFormat) ? formatAudioFormat(snapshot?.audio_format || details?.inputFormat || "", locale) || snapshot?.audio_format || details?.inputFormat : null],
     [t.dspState, info?.dsp?.verified && info.dsp.inPath ? `CamillaDSP${info.dsp.profile ? ` · ${info.dsp.profile}` : ` · ${t.verified}`}` : null],
+    [t.processing, snapshot?.state === "play" && !snapshot.playback_error
+      && info?.dsp?.verified && info.dsp.inPath
+      && /^(?:dsd(?:32|64|128|256|512|1024):\d+|\d+:dsd:\d+)$/.test(snapshot.audio_format || "")
+      ? t.dsdConversion : null],
+    [t.outputDevice, info?.outputDevice || null],
     [t.outputTransport, transport ? [
       transport.kind === "pcm" ? t.pcm : transport.kind === "native_dsd" ? t.nativeDsd : "DoP",
       transport.source_rate === transport.output_rate ? rate(transport.output_rate)
@@ -2802,14 +3246,633 @@ function AudioPanel({ client, locale, snapshot, onUnauthorized }: {
   ];
   const visible = (hasMedia ? stages : []).filter((stage): stage is [string, string] => Boolean(stage[1]));
 
-  return <section className="remote-section">
+  const controlsPanel = <section className="remote-section equalizer-remote-page">
+    {info?.controls ? <RemoteEqualizerControls controls={info.controls} mode={info.mode ?? null}
+      outputDevice={info.outputDevice || (info.route?.confirmedDestination === "system_default" ? t.systemDefault : t.audioUnknown)}
+      locale={locale} snapshot={snapshot} pending={pending || !!presetApplyIntent} applyingPreset={!!presetApplyIntent} loading={loading} outcome={outcome}
+      onCommand={changeAudio} labels={{
+        activeMode: t.activeMode, equalizerActive: t.equalizerActive, directMode: t.directMode, sharedMode: t.sharedMode,
+        audioUnknown: t.audioUnknown, outputDevice: t.outputDevice, systemDefault: t.systemDefault,
+        enableEqualizer: t.enableEqualizer, audioPauseFirst: t.audioPauseFirst, selectedPreset: t.selectedPreset,
+        applyPreset: t.applyPreset, applySavedPreset: t.applySavedPreset, createPreset: t.createPreset,
+        editPreset: t.editPreset, presetApplied: t.presetApplied, noPresetApplied: t.noPresetApplied,
+        appliedDiffers: t.appliedDiffers, presetName: t.presetName, newPreset: t.newPreset, copyFrom: t.copyFrom,
+        flatStart: t.flatStart, draftOnly: t.draftOnly, savePreset: t.savePreset, cancelDraft: t.cancelDraft,
+        presetSaving: t.presetSaving, presetAwaiting: t.presetAwaiting, presetConflict: t.presetConflict,
+        presetSaveFailed: t.presetSaveFailed, presetSaved: t.presetSaved, currentDraft: t.currentDraft,
+        selectedSavedPreset: t.selectedSavedPreset, equipmentProfiles: t.equipmentProfiles, preferredPreset: t.preferredPreset,
+        filterType: t.filterType, peakFilter: t.peakFilter,
+        lowShelfFilter: t.lowShelfFilter, highShelfFilter: t.highShelfFilter, frequency: t.frequency,
+        gain: t.gain, qFactor: t.qFactor, band: t.band, bandEnabled: t.bandEnabled, preamp: t.preamp,
+        bandPage: t.bandPage, previousBandPage: t.previousBandPage, nextBandPage: t.nextBandPage,
+        addFilter: t.addFilter, removeFilter: t.removeFilter, editorBack: t.editorBack,
+        discardDraftConfirm: t.discardDraftConfirm,
+        dbUnit: t.dbUnit, hzUnit: t.hzUnit, draftProtection: t.draftProtection, protectionUnavailable: t.protectionUnavailable,
+        responsePreview: t.responsePreview, audioChangeLocal: t.audioChangeLocal, audioRejected: t.audioRejected,
+        audioAwaiting: t.audioAwaiting, loading: t.loading, presetNameCopy: t.presetNameCopy,
+        applyDraft: t.applyDraft, draftApplied: t.draftApplied, compareReference: t.compareReference,
+        compareEqualized: t.compareEqualized, finishComparison: t.finishComparison,
+        comparisonInterrupted: t.comparisonInterrupted, equipmentPresetLink: t.equipmentPresetLink,
+        addEquipmentPreset: t.addEquipmentPreset, removeEquipmentPreset: t.removeEquipmentPreset,
+        clearPreferredPreset: t.clearPreferredPreset,
+        equalizerTitle: t.equalizerTitle, equalizerInactive: t.equalizerInactive, currentlyApplied: t.currentlyApplied,
+        customApplied: t.customApplied, comparisonReference: t.comparisonReference, confirmedResponse: t.confirmedResponse,
+        referenceResponse: t.referenceResponse, yourPresets: t.yourPresets, factoryPresets: t.factoryPresets,
+        presetSearch: t.presetSearch, groupReference: t.groupReference, groupStyles: t.groupStyles,
+        groupMoods: t.groupMoods, groupTonal: t.groupTonal, groupOther: t.groupOther, associatedWith: t.associatedWith,
+        preferredBadge: t.preferredBadge, advancedEditor: t.advancedEditor, backToPresets: t.backToPresets,
+        presetSelectOnly: t.presetSelectOnly, presetApplyPending: t.presetApplyPending, presetBusy: t.presetBusy,
+      }} onChoosePreset={choosePreset} /> : <p className="collection-message">{t.audioUnknown}</p>}
+    {loading && !info ? <p className="collection-message" role="status">{t.loading}</p> : null}
+    {error && !info ? <p className="collection-message error-message" role="alert">{errorText(locale, error) || t.actionUnavailable}</p> : null}
+  </section>;
+  const signalPathPanel = <section className="remote-section signal-path-page">
     <div className="section-actions"><button className="secondary-button" type="button" disabled={loading}
       onClick={() => setAttempt((value) => value + 1)}><RefreshCw size={17} aria-hidden="true" />{t.refreshInfo}</button></div>
-    {loading ? <p className="collection-message" role="status">{t.loading}</p> : null}
-    {error ? <p className="collection-message error-message" role="alert">{errorText(locale, error) || t.actionUnavailable}</p> : null}
+    {loading && !info ? <p className="collection-message" role="status">{t.loading}</p> : null}
+    {error && !info ? <p className="collection-message error-message" role="alert">{errorText(locale, error) || t.actionUnavailable}</p> : null}
     {visible.length ? <ol className="signal-stages">{visible.map(([label, value]) => (
       <li className="info-card" key={label}><small>{label}</small><strong>{value}</strong></li>
     ))}</ol> : !loading && !error ? <p className="collection-message">{t.audioUnknown}</p> : null}
+  </section>;
+  return showControls ? controlsPanel : signalPathPanel;
+}
+
+type RemoteEqLabels = {
+  activeMode: string; equalizerActive: string; directMode: string; sharedMode: string; audioUnknown: string;
+  outputDevice: string; enableEqualizer: string; audioPauseFirst: string; selectedPreset: string; applyPreset: string;
+  applySavedPreset: string; createPreset: string; editPreset: string; presetApplied: string; noPresetApplied: string;
+  appliedDiffers: string; equipmentProfiles: string; preferredPreset: string; presetName: string; newPreset: string; copyFrom: string; flatStart: string; draftOnly: string;
+  savePreset: string; cancelDraft: string; presetSaving: string; presetAwaiting: string; presetConflict: string;
+  presetSaveFailed: string; presetSaved: string; currentDraft: string; selectedSavedPreset: string; filterType: string;
+  peakFilter: string; lowShelfFilter: string; highShelfFilter: string; frequency: string; gain: string; qFactor: string;
+  band: string; bandEnabled: string; preamp: string; dbUnit: string; hzUnit: string; draftProtection: string;
+  bandPage: string; previousBandPage: string; nextBandPage: string; addFilter: string; removeFilter: string; editorBack: string; discardDraftConfirm: string;
+  protectionUnavailable: string; responsePreview: string; audioChangeLocal: string; audioRejected: string;
+  audioAwaiting: string; loading: string; systemDefault: string; presetNameCopy: string;
+  applyDraft: string; draftApplied: string; compareReference: string; compareEqualized: string; finishComparison: string;
+  comparisonInterrupted: string; equipmentPresetLink: string; addEquipmentPreset: string; removeEquipmentPreset: string;
+  clearPreferredPreset: string;
+  equalizerTitle: string; equalizerInactive: string; currentlyApplied: string; customApplied: string;
+  comparisonReference: string; confirmedResponse: string; referenceResponse: string;
+  yourPresets: string; factoryPresets: string; presetSearch: string;
+  groupReference: string; groupStyles: string; groupMoods: string; groupTonal: string; groupOther: string;
+  associatedWith: string; preferredBadge: string; advancedEditor: string; backToPresets: string;
+  presetSelectOnly: string; presetApplyPending: string; presetBusy: string;
+};
+
+type RemoteEqDraft = {
+  target: RemoteEqEditorTarget;
+  name: string;
+  preset: EqPreset;
+};
+
+function RemoteEqResponse({ preset, caption, className = "" }: { preset: EqPreset; caption: string; className?: string }) {
+  const samples = Array.from({ length: 161 }, (_, index) => {
+    const x = index / 160;
+    const frequency = 20 * 1000 ** x;
+    return { x: 44 + x * 536, db: responseDb(preset, frequency) };
+  });
+  const peak = Math.max(0, ...samples.map(({ db }) => Math.abs(db)));
+  const scale = Math.max(6, Math.ceil(peak / 6) * 6);
+  const top = 22;
+  const bottom = 190;
+  const height = bottom - top;
+  const y = (db: number) => top + (scale - db) / (2 * scale) * height;
+  const points = samples.map(({ x, db }) => ({ x, y: y(db) }));
+  const line = points.reduce((path, point, index) => {
+    if (index === 0) return `M ${point.x.toFixed(2)} ${point.y.toFixed(2)}`;
+    const previous = points[index - 1];
+    const middle = (previous.x + point.x) / 2;
+    return `${path} Q ${previous.x.toFixed(2)} ${previous.y.toFixed(2)} ${middle.toFixed(2)} ${((previous.y + point.y) / 2).toFixed(2)}`;
+  }, "") + ` T ${points.at(-1)!.x.toFixed(2)} ${points.at(-1)!.y.toFixed(2)}`;
+  const zero = y(0);
+  const area = `${line} L ${points.at(-1)!.x.toFixed(2)} ${zero.toFixed(2)} L ${points[0].x.toFixed(2)} ${zero.toFixed(2)} Z`;
+  const frequencies = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
+  const dbTicks = [-scale, -scale / 2, 0, scale / 2, scale];
+  return <figure className={`remote-eq-response ${className}`.trim()} aria-label={caption}>
+    <svg viewBox="0 0 600 244" role="img" aria-label={`${caption} · ±${scale} dB`}>
+      <defs><linearGradient id="remote-eq-fill" x1="0" x2="0" y1="0" y2="1">
+        <stop offset="0%" stopColor="var(--gold)" stopOpacity=".25" /><stop offset="100%" stopColor="var(--gold)" stopOpacity=".015" />
+      </linearGradient></defs>
+      {dbTicks.map((tick) => <g key={tick}>
+        <line className={tick === 0 ? "response-zero-grid" : "response-db-grid"} x1="44" x2="580" y1={y(tick)} y2={y(tick)} />
+        <text className="response-axis-label" x="38" y={y(tick) + 3} textAnchor="end">{tick > 0 ? "+" : ""}{tick}</text>
+      </g>)}
+      {frequencies.map((frequency, index) => {
+        const x = 44 + Math.log(frequency / 20) / Math.log(1000) * 536;
+        const anchor = index === 0 ? "start" : index === frequencies.length - 1 ? "end" : "middle";
+        const label = frequency >= 1000 ? `${frequency / 1000}k` : `${frequency}`;
+        return <g key={frequency}>
+          <line className="response-frequency-grid" x1={x} x2={x} y1={top} y2={bottom} />
+          <text className="response-axis-label" x={x} y="218" textAnchor={anchor}>{label}</text>
+        </g>;
+      })}
+      <text className="response-axis-unit" x="3" y="15">dB</text>
+      <path className="response-area" d={area} />
+      <path className="response-curve" d={line} />
+    </svg>
+    <figcaption>{caption}</figcaption>
+  </figure>;
+}
+
+function RemoteEqualizerControls({ controls, mode, outputDevice, locale, snapshot, pending, applyingPreset, loading, outcome, onCommand, onChoosePreset, labels: t }: {
+  controls: RemoteAudioControls;
+  mode: RemoteAudioMode | null;
+  outputDevice: string;
+  locale: Locale;
+  snapshot: RemoteSnapshot | null;
+  pending: boolean;
+  applyingPreset: boolean;
+  loading: boolean;
+  outcome: RemoteAudioOutcome | null;
+  onCommand: (command: RemoteAudioMutationCommand) => Promise<boolean>;
+  onChoosePreset: (reference: AudioPresetRef) => Promise<boolean>;
+  labels: RemoteEqLabels;
+}) {
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [presetSearch, setPresetSearch] = useState("");
+  const [editing, setEditing] = useState<RemoteEqDraft | null>(null);
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [selectedBand, setSelectedBand] = useState<string | null>(null);
+  const [bandPage, setBandPage] = useState(0);
+  const [invalidFields, setInvalidFields] = useState<Set<string>>(() => new Set());
+  const [saveCommand, setSaveCommand] = useState<RemoteEqSaveCommand | null>(null);
+  const [saveAcknowledged, setSaveAcknowledged] = useState(false);
+  const [saveConflict, setSaveConflict] = useState(false);
+  const [locallySaved, setLocallySaved] = useState(false);
+  const [saveBaselineUserPresetIds, setSaveBaselineUserPresetIds] = useState<string[]>([]);
+  const [equipmentPresetChoices, setEquipmentPresetChoices] = useState<Record<string, string>>({});
+
+  const builtIns = controls.builtIns ?? [];
+  const userPresets = controls.userPresets ?? [];
+  const presetChoices = [...builtIns.map((preset) => ({ kind: "built_in" as const, id: preset.id })),
+    ...userPresets.map((preset) => ({ kind: "user" as const, id: preset.id }))];
+  const canEditPresets = controls.builtIns !== undefined && controls.userPresets !== undefined;
+  const savedPreset = controls.selectedPreset.kind === "built_in"
+    ? builtIns.find((preset) => preset.id === controls.selectedPreset.id) ?? null
+    : userPresets.find((preset) => preset.id === controls.selectedPreset.id) ?? null;
+  const presetName = (reference: AudioPresetRef) => (reference.kind === "built_in" ? builtIns : userPresets)
+    .find((preset) => preset.id === reference.id)?.name
+    ?? controls.presets.find(({ reference: item }) => item.kind === reference.kind && item.id === reference.id)?.name;
+  const appliedPreset = remoteEqAppliedPreset(controls);
+  const draft = editing?.preset ?? null;
+  const selectedBandValue = draft?.bands.find((band) => band.id === selectedBand) ?? draft?.bands[0] ?? null;
+  const bandPageView = draft ? remoteEqBandPage(draft.bands, bandPage, 5) : { page: 0, pageCount: 1, start: 0, items: [] as readonly EqPreset["bands"][number][] };
+  const budget = draft ? remoteEqDraftProtection(draft) : null;
+  const draftValid = draft !== null && validDraft(draft) && budget !== null && invalidFields.size === 0;
+  const dirty = editing?.target.kind === "update" && savedPreset?.id === editing.target.id
+    ? !sameSettings(savedPreset, editing.preset) || savedPreset.name !== editing.name
+    : editing !== null;
+  const outcomeLocked = !!outcome && (!outcome.failure || ["unavailable", "cancelled"].includes(outcome.failure));
+  const applyBlocked = pending || loading || !!editing || outcomeLocked || !controls.applyRevision;
+  const comparison = controls.runtime?.comparison ?? null;
+  const canCompare = mode === "equalizer" && controls.runtime?.verified === true
+    && controls.runtime.inPath === true && !!controls.compareRevision && !comparison?.interrupted;
+  const equalizerConfirmed = mode === "equalizer" && controls.runtime?.verified === true && controls.runtime.inPath === true;
+  const equalizerInactive = mode !== "equalizer" || controls.runtime?.verified === true && controls.runtime.inPath === false;
+  const comparisonReference = equalizerConfirmed && !comparison?.interrupted && comparison?.side === "reference" ? comparison : null;
+  const comparisonEqualized = equalizerConfirmed && !comparison?.interrupted && comparison?.side === "equalized" ? comparison : null;
+  const confirmedApplied = equalizerConfirmed && !comparisonReference ? remoteEqAppliedPreset(controls) : null;
+  const confirmedCurve = comparisonReference
+    ? { ...cloneRemoteEqPreset(comparisonReference.source), preamp_db: comparisonReference.effective_gain_db,
+      bands: comparisonReference.source.bands.map((band) => ({ ...band, enabled: false })) }
+    : comparisonEqualized
+      ? { ...cloneRemoteEqPreset(comparisonEqualized.source), preamp_db: comparisonEqualized.effective_gain_db }
+      : confirmedApplied ? { ...cloneRemoteEqPreset(confirmedApplied), preamp_db: controls.runtime?.protection?.effective_preamp_db ?? confirmedApplied.preamp_db } : null;
+  const appliedReference = remoteEqAppliedPresetReference(controls, confirmedApplied);
+  const appliedName = comparisonReference ? t.comparisonReference
+    : confirmedApplied ? (appliedReference ? presetName(appliedReference) ?? t.customApplied : t.customApplied)
+      : t.noPresetApplied;
+  const confirmedPreamp = comparisonReference || comparisonEqualized
+    ? comparison?.effective_gain_db
+    : controls.runtime?.protection?.effective_preamp_db ?? confirmedApplied?.preamp_db;
+  const normalizedSearch = presetSearch.trim().toLocaleLowerCase(locale === "pt-BR" ? "pt-BR" : "en");
+  const presetMatchesSearch = (name: string, equipmentNames: string[]) => !normalizedSearch
+    || `${name} ${equipmentNames.join(" ")}`.toLocaleLowerCase(locale === "pt-BR" ? "pt-BR" : "en").includes(normalizedSearch);
+  const profileAssociations = (reference: AudioPresetRef) => (controls.equipmentProfiles ?? []).flatMap((profile) => {
+    const linked = profile.presets.some((item) => remoteEqPresetReferenceMatches(item, reference));
+    const preferred = profile.preferred_preset !== null && remoteEqPresetReferenceMatches(profile.preferred_preset, reference);
+    return linked ? [{ id: profile.id, name: profile.name, preferred }] : [];
+  });
+  const presetRow = (reference: AudioPresetRef, name: string, preset?: EqPreset) => {
+    const associations = profileAssociations(reference);
+    const applied = !!confirmedApplied && !!preset && !!appliedReference
+      && remoteEqPresetReferenceMatches(appliedReference, reference) && sameSettings(confirmedApplied, preset);
+    const selected = remoteEqPresetReferenceMatches(controls.selectedPreset, reference);
+    const disabled = pending || loading || !!editing || outcomeLocked || !canChoosePreset;
+    return <button key={`${reference.kind}:${reference.id}`} type="button"
+      className={`remote-preset-row${applied ? " is-applied" : ""}${selected && !applied ? " is-selected" : ""}`}
+      aria-pressed={applied} disabled={disabled} onClick={() => void onChoosePreset(reference)}>
+      <span className="remote-preset-row-copy"><strong>{name}</strong>
+        {associations.length ? <small className="remote-preset-associations">{associations.map(({ id, name: equipment }) => <span key={id}>{t.associatedWith.replace("{equipment}", equipment)}</span>)}</small> : null}
+      </span>
+      <span className="remote-preset-row-meta">
+        {associations.some(({ preferred }) => preferred) ? <small className="remote-preset-preferred">{t.preferredBadge}</small> : null}
+        {applied ? <Check size={18} aria-label={t.presetApplied} /> : selected ? <small className="remote-preset-selected">{t.selectedSavedPreset}</small> : <ChevronRight size={18} aria-hidden="true" />}
+      </span>
+    </button>;
+  };
+  const canChoosePreset = !pending && !loading && !outcomeLocked
+    && !(mode === "equalizer" && !equalizerConfirmed) && !comparison;
+  const builtInGroups = remoteBuiltInPresetGroups(builtIns);
+  const userPresetItems = userPresets.map((preset) => ({ preset, reference: { kind: "user" as const, id: preset.id } }))
+    .filter(({ preset, reference }) => presetMatchesSearch(preset.name, profileAssociations(reference).map(({ name }) => name)));
+  const filteredBuiltInGroups = builtInGroups.map((group) => ({
+    ...group,
+    presets: group.presets.filter((preset) => presetMatchesSearch(preset.name,
+      profileAssociations({ kind: "built_in", id: preset.id }).map(({ name }) => name))),
+  })).filter((group) => group.presets.length > 0);
+  const groupTitle = (id: typeof builtInGroups[number]["id"]) => id === "reference" ? t.groupReference
+    : id === "styles" ? t.groupStyles : id === "moods" ? t.groupMoods : id === "tonal" ? t.groupTonal : t.groupOther;
+  const sendEquipmentPresetEdit = (id: string, edit: RemoteEqEquipmentPresetCommand["edit"], reference: AudioPresetRef | null) => {
+    const command = buildRemoteEqEquipmentPresetCommand(controls.presetRevision, id, edit, reference);
+    if (command) void onCommand(command);
+  };
+
+  useEffect(() => {
+    if (!saveAcknowledged || !saveCommand) return;
+    if (remoteEqSaveConfirmed(saveCommand, controls, saveBaselineUserPresetIds)) {
+      setEditing(null);
+      setEditorOpen(false);
+      setSaveCommand(null);
+      setSaveAcknowledged(false);
+      setInvalidFields(new Set());
+      setSaveBaselineUserPresetIds([]);
+      setLocallySaved(true);
+      setSaveConflict(false);
+      return;
+    }
+    if (controls.presetRevision !== saveCommand.revision) {
+      setSaveCommand(null);
+      setSaveAcknowledged(false);
+      setSaveConflict(true);
+    }
+  }, [controls, saveAcknowledged, saveBaselineUserPresetIds, saveCommand]);
+
+  useEffect(() => {
+    if (!saveCommand || !saveAcknowledged || !outcome || outcome.command !== saveCommand || !outcome.failure) return;
+    const disposition = remoteEqSaveFailureDisposition(outcome.failure);
+    if (disposition === "conflict") {
+      setSaveCommand(null);
+      setSaveAcknowledged(false);
+      setSaveConflict(true);
+    } else if (disposition === "rejected") {
+      setSaveCommand(null);
+      setSaveAcknowledged(false);
+    }
+    // Transport and availability failures are uncertain: keep this draft locked
+    // until the normal catalog refresh confirms or conflicts with the write.
+  }, [outcome, saveAcknowledged, saveCommand]);
+
+  const beginCreate = () => {
+    const sourceRef = controls.selectedPreset;
+    const source = savedPreset ?? builtIns[0] ?? null;
+    const preset = source ? cloneRemoteEqPreset(source) : flatPreset();
+    const baseName = source?.name ?? t.newPreset;
+    const name = `${baseName.slice(0, Math.max(0, 80 - Array.from(t.presetNameCopy).length))}${t.presetNameCopy}`;
+    preset.name = name;
+    setEditing({ target: { kind: "create", source: source ? sourceRef : null }, name, preset });
+    setEditorOpen(true);
+    setBandPage(0);
+    setSelectedBand(preset.bands[0]?.id ?? null);
+    setInvalidFields(new Set());
+    setSaveConflict(false);
+    setLocallySaved(false);
+  };
+
+  const beginUpdate = () => {
+    if (controls.selectedPreset.kind !== "user" || !savedPreset) return;
+    const preset = cloneRemoteEqPreset(savedPreset);
+    setEditing({ target: { kind: "update", id: savedPreset.id }, name: savedPreset.name, preset });
+    setEditorOpen(true);
+    setBandPage(0);
+    setSelectedBand(preset.bands[0]?.id ?? null);
+    setInvalidFields(new Set());
+    setSaveConflict(false);
+    setLocallySaved(false);
+  };
+
+  const selectSource = (value: string) => {
+    const sourceRef = value ? JSON.parse(value) as AudioPresetRef : null;
+    const source = sourceRef ? [...builtIns, ...userPresets].find((preset) => {
+      const kind = builtIns.some((item) => item.id === preset.id) ? "built_in" : "user";
+      return kind === sourceRef.kind && preset.id === sourceRef.id;
+    }) ?? null : null;
+    const preset = source ? cloneRemoteEqPreset(source) : flatPreset();
+    const name = source ? `${source.name.slice(0, Math.max(0, 80 - Array.from(t.presetNameCopy).length))}${t.presetNameCopy}` : t.newPreset;
+    preset.name = name;
+    setEditing((current) => current?.target.kind === "create" ? { target: { kind: "create", source: sourceRef }, name, preset } : current);
+    setBandPage(0);
+    setSelectedBand(preset.bands[0]?.id ?? null);
+    setInvalidFields(new Set());
+  };
+
+  const updateDraft = (transform: (current: EqPreset) => EqPreset) => {
+    setEditing((current) => current ? { ...current, preset: transform(current.preset) } : current);
+    setSaveConflict(false);
+    setLocallySaved(false);
+  };
+
+  const updateFieldValidity = (key: string, invalid: boolean) => {
+    setInvalidFields((current) => {
+      const next = new Set(current);
+      if (invalid) next.add(key); else next.delete(key);
+      return next;
+    });
+  };
+
+  const submitDraft = async () => {
+    if (!editing || !draftValid || pending || loading) return;
+    const command = buildRemoteEqSaveCommand(controls.presetRevision, editing.target, editing.name, editing.preset);
+    if (!command) return;
+    setSaveConflict(false);
+    setLocallySaved(false);
+    setSaveBaselineUserPresetIds(userPresets.map(({ id }) => id));
+    setSaveCommand(command);
+    await onCommand(command);
+    // A failed transport response can arrive after the backend persisted the
+    // draft. Keep the intent pending and let the existing audio snapshot reconcile.
+    setSaveAcknowledged(true);
+  };
+
+  const outcomeForSave = outcome && (outcome.command.action === "audio_preset_create" || outcome.command.action === "audio_preset_update");
+  const outcomeForControl = outcome && !outcomeForSave && outcome.failure && !["audio_changed", "unauthorized", "cancelled"].includes(outcome.failure);
+  const modeName = mode === "equalizer" ? t.equalizerActive : mode === "direct" ? t.directMode : mode === "shared" ? t.sharedMode : t.audioUnknown;
+
+  const leaveEditor = () => {
+    if (!editing || saveAcknowledged) return;
+    if (dirty && !window.confirm(t.discardDraftConfirm)) return;
+    setEditing(null);
+    setEditorOpen(false);
+    setInvalidFields(new Set());
+    setSaveConflict(false);
+  };
+  const addFilter = () => {
+    if (!draft || !selectedBandValue || pending || saveAcknowledged) return;
+    const index = draft.bands.findIndex((band) => !band.enabled);
+    if (index < 0) return;
+    const band = draft.bands[index];
+    updateDraft((preset) => ({ ...preset, bands: preset.bands.map((item) => item.id === band.id ? { ...item, enabled: true } : item) }));
+    setSelectedBand(band.id);
+    setBandPage(Math.floor(index / 5));
+  };
+  const removeFilter = () => {
+    if (!draft || !selectedBandValue?.enabled || pending || saveAcknowledged) return;
+    updateDraft((preset) => ({ ...preset, bands: preset.bands.map((band) => band.id === selectedBandValue.id ? { ...band, enabled: false } : band) }));
+  };
+
+  if (editorOpen && editing) return <div className="remote-eq-mobile-editor">
+    <header className="remote-eq-mobile-editor-header">
+      <button type="button" className="remote-eq-editor-back" onClick={leaveEditor} disabled={saveAcknowledged} aria-label={t.editorBack}>
+        <ChevronLeft size={20} aria-hidden="true" /><span>{t.editorBack}</span>
+      </button>
+      <div className="remote-eq-editor-title"><small>{t.currentDraft}</small><strong>{editing.name || t.newPreset}</strong></div>
+      <button type="button" className="remote-eq-save-header" disabled={!draftValid || !dirty || pending || loading || saveAcknowledged}
+        onClick={() => void submitDraft()}>{saveAcknowledged ? t.presetSaving : t.savePreset}</button>
+    </header>
+    <label className="remote-eq-field remote-eq-editor-name"><span>{t.presetName}</span>
+      <input type="text" maxLength={80} value={editing.name} disabled={saveAcknowledged || pending}
+        onChange={(event) => {
+          const name = event.currentTarget.value;
+          setEditing((current) => current ? { ...current, name, preset: { ...current.preset, name } } : current);
+          setLocallySaved(false);
+        }} /></label>
+    {editing.target.kind === "create" ? <label className="remote-eq-field remote-eq-editor-copy"><span>{t.copyFrom}</span>
+      <select value={editing.target.source ? JSON.stringify(editing.target.source) : "flat"} disabled={pending || saveAcknowledged}
+        onChange={(event) => selectSource(event.currentTarget.value)}>
+        <option value="flat">{t.flatStart}</option>
+        {controls.presets.map((preset) => <option key={JSON.stringify(preset.reference)} value={JSON.stringify(preset.reference)}>{preset.name}</option>)}
+      </select></label> : null}
+    <div className="remote-eq-editor-confirmed-state"><span className={equalizerConfirmed ? "active" : "inactive"}><i aria-hidden="true" />{equalizerConfirmed ? t.equalizerActive : equalizerInactive ? t.equalizerInactive : t.audioUnknown}</span>
+      <small>{t.presetApplied}: {equalizerConfirmed ? appliedName : t.noPresetApplied}</small></div>
+    <RemoteEqResponse preset={budget ? { ...editing.preset, preamp_db: budget.effective_preamp_db } : editing.preset}
+      caption={t.responsePreview} className="remote-eq-editor-graph" />
+    <section className="remote-eq-preamp-control" aria-label={t.preamp}>
+      <div><span>{t.preamp}</span><strong>{editing.preset.preamp_db.toLocaleString(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} {t.dbUnit}</strong></div>
+      <input type="range" min="-24" max="12" step="0.1" value={editing.preset.preamp_db} aria-label={t.preamp}
+        disabled={pending || saveAcknowledged}
+        onChange={(event) => { const value = Number(event.currentTarget.value); updateDraft((preset) => ({ ...preset, preamp_db: value })); updateFieldValidity("preamp", false); }} />
+      <EqNumberInput locale={locale} digits={2} aria-label={t.preamp} min={-24} max={12} step={0.1} value={editing.preset.preamp_db} disabled={pending || saveAcknowledged} className="remote-eq-preamp-number"
+        onValidityChange={(invalid) => updateFieldValidity("preamp", invalid)} onValueChange={(value) => updateDraft((preset) => ({ ...preset, preamp_db: value }))} />
+    </section>
+    <section className="remote-eq-band-console" aria-label={t.band}>
+      <div className="remote-eq-band-toolbar">
+        <span>{t.bandPage.replace("{start}", String(bandPageView.start + 1)).replace("{end}", String(bandPageView.start + bandPageView.items.length)).replace("{total}", String(editing.preset.bands.length))}</span>
+        <div>
+          <button type="button" className="remote-eq-filter-action" disabled={!editing.preset.bands.some((band) => !band.enabled) || pending || saveAcknowledged} onClick={addFilter}>{t.addFilter}</button>
+          <button type="button" className="remote-eq-filter-action" disabled={!selectedBandValue?.enabled || pending || saveAcknowledged} onClick={removeFilter}>{t.removeFilter}</button>
+        </div>
+      </div>
+      <div className="remote-eq-slider-row" role="group" aria-label={t.band}>
+        {bandPageView.items.map((band, offset) => {
+          const index = bandPageView.start + offset;
+          return <label className={`remote-eq-band-slider${selectedBandValue?.id === band.id ? " selected" : ""}${band.enabled ? " enabled" : " disabled"}`} key={band.id}>
+            <span className="remote-eq-slider-gain">{band.gain_db > 0 ? "+" : ""}{band.gain_db.toLocaleString(locale, { maximumFractionDigits: 1 })}</span>
+            <input type="range" min="-15" max="15" step="0.1" value={band.gain_db} aria-label={`${t.band} ${index + 1}, ${band.frequency_hz} ${t.hzUnit}, ${t.gain}`}
+              aria-valuetext={`${band.gain_db.toFixed(1)} ${t.dbUnit}`} disabled={pending || saveAcknowledged}
+              onFocus={() => setSelectedBand(band.id)} onPointerDown={() => setSelectedBand(band.id)}
+              onChange={(event) => { const value = Number(event.currentTarget.value); setSelectedBand(band.id); updateDraft((preset) => ({ ...preset, bands: preset.bands.map((item) => item.id === band.id ? { ...item, gain_db: value } : item) })); updateFieldValidity(`${band.id}:gain_db`, false); }} />
+            <span className="remote-eq-slider-frequency">{band.frequency_hz >= 1000 ? `${(band.frequency_hz / 1000).toLocaleString(locale, { maximumFractionDigits: 1 })}k` : band.frequency_hz}</span>
+            <small>{index + 1}</small>
+          </label>;
+        })}
+      </div>
+      {bandPageView.pageCount > 1 ? <nav className="remote-eq-band-paging" aria-label={t.band}>
+        <button type="button" disabled={bandPageView.page <= 0} aria-label={t.previousBandPage} onClick={() => setBandPage(bandPageView.page - 1)}><ChevronLeft size={19} aria-hidden="true" />{t.previousBandPage}</button>
+        <span>{bandPageView.page + 1} / {bandPageView.pageCount}</span>
+        <button type="button" disabled={bandPageView.page >= bandPageView.pageCount - 1} aria-label={t.nextBandPage} onClick={() => setBandPage(bandPageView.page + 1)}>{t.nextBandPage}<ChevronRight size={19} aria-hidden="true" /></button>
+      </nav> : null}
+    </section>
+    {selectedBandValue ? <section className="remote-eq-band-editor remote-eq-selected-band">
+      <div className="remote-eq-band-heading"><strong>{t.band} {editing.preset.bands.findIndex((band) => band.id === selectedBandValue.id) + 1} · {selectedBandValue.frequency_hz.toLocaleString(locale)} {t.hzUnit}</strong>
+        <label><input type="checkbox" checked={selectedBandValue.enabled} disabled={pending || saveAcknowledged}
+          onChange={(event) => updateDraft((preset) => ({ ...preset, bands: preset.bands.map((band) => band.id === selectedBandValue.id ? { ...band, enabled: event.currentTarget.checked } : band) }))} />{t.bandEnabled}</label>
+      </div>
+      <label className="remote-eq-field"><span>{t.filterType}</span><select value={selectedBandValue.filter_type} disabled={pending || saveAcknowledged}
+        onChange={(event) => updateDraft((preset) => ({ ...preset, bands: preset.bands.map((band) => band.id === selectedBandValue.id ? { ...band, filter_type: event.currentTarget.value as EqFilterType } : band) }))}>
+        <option value="peak">{t.peakFilter}</option><option value="low_shelf">{t.lowShelfFilter}</option><option value="high_shelf">{t.highShelfFilter}</option>
+      </select></label>
+      <div className="remote-eq-number-grid">
+        {(["frequency_hz", "gain_db", "q"] as const).map((key) => {
+          const config = key === "frequency_hz" ? { label: t.frequency, min: 20, max: 20_000, step: 1, digits: 0, unit: t.hzUnit }
+            : key === "gain_db" ? { label: t.gain, min: -15, max: 15, step: 0.1, digits: 2, unit: t.dbUnit }
+              : { label: t.qFactor, min: 0.1, max: 30, step: 0.1, digits: 2, unit: "" };
+          const validityKey = `${selectedBandValue.id}:${key}`;
+          return <label className="remote-eq-field" key={key}><span>{config.label}</span><div className="remote-eq-number">
+            <EqNumberInput locale={locale} digits={config.digits} aria-label={config.label} min={config.min} max={config.max} step={config.step} disabled={pending || saveAcknowledged} className="remote-eq-number-input"
+              value={selectedBandValue[key]} onValidityChange={(invalid) => updateFieldValidity(validityKey, invalid)}
+              onValueChange={(value) => { updateDraft((preset) => ({ ...preset, bands: preset.bands.map((band) => band.id === selectedBandValue.id ? { ...band, [key]: value } : band) })); updateFieldValidity(validityKey, false); }} />
+            {config.unit ? <small>{config.unit}</small> : null}</div></label>;
+        })}
+      </div>
+    </section> : null}
+    {budget ? <p className="remote-eq-protection" role="status">{t.draftProtection.replace("{requested}", budget.requested_preamp_db.toFixed(2)).replace("{effective}", budget.effective_preamp_db.toFixed(2)).replace("{attenuation}", budget.attenuation_db.toFixed(2))}</p>
+      : <p className="remote-eq-protection invalid" role="alert">{t.protectionUnavailable}</p>}
+    {mode === "equalizer" && controls.applyRevision ? <button type="button" className="primary-button remote-eq-mobile-apply"
+      disabled={!draftValid || pending || loading || outcomeLocked || saveAcknowledged}
+      onClick={() => { const command = buildRemoteEqApplyDraftCommand(controls.applyRevision!, editing.preset); if (command) void onCommand(command); }}>{t.applyDraft}</button> : null}
+    {mode !== "equalizer" ? <p className="remote-eq-note">{t.audioChangeLocal}</p> : null}
+    {saveAcknowledged ? <p className="remote-eq-status" role="status">{t.presetAwaiting}</p> : null}
+    {saveConflict ? <p className="remote-eq-status remote-eq-error" role="status">{t.presetConflict}</p> : null}
+    {outcomeForSave && outcome?.failure && remoteEqSaveFailureDisposition(outcome.failure) !== "uncertain"
+      ? <p className="remote-eq-status remote-eq-error" role="alert">{outcome.failure === "audio_changed" ? t.presetConflict : t.presetSaveFailed}</p> : null}
+  </div>;
+
+  if (!advancedOpen) return <div className="remote-eq-preset-page">
+    <header className="remote-eq-preset-heading">
+      <div><h1>{appliedName}</h1></div>
+      <span className={`remote-eq-active-indicator${equalizerConfirmed ? " active" : ""}`}>
+        <i aria-hidden="true" />{equalizerConfirmed ? t.equalizerActive : equalizerInactive ? t.equalizerInactive : t.audioUnknown}
+      </span>
+    </header>
+    {confirmedCurve ? <RemoteEqResponse preset={confirmedCurve}
+      caption={comparisonReference ? t.referenceResponse : t.confirmedResponse} className="remote-eq-confirmed-response" />
+      : <div className="remote-eq-no-response"><Equal size={24} aria-hidden="true" /><span>{equalizerInactive ? t.equalizerInactive : t.audioUnknown}</span></div>}
+    {confirmedPreamp !== undefined && confirmedPreamp !== null ? <p className="remote-eq-preamp-summary">{t.preamp} <strong>{confirmedPreamp.toLocaleString(locale, { maximumFractionDigits: 2 })} {t.dbUnit}</strong></p> : null}
+    {equalizerInactive ? <p className="remote-eq-page-note">{t.presetSelectOnly}</p> : null}
+    {applyingPreset ? <p className="remote-eq-page-note" role="status">{t.presetApplyPending}</p> : null}
+    {mode === "equalizer" && !equalizerConfirmed && !applyingPreset ? <p className="remote-eq-page-note" role="status">{t.loading}</p> : null}
+    {comparison ? <p className="remote-eq-page-note" role="status">{comparison.interrupted ? t.comparisonInterrupted : t.presetBusy}</p> : null}
+    {controls.presets.length > 12 ? <label className="remote-eq-search"><Search size={17} aria-hidden="true" />
+      <input type="search" value={presetSearch} placeholder={t.presetSearch} aria-label={t.presetSearch}
+        onChange={(event) => setPresetSearch(event.currentTarget.value)} />
+    </label> : null}
+    {userPresetItems.length ? <section className="remote-eq-preset-section">
+      <h2>{t.yourPresets}</h2>
+      <div className="remote-preset-list">{userPresetItems.map(({ preset, reference }) => presetRow(reference, preset.name, preset))}</div>
+    </section> : null}
+    {filteredBuiltInGroups.length ? <section className="remote-eq-preset-section">
+      <h2>{t.factoryPresets}</h2>
+      {filteredBuiltInGroups.map((group) => <section className="remote-eq-preset-group" key={group.id}>
+        <h3>{groupTitle(group.id)}</h3>
+        <div className="remote-preset-list">{group.presets.map((preset) => presetRow({ kind: "built_in", id: preset.id }, preset.name, preset))}</div>
+      </section>)}
+    </section> : null}
+    {!userPresetItems.length && !filteredBuiltInGroups.length ? <p className="collection-message">{t.audioUnknown}</p> : null}
+    <button type="button" className="remote-eq-advanced-link" onClick={() => setAdvancedOpen(true)}>
+      <Settings2 size={17} aria-hidden="true" />{t.advancedEditor}<ChevronRight size={17} aria-hidden="true" />
+    </button>
+  </div>;
+
+  return <>
+    <div className="remote-eq-advanced-nav"><button type="button" className="text-action" onClick={() => setAdvancedOpen(false)}>
+      <ChevronLeft size={17} aria-hidden="true" />{t.backToPresets}
+    </button></div>
+    <section className="equalizer-control-card">
+      <div className="equalizer-status-row"><span className="equalizer-symbol"><Equal size={22} aria-hidden="true" /></span><span><small>{t.activeMode}</small><strong>{modeName}</strong></span>
+        {mode === "equalizer" ? <Check size={19} className="equalizer-confirmed" aria-hidden="true" /> : null}</div>
+      <p>{t.outputDevice}: {outputDevice}</p>
+      <div className="remote-eq-state-grid">
+        <div><small>{t.selectedSavedPreset}</small><strong>{savedPreset?.name ?? t.audioUnknown}</strong></div>
+        <div><small>{t.presetApplied}</small><strong>{appliedPreset?.name ?? t.noPresetApplied}</strong></div>
+      </div>
+      {controls.equipmentProfiles?.length ? <section className="remote-eq-profiles" aria-label={t.equipmentProfiles}>
+        <h3>{t.equipmentProfiles}</h3>
+        <ul>{controls.equipmentProfiles.map((profile) => {
+          const names = profile.presets.map((reference) => ({ reference, name: presetName(reference) })).filter((item): item is { reference: AudioPresetRef; name: string } => !!item.name);
+          const currentChoice = equipmentPresetChoices[profile.id] ?? JSON.stringify(presetChoices[0] ?? "");
+          const alreadyLinked = (reference: AudioPresetRef) => profile.presets.some((item) => remoteEqPresetReferenceMatches(item, reference));
+          return <li key={profile.id} className="remote-eq-profile">
+            <strong>{profile.name}</strong>
+            {names.length ? <div className="remote-eq-profile-links">{names.map(({ reference, name }) => <span key={`${reference.kind}:${reference.id}`}>
+              {name}<button type="button" className="text-icon-button" aria-label={`${t.removeEquipmentPreset}: ${name}`}
+                title={t.removeEquipmentPreset} disabled={pending || loading || outcomeLocked}
+                onClick={() => sendEquipmentPresetEdit(profile.id, "remove", reference)}><X size={14} aria-hidden="true" /></button>
+            </span>)}</div> : null}
+            <label className="remote-eq-select"><span>{t.equipmentPresetLink}</span>
+              <select value={currentChoice} disabled={!presetChoices.length || pending || loading || outcomeLocked}
+                onChange={(event) => setEquipmentPresetChoices((current) => ({ ...current, [profile.id]: event.currentTarget.value }))}>
+                {presetChoices.map((reference) => <option key={`${reference.kind}:${reference.id}`} value={JSON.stringify(reference)}>
+                  {presetName(reference) ?? reference.id}
+                </option>)}
+              </select>
+            </label>
+            <button type="button" className="secondary-button" disabled={!presetChoices.length || pending || loading || outcomeLocked
+              || (() => { try { return alreadyLinked(JSON.parse(currentChoice) as AudioPresetRef); } catch { return true; } })()}
+              onClick={() => { try { sendEquipmentPresetEdit(profile.id, "add", JSON.parse(currentChoice) as AudioPresetRef); } catch { /* invalid local choice is ignored */ } }}>
+              {t.addEquipmentPreset}
+            </button>
+            <label className="remote-eq-select"><span>{t.preferredPreset}</span>
+              <select value={profile.preferred_preset ? JSON.stringify(profile.preferred_preset) : "none"}
+                disabled={pending || loading || outcomeLocked}
+                onChange={(event) => {
+                  const reference = event.currentTarget.value === "none" ? null : JSON.parse(event.currentTarget.value) as AudioPresetRef;
+                  sendEquipmentPresetEdit(profile.id, "prefer", reference);
+                }}>
+                <option value="none">{t.clearPreferredPreset}</option>
+                {profile.presets.map((reference) => <option key={`${reference.kind}:${reference.id}`} value={JSON.stringify(reference)}>{presetName(reference) ?? reference.id}</option>)}
+              </select>
+            </label>
+          </li>;
+        })}</ul>
+      </section> : null}
+      {appliedPreset && savedPreset && !sameSettings(appliedPreset, savedPreset) ? <p className="remote-eq-note">{t.appliedDiffers}</p> : null}
+      {controls.modeRevision ? <button type="button" className="secondary-button"
+        disabled={pending || loading || !!editing || outcomeLocked || snapshot?.state === "play"}
+        onClick={() => void onCommand({ action: "audio_equalizer", revision: controls.modeRevision! })}>{t.enableEqualizer}</button> : null}
+      {controls.modeRevision && snapshot?.state === "play" ? <p className="remote-eq-note">{t.audioPauseFirst}</p> : null}
+      {mode !== "equalizer" ? <p className="equalizer-local-note">{t.audioChangeLocal}</p> : null}
+      {comparison?.interrupted ? <p className="remote-eq-note" role="status">{t.comparisonInterrupted}</p> : null}
+      {canCompare && comparison ? <div className="remote-eq-comparison-actions">
+        <button type="button" className="secondary-button" disabled={pending || loading || !!editing || outcomeLocked}
+          onClick={() => { const command = buildRemoteEqCompareCommand(controls.compareRevision!, comparison.side === "reference" ? "equalized" : "reference", comparison.token); if (command) void onCommand(command); }}>
+          {comparison.side === "reference" ? t.compareEqualized : t.compareReference}
+        </button>
+        <button type="button" className="secondary-button" disabled={pending || loading || !!editing || outcomeLocked}
+          onClick={() => { const command = buildRemoteEqCompareCommand(controls.compareRevision!, "finish", comparison.token); if (command) void onCommand(command); }}>
+          {t.finishComparison}
+        </button>
+      </div> : canCompare && !comparison ? <button type="button" className="secondary-button" disabled={pending || loading || !!editing || outcomeLocked}
+        onClick={() => { const command = buildRemoteEqCompareCommand(controls.compareRevision!, "reference", null); if (command) void onCommand(command); }}>
+        {t.compareReference}
+      </button> : null}
+      <label className="remote-eq-select"><span>{t.selectedPreset}</span>
+        <select value={JSON.stringify(controls.selectedPreset)} disabled={pending || loading || !!editing || outcomeLocked}
+          onChange={(event) => {
+            const selected = controls.presets.find((preset) => JSON.stringify(preset.reference) === event.target.value);
+            if (selected) void onCommand({ action: "audio_preset", revision: controls.presetRevision, reference: selected.reference });
+          }}>
+          {controls.presets.map((preset) => <option key={JSON.stringify(preset.reference)} value={JSON.stringify(preset.reference)}>{preset.name}</option>)}
+        </select>
+      </label>
+      <div className="remote-eq-actions">
+        {canEditPresets && !editing ? <>
+          <button type="button" className="secondary-button" disabled={pending || loading || outcomeLocked} onClick={beginCreate}>{t.createPreset}</button>
+          {controls.selectedPreset.kind === "user" ? <button type="button" className="secondary-button" disabled={pending || loading || outcomeLocked || !savedPreset} onClick={beginUpdate}>{t.editPreset}</button> : null}
+        </> : null}
+        {controls.applyRevision && (!controls.appliedSelected || comparison?.interrupted) && !editing ? <button type="button" className="primary-button"
+          disabled={applyBlocked}
+          onClick={() => void onCommand({ action: "audio_apply_preset", revision: controls.applyRevision! })}>{t.applySavedPreset}</button> : null}
+      </div>
+      {pending ? <p role="status" className="remote-eq-status">{t.loading}</p> : null}
+      {outcomeForControl ? <p role="status" className="remote-eq-status">{
+        outcome?.failure === "desktop_required" ? t.audioChangeLocal
+          : outcome?.failure === "audio_playing" ? t.audioPauseFirst
+          : ["audio_rejected", "invalid", "busy"].includes(outcome?.failure ?? "") ? t.audioRejected : t.audioAwaiting
+      }</p> : null}
+      {locallySaved ? <p role="status" className="remote-eq-status">{t.presetSaved}</p> : null}
+    </section>
+  </>;
+}
+
+function ScreenControls({ snapshot, connection, locale, notice, onChoose }: {
+  snapshot: RemoteSnapshot | null;
+  connection: Connection;
+  locale: Locale;
+  notice: string | null;
+  onChoose: (layout: ScreenLayout) => void;
+}) {
+  const t = copy[locale];
+  return <section className="screen-panel">
+    {notice ? <p role="status">{notice}</p> : null}
+    {!snapshot?.screen ? <p>{t.screenUnavailable}</p> : null}
+    <div className="screen-options" aria-label={t.screen} role="group">
+      {screenLayouts.map(layout => <button key={layout} type="button"
+        disabled={!snapshot?.screen || connection !== "connected"}
+        aria-pressed={snapshot?.screen?.layout === layout}
+        onClick={() => onChoose(layout)}>{t.screenLayouts[layout]}</button>)}
+    </div>
   </section>;
 }
 
@@ -2827,6 +3890,17 @@ function SourcesPanel({ capabilities, locale, onSource }: { capabilities: Remote
         <ChevronRight size={20} aria-hidden="true" />
       </button>
     ))}</div>}
+  </section>;
+}
+
+function AboutPanel({ capabilities, locale }: { capabilities: RemoteCapabilities | null; locale: Locale }) {
+  const t = copy[locale];
+  return <section className="remote-section about-panel">
+    <div className="about-brand"><span className="brand-mark"><img src={sonanteIcon} alt="" /></span><strong>{t.product} Remote</strong></div>
+    <dl className="about-details">
+      <div><dt>{t.desktopVersion}</dt><dd>{capabilities?.desktopVersion || t.audioUnknown}</dd></div>
+      <div><dt>{t.protocolVersion}</dt><dd>{capabilities?.protocolVersion || t.audioUnknown}</dd></div>
+    </dl>
   </section>;
 }
 
@@ -2881,7 +3955,7 @@ function SettingsPanel({ capabilities, androidRemote, locale, setLocale, layout,
         {choice(t.cover, layout === "cover", () => { setLayout("cover"); setDialog(null); })}
         {choice(t.poster, layout === "poster", () => { setLayout("poster"); setDialog(null); })}
       </div> : dialog === "connection" ? <div className="settings-dialog-details">
-        <p><strong>{capabilities?.serverName || t.serverName}</strong><span>{connectionText}</span></p>
+        <p><strong>{capabilities?.serverName || t.serverName}</strong>{capabilities?.equipmentMode === "appliance" ? <span>Appliance</span> : capabilities?.equipmentMode === "desktop" ? <span>Desktop</span> : null}<span>{connectionText}</span></p>
         <p><strong>{t.serverAddress}</strong><span>{globalThis.location?.origin || "—"}</span></p>
       </div> : dialog === "about" ? <div className="settings-dialog-details">
         <p><strong>{t.desktopVersion}</strong><span>{capabilities?.desktopVersion || t.audioUnknown}</span></p>
@@ -2975,6 +4049,10 @@ export default function App() {
   const [connection, setConnection] = useState<Connection>("connecting");
   const [snapshot, setSnapshot] = useState<RemoteSnapshot | null>(null);
   const [view, setView] = useState<View>("home");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [screenOverlayOpen, setScreenOverlayOpen] = useState(false);
+  const [homeShortcuts, setHomeShortcuts] = useState<RemoteHomeShortcut[]>(() =>
+    parseRemoteHomeShortcuts(storageGet("sonante.remote.home-shortcuts.v1")));
   const [capabilities, setCapabilities] = useState<RemoteCapabilities | null>(null);
   const [selectedAlbum, setSelectedAlbum] = useState<string | null>(null);
   const [selectedArtist, setSelectedArtist] = useState<ArtistSelection | null>(null);
@@ -3113,7 +4191,7 @@ export default function App() {
 
   const t = copy[locale];
   const enabled = playbackEnabled(snapshot, connection === "connected", controlBusy);
-  const displayedError = errorText(locale, remoteError);
+  const displayedError = view === "screen" ? null : errorText(locale, remoteError);
   const librarySurface = libraryDetailSurface(selectedAlbum, selectedArtist !== null);
   const currentArtworkURL =
     currentArtwork.key === snapshot?.media ? currentArtwork.url : null;
@@ -3206,6 +4284,8 @@ export default function App() {
   }, [scrollParent, selectedAlbum, selectedArtist, selectedPlaylist, updateView]);
 
   const performRemoteBack = useCallback((): boolean => {
+    if (screenOverlayOpen) { setScreenOverlayOpen(false); return true; }
+    if (drawerOpen) { setDrawerOpen(false); return true; }
     if (document.querySelector("dialog[open]")) {
       window.dispatchEvent(new Event("sonante-remote-dialog-back"));
       return true;
@@ -3233,13 +4313,25 @@ export default function App() {
       return true;
     }
     return false;
-  }, [navigateBack, selectedAlbum, selectedArtist, selectedPlaylist]);
+  }, [drawerOpen, navigateBack, screenOverlayOpen, selectedAlbum, selectedArtist, selectedPlaylist]);
 
   useEffect(() => {
     const nativeWindow = window as Window & { __sonanteRemoteHandleBack?: () => boolean };
     nativeWindow.__sonanteRemoteHandleBack = performRemoteBack;
     return () => { delete nativeWindow.__sonanteRemoteHandleBack; };
   }, [performRemoteBack]);
+
+  useEffect(() => {
+    if (!drawerOpen && !screenOverlayOpen) return;
+    const closeOverlay = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      if (screenOverlayOpen) setScreenOverlayOpen(false);
+      else setDrawerOpen(false);
+    };
+    window.addEventListener("keydown", closeOverlay);
+    return () => window.removeEventListener("keydown", closeOverlay);
+  }, [drawerOpen, screenOverlayOpen]);
 
   const openSearch = () => setViewMode("search");
   const openDestination = (next: View) => {
@@ -3255,6 +4347,20 @@ export default function App() {
     updateView(next);
   };
 
+  const navigateFromDrawer = (next: View) => {
+    setDrawerOpen(false);
+    if (next === "screen") {
+      setScreenOverlayOpen(true);
+      return;
+    }
+    setViewMode(next);
+  };
+
+  const chooseSourceFromDrawer = (sourceId: string) => {
+    setLibrarySource(sourceId);
+    navigateFromDrawer("library");
+  };
+
   const changeLayout = useCallback((next: "cover" | "poster") => {
     setLayoutState(next);
     storageSet("sonante.remote.layout", next);
@@ -3263,6 +4369,11 @@ export default function App() {
   const changeCollectionLayout = useCallback((next: "standard" | "compact") => {
     setCollectionLayoutState(next);
     storageSet("sonante.remote.collection-layout", next);
+  }, []);
+
+  const changeHomeShortcuts = useCallback((next: RemoteHomeShortcut[]) => {
+    setHomeShortcuts(next);
+    storageSet("sonante.remote.home-shortcuts.v1", JSON.stringify(next));
   }, []);
 
   const runPlaybackAction = useCallback(async (
@@ -3303,6 +4414,89 @@ export default function App() {
 
   const issueControl = useCallback((command: RemoteCommand) =>
     runPlaybackAction(() => client.sendControl(command, requestId())), [client, runPlaybackAction]);
+
+  const screenSelection = useRef<(ScreenSelection & {
+    auth: number;
+    outcome?: RemoteErrorCode | "accepted";
+  }) | null>(null);
+  const [screenResponse, setScreenResponse] = useState(0);
+  const [screenNotice, setScreenNotice] = useState<{
+    intent: string;
+    key: "screenConflict" | "screenUnconfirmed" | "screenCommunication" | "screenRefused";
+  } | null>(null);
+
+  const sendScreen = useCallback(async (layout: ScreenLayout, revision: string) => {
+    const intent = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      byte => byte.toString(16).padStart(2, "0")).join("");
+    const selection: NonNullable<typeof screenSelection.current> = {
+      layout, latest: layout, revision, intent, auth: authGeneration.current,
+    };
+    screenSelection.current = selection;
+    setScreenNotice(null);
+    try {
+      await client.sendControl({ action: "screen_layout", layout, revision, intent }, requestId());
+      selection.outcome = "accepted";
+    } catch (error) {
+      if (selection.auth !== authGeneration.current) return;
+      const code = errorCode(error);
+      connectionDiagnostic("screen-command", { code });
+      if (code === "unauthorized") { stopSession(code); return; }
+      selection.outcome = code;
+    }
+    if (selection.auth === authGeneration.current && screenSelection.current === selection) {
+      setScreenResponse(value => value + 1);
+      pollerRef.current?.refresh();
+    }
+  }, [client, stopSession]);
+
+  const chooseScreen = (layout: ScreenLayout) => {
+    const screen = snapshot?.screen;
+    if (!screen || connection !== "connected") return;
+    const active = screenSelection.current;
+    if (active?.auth === authGeneration.current) {
+      active.latest = layout;
+      return;
+    }
+    void sendScreen(layout, screen.revision);
+  };
+
+  useEffect(() => {
+    if (!paired) {
+      screenSelection.current = null;
+      setScreenNotice(null);
+    }
+  }, [paired]);
+
+  useEffect(() => {
+    const screen = snapshot?.screen;
+    if (screen?.confirmation && screen.confirmation === screenNotice?.intent) setScreenNotice(null);
+    const active = screenSelection.current;
+    if (!active?.outcome || active.auth !== authGeneration.current) return;
+    const result = reconcileScreen(active, screen);
+    if (result.kind === "waiting") return;
+    screenSelection.current = null;
+    if (result.kind === "superseded") {
+      connectionDiagnostic("screen-superseded");
+    } else if (result.kind === "next" && screen) {
+      void sendScreen(result.layout, screen.revision);
+    }
+  }, [snapshot, screenResponse, screenNotice, sendScreen]);
+
+  useEffect(() => {
+    const active = screenSelection.current;
+    if (!active?.outcome) return;
+    const timer = setTimeout(() => {
+      if (screenSelection.current !== active || active.auth !== authGeneration.current) return;
+      screenSelection.current = null;
+      const key = active.outcome === "screen_changed" || active.outcome === "changed" ? "screenConflict"
+        : active.outcome === "accepted" ? "screenUnconfirmed"
+        : active.outcome === "screen_communication" || active.outcome === "cancelled" ? "screenCommunication"
+        : "screenRefused";
+      setScreenNotice({ intent: active.intent, key });
+      connectionDiagnostic("screen-unconfirmed", { code: active.outcome ?? "unknown" });
+    }, 6_000);
+    return () => clearTimeout(timer);
+  }, [screenResponse]);
 
   const addToQueue = (album: string, selection: TrackSelection, placement: "end" | "next") =>
     runPlaybackAction(async (isCurrent) => {
@@ -3552,7 +4746,7 @@ export default function App() {
   const viewTitles: Record<View, string> = {
     home: t.product, now: t.now, queue: t.queue, library: t.collection, search: t.searchNav,
     explore: t.explore, favorites: t.favorites, playlists: t.playlists, radio: t.radio,
-    audio: t.signalPath, sources: t.sources, settings: t.settings,
+    audio: t.signalPath, equalizer: t.equalizer, sources: t.sources, settings: t.settings, about: t.aboutSonante, screen: t.screen,
   };
   const connectionLabel = connection === "connected" ? t.connectionActive
     : connection === "reconnecting" ? t.connectionReconnecting
@@ -3573,17 +4767,30 @@ export default function App() {
     setLocale((value) => (value === "en" ? "pt-BR" : "en"));
   }, []);
 
+  const hasCapability = (key: string) => capabilities?.features[key] === true;
+  const supportsSearch = capabilities?.sources.some((source) => source.capabilities?.includes("search")) ?? false;
+  const isAppliance = capabilities?.equipmentMode === "appliance";
+  const drawerLink = (destination: View, label: string, Icon: typeof House, active = view === destination) => (
+    <button className="remote-drawer-link" type="button" key={destination + label} aria-current={active ? "page" : undefined}
+      onClick={() => navigateFromDrawer(destination)}><Icon size={19} aria-hidden="true" /><span>{label}</span></button>
+  );
+
   return (
     <SacdPreparationContext.Provider value={sacdFeedback}>
     <div className={"app-shell" + (androidRemote ? " android-remote" : "") + (collectionLayout === "compact" ? " collection-compact" : "")}>
-      {paired ? <header className="topbar paired">
+      {paired ? <header className={`topbar paired${view === "equalizer" ? " equalizer-topbar" : ""}`}>
         <div className="screen-heading">
+          <button className="header-icon menu-trigger" type="button" onClick={() => setDrawerOpen(true)} aria-label={t.menu} title={t.menu} aria-expanded={drawerOpen} aria-controls="remote-navigation-drawer"><Menu size={22} aria-hidden="true" /></button>
           {view !== "home" ? <button className="header-icon" type="button" onClick={() => { performRemoteBack(); }}
             aria-label={t.back} title={t.back}><ChevronLeft size={24} aria-hidden="true" /></button> : null}
           <h1>{selectedAlbum && (view === "library" || view === "search") ? t.albumDetail
             : selectedArtist && view === "library" ? selectedArtist.name : viewTitles[view]}</h1>
+          {supportsSearch && (view !== "search" && (view !== "library" || !selectedAlbum)) ? <button className="header-icon header-search" type="button"
+            onClick={openSearch} aria-label={t.searchNav} title={t.searchNav}><Search size={20} aria-hidden="true" /></button> : null}
         </div>
         <div className="header-actions">
+          {androidRemote ? <a className="header-icon" href="/remote/select-server" aria-label={t.changeServer} title={t.changeServer}><Server size={19} aria-hidden="true" /></a> : null}
+          {isAppliance && connection === "connected" ? <button className="header-icon" type="button" onClick={() => setScreenOverlayOpen(true)} aria-label={t.screenPanelTitle} title={t.screenPanelTitle}><Monitor size={20} aria-hidden="true" /></button> : null}
           <button className={"connection-indicator " + connection} type="button" role="status"
             disabled={connection === "connected" || connection === "connecting"}
             onClick={retryConnection}
@@ -3596,9 +4803,7 @@ export default function App() {
             <button className="header-icon" type="button" onClick={() => setViewMode("settings")} aria-label={t.settings} title={t.settings}>
               <Settings2 size={23} aria-hidden="true" />
             </button>
-          </> : view === "library" && !selectedAlbum ? <button className="header-icon" type="button"
-            onClick={openSearch} aria-label={t.searchNav} title={t.searchNav}><Search size={23} aria-hidden="true" /></button>
-          : view === "queue" ? <button className="header-icon" type="button" onClick={() => refreshQueue()} disabled={queueState.loading}
+          </> : view === "queue" ? <button className="header-icon" type="button" onClick={() => refreshQueue()} disabled={queueState.loading}
             aria-label={t.refresh} title={t.refresh}><RefreshCw size={21} aria-hidden="true" /></button>
           : view === "now" ? <>
             <button className="header-icon" type="button" onClick={() => changeLayout(layout === "cover" ? "poster" : "cover")}
@@ -3669,7 +4874,8 @@ export default function App() {
                 onSearchChange={setSearchTerm} onSearchSubmit={openSearch} onOpenAlbum={openAlbum}
                 onPlay={(id, index, preparation) => playFromCollection(id, index, preparation)} enabled={enabled} onUnauthorized={handleLibraryUnauthorized}
                 playlistEdit={capabilities?.features.playlistEdit === true}
-                onAddToQueue={capabilities?.features.queueAdd ? (album, selection, placement) => void addToQueue(album, selection, placement) : undefined} />
+                onAddToQueue={capabilities?.features.queueAdd ? (album, selection, placement) => void addToQueue(album, selection, placement) : undefined}
+                shortcuts={homeShortcuts} onShortcutsChange={changeHomeShortcuts} onOpenScreen={() => setScreenOverlayOpen(true)} />
             ) : view === "now" ? (
               <NowPlaying
                 client={client}
@@ -3688,6 +4894,9 @@ export default function App() {
                 onUnauthorized={handleLibraryUnauthorized}
                 optionsSupported={capabilities?.features.playbackOptions === true}
               />
+            ) : view === "screen" ? (
+              <ScreenControls snapshot={snapshot} connection={connection} locale={locale}
+                notice={screenNotice ? t[screenNotice.key] : null} onChoose={(next) => chooseScreen(next)} />
             ) : view === "queue" ? (
               <QueuePanel
                 state={queueState}
@@ -3746,12 +4955,16 @@ export default function App() {
             ) : view === "radio" ? (
               <RadioPanel client={client} locale={locale} enabled={enabled} busy={controlBusy} onPlay={(station) => void playRadioStation(station)} onUnauthorized={handleLibraryUnauthorized} />
             ) : view === "audio" ? (
-              <AudioPanel client={client} locale={locale} snapshot={snapshot} onUnauthorized={handleLibraryUnauthorized} />
+              <AudioPanel client={client} locale={locale} snapshot={snapshot} onUnauthorized={handleLibraryUnauthorized} showControls={false} />
+            ) : view === "equalizer" ? (
+              <AudioPanel client={client} locale={locale} snapshot={snapshot} onUnauthorized={handleLibraryUnauthorized} showControls />
             ) : view === "sources" ? (
               <SourcesPanel capabilities={capabilities} locale={locale} onSource={(id) => {
                 setLibrarySource(id);
                 setViewMode("library");
               }} />
+            ) : view === "about" ? (
+              <AboutPanel capabilities={capabilities} locale={locale} />
             ) : (
               <SettingsPanel capabilities={capabilities} androidRemote={androidRemote} locale={locale} setLocale={setLocale} layout={layout} setLayout={changeLayout} collectionLayout={collectionLayout} setCollectionLayout={changeCollectionLayout} connection={connection} snapshot={snapshot} onDisconnect={() => stopSession(null)} onAudio={() => setViewMode("audio")} />
             )}
@@ -3783,6 +4996,51 @@ export default function App() {
           })}
         </nav>
       </footer> : null}
+      {paired && drawerOpen ? <div className="remote-overlay-backdrop drawer-backdrop" role="presentation" onClick={() => setDrawerOpen(false)}>
+        <aside className="remote-navigation-drawer" id="remote-navigation-drawer" role="dialog" aria-modal="true" aria-label={t.menu} onClick={(event) => event.stopPropagation()}>
+          <div className="drawer-device-card"><div className="drawer-device-icon">{isAppliance ? <Monitor size={22} aria-hidden="true" /> : <Server size={22} aria-hidden="true" />}</div>
+            <div className="drawer-device-copy"><strong>{capabilities?.serverName || t.serverName}</strong><span>{capabilities?.equipmentMode === "appliance" ? t.deviceTypeAppliance : capabilities?.equipmentMode === "desktop" ? t.deviceTypeDesktop : t.product}</span>
+              <small><i className={"connection-dot " + connection} aria-hidden="true" />{connectionLabel}</small></div>
+            <button type="button" className="header-icon" onClick={() => setDrawerOpen(false)} aria-label={t.closeMenu}><X size={20} aria-hidden="true" /></button>
+          </div>
+          {androidRemote ? <a className="drawer-device-switch" href="/remote/select-server"><Server size={17} aria-hidden="true" />{t.changeServer}<ChevronRight size={17} aria-hidden="true" /></a> : null}
+          <nav className="drawer-groups" aria-label={t.menu}>
+            <details className="drawer-group" open><summary>{t.musicGroup}</summary><div className="drawer-group-links">
+              {drawerLink("home", t.openHome, House)}
+              {supportsSearch ? drawerLink("search", t.searchNav, Search) : null}
+              {hasCapability("collection") ? drawerLink("library", t.collection, Library, view === "library" || view === "search") : null}
+              {capabilities?.sources.some((source) => source.capabilities?.includes("explore")) ? drawerLink("explore", t.explore, Compass) : null}
+              {hasCapability("radio") ? drawerLink("radio", t.radio, Radio) : null}
+            </div></details>
+            {capabilities?.sources.length ? <details className="drawer-group"><summary>{t.musicSourcesGroup}</summary><div className="drawer-group-links">
+              {capabilities.sources.map((source) => <button className="remote-drawer-link" key={source.id} type="button" aria-current={librarySource === source.id && view === "library" ? "page" : undefined} onClick={() => chooseSourceFromDrawer(source.id)}><Disc3 size={19} aria-hidden="true" /><span>{source.name}</span></button>)}
+              {drawerLink("sources", t.sources, Server)}
+            </div></details> : null}
+            {hasCapability("favorites") || hasCapability("playlists") ? <details className="drawer-group"><summary>{t.myCollectionGroup}</summary><div className="drawer-group-links">
+              {hasCapability("favorites") ? drawerLink("favorites", t.favorites, Heart) : null}
+              {hasCapability("playlists") ? drawerLink("playlists", t.playlists, ListMusic) : null}
+            </div></details> : null}
+            <details className="drawer-group"><summary>{t.playbackGroup}</summary><div className="drawer-group-links">
+              {hasCapability("queue") ? drawerLink("now", t.player, Disc3) : null}
+              {hasCapability("queue") ? drawerLink("queue", t.queue, ListMusic) : null}
+              {hasCapability("audio") ? drawerLink("equalizer", t.equalizer, Equal) : null}
+              {hasCapability("audio") ? drawerLink("audio", t.signalPath, AudioLines) : null}
+              {isAppliance ? <button className="remote-drawer-link" type="button" onClick={() => navigateFromDrawer("screen")}><Monitor size={19} aria-hidden="true" /><span>{t.screenPanelTitle}</span></button> : null}
+            </div></details>
+            <details className="drawer-group"><summary>{t.settingsGroup}</summary><div className="drawer-group-links">
+              {drawerLink("settings", t.settings, Settings2)}
+              {drawerLink("about", t.aboutSonante, Info)}
+            </div></details>
+          </nav>
+        </aside>
+      </div> : null}
+      {paired && screenOverlayOpen && isAppliance ? <div className="remote-overlay-backdrop screen-backdrop" role="presentation" onClick={() => setScreenOverlayOpen(false)}>
+        <section className="screen-overlay-panel" role="dialog" aria-modal="true" aria-label={t.screenPanelTitle} onClick={(event) => event.stopPropagation()}>
+          <div className="screen-overlay-heading"><span className="screen-overlay-icon"><Monitor size={21} aria-hidden="true" /></span><h2>{t.screenPanelTitle}</h2><button className="header-icon" type="button" onClick={() => setScreenOverlayOpen(false)} aria-label={t.closeMenu}><X size={20} aria-hidden="true" /></button></div>
+          <ScreenControls snapshot={snapshot} connection={connection} locale={locale}
+            notice={screenNotice ? t[screenNotice.key] : null} onChoose={(next) => chooseScreen(next)} />
+        </section>
+      </div> : null}
     </div>
     </SacdPreparationContext.Provider>
   );

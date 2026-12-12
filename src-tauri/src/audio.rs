@@ -508,6 +508,7 @@ pub enum PlaybackDiagnostic {
     OutputUnavailable,
     FormatUnsupported,
     DopUnsupported,
+    DsdConversionRequiresAuthorization,
     PlaybackError,
     QueueUncertain,
     PersistenceFailed,
@@ -515,6 +516,9 @@ pub enum PlaybackDiagnostic {
 
 impl PlaybackDiagnostic {
     fn from_mpd_error(error: &str) -> Self {
+        if error.contains("SONANTE_EQ_DSD_CONVERSION_NOT_AUTHORIZED") {
+            return Self::DsdConversionRequiresAuthorization;
+        }
         if error.contains("SONANTE_EQ_DOP_UNSUPPORTED") { return Self::DopUnsupported; }
         // Match ALSA output context AND a known terminal error, not arbitrary
         // "busy" / "not found" text which could describe a media source.
@@ -611,8 +615,39 @@ impl PlaybackResumeSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StartupQueueRestore {
     Pending,
+    Indeterminate { pid: u32 },
     Ready,
     Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupQueueRetryDisposition {
+    SafeToRetry,
+    ReconcileOnly,
+    Fatal,
+}
+
+#[derive(Debug)]
+pub(crate) struct StartupQueueRestoreFailure {
+    pub(crate) disposition: StartupQueueRetryDisposition,
+    pub(crate) cause: String,
+}
+
+#[derive(Debug)]
+pub(crate) enum StartupMpdCommandFailure {
+    NotSent(String),
+    Indeterminate(String),
+    Rejected(String),
+    Fatal(String),
+}
+
+impl StartupMpdCommandFailure {
+    fn cause(&self) -> &str {
+        match self {
+            Self::NotSent(cause) | Self::Indeterminate(cause)
+            | Self::Rejected(cause) | Self::Fatal(cause) => cause,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -643,6 +678,12 @@ struct PlaybackProgressStatus {
 const SHARED_PROGRESS_SAMPLE_DELAY: Duration = Duration::from_millis(80);
 const SHARED_MIN_PROGRESS: f64 = 0.02;
 const MPD_IO_READ_SLICE: Duration = Duration::from_millis(500);
+// Startup queue recovery is deliberately more tolerant than normal MPD
+// commands. A single queue application can take up to 10 s on slower or
+// network-backed libraries; reconciliation probes use their own shorter cap.
+pub(crate) const STARTUP_QUEUE_APPLY_BUDGET: Duration = Duration::from_secs(10);
+pub(crate) const STARTUP_QUEUE_RECOVERY_BUDGET: Duration = Duration::from_secs(30);
+const STARTUP_QUEUE_RECONCILE_COMMAND_BUDGET: Duration = Duration::from_secs(1);
 // Queue replacement runs clear/add/play as one ordered MPD command list. Give
 // only that response a bounded 3 s budget, matching the existing multi-step
 // Shared seek budget; never resend the command list after it was written.
@@ -3860,6 +3901,105 @@ impl AudioEngine {
         Self::send_command_for_peer_before(socket_path, Some(pid), command, None)
     }
 
+    /// Startup-only MPD command path that preserves whether a queue mutation
+    /// reached the owned process. Callers may retry only `NotSent`; an
+    /// indeterminate write/response must be reconciled read-only first.
+    pub(crate) fn send_owned_startup_command_to_socket(
+        socket_path: &str,
+        pid: u32,
+        command: &str,
+        deadline: Instant,
+    ) -> Result<Vec<String>, StartupMpdCommandFailure> {
+        if crate::initial_plex_playback::command_peer(socket_path)
+            .map_err(|_| StartupMpdCommandFailure::Fatal(crate::direct_volume::STALE.into()))?
+            .is_some_and(|expected| expected != pid)
+        {
+            return Err(StartupMpdCommandFailure::Fatal(crate::direct_volume::STALE.into()));
+        }
+        let stream = crate::signal_processing::connect(Path::new(socket_path), pid, deadline)
+            .map_err(|failure| match failure {
+                crate::signal_processing::ReadFailure::Changed =>
+                    StartupMpdCommandFailure::Fatal(crate::direct_volume::STALE.into()),
+                crate::signal_processing::ReadFailure::Timeout
+                | crate::signal_processing::ReadFailure::Unavailable =>
+                    StartupMpdCommandFailure::NotSent("MPD_STARTUP_SOCKET_UNAVAILABLE".into()),
+                crate::signal_processing::ReadFailure::Protocol =>
+                    StartupMpdCommandFailure::Fatal("MPD_STARTUP_SOCKET_PROTOCOL".into()),
+            })?;
+        Self::send_startup_command_on_stream(stream, command, deadline)
+    }
+
+    fn send_startup_command_on_stream(
+        mut stream: UnixStream,
+        command: &str,
+        deadline: Instant,
+    ) -> Result<Vec<String>, StartupMpdCommandFailure> {
+        let reader_stream = stream.try_clone().map_err(|_| {
+            StartupMpdCommandFailure::NotSent("MPD_STARTUP_HANDSHAKE_UNAVAILABLE".into())
+        })?;
+        let mut reader = BufReader::new(MpdDeadlineReader {
+            stream: reader_stream,
+            deadline: Some(deadline),
+        });
+        let mut welcome = String::new();
+        let welcome_bytes = loop {
+            if Instant::now() >= deadline {
+                return Err(StartupMpdCommandFailure::NotSent(
+                    "MPD_STARTUP_HANDSHAKE_TIMEOUT".into(),
+                ));
+            }
+            match reader.read_line(&mut welcome) {
+                Ok(bytes) => break bytes,
+                Err(error)
+                    if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+                        && Instant::now() < deadline =>
+                {
+                    if welcome.len() > 256 {
+                        return Err(StartupMpdCommandFailure::Fatal(
+                            "MPD_STARTUP_HANDSHAKE_INVALID".into(),
+                        ));
+                    }
+                }
+                Err(error) => {
+                    return Err(StartupMpdCommandFailure::NotSent(if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                        "MPD_STARTUP_HANDSHAKE_EOF".into()
+                    } else {
+                        "MPD_STARTUP_HANDSHAKE_UNAVAILABLE".into()
+                    }));
+                }
+            }
+        };
+        if welcome_bytes == 0 || !welcome.starts_with("OK MPD ") || !welcome.ends_with('\n') {
+            return Err(StartupMpdCommandFailure::Fatal(
+                "MPD_STARTUP_HANDSHAKE_INVALID".into(),
+            ));
+        }
+
+        let write_timeout = deadline.saturating_duration_since(Instant::now());
+        if write_timeout.is_zero() {
+            return Err(StartupMpdCommandFailure::NotSent(
+                "MPD_STARTUP_APPLY_DEADLINE".into(),
+            ));
+        }
+        stream.set_write_timeout(Some(write_timeout)).map_err(|_| {
+            StartupMpdCommandFailure::NotSent("MPD_STARTUP_WRITE_UNAVAILABLE".into())
+        })?;
+        let command = format!("{command}\n");
+        stream.write_all(command.as_bytes()).map_err(|_| {
+            StartupMpdCommandFailure::Indeterminate("MPD_STARTUP_WRITE_UNCONFIRMED".into())
+        })?;
+        stream.flush().map_err(|_| {
+            StartupMpdCommandFailure::Indeterminate("MPD_STARTUP_WRITE_UNCONFIRMED".into())
+        })?;
+        Self::read_mpd_response_retrying_before(&mut reader, Some(deadline)).map_err(|error| {
+            if error.starts_with("ACK ") {
+                StartupMpdCommandFailure::Rejected(error)
+            } else {
+                StartupMpdCommandFailure::Indeterminate("MPD_STARTUP_RESPONSE_UNCONFIRMED".into())
+            }
+        })
+    }
+
     fn send_command_on_stream(mut stream: UnixStream, command: &str, deadline: Option<Instant>, retry_read_would_block: bool) -> Result<Vec<String>, String> {
         stream
             .set_read_timeout(Some(MPD_IO_READ_SLICE))
@@ -4303,7 +4443,7 @@ impl AudioEngine {
     }
 
     pub fn startup_queue_pending(&self) -> bool {
-        self.startup_restore == StartupQueueRestore::Pending
+        matches!(self.startup_restore, StartupQueueRestore::Pending | StartupQueueRestore::Indeterminate { .. })
     }
 
     /// Called under AudioState, before copying the logical queue. Startup must
@@ -4574,7 +4714,7 @@ impl AudioEngine {
     }
 
     pub fn fail_startup_queue_restore(&mut self) {
-        if self.startup_queue_pending() {
+        if self.startup_restore == StartupQueueRestore::Pending {
             self.startup_restore = StartupQueueRestore::Failed;
         }
     }
@@ -4589,6 +4729,7 @@ impl AudioEngine {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn restore_startup_queue_references(
         &mut self, captured: &[TrackMetadata], rebound: Vec<TrackMetadata>,
         playback_uris: &[String], pid: u32, retry: bool,
@@ -4620,6 +4761,264 @@ impl AudioEngine {
         Ok(())
     }
 
+    /// Startup-only queue restore with bounded MPD I/O and explicit handling
+    /// of uncertain mutations. Failed attempts stay Pending/Indeterminate so
+    /// the UI does not announce a recoverable startup delay as a final error.
+    pub(crate) fn restore_startup_queue_references_with_recovery(
+        &mut self,
+        captured: &[TrackMetadata],
+        rebound: Vec<TrackMetadata>,
+        playback_uris: &[String],
+        pid: u32,
+        total_deadline: Instant,
+        allow_mutation: bool,
+    ) -> Result<(), StartupQueueRestoreFailure> {
+        if !self.startup_queue_pending() {
+            return Ok(());
+        }
+        let matches = self.queue.len() == captured.len() && captured.len() == rebound.len()
+            && self.queue.iter().zip(captured).all(|(current, before)| {
+                current.media_locator == before.media_locator && current.uri == before.uri
+            })
+            && captured.iter().zip(&rebound).all(|(before, after)| match &before.media_locator {
+                Some(locator @ MediaLocator::Navidrome { .. }) => crate::navidrome::storage_locator(locator)
+                    .is_some_and(|saved| after.media_locator.as_ref().and_then(crate::navidrome::storage_locator) == Some(saved)),
+                Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri) =>
+                    after.media_locator.as_ref() == before.media_locator.as_ref() && is_sqlite_mpd_uri_for_locator(uri, &after.uri),
+                Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri) =>
+                    after.media_locator.as_ref() == before.media_locator.as_ref() && is_sqlite_mpd_uri_for_locator(uri, &after.uri),
+                _ => before.media_locator == after.media_locator && before.uri == after.uri,
+            });
+        if !matches {
+            return Err(StartupQueueRestoreFailure {
+                disposition: StartupQueueRetryDisposition::Fatal,
+                cause: "STARTUP_QUEUE_CONTEXT_CHANGED".into(),
+            });
+        }
+
+        // An unknown write is tied to the MPD process that may have accepted
+        // it. Only a different, newly admitted owned process clears that fence.
+        let mut may_mutate = allow_mutation;
+        if let StartupQueueRestore::Indeterminate { pid: previous_pid } = self.startup_restore {
+            if previous_pid == pid {
+                may_mutate = false;
+            } else {
+                self.startup_restore = StartupQueueRestore::Pending;
+                may_mutate = true;
+            }
+        }
+
+        let socket = self.socket_path.clone();
+        let result = self.restore_startup_queue_with_recovery_io(
+            playback_uris,
+            may_mutate,
+            |command| {
+                let command = command.trim();
+                let budget = if matches!(command, "status" | "playlistinfo") {
+                    STARTUP_QUEUE_RECONCILE_COMMAND_BUDGET
+                } else {
+                    STARTUP_QUEUE_APPLY_BUDGET
+                };
+                let deadline = (Instant::now() + budget).min(total_deadline);
+                if Instant::now() >= deadline {
+                    return Err(StartupMpdCommandFailure::NotSent("STARTUP_RECOVERY_DEADLINE".into()));
+                }
+                Self::send_owned_startup_command_to_socket(&socket, pid, command, deadline)
+            },
+        );
+
+        match result {
+            Ok(()) => {
+                self.queue = rebound;
+                self.prune_queue_media_resources();
+                self.queue_coherent = true;
+                self.startup_restore = StartupQueueRestore::Ready;
+                Ok(())
+            }
+            Err(failure) => {
+                if failure.disposition == StartupQueueRetryDisposition::ReconcileOnly {
+                    self.startup_restore = StartupQueueRestore::Indeterminate { pid };
+                }
+                Err(failure)
+            }
+        }
+    }
+
+    fn startup_read_failure(failure: StartupMpdCommandFailure) -> StartupQueueRestoreFailure {
+        let cause = failure.cause().to_owned();
+        StartupQueueRestoreFailure {
+            disposition: match failure {
+                StartupMpdCommandFailure::Fatal(_) | StartupMpdCommandFailure::Rejected(_) =>
+                    StartupQueueRetryDisposition::Fatal,
+                StartupMpdCommandFailure::NotSent(_) | StartupMpdCommandFailure::Indeterminate(_) =>
+                    StartupQueueRetryDisposition::SafeToRetry,
+            },
+            cause,
+        }
+    }
+
+    fn startup_queue_snapshot_with_io(
+        playback_uris: &[String],
+        send: &mut impl FnMut(&str) -> Result<Vec<String>, StartupMpdCommandFailure>,
+    ) -> Result<bool, StartupQueueRestoreFailure> {
+        let before_lines = send("status").map_err(Self::startup_read_failure)?;
+        let before = Self::parse_mpd_queue_status(&before_lines).map_err(|_| StartupQueueRestoreFailure {
+            disposition: StartupQueueRetryDisposition::SafeToRetry,
+            cause: "STARTUP_QUEUE_STATUS_UNCONFIRMED".into(),
+        })?;
+        if before.state != PlaybackState::Stopped {
+            return Err(StartupQueueRestoreFailure {
+                disposition: StartupQueueRetryDisposition::SafeToRetry,
+                cause: "STARTUP_QUEUE_NOT_STOPPED".into(),
+            });
+        }
+        let playlist_lines = send("playlistinfo").map_err(Self::startup_read_failure)?;
+        let entries = Self::parse_mpd_queue_entries(&playlist_lines).map_err(|_| StartupQueueRestoreFailure {
+            disposition: StartupQueueRetryDisposition::SafeToRetry,
+            cause: "STARTUP_QUEUE_PLAYLIST_UNCONFIRMED".into(),
+        })?;
+        let after_lines = send("status").map_err(Self::startup_read_failure)?;
+        let after = Self::parse_mpd_queue_status(&after_lines).map_err(|_| StartupQueueRestoreFailure {
+            disposition: StartupQueueRetryDisposition::SafeToRetry,
+            cause: "STARTUP_QUEUE_STATUS_UNCONFIRMED".into(),
+        })?;
+        if before.playlist_version != after.playlist_version
+            || before.playlist_length != after.playlist_length
+            || entries.len() != after.playlist_length
+            || after.state != PlaybackState::Stopped
+        {
+            return Err(StartupQueueRestoreFailure {
+                disposition: StartupQueueRetryDisposition::SafeToRetry,
+                cause: "STARTUP_QUEUE_SNAPSHOT_CHANGED".into(),
+            });
+        }
+        Self::validate_mpd_playback_cursor(&after).map_err(|_| StartupQueueRestoreFailure {
+            disposition: StartupQueueRetryDisposition::SafeToRetry,
+            cause: "STARTUP_QUEUE_CURSOR_UNCONFIRMED".into(),
+        })?;
+        Ok(entries.len() == playback_uris.len()
+            && entries.iter().zip(playback_uris)
+                .all(|(entry, uri)| queue_entry_matches_playback_uri(entry, uri)))
+    }
+
+    fn restore_startup_queue_with_recovery_io(
+        &mut self,
+        playback_uris: &[String],
+        allow_mutation: bool,
+        mut send: impl FnMut(&str) -> Result<Vec<String>, StartupMpdCommandFailure>,
+    ) -> Result<(), StartupQueueRestoreFailure> {
+        if !self.startup_queue_pending() {
+            return Ok(());
+        }
+        self.ensure_queue_structure_available().map_err(|_| StartupQueueRestoreFailure {
+            disposition: StartupQueueRetryDisposition::Fatal,
+            cause: "STARTUP_QUEUE_STRUCTURE_RESERVED".into(),
+        })?;
+
+        // A successful snapshot is required before any clear/add. This both
+        // admits the current MPD protocol peer and proves the queue is stopped.
+        if Self::startup_queue_snapshot_with_io(playback_uris, &mut send)? {
+            return Ok(());
+        }
+        if !allow_mutation {
+            return Err(StartupQueueRestoreFailure {
+                disposition: StartupQueueRetryDisposition::ReconcileOnly,
+                cause: "STARTUP_QUEUE_APPLY_REQUIRES_RECONCILIATION".into(),
+            });
+        }
+
+        let apply = if playback_uris.iter().any(|uri| uri.starts_with("sonante-cue-range://")) {
+            // The range restore performs several individually owned writes and
+            // its own rollback. Treat any uncertain result as reconcile-only;
+            // never repeat addid against the same MPD process blindly.
+            let mut first_failure = None;
+            let mut mutation_attempted = false;
+            let result = self.restore_queue_with_ranges_io(playback_uris, None, false, &mut |command| {
+                if !matches!(command.trim(), "status" | "playlistinfo") {
+                    mutation_attempted = true;
+                }
+                match send(command) {
+                    Ok(lines) => Ok(lines),
+                    Err(failure) => {
+                        if first_failure.is_none() { first_failure = Some(failure); }
+                        Err("STARTUP_CUE_COMMAND_UNCONFIRMED".into())
+                    }
+                }
+            });
+            result.map_err(|cause| if mutation_attempted {
+                StartupQueueRestoreFailure {
+                    disposition: StartupQueueRetryDisposition::ReconcileOnly,
+                    cause: cause.to_owned(),
+                }
+            } else { match first_failure.unwrap_or_else(|| {
+                StartupMpdCommandFailure::Fatal(cause.to_owned())
+            }) {
+                StartupMpdCommandFailure::NotSent(cause) => StartupQueueRestoreFailure {
+                    disposition: StartupQueueRetryDisposition::SafeToRetry,
+                    cause,
+                },
+                StartupMpdCommandFailure::Indeterminate(cause) => StartupQueueRestoreFailure {
+                    disposition: StartupQueueRetryDisposition::ReconcileOnly,
+                    cause,
+                },
+                StartupMpdCommandFailure::Rejected(cause) | StartupMpdCommandFailure::Fatal(cause) =>
+                    StartupQueueRestoreFailure {
+                        disposition: StartupQueueRetryDisposition::Fatal,
+                        cause,
+                    },
+            } })
+        } else {
+            let commands = self.device_switch_queue_restore_commands(None, playback_uris)
+                .map_err(|cause| StartupQueueRestoreFailure {
+                    disposition: StartupQueueRetryDisposition::Fatal,
+                    cause: crate::diagnostics::error_summary(&cause),
+                })?;
+            send(&commands).map(|_| ()).map_err(|failure| match failure {
+                StartupMpdCommandFailure::NotSent(cause) => StartupQueueRestoreFailure {
+                    disposition: StartupQueueRetryDisposition::SafeToRetry,
+                    cause,
+                },
+                StartupMpdCommandFailure::Indeterminate(cause) => StartupQueueRestoreFailure {
+                    disposition: StartupQueueRetryDisposition::ReconcileOnly,
+                    cause,
+                },
+                StartupMpdCommandFailure::Rejected(cause) | StartupMpdCommandFailure::Fatal(cause) =>
+                    StartupQueueRestoreFailure {
+                        disposition: StartupQueueRetryDisposition::Fatal,
+                        cause: crate::diagnostics::error_summary(&cause),
+                    },
+            })
+        };
+
+        match apply {
+            Ok(()) => match Self::startup_queue_snapshot_with_io(playback_uris, &mut send) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(StartupQueueRestoreFailure {
+                    disposition: StartupQueueRetryDisposition::ReconcileOnly,
+                    cause: "STARTUP_QUEUE_APPLY_DIVERGENT".into(),
+                }),
+                Err(mut failure) => {
+                    failure.disposition = StartupQueueRetryDisposition::ReconcileOnly;
+                    Err(failure)
+                }
+            },
+            Err(mut failure) => {
+                // A read-only snapshot may confirm that the timed-out write
+                // did finish. It can never authorize replay of an uncertain write.
+                if Self::startup_queue_snapshot_with_io(playback_uris, &mut send).is_ok_and(|matches| matches) {
+                    Ok(())
+                } else {
+                    if failure.disposition != StartupQueueRetryDisposition::Fatal
+                        && failure.disposition != StartupQueueRetryDisposition::SafeToRetry
+                    {
+                        failure.disposition = StartupQueueRetryDisposition::ReconcileOnly;
+                    }
+                    Err(failure)
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     fn restore_startup_queue(&mut self, playback_uris: &[String]) -> Result<(), String> {
         let socket = self.socket_path.clone();
@@ -4628,6 +5027,7 @@ impl AudioEngine {
         })
     }
 
+    #[cfg(test)]
     fn restore_startup_queue_with_io(
         &mut self, playback_uris: &[String], retry: bool,
         mut send: impl FnMut(&str) -> Result<Vec<String>, String>,
@@ -5904,7 +6304,7 @@ impl AudioEngine {
         self.ensure_logical_resume_available()?;
         match self.startup_restore {
             StartupQueueRestore::Ready => Ok(()),
-            StartupQueueRestore::Pending => Err("A fila ainda está sendo restaurada no MPD.".to_string()),
+            StartupQueueRestore::Pending | StartupQueueRestore::Indeterminate { .. } => Err("A fila ainda está sendo restaurada no MPD.".to_string()),
             StartupQueueRestore::Failed => Err("A fila não pôde ser restaurada no MPD; selecione uma faixa novamente.".to_string()),
         }
     }
@@ -6753,9 +7153,13 @@ impl AudioEngine {
             "Resposta de status do MPD não contém o estado de reprodução.".to_string()
         })?;
 
-        let is_dop_unsupported = playback_error.as_ref().is_some_and(|error| matches!(error, PlaybackDiagnostic::DopUnsupported));
-        if !self.queue_coherent && !is_dop_unsupported { playback_error = Some(PlaybackDiagnostic::QueueUncertain); }
-        else if self.cache_persistence_pending && !is_dop_unsupported { playback_error = Some(PlaybackDiagnostic::PersistenceFailed); }
+        let is_protected_format_rejection = playback_error.as_ref().is_some_and(|error| matches!(error,
+            PlaybackDiagnostic::DopUnsupported | PlaybackDiagnostic::DsdConversionRequiresAuthorization));
+        let is_dop_unsupported = playback_error
+            .as_ref()
+            .is_some_and(|error| matches!(error, PlaybackDiagnostic::DopUnsupported));
+        if !self.queue_coherent && !is_protected_format_rejection { playback_error = Some(PlaybackDiagnostic::QueueUncertain); }
+        else if self.cache_persistence_pending && !is_protected_format_rejection { playback_error = Some(PlaybackDiagnostic::PersistenceFailed); }
         let queue = if self.queue_coherent { self.queue.as_slice() } else { &[] };
 
         // A queue rebuild can leave MPD stopped on its first entry even when
@@ -12926,6 +13330,7 @@ mod tests {
                 PlaybackDiagnostic::PlaybackError,
             ),
             ("SONANTE_EQ_DOP_UNSUPPORTED", PlaybackDiagnostic::DopUnsupported),
+            ("SONANTE_EQ_DSD_CONVERSION_NOT_AUTHORIZED", PlaybackDiagnostic::DsdConversionRequiresAuthorization),
             ("Unknown failure", PlaybackDiagnostic::PlaybackError),
         ] {
             assert_eq!(PlaybackDiagnostic::from_mpd_error(message), expected);
@@ -12971,6 +13376,26 @@ mod tests {
         assert!(!status.snapshot_consistent);
         assert!(status.current_media.is_none());
         assert!(status.title.is_empty());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn eq_dsd_consent_error_preserves_confirmed_paused_track_and_queue() {
+        let (socket, server) = fake_mpd_script(vec![
+            ("status".into(), Some("state: pause\nsong: 0\nsongid: 7\nelapsed: 4\nerror: Failed to filter for \"Sonante Shared EQ\" (fifo): SONANTE_EQ_DSD_CONVERSION_NOT_AUTHORIZED\nOK\n".into())),
+            ("currentsong".into(), Some("file: local/faixa.dsf\nPos: 0\nId: 7\nOK\n".into())),
+        ]);
+        let mut engine = engine_with_track("local/faixa.dsf");
+        engine.queue[0].title = "Faixa DSD".into();
+        engine.socket_path = socket;
+        let queue_before = serde_json::to_string(&engine.queue).unwrap();
+        let status = engine.get_status().unwrap();
+        assert_eq!(status.state, "pause");
+        assert_eq!(status.elapsed, 4.0);
+        assert_eq!(status.playback_error, Some(PlaybackDiagnostic::DsdConversionRequiresAuthorization));
+        assert_eq!(status.title, "Faixa DSD");
+        assert!(status.current_media.is_some());
+        assert_eq!(serde_json::to_string(&engine.queue).unwrap(), queue_before);
         server.join().unwrap();
     }
 
@@ -13134,6 +13559,7 @@ mod tests {
                 PlaybackDiagnostic::OutputBusy => "output_busy",
                 PlaybackDiagnostic::OutputUnavailable => "output_unavailable",
                 PlaybackDiagnostic::DopUnsupported => "dop_unsupported",
+                PlaybackDiagnostic::DsdConversionRequiresAuthorization => "dsd_conversion_requires_authorization",
                 PlaybackDiagnostic::PlaybackError => "playback_error",
                 PlaybackDiagnostic::QueueUncertain => "queue_uncertain",
                 PlaybackDiagnostic::PersistenceFailed => "persistence_failed",
@@ -13575,6 +14001,156 @@ mod tests {
             ("playlistinfo".into(), Some(playlist)),
             ("status".into(), Some(status)),
         ]
+    }
+
+    fn startup_queue_empty_observation() -> Vec<(String, Option<String>)> {
+        let status = queue_status_response(1, 0, PlaybackState::Stopped, None, None);
+        vec![
+            ("status".into(), Some(status.clone())),
+            ("playlistinfo".into(), Some("OK\n".into())),
+            ("status".into(), Some(status)),
+        ]
+    }
+
+    #[test]
+    fn startup_recovery_command_tolerates_delayed_handshake_and_response() {
+        let path = PathBuf::from(format!("/tmp/sonante-startup-delay-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server_path = path.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(650));
+            stream.write_all(b"OK MPD 0.24.15\n").unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+            assert_eq!(line, "status\n");
+            thread::sleep(Duration::from_millis(650));
+            stream.write_all(b"OK\n").unwrap();
+            std::fs::remove_file(server_path).unwrap();
+        });
+        let started = Instant::now();
+        AudioEngine::send_owned_startup_command_to_socket(
+            path.to_str().unwrap(), std::process::id(), "status", Instant::now() + Duration::from_secs(3),
+        ).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(1200));
+        assert_eq!(STARTUP_QUEUE_APPLY_BUDGET, Duration::from_secs(10));
+        assert_eq!(STARTUP_QUEUE_RECOVERY_BUDGET, Duration::from_secs(30));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn startup_recovery_refuses_a_replaced_socket_peer_before_sending() {
+        let path = PathBuf::from(format!("/tmp/sonante-startup-peer-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server_path = path.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            std::fs::remove_file(server_path).unwrap();
+        });
+        let error = AudioEngine::send_owned_startup_command_to_socket(
+            path.to_str().unwrap(), std::process::id().saturating_add(1), "clear", Instant::now() + Duration::from_secs(1),
+        ).unwrap_err();
+        assert!(matches!(error, StartupMpdCommandFailure::Fatal(cause) if cause == crate::direct_volume::STALE));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn startup_restore_confirms_applied_queue_after_lost_reply_without_duplicate_batch() {
+        let (mut engine, uris, batch) = startup_queue_fixture(2);
+        let resume = engine.restored_resume;
+        let mut applied = false;
+        let mut commands = Vec::new();
+        engine.restore_startup_queue_with_recovery_io(&uris, true, |command| {
+            commands.push(command.to_owned());
+            match command {
+                "status" => Ok(queue_status_response(if applied { 2 } else { 1 },
+                    if applied { uris.len() } else { 0 }, PlaybackState::Stopped, None, None)
+                    .lines().map(str::to_owned).collect()),
+                "playlistinfo" if applied => Ok({
+                    let mut lines = Vec::new();
+                    for (index, uri) in uris.iter().enumerate() {
+                        lines.push(format!("file: {uri}"));
+                        lines.push(format!("Pos: {index}"));
+                        lines.push(format!("Id: {}", index + 10));
+                    }
+                    lines.push("OK".into()); lines
+                }),
+                "playlistinfo" => Ok(vec!["OK".into()]),
+                command if command == batch => { applied = true;
+                    Err(StartupMpdCommandFailure::Indeterminate("MPD_STARTUP_RESPONSE_UNCONFIRMED".into()))
+                }
+                other => panic!("unexpected startup command: {other}"),
+            }
+        }).unwrap();
+        assert!(applied);
+        assert_eq!(commands.iter().filter(|command| **command == batch).count(), 1);
+        assert!(!commands.iter().any(|command| command.lines().any(|line|
+            matches!(line.split_whitespace().next(),
+                Some("play" | "playid" | "seek" | "seekid" | "seekcur" | "setvol" | "volume")))));
+        assert_eq!(engine.restored_resume, resume);
+    }
+
+    #[test]
+    fn startup_restore_persistent_handshake_failure_is_retryable_without_queue_write() {
+        let (mut engine, uris, _) = startup_queue_fixture(2);
+        let mut calls = 0;
+        let error = engine.restore_startup_queue_with_recovery_io(&uris, true, |_| {
+            calls += 1;
+            Err(StartupMpdCommandFailure::NotSent("MPD_STARTUP_HANDSHAKE_UNAVAILABLE".into()))
+        }).unwrap_err();
+        assert_eq!(error.disposition, StartupQueueRetryDisposition::SafeToRetry);
+        assert_eq!(calls, 1);
+        assert_eq!(engine.startup_restore, StartupQueueRestore::Pending);
+    }
+
+    #[test]
+    fn startup_restore_indeterminate_write_is_read_only_on_next_attempt() {
+        let (mut engine, uris, batch) = startup_queue_fixture(2);
+        let mut commands = Vec::new();
+        let first = engine.restore_startup_queue_with_recovery_io(&uris, true, |command| {
+            commands.push(command.to_owned());
+            match command {
+                "status" => Ok(queue_status_response(1, 0, PlaybackState::Stopped, None, None).lines().map(str::to_owned).collect()),
+                "playlistinfo" => Ok(vec!["OK".into()]),
+                command if command == batch => Err(StartupMpdCommandFailure::Indeterminate("lost reply".into())),
+                other => panic!("unexpected startup command: {other}"),
+            }
+        }).unwrap_err();
+        assert_eq!(first.disposition, StartupQueueRetryDisposition::ReconcileOnly);
+        let batch_count = commands.iter().filter(|command| **command == batch).count();
+        let second = engine.restore_startup_queue_with_recovery_io(&uris, false, |command| {
+            commands.push(command.to_owned());
+            match command {
+                "status" => Ok(queue_status_response(1, 0, PlaybackState::Stopped, None, None).lines().map(str::to_owned).collect()),
+                "playlistinfo" => Ok(vec!["OK".into()]),
+                other => panic!("indeterminate retry wrote command: {other}"),
+            }
+        }).unwrap_err();
+        assert_eq!(second.disposition, StartupQueueRetryDisposition::ReconcileOnly);
+        assert_eq!(commands.iter().filter(|command| **command == batch).count(), batch_count);
+        assert_eq!(batch_count, 1);
+    }
+
+    #[test]
+    fn startup_restore_waits_for_stopped_queue_and_preserves_saved_resume() {
+        let (mut engine, uris, batch) = startup_queue_fixture(2);
+        let resume = engine.restored_resume;
+        let mut script = startup_queue_empty_observation();
+        script.push((batch.clone(), Some("OK\n".into())));
+        script.extend(startup_queue_observation(&uris));
+        let (socket, server) = fake_mpd_script(script);
+        engine.socket_path = socket;
+        let captured = engine.queue.clone();
+        engine.restore_startup_queue_references_with_recovery(
+            &captured, captured.clone(), &uris, std::process::id(),
+            Instant::now() + Duration::from_secs(3), true,
+        ).unwrap();
+        assert_eq!(engine.startup_restore, StartupQueueRestore::Ready);
+        assert_eq!(engine.queue, captured);
+        assert_eq!(engine.restored_resume, resume);
+        server.join().unwrap();
     }
 
     #[test]

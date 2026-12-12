@@ -20,7 +20,7 @@ fn main(window: &tauri::WebviewWindow) -> Result<(), String> {
     }
 }
 fn shared(app: &AppHandle) -> Result<(), String> {
-    crate::require_experimental_features(app).map_err(|_| "AB_CHANGED")?;
+    crate::require_completed_setup(app).map_err(|_| "AB_CHANGED")?;
     let config = app.state::<ConfigState>();
     let config = config.0.lock().map_err(|_| "AB_UNAVAILABLE")?;
     if config.first_run || !matches!(config.audio_output_type.as_str(), "pipewire" | "shared") {
@@ -32,7 +32,7 @@ fn shared(app: &AppHandle) -> Result<(), String> {
 // Replacing the Plex client cannot keep an old prepared account alive.
 fn binding(config: &AppConfig, source: &Source) -> Result<String, String> {
     use sha2::{Digest, Sha256};
-    if !config.experimental_features_enabled() { return Err("AB_CHANGED".into()); }
+    if config.first_run { return Err("AB_CHANGED".into()); }
     let values = match source {
         Source::Local { .. } => serde_json::to_vec(&config.local_folders),
         Source::Plex { server_id, .. } => {
@@ -486,14 +486,11 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     #[test]
-    fn ab_prepared_source_binding_requires_the_accepted_experimental_preference() {
+    fn ab_prepared_source_binding_requires_setup_independent_of_legacy_modes() {
         let mut config = AppConfig { first_run: false, local_folders: vec!["/synthetic".into()], ..AppConfig::default() };
         let source = Source::Local { album_id: "synthetic-album".into() };
-        assert_eq!(binding(&config, &source).unwrap_err(), "AB_CHANGED");
-        config.experimental_features = true;
         let accepted = binding(&config, &source).unwrap();
-        config.experimental_features = false;
-        assert_eq!(binding(&config, &source).unwrap_err(), "AB_CHANGED");
+        config.usage_mode = crate::config::UsageMode::Simple;
         config.experimental_features = true;
         assert_eq!(binding(&config, &source).unwrap(), accepted);
         config.first_run = true;

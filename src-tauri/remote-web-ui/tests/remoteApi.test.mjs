@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { flatPreset } from "../../../src/utils/equalizer.ts";
 import {
   parseQueuePage,
   parseRemoteSnapshot,
@@ -607,4 +608,57 @@ test("current navigation resolves exact opaque artist and album identities", asy
   assert.ok(requested.endsWith(`/current-navigation?media=${media}`));
   await assert.rejects(client.getCurrentNavigation("../private"), (error) => error.code === "invalid");
   client.close();
+});
+
+
+test("screen confirmation is optional and independent of playback readiness", () => {
+  const previous = state();
+  const revision = "d".repeat(32);
+  const current = parseRemoteSnapshot({ ...previous, available: false, screen: { layout: "vu", revision } });
+  assert.deepEqual(current.screen, { layout: "vu", revision });
+  assert.equal(current.media, previous.media);
+  assert.equal(parseRemoteSnapshot(previous).screen, undefined);
+  assert.deepEqual(parseRemoteSnapshot({ ...previous, screen: { layout: "lyrics", revision } }).screen,
+    { layout: "lyrics", revision });
+  assert.throws(() => parseRemoteSnapshot({ ...previous, screen: { layout: "unknown", revision } }));
+});
+
+test("Remote accepts only sanitized playback diagnostic codes for actionable DSD consent guidance", () => {
+  const snapshot = parseRemoteSnapshot(state({ available: false, playback_error: { code: "dsd_conversion_requires_authorization" } }));
+  assert.equal(snapshot.playback_error.code, "dsd_conversion_requires_authorization");
+  assert.throws(() => parseRemoteSnapshot(state({ playback_error: { code: "SONANTE_EQ_DSD_CONVERSION_NOT_AUTHORIZED" } })), RemoteApiError);
+  assert.throws(() => parseRemoteSnapshot(state({ playback_error: { code: "dsd_conversion_requires_authorization", raw: "private path" } })), RemoteApiError);
+});
+
+test("audio controls expose confirmed route and saved presets with bounded commands", async () => {
+  const reference = { kind: "built_in", id: "flat" };
+  const preset = flatPreset();
+  const headers = [];
+  const commands = [];
+  const client = new RemoteApiClient(async (url, init) => {
+    headers.push(new Headers(init.headers).get("Authorization"));
+    if (url === "/api/v1/library/audio") return Response.json({
+      health: "available", playbackConsistent: true, inputFormat: null, playbackOptions: null,
+      route: null, dsp: null, signalPath: null, mode: "equalizer", outputDevice: null,
+      controls: { modeRevision: null, applyRevision: media, compareRevision: media, appliedSelected: false,
+        presetRevision: token, selectedPreset: reference, presets: [{reference, name: "Flat"}],
+        runtime: { applied: null, verified: true, inPath: true, protection: null,
+          comparison: { token: "cmp_1_1", side: "reference", source: preset,
+            effective_gain_db: -1, interrupted: false } } },
+    });
+    assert.equal(url, "/api/v1/control");
+    commands.push(JSON.parse(init.body).command);
+    return Response.json({ accepted: true });
+  });
+  client.setToken(token);
+  const info = await client.getAudioInfo();
+  assert.equal(info.mode, "equalizer");
+  assert.deepEqual(info.controls.selectedPreset, reference);
+  assert.equal(info.controls.runtime.comparison.token, "cmp_1_1");
+  const selection = {action: "audio_preset", revision: info.controls.presetRevision, reference};
+  const apply = {action: "audio_apply_preset", revision: info.controls.applyRevision};
+  await client.sendControl(selection, "request-audio-1");
+  await client.sendControl(apply, "request-audio-2");
+  assert.deepEqual(commands, [selection, apply]);
+  assert.ok(headers.every(value => value === `Bearer ${token}`));
 });

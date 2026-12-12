@@ -64,7 +64,6 @@ const formatTime = (seconds: number) => {
 export const NowPlayingPresentation: React.FC<NowPlayingPresentationProps> = props => {
   const { t } = useTranslation();
   const layout = nowPlayingLayout(props.layout);
-  const simpleMode = props.snapshot?.usageMode === "simple";
   const psychoPlacement = props.psychoPlacement === "background" ? "background" : "frame";
   const status = props.snapshot?.playback;
   const health = props.snapshot?.health;
@@ -108,7 +107,7 @@ export const NowPlayingPresentation: React.FC<NowPlayingPresentationProps> = pro
   const immersive = props.fullscreen && !props.embedded && available && status?.state === "play"
     && !props.busy && !props.isSeeking && !props.hostingError && !props.controlFailed && !playbackNotice;
   return <NowPlayingImmersive enabled={Boolean(immersive)} className={`np-shell np-look-${layout} text-[color:var(--theme-fg-primary,#ffffff)]${props.embedded ? " np-embedded" : ""}`}
-    data-now-playing-layout={layout} data-usage-mode={simpleMode ? "simple" : "full"}
+    data-now-playing-layout={layout}
     data-psycho-placement={layout === "psycho" ? psychoPlacement : undefined} aria-busy={props.busy}>
     <div className="np-ambient" aria-hidden="true">{hasTrack && status && <TrackArtwork track={status} />}</div>
     <div className="np-layout">
@@ -128,10 +127,10 @@ export const NowPlayingPresentation: React.FC<NowPlayingPresentationProps> = pro
         {props.queue}
         <section className="np-media" aria-label={t("nowPlaying.title")}>
           {layout === "psycho" && <PsychoVisualizer levels={props.levels} active={Boolean(props.analyzerAvailable && available && status?.state === "play")}
-            inactiveLabel={simpleMode && available && status?.state === "pause" ? t("nowPlaying.visualizer.paused") : visualizerMessage.label}
-            inactiveHelp={simpleMode && available && status?.state === "pause" ? t("nowPlaying.visualizer.helpPaused") : visualizerMessage.help}
+            inactiveLabel={visualizerMessage.label}
+            inactiveHelp={visualizerMessage.help}
             artworkTrack={status}
-            compact={simpleMode} />}
+            />}
           {layout === "sleeve" && <div className="np-sleeve-caption" aria-hidden="true"><span>{t("nowPlaying.layouts.sleeve")}</span><span>SONANTE</span></div>}
           {layout === "poster" && <div className="np-poster-caption" aria-hidden="true"><span>{t("nowPlaying.look.posterCaption")}</span><span>{hasTrack && status ? status.artist : "SONANTE"}</span></div>}
           <div className="np-cover" data-fullscreen-action={!props.busy && !props.controlsDisabled} data-fullscreen={props.fullscreen}
@@ -169,7 +168,7 @@ export const NowPlayingPresentation: React.FC<NowPlayingPresentationProps> = pro
               </div>}
               {layout === "audiophile" && <VisualizerPanel levels={props.levels} active={Boolean(props.analyzerAvailable && available && status.state === "play")}
                 showUnavailable={health?.state === "unavailable" || (available && status.state === "play" && !props.analyzerAvailable && !!props.analyzerFailed)}
-                inactiveLabel={visualizerMessage.label} inactiveHelp={visualizerMessage.help} artworkTrack={status} fullscreen={props.fullscreen} compact={simpleMode} />}
+                inactiveLabel={visualizerMessage.label} inactiveHelp={visualizerMessage.help} artworkTrack={status} fullscreen={props.fullscreen} />}
               <div className="np-progress">
                 <div className="np-progress-control">
                   <div className="np-progress-track" aria-hidden="true">

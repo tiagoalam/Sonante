@@ -42,7 +42,8 @@
       "cover": "Cover",
       "vu": "Analog VU",
       "spectrum": "Spectrum",
-      "technical": "Technical information"
+      "technical": "Technical information",
+      "lyrics": "Lyrics"
     },
     "technicalAudio": "Audio information",
     "idleTitle": "Your listening space",
@@ -70,6 +71,7 @@
   },
   "equalizer": {
     "invalidDraft": "Some values are out of range or empty. Correct them before applying; the current route has not changed.",
+    "dsdConversion": "DSD converted to PCM for Equalizer",
     "sharedProcessingHelp": "Sonante PCM processing in Shared, with conversion and rate adjustment as needed. This is not bit-perfect or native DSD; source metadata remains separate from this route.",
     "title": "Equalizer",
     "disabledTitle": "Equalizer is off",
@@ -502,7 +504,6 @@
     "coordinated": {
       "useDirect": "Switch to Direct",
       "useShared": "Use Shared without EQ",
-      "authorizeDsd": "EQ converts native DSD to PCM. Allow this conversion when using EQ?",
       "busy": "Another audio change is in progress. Try again when it finishes.",
       "chooseDevice": "Select a device for Direct in Audio settings, then try again.",
       "dopDirect": "This track uses DoP. Use Direct to keep playing it.",
@@ -752,6 +753,8 @@
       "output_busy": "Audio output is busy. Playback could not start.",
       "output_unavailable": "Audio output is unavailable. Playback could not start.",
       "format_unsupported": "The DAC did not accept this format in strict Direct. Choose a supported format or use Shared.",
+      "dop_unsupported": "This DSD track uses DoP, which the active output path does not support.",
+      "dsd_conversion_requires_authorization": "The Equalizer engine rejected DSD-to-PCM conversion.",
       "playback_error": "MPD reported a playback error.",
       "queue_uncertain": "Playback could not be confirmed. Select a track again to restore the queue.",
       "persistence_failed": "Playback changed, but saving the queue could not be confirmed."
@@ -1275,7 +1278,7 @@
     "unchangedFile": "No changes",
     "removed": "Removed",
     "invalidPlan": "The preview does not match the inspection. Your edits were kept; reload before trying again.",
-    "accessDisabled": "Early Access was turned off. No new write was started; enable it again to edit SQLite tags.",
+    "accessDisabled": "Tag editing is unavailable. No new write was started.",
     "catalogReconcilePending": "The written files changed, but the catalog could not be reconciled yet. Close this panel and choose Verify Changes before browsing further."
   },
   "plex": {
@@ -1447,7 +1450,6 @@
       "audio": "Audio",
       "sources": "Sources",
       "network": "Network & Services",
-      "experimental": "Experimental",
       "local": "Local Library",
       "plex": "Plex",
       "navigation": "Preferences pages"
@@ -1583,9 +1585,6 @@
     "plexDesc": "Plex PIN/OAuth integration, LAN discovery, library browsing, and media-part playback through MPD.",
     "devTitle": "Built with",
     "devDesc": "Rust, Tauri, React, SQLite, and MPD.",
-    "testersTitle": "Thanks to our testers",
-    "testersDescription": "Thank you for testing Sonante and sharing suggestions that help make it better.",
-    "channelOpenError": "Could not open the channel in your browser. Please try again.",
     "supportDevelopment": "Support development",
     "sponsorOpenError": "Could not open GitHub Sponsors. Please try again.",
     "builtWith": "Crafted with",
@@ -3051,15 +3050,12 @@
     }
   },
   "experimental": {
-    "title": "Experimental features",
-    "enable": "Try features in development",
     "beta": "Beta",
-    "description": "Try new features in beta. These features may contain errors and will be improved in upcoming versions. You can change this option in Preferences.",
-    "features": "Includes Compare versions (with A/B comparison), Listening sessions and Remote control. Remote control requires separate activation. Turning this off preserves saved sessions and cached analyses.",
     "notice": "This feature is in development and in beta; errors may occur. It will be improved in upcoming versions."
   },
   "remote": {
-    "saveBetaFirst": "Save preferences to configure the Sonante Remote beta.",
+    "equipmentName": "Equipment name",
+    "equipmentNameHelp": "Shown in Sonante Remote and local discovery.",
     "portNote": "Port {{port}}. Connect using the IP and port below, on the same network.",
     "title": "SONANTE REMOTE",
     "help": "Control Sonante’s library, queue, and playback from a phone, tablet, or browser. Audio continues playing on this computer.",
@@ -3099,15 +3095,6 @@
       "preferences": "Could not load or save Sonante Remote preferences.",
       "unavailable": "Could not configure remote control. Try again."
     }
-  },
-  "usageMode": {
-    "title": "Usage mode",
-    "simple": "Simple",
-    "full": "Full",
-    "simpleDescription": "All your sources, search, favorites, queue and playlists. An interface focused on listening to music.",
-    "fullDescription": "All Sonante features, including Explore, equalizer and smart playlists. Beta features remain optional.",
-    "help": "Shared and Direct are available in both modes. Switching modes preserves playback, settings and saved items. Simple suspends meters, spectrum, remote control and UPnP.",
-    "saveFirst": "Save Full mode to configure network features."
   },
   "windowsPreview": {
     "preview": "Playback preview · Windows",

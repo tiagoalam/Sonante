@@ -11,6 +11,7 @@ internal data class KnownServer(
     val endpoint: ServerEndpoint,
     /** Untrusted DNS-SD hint, used to match a saved entry after the user selects a result. */
     val advertisedInstanceId: String? = null,
+    val mode: String? = null,
 )
 
 internal object KnownServerCodec {
@@ -35,6 +36,11 @@ internal object KnownServerCodec {
                     append('|')
                     append(it)
                 }
+            if (equipmentMode(server.mode) != null) {
+                if (server.advertisedInstanceId?.let(ADVERTISED_ID::matches) != true) append('|')
+                append('|')
+                append(server.mode)
+            }
         }
     }
 
@@ -45,7 +51,7 @@ internal object KnownServerCodec {
         val seen = mutableSetOf<String>()
         while (lines.hasNext()) {
             val fields = lines.next().split('|')
-            if (fields.size !in 4..5) continue
+            if (fields.size !in 4..6) continue
             val id = runCatching { UUID.fromString(fields[0]).toString() }.getOrNull() ?: continue
             if (!seen.add(id)) continue
             val name = runCatching {
@@ -53,7 +59,7 @@ internal object KnownServerCodec {
             }.getOrNull()?.let(::normalizeName) ?: continue
             val endpoint = ServerEndpoint.parse(fields[2], fields[3]) ?: continue
             val advertisedId = fields.getOrNull(4)?.takeIf { ADVERTISED_ID.matches(it) }
-            servers += KnownServer(id, name, endpoint, advertisedId)
+            servers += KnownServer(id, name, endpoint, advertisedId, equipmentMode(fields.getOrNull(5)))
         }
         return servers
     }
@@ -73,7 +79,7 @@ internal class KnownServerStore(private val preferences: SharedPreferences) {
         val legacyAddress = preferences.getString(KEY_LEGACY_ADDRESS, "").orEmpty()
         val legacyPort = preferences.getString(KEY_LEGACY_PORT, DEFAULT_PORT).orEmpty()
         val endpoint = ServerEndpoint.parse(legacyAddress, legacyPort) ?: return emptyList()
-        val migrated = listOf(KnownServer(UUID.randomUUID().toString(), "Sonante Desktop", endpoint))
+        val migrated = listOf(KnownServer(UUID.randomUUID().toString(), "Sonante", endpoint))
         write(migrated)
         return migrated
     }

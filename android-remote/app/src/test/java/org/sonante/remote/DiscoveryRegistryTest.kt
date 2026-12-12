@@ -20,12 +20,15 @@ class DiscoveryRegistryTest {
             protocol = "1",
             advertisedId = "0123456789abcdef0123456789abcdef",
             advertisedName = "Living room",
+            advertisedMode = "appliance",
             fallbackName = "Sonante Remote abc123",
             addresses = listOf("fe80::1", "192.168.1.20"),
             port = 8787,
         )
 
         assertEquals("Living room", parsed?.name)
+        assertEquals("Appliance", equipmentModeLabel(parsed?.mode))
+        assertNull(equipmentMode("unknown"))
         assertEquals(ServerEndpoint("192.168.1.20", 8787), parsed?.endpoint)
     }
 

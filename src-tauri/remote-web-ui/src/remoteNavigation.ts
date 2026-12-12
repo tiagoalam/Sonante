@@ -7,7 +7,7 @@ export type ArtistNavigationDetail = {
   albumCount?: number;
 };
 
-export type RemoteView = "home" | "now" | "queue" | "library" | "search" | "explore" | "favorites" | "playlists" | "radio" | "audio" | "sources" | "settings";
+export type RemoteView = "home" | "now" | "queue" | "library" | "search" | "explore" | "favorites" | "playlists" | "radio" | "audio" | "equalizer" | "sources" | "settings" | "about" | "screen";
 export type AlbumReturnState = { view: RemoteView; scroll: number };
 
 export function albumCardOpenHandler(albumId: string, openAlbum: (id: string) => void): () => void {

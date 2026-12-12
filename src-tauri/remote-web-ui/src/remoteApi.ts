@@ -1,3 +1,5 @@
+import type { EqPreset, EquipmentProfile, Protection } from "../../../src/types/equalizer";
+
 export type RemoteErrorCode =
   | "unauthorized"
   | "invalid"
@@ -7,6 +9,11 @@ export type RemoteErrorCode =
   | "device_limit"
   | "busy"
   | "changed"
+  | "audio_changed"
+  | "audio_playing"
+  | "audio_rejected"
+  | "screen_changed"
+  | "screen_communication"
   | "desktop_required"
   | "unavailable"
   | "artwork_missing"
@@ -25,7 +32,12 @@ export class RemoteApiError extends Error {
 export type PlaybackOptions = { repeat: boolean; single: "off" | "on" | "oneshot"; random: boolean };
 export type OutputTransport = { kind: "pcm" | "native_dsd" | "dop"; source_rate: number; output_rate: number; channels: number; epoch: number };
 
+export const screenLayouts = ["cover", "vu", "spectrum", "technical", "lyrics"] as const;
+export type ScreenLayout = typeof screenLayouts[number];
+
 export type RemoteSnapshot = {
+  screen?: { layout: ScreenLayout | null; revision: string; confirmation?: string | null };
+  playback_error?: { code: "output_busy" | "output_unavailable" | "format_unsupported" | "dop_unsupported" | "dsd_conversion_requires_authorization" | "playback_error" | "queue_uncertain" | "persistence_failed" } | null;
   schema: 1;
   available: boolean;
   state: "play" | "pause" | "stop" | "";
@@ -108,6 +120,7 @@ export type LibrarySearch = {
 };
 export type RemoteCapabilities = {
   serverName: string;
+  equipmentMode?: "desktop" | "appliance" | "unknown";
   desktopVersion: string;
   protocolVersion: string;
   features: Record<string, boolean>;
@@ -129,7 +142,34 @@ export type SignalPathDetails = {
   output?: { format: string; rate: number; channels: number };
 };
 
+export type AudioPresetRef = { kind: "built_in" | "user"; id: string };
+export type RemoteAudioMode = "direct" | "shared" | "equalizer";
+export type RemoteEqComparison = {
+  token: string;
+  side: "reference" | "equalized";
+  source: EqPreset;
+  effective_gain_db: number;
+  interrupted: boolean;
+};
+export type RemoteEquipmentPresetEdit = "add" | "remove" | "prefer";
+type AudioControls = {
+  modeRevision: string | null;
+  applyRevision: string | null;
+  compareRevision?: string | null;
+  appliedSelected: boolean;
+  presetRevision: string;
+  selectedPreset: AudioPresetRef;
+  presets: { reference: AudioPresetRef; name: string }[];
+  builtIns?: EqPreset[];
+  userPresets?: EqPreset[];
+  equipmentProfiles?: EquipmentProfile[];
+  runtime?: { applied: EqPreset | null; verified: boolean; inPath: boolean | null; protection: Protection | null; comparison?: RemoteEqComparison | null };
+};
+export type RemoteAudioControls = AudioControls;
 export type RemoteAudioInfo = {
+  mode?: RemoteAudioMode | null;
+  outputDevice?: string | null;
+  controls?: AudioControls | null;
   health: string;
   playbackConsistent: boolean;
   inputFormat: string | null;
@@ -141,6 +181,14 @@ export type RemoteAudioInfo = {
 };
 
 export type RemoteCommand =
+  | { action: "audio_equalizer" | "audio_apply_preset"; revision: string }
+  | { action: "audio_apply_draft"; revision: string; preset: EqPreset }
+  | { action: "audio_compare"; revision: string; side: "reference" | "equalized" | "finish"; token: string | null }
+  | { action: "audio_equipment_preset"; revision: string; id: string; edit: RemoteEquipmentPresetEdit; reference: AudioPresetRef | null }
+  | { action: "audio_preset"; revision: string; reference: AudioPresetRef }
+  | { action: "audio_preset_create"; revision: string; name: string; source: AudioPresetRef | null; preset: EqPreset }
+  | { action: "audio_preset_update"; revision: string; id: string; preset: EqPreset }
+  | { action: "screen_layout"; layout: ScreenLayout; revision: string; intent: string }
   | { action: "play" | "pause" | "next" | "previous"; media: string }
   | { action: "seek"; media: string; seconds: number }
   | { action: "volume"; value: number }
@@ -149,6 +197,68 @@ export type RemoteCommand =
   | { action: "queue_move"; occurrence: string; target: string; revision: string }
   | ({ action: "queue_add"; album: string; placement: "end" | "next"; revision: string } & TrackSelection)
   | { action: "toggle_random" | "cycle_repeat"; expected: PlaybackOptions };
+
+function validAudioControls(value: AudioControls | null | undefined): boolean {
+  if (value == null) return true;
+  const ref = (value: AudioPresetRef | null | undefined) => !!value
+    && (value.kind === "built_in" || value.kind === "user")
+    && typeof value.id === "string" && /^[a-z0-9_-]{1,96}$/i.test(value.id);
+  const hash = (value: string | null) => typeof value === "string" && /^[a-f0-9]{64}$/i.test(value);
+  return (value.modeRevision === null || hash(value.modeRevision))
+    && (value.applyRevision === null || hash(value.applyRevision))
+    && (value.compareRevision === undefined || value.compareRevision === null || hash(value.compareRevision))
+    && typeof value.appliedSelected === "boolean"
+    && hash(value.presetRevision) && ref(value.selectedPreset)
+    && Array.isArray(value.presets) && value.presets.length <= 128
+    && value.presets.every(preset => !!preset && ref(preset.reference) && typeof preset.name === "string" && preset.name.length <= 128)
+    && (value.builtIns === undefined || Array.isArray(value.builtIns) && value.builtIns.length <= 128 && value.builtIns.every(validEqPreset))
+    && (value.userPresets === undefined || Array.isArray(value.userPresets) && value.userPresets.length <= 128 && value.userPresets.every(validEqPreset))
+    && (value.equipmentProfiles === undefined || Array.isArray(value.equipmentProfiles) && value.equipmentProfiles.length <= 128 && value.equipmentProfiles.every(validEquipmentProfile))
+    && (value.runtime === undefined || !!value.runtime && (value.runtime.applied === null || validEqPreset(value.runtime.applied))
+      && typeof value.runtime.verified === "boolean" && (value.runtime.inPath === null || typeof value.runtime.inPath === "boolean")
+      && (value.runtime.protection === null || validProtection(value.runtime.protection))
+      && (value.runtime.comparison === undefined || value.runtime.comparison === null || !!value.runtime.comparison
+        && typeof value.runtime.comparison.token === "string" && value.runtime.comparison.token.length <= 45
+        && /^cmp_[0-9]+_[0-9]+$/u.test(value.runtime.comparison.token)
+        && ["reference", "equalized"].includes(value.runtime.comparison.side)
+        && validEqPreset(value.runtime.comparison.source) && Number.isFinite(value.runtime.comparison.effective_gain_db)
+        && typeof value.runtime.comparison.interrupted === "boolean"));
+}
+
+function validEqPreset(value: unknown): value is EqPreset {
+  if (!value || typeof value !== "object") return false;
+  const preset = value as EqPreset;
+  return typeof preset.id === "string" && /^[A-Za-z0-9_-]{1,96}$/u.test(preset.id)
+    && typeof preset.name === "string" && preset.name.trim().length > 0 && preset.name.length <= 80
+    && Number.isFinite(preset.preamp_db) && preset.preamp_db >= -24 && preset.preamp_db <= 12
+    && Array.isArray(preset.bands) && preset.bands.length === 10
+    && new Set(preset.bands.map((band) => band?.id)).size === 10
+    && preset.bands.every((band) => !!band && typeof band.id === "string" && /^[A-Za-z0-9_-]{1,96}$/u.test(band.id)
+      && typeof band.enabled === "boolean" && ["peak", "low_shelf", "high_shelf"].includes(band.filter_type)
+      && Number.isFinite(band.frequency_hz) && band.frequency_hz >= 20 && band.frequency_hz <= 20_000
+      && Number.isFinite(band.gain_db) && band.gain_db >= -15 && band.gain_db <= 15
+      && Number.isFinite(band.q) && band.q >= 0.1 && band.q <= 30);
+}
+
+function validProtection(value: Protection): boolean {
+  return !!value && [value.requested_preamp_db, value.effective_preamp_db, value.attenuation_db,
+    value.filter_bound_db, value.resampler_bound_db, value.ceiling_db].every(Number.isFinite);
+}
+
+function validEquipmentProfile(value: unknown): value is EquipmentProfile {
+  if (!value || typeof value !== "object") return false;
+  const profile = value as EquipmentProfile;
+  const reference = (item: unknown) => !!item && typeof item === "object"
+    && ((item as AudioPresetRef).kind === "built_in" || (item as AudioPresetRef).kind === "user")
+    && typeof (item as AudioPresetRef).id === "string" && /^[A-Za-z0-9_-]{1,96}$/u.test((item as AudioPresetRef).id);
+  return typeof profile.id === "string" && profile.id.length <= 128 && typeof profile.name === "string" && profile.name.length <= 128
+    && ["headphones", "speakers", "other"].includes(profile.category)
+    && (profile.manufacturer === null || typeof profile.manufacturer === "string" && profile.manufacturer.length <= 128)
+    && (profile.opra_vendor_id === null || typeof profile.opra_vendor_id === "string" && profile.opra_vendor_id.length <= 128)
+    && (profile.opra_product_id === null || typeof profile.opra_product_id === "string" && profile.opra_product_id.length <= 128)
+    && Array.isArray(profile.presets) && profile.presets.length <= 128 && profile.presets.every(reference)
+    && (profile.preferred_preset === null || reference(profile.preferred_preset));
+}
 
 export type TrackSelection = { index?: never; track?: never } | { index: number; track: string };
 
@@ -184,6 +294,10 @@ const PUBLIC_ERRORS = new Set<RemoteErrorCode>([
   "device_limit",
   "busy",
   "changed",
+  "audio_changed",
+  "audio_playing",
+  "audio_rejected",
+  "screen_changed",
   "desktop_required",
   "unavailable",
   "artwork_missing",
@@ -493,6 +607,9 @@ export class RemoteApiClient {
       || (raw.route !== null && typeof raw.route !== "object")
       || (raw.dsp !== null && typeof raw.dsp !== "object")
       || (raw.signalPath !== null && typeof raw.signalPath !== "string")
+      || (raw.mode != null && !["direct", "shared", "equalizer"].includes(raw.mode))
+      || (raw.outputDevice != null && typeof raw.outputDevice !== "string")
+      || !validAudioControls(raw.controls)
       || !validSignalPath(raw.signalPathDetails)) throw new RemoteApiError("unavailable");
     return raw;
   }
@@ -628,6 +745,8 @@ export class RemoteApiClient {
     const timer = globalThis.setTimeout(() => { timedOut = true; abort(); }, this.timeoutMs);
     const requestStarted = globalThis.performance?.now?.() ?? Date.now();
     const category = requestCategory(path);
+    const communicationError = (body as { command?: { action?: string } } | undefined)?.command?.action === "screen_layout"
+      ? "screen_communication" : "unavailable";
     let responseStatus = 0;
     const artworkStarted = image && path.includes("/album-artwork/") ? globalThis.performance?.now?.() ?? Date.now() : 0;
     if (image && path.includes("/album-artwork/")) artworkDiagnostic(artworkSource, "request-start", {});
@@ -702,7 +821,7 @@ export class RemoteApiClient {
         remoteConnectionDiagnostic("request-timeout", {
           category, elapsedMs: Math.round((globalThis.performance?.now?.() ?? Date.now()) - requestStarted),
         });
-        throw new RemoteApiError("unavailable");
+        throw new RemoteApiError(communicationError);
       }
       if (error instanceof RemoteApiError) {
         if (error.code === "unauthorized") remoteConnectionDiagnostic("session-invalid", { category });
@@ -717,7 +836,7 @@ export class RemoteApiClient {
         category,
         elapsedMs: Math.round((globalThis.performance?.now?.() ?? Date.now()) - requestStarted),
       });
-      throw new RemoteApiError("unavailable");
+      throw new RemoteApiError(communicationError);
     } finally {
       globalThis.clearTimeout(timer);
       this.requests.delete(controller);
@@ -907,6 +1026,12 @@ export function parseRemoteSnapshot(value: unknown): RemoteSnapshot {
     !snapshot ||
     typeof snapshot !== "object" ||
     snapshot.schema !== 1 ||
+    (snapshot.screen !== undefined && (
+      !snapshot.screen || typeof snapshot.screen.revision !== "string" ||
+      !/^[a-f0-9]{32}$/i.test(snapshot.screen.revision) ||
+      (snapshot.screen.confirmation != null && (typeof snapshot.screen.confirmation !== "string" || !/^[a-f0-9]{32}$/i.test(snapshot.screen.confirmation))) ||
+      (snapshot.screen.layout !== null && !screenLayouts.includes(snapshot.screen.layout))
+    )) ||
     typeof snapshot.available !== "boolean" ||
     !["play", "pause", "stop", ""].includes(snapshot.state) ||
     typeof snapshot.media !== "string" ||
@@ -924,6 +1049,11 @@ export function parseRemoteSnapshot(value: unknown): RemoteSnapshot {
     snapshot.volume > 100 ||
     typeof snapshot.volume_writable !== "boolean" ||
     typeof snapshot.muted !== "boolean" ||
+    (snapshot.playback_error !== undefined && snapshot.playback_error !== null && (
+      typeof snapshot.playback_error !== "object" ||
+      Object.keys(snapshot.playback_error).some(key => key !== "code") ||
+      !["output_busy", "output_unavailable", "format_unsupported", "dop_unsupported", "dsd_conversion_requires_authorization", "playback_error", "queue_uncertain", "persistence_failed"].includes(snapshot.playback_error.code)
+    )) ||
     (snapshot.playback_options !== undefined && snapshot.playback_options !== null && (
       typeof snapshot.playback_options !== "object" || typeof snapshot.playback_options.repeat !== "boolean"
       || typeof snapshot.playback_options.random !== "boolean"

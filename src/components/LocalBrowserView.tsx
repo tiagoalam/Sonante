@@ -107,7 +107,6 @@ import { deriveLocalGenreFamilies, filterLocalAlbumsByFamily } from "../utils/lo
 import { AlbumGenreGrid } from "./AlbumGenreGrid";
 import { LibraryActivityPanel } from "./LibraryActivityPanel";
 import { readSqliteLocalSourcePreference, saveSqliteLocalSourcePreference } from "../utils/appBootstrap";
-import { useExperimentalFeatures } from "./ExperimentalFeatures";
 import { SourceHeader } from "./SourceHeader";
 import { usePersonalCollectionSelection } from "./PersonalCollectionSelection";
 import { sqliteArtworkThumbnails } from "../utils/sqliteArtworkThumbnails";
@@ -586,7 +585,6 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   playbackStatus,
 }) => {
   const { t } = useTranslation();
-  const experimentalEnabled = useExperimentalFeatures();
   const localPlaybackAvailable = isPlaybackAvailable;
   const catalog = useSyncExternalStore(localAlbumCatalog.subscribe, localAlbumCatalog.getSnapshot);
   const artworkStatus = useSyncExternalStore(localArtworkEnrichment.subscribe, localArtworkEnrichment.getSnapshot);
@@ -1753,14 +1751,14 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                     <Play size={16} fill="black" />
                     <span>{t("localBrowser.playAlbum")}</span>
                   </button>
-                  {sqliteBacked && experimentalEnabled && !selectedAlbumIsSacd && <button
+                  {sqliteBacked && !selectedAlbumIsSacd && <button
                     type="button"
                     disabled={!canDiagnoseAlbum(selectedAlbum.id) || Boolean(tagEditorAlbum || tagEditorTrack || doctorAlbum || fileInfoTrack)}
                     onClick={() => diagnoseMetadataAlbum(selectedAlbum.id)}
                     className="flex items-center gap-1.5 rounded px-2 py-1.5 text-xs text-[color:var(--theme-fg-secondary,#BBBBBB)] hover:bg-[var(--theme-surface-hover,#282828)] disabled:cursor-not-allowed disabled:opacity-40"
                     title={t("libraryDoctor.open")}
                   ><Stethoscope size={15} /><span>{t("libraryDoctor.open")}</span></button>}
-                  {sqliteBacked && experimentalEnabled && sqliteTagEditorEarlyAccessEnabled && !selectedAlbumIsSacd && <button
+                  {sqliteBacked && sqliteTagEditorEarlyAccessEnabled && !selectedAlbumIsSacd && <button
                     type="button"
                     disabled={!albumTagEditingAvailable(selectedAlbum.id) || Boolean(tagEditorAlbum || tagEditorTrack || doctorAlbum || fileInfoTrack)}
                     onClick={() => openMetadataEditor(selectedAlbum.id)}

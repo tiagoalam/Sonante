@@ -3,7 +3,7 @@
 # standalone user installer. scripts/complete-packages.py assembles the final package.
 # Maintainer: Tiago Alam <tiagoalam@protonmail.com>
 pkgname=sonante
-pkgver=0.8.2
+pkgver=0.8.3
 pkgrel=1
 pkgdesc="Linux audio player for Local, Plex, and Subsonic libraries"
 arch=('x86_64')

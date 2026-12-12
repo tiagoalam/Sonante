@@ -56,7 +56,7 @@ test("each whitelisted section restores only after config bootstrap without writ
   }
 });
 
-test("AutoEQ is an independent advanced route and Simple mode falls back safely", () => {
+test("AutoEQ is an independent advanced route and restores even for legacy Simple profiles", () => {
   const state = preference("autoeq");
   state.controller.restore({ ...config, usage_mode: "full" });
   assert.equal(state.published.at(-1), "autoeq");
@@ -64,7 +64,7 @@ test("AutoEQ is an independent advanced route and Simple mode falls back safely"
   assert.deepEqual(state.writes, [[MAIN_SECTION_STORAGE_KEY, "autoeq"]]);
   const simple = preference("autoeq");
   simple.controller.restore({ ...config, usage_mode: "simple" });
-  assert.equal(simple.published.at(-1), initialMediaSource(config));
+  assert.equal(simple.published.at(-1), "autoeq");
   assert.deepEqual(simple.writes, []);
 });
 
@@ -314,7 +314,7 @@ test("listening sessions never replace the principal startup destination", () =>
   assert.deepEqual(state.writes, []);
   state.controller.restore(config); assert.equal(state.published.at(-1), "local");
   const legacy = preference("sessions"); legacy.controller.restore(config);
-  assert.equal(legacy.published.at(-1), "plex");
+  assert.equal(legacy.published.at(-1), "sessions");
 });
 
 test("album editions are explicit navigation and never replace the principal startup destination", () => {
@@ -323,7 +323,7 @@ test("album editions are explicit navigation and never replace the principal sta
   assert.deepEqual(state.writes, []);
   state.controller.restore(config); assert.equal(state.published.at(-1), "local");
   const legacy = preference("editions"); legacy.controller.restore(config);
-  assert.equal(legacy.published.at(-1), "plex");
+  assert.equal(legacy.published.at(-1), "editions");
 });
 
 test("startup recovery stays behind the opening screen until ready or persistently blocked", () => {

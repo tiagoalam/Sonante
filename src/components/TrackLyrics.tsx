@@ -43,7 +43,7 @@ function onlineContent(record: LyricsRecord): { kind: "instrumental" } | { kind:
   }
   return { kind: "invalid" };
 }
-export const TrackLyrics: React.FC<{ track: PlaybackStatus | null }> = ({ track }) => {
+export const TrackLyrics: React.FC<{ track: PlaybackStatus | null; presentation?: "default" | "appliance" }> = ({ track, presentation = "default" }) => {
   const { t } = useTranslation();
   const media: CurrentMedia | null = track?.current_media ?? null;
   const key = currentMediaKey(media);
@@ -282,15 +282,15 @@ export const TrackLyrics: React.FC<{ track: PlaybackStatus | null }> = ({ track 
       : onlineValue?.noEligible ? "onlineNoEligible" : onlineValue?.notFound ? "onlineNotFound"
         : onlineIdentityReady && !query && (localUnsupported || value?.kind === "not_found" || value?.kind === "error") ? "metadataNeeded" : null;
 
-  return <section className="np-lyrics" aria-label={t("nowPlaying.lyrics.title")} data-state={value?.kind ?? "idle"}>
+  return <section className={`np-lyrics${presentation === "appliance" ? " np-lyrics-appliance" : ""}`} aria-label={t("nowPlaying.lyrics.title")} data-state={value?.kind ?? "idle"}>
     <div className="np-lyrics-heading"><span className="np-notes-label">{t("nowPlaying.lyrics.title")}</span>
-      <span className="np-lyrics-actions">
+      {presentation === "default" ? <span className="np-lyrics-actions">
         {value?.kind === "error" && <button type="button" onClick={retryRead}>{t("nowPlaying.lyrics.retry")}</button>}
         {onlineEligible && <button type="button" onClick={() => void runSearch(false)} disabled={Boolean(onlineValue?.searching)}>{t(chosen || localVisible ? "nowPlaying.lyrics.searchOther" : "nowPlaying.lyrics.searchOnline")}</button>}
         {chosen && localVisible === false && value?.kind === "found" && <button type="button" onClick={returnToLocal}>{t("nowPlaying.lyrics.returnLocal")}</button>}
         {persistedChoice && persistedChoice.kind !== "automatic" && <button type="button" onClick={returnToAutomatic}>{t("nowPlaying.lyrics.useAutomatic")}</button>}
         {displayed?.kind === "found" && displayed.parsed.kind === "synchronized" && followPausedFor === key && <button type="button" onClick={() => setFollowPausedFor(null)}>{t("nowPlaying.lyrics.resumeFollow")}</button>}
-      </span>
+      </span> : null}
     </div>
     {localMessage && <p role="status" className="np-lyrics-hint">{t(`nowPlaying.lyrics.${localMessage}`)}</p>}
     {onlineMessage && <p role="status" className="np-lyrics-hint">{t(`nowPlaying.lyrics.${onlineMessage}`)}</p>}

@@ -3990,7 +3990,7 @@ dependencies = [
 
 [[package]]
 name = "sonante"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "alsa",
  "audioadapter-buffers",

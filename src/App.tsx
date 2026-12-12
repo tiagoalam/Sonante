@@ -1,11 +1,9 @@
-import { fullModeEnabled, isAdvancedSection } from './utils/usageMode';
 import { SourceStatus } from './components/SourceStatus';
 import { useSourceReadiness } from './utils/useSourceReadiness';
 import {useNavidromeConfiguration} from "./utils/useNavidromeConfiguration";
 import { sourceEnabled } from "./utils/musicSources";
 import { subscribeAlbumEditions, type EditionAnchor } from './utils/albumEditions';
-import { experimentalFeaturesEnabled, isExperimentalSection, createExperimentalSessionObserver } from './utils/experimentalFeatures';
-import { ExperimentalFeaturesContext } from './components/ExperimentalFeatures';
+import { createExperimentalSessionObserver } from './utils/experimentalFeatures';
 import { frontendStartup } from './utils/frontendStartup';
 import { useAppWindowTitle } from './utils/useAppWindowTitle';
 import { AboutModal } from './components/AboutModal';
@@ -96,7 +94,7 @@ import { localExplorePresentation } from "./utils/localExploreState";
 import { localArtworkEnrichment, localArtworkResolver, localAlbumThumbnails } from "./utils/localArtworkSession";
 import { isSqliteCatalogEnabled } from "./utils/sqliteExperimentalMode";
 import { artworkReadBlocked } from "./utils/localArtwork";
-import { initialMediaSource, initialSqliteMediaSource, createMainSectionPreference, disabledAutoEqFallback, MAIN_SECTION_STORAGE_KEY, SQLITE_EXPERIMENTAL_MAIN_SECTION_STORAGE_KEY,
+import { initialMediaSource, initialSqliteMediaSource, createMainSectionPreference, MAIN_SECTION_STORAGE_KEY, SQLITE_EXPERIMENTAL_MAIN_SECTION_STORAGE_KEY,
   preferredSqlitePlexLibrary, saveSqlitePlexLibraryPreference, type ApplianceShortcutId, type MainSection } from "./utils/appBootstrap";
 import { createLibraryActivityVisibility } from "./utils/libraryActivityLifecycle";
 import { applianceLibraryNavigationFor } from "./utils/applianceNavigation";
@@ -137,6 +135,8 @@ import {
   publishNowPlayingSnapshot,
 } from "./services/nowPlayingWindow";
 import { plexCollectionCacheKey } from "./services/plexArtworkCache";
+import { invoke } from "@tauri-apps/api/core";
+import { readAppliancePlayerView, saveAppliancePlayerView, type AppliancePlayerView } from "./utils/appliancePlayerPresentation";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import {
   PlexLibrary,
@@ -457,8 +457,46 @@ export function App() {
   const localCatalog = useSyncExternalStore(localAlbumCatalog.subscribe, localAlbumCatalog.getSnapshot);
   const [config, setConfigState] = useState<AppConfig | null>(null);
   const [interfaceMode, setInterfaceMode] = useState<InterfaceMode>(() => readInterfaceMode());
+  useEffect(() => {
+    void invoke("publish_remote_interface", { mode: interfaceMode })
+      .catch(error => logError("remote.interface-publish", error));
+  }, [interfaceMode]);
+  useEffect(() => {
+    let active = true;
+    const subscription = listen("remote-eq-preset-selected", () => {
+      if (active) window.dispatchEvent(new Event("sonante:remote-eq-preset-selected"));
+    });
+    void subscription.catch(error => logError("audio.health", error));
+    return () => {
+      active = false;
+      void subscription.then(unlisten => unlisten()).catch(error => logError("audio.health", error));
+    };
+  }, []);
   const [showQueue, setShowQueue] = useState(() => interfaceMode === "appliance" && readApplianceQueueOpen());
   const [appliancePage, setAppliancePage] = useState<AppliancePage>("home");
+  const [screenLayout, setScreenLayout] = useState(readAppliancePlayerView);
+  const [screenRequest, setScreenRequest] = useState(0);
+  const [screenListening, setScreenListening] = useState(false);
+  const screenRevision = useRef<string | null>(null);
+  const screenPublication = useRef(Promise.resolve());
+  const screenConfirmation = useRef<string | null>(null);
+  const chooseScreenLayout = (layout: AppliancePlayerView, confirmation?: string) => {
+    screenConfirmation.current = confirmation ?? null;
+    screenRevision.current = null;
+    saveAppliancePlayerView(layout);
+    setScreenLayout(layout);
+    setScreenRequest(value => value + 1);
+  };
+  useEffect(() => {
+    let disposed = false;
+    const listener = listen<[AppliancePlayerView, string, string]>("remote-appliance-screen", ({ payload: [layout, revision, intent] }) => {
+      if (disposed || screenRevision.current !== revision) return;
+      chooseScreenLayout(layout, intent);
+      setAppliancePage("player");
+    });
+    void listener.then(() => { if (!disposed) setScreenListening(true); }).catch(error => logError("remote.screen-listener", error));
+    return () => { disposed = true; void listener.then(unlisten => unlisten()).catch(error => logError("remote.screen-listener", error)); };
+  }, []);
   const [applianceAnalyzerDemand, setApplianceAnalyzerDemand] = useState(false);
   const [applianceLocalAlbumId, setApplianceLocalAlbumId] = useState<string | null>(null);
   const [applianceLocalNavigationRevision, setApplianceLocalNavigationRevision] = useState(0);
@@ -477,8 +515,6 @@ export function App() {
   const [sqliteSourcesLoaded, setSqliteSourcesLoaded] = useState(false);
   const [legacySqliteSourcesPending, setLegacySqliteSourcesPending] = useState(0);
   const sqliteArtworkContextRequest = useRef(0);
-  const fullMode = fullModeEnabled(config);
-  const experimental = experimentalFeaturesEnabled(config) && !config?.first_run;
   const navidromeConfiguration=useNavidromeConfiguration(sourceEnabled(config,"navidrome"));
   useLayoutEffect(() => {
     frontendStartup.mark("shell_committed");
@@ -631,10 +667,10 @@ export function App() {
   const discoverSelectionId = discoverSelection ?? selectedLibrary?.key ?? "";
   const discoverLocale = discoverLanguage(i18n.resolvedLanguage ?? i18n.language);
   const discoverIdentity = useMemo(() => ({}), [plexConnectionIdentity, discoverSelectionId, discoverLocale]);
-  const discoverScope = useMemo(() => fullMode && plexLibrariesIdentity === plexConnectionIdentity && config?.plex_server_id
+  const discoverScope = useMemo(() => plexLibrariesIdentity === plexConnectionIdentity && config?.plex_server_id
     && (discoverSelectionId === "all" ? libraries.length > 0 : libraries.some(l => l.key === discoverSelectionId))
     ? { identity: discoverIdentity, serverId: config.plex_server_id, libraryId: discoverSelectionId, language: discoverLocale, libraries } : null,
-    [fullMode, libraries, plexLibrariesIdentity, plexConnectionIdentity, discoverIdentity, discoverSelectionId, discoverLocale, config?.plex_server_id]);
+    [libraries, plexLibrariesIdentity, plexConnectionIdentity, discoverIdentity, discoverSelectionId, discoverLocale, config?.plex_server_id]);
   useLayoutEffect(() => { plexDiscover.setContext(discoverScope); setDiscoverPages([]); }, [plexDiscover, discoverScope]);
 
   const [plexViewMode, setPlexViewMode] = useState<"albums" | "artists" | "years" | "genres" | "collections">("albums");
@@ -688,6 +724,21 @@ export function App() {
     return () => { active = false; window.clearTimeout(timer); };
   }, [configSaveNotice, configSavePhase]);
   const [showAbout, setShowAbout] = useState(false);
+  const screenAvailable = interfaceMode === "appliance" && !!config && !config.first_run
+    && !showSettings && !showAbout;
+  useLayoutEffect(() => {
+    const revision = screenListening && screenAvailable ? crypto.randomUUID().replace(/-/g, "") : null;
+    screenRevision.current = revision;
+    const confirmation = screenConfirmation.current;
+    screenConfirmation.current = null;
+    screenPublication.current = screenPublication.current.then(async () => {
+      if (screenRevision.current !== revision) return;
+      await invoke("publish_appliance_screen", {
+        revision, confirmation, layout: revision && appliancePage === "player" ? screenLayout : null,
+      });
+    }).catch(error => logError("remote.screen-publish", error));
+    return () => { screenRevision.current = null; };
+  }, [screenAvailable, appliancePage, screenLayout, screenListening, screenRequest]);
   const [updateNotice, setUpdateNotice] = useState<UpdateCheckResult | null>(null);
 
   useEffect(() => {
@@ -747,7 +798,7 @@ export function App() {
   const coordinatedAudio = playbackStatus.audio_route?.coordinatedMode;
   const audioModeTransitioning = audioModeRequest !== null || playbackStatus.audio_route?.operation === "transitioning";
   const audioModeBusy = startupPlayback !== "ready" || audioModeTransitioning;
-  const equalizerActive = fullMode && equalizerIsActive(playbackStatus.shared_dsp, playbackStatus.audio_route);
+  const equalizerActive = equalizerIsActive(playbackStatus.shared_dsp, playbackStatus.audio_route);
   const equalizerShared = coordinatedAudio ? equalizerActive : configuredSignalRoute(config)?.mode === "shared";
   const refreshAudioStatusRef = useRef<(() => Promise<void>) | null>(null);
   const audioConfigRequestRef = useRef(0);
@@ -795,7 +846,7 @@ export function App() {
     localArtworkEnrichment.setOnlineEnabled((sourceEnabled(config, "local") && config?.online_artwork_enabled) ?? false);
   }, [config?.online_artwork_enabled, config?.sources?.local]);
   const sessionProgress = useMemo(() => createExperimentalSessionObserver(() => import('./utils/listeningSessionProgress')), []);
-  useEffect(() => { void sessionProgress.update(experimental, playbackStatus); }, [experimental, playbackStatus, sessionProgress]);
+  useEffect(() => { void sessionProgress.update(Boolean(config && !config.first_run), playbackStatus); }, [config, playbackStatus, sessionProgress]);
   useEffect(() => () => sessionProgress.dispose(), [sessionProgress]);
   const queueArtworkRevision = useRef({ albums: localCatalog.albums, revision: localCatalogRevision, value: 0 });
   if (queueArtworkRevision.current.albums !== localCatalog.albums || queueArtworkRevision.current.revision !== localCatalogRevision) {
@@ -826,7 +877,7 @@ export function App() {
     playerSourceKind === "plex" ? plexConnectionIdentity : null,
     playerSourceKind === "plex" ? plexBrowserCatalog : null]);
   const sourceInfo = usePlayerSourceInfo(playbackStatus.current_media, sourceInfoContext,
-    fullMode && !!config && !config.first_run && !configSavePhase && isPlaybackAvailable
+    !!config && !config.first_run && !configSavePhase && isPlaybackAvailable
       && (playerSourceKind !== "local" || (sqliteMode
         ? localCatalog.loaded && !localCatalog.loading && !localCatalog.saveBlocked && !localCatalog.error
         : !playbackStatus.is_updating && !localCatalog.saveBlocked && !localCatalog.loading && !localCatalog.mpdBusy)));
@@ -958,7 +1009,6 @@ export function App() {
   useEffect(() => onDetachedWindowClosed(nowPlayingHosting.detachedClosed), [nowPlayingHosting]);
   const nowPlayingReadyRef = useRef(false);
   const nowPlayingSnapshotRef = useRef({
-    usageMode: config?.usage_mode,
     selectedOutputName: getRememberedAudioDeviceName(config?.alsa_device),
     route: configuredSignalRoute(config),
     health: mpdHealth,
@@ -1656,7 +1706,6 @@ export function App() {
 
   useEffect(() => {
     nowPlayingSnapshotRef.current = {
-      usageMode: config?.usage_mode,
       selectedOutputName: getRememberedAudioDeviceName(config?.alsa_device),
       route: configuredSignalRoute(config),
       health: mpdHealth,
@@ -1788,14 +1837,7 @@ export function App() {
     setAudioModeRequest(mode);
     setAudioModeError(null);
     try {
-      try {
-        await equalizerService.coordinateMode(mode);
-      } catch (error) {
-        if (mode !== "equalizer" || error !== "EQ_DSD_CONVERSION_REQUIRES_AUTHORIZATION") throw error;
-        if (window.confirm(t("audioExperience.coordinated.authorizeDsd"))) {
-          await equalizerService.coordinateMode(mode, true);
-        }
-      }
+      await equalizerService.coordinateMode(mode);
     } catch (error) {
       logError("audio.health", error);
       setAudioModeError(audioModeFailureKey(error));
@@ -2205,26 +2247,11 @@ export function App() {
     const fallback = initialMediaSource(config) ?? 'radio';
     if (mediaSource === "collections" && !sqliteMode) { resetAllNavigation(); mainSectionPreference.navigate(fallback); }
     if (playerReturnSection === "collections" && !sqliteMode) setPlayerNavigation(previous => previous ? { ...previous, returnSection: fallback } : null);
-    if (experimental) return;
-    const autoEqFallback = disabledAutoEqFallback(mediaSource, experimental);
-    if (autoEqFallback) mainSectionPreference.navigate(autoEqFallback);
-    else if (isExperimentalSection(mediaSource)) { resetAllNavigation(); mainSectionPreference.navigate(fallback); }
-    if (disabledAutoEqFallback(playerReturnSection, experimental)) setPlayerNavigation(previous => previous ? { ...previous, returnSection: "equalizer" } : null);
-    else if (isExperimentalSection(playerReturnSection)) setPlayerNavigation(previous => previous ? { ...previous, returnSection: fallback } : null);
-  }, [experimental, config, mediaSource, playerReturnSection, sqliteMode]);
-
-  useEffect(() => {
-    if (!config || fullMode) return;
-    const fallback = initialMediaSource(config) ?? 'radio';
-    const advanced = isAdvancedSection(mediaSource) || mediaSource === "equalizer" || mediaSource === 'plex' && plexArea === 'discover' || mediaSource === 'navidrome' && navidromeArea === 'explore';
-    if (advanced) { resetAllNavigation(); mainSectionPreference.navigate(fallback); }
-    setPlexArea('library'); setNavidromeArea('library');
-    if (isAdvancedSection(playerReturnSection)) setPlayerNavigation(previous => previous ? { ...previous, returnSection: fallback } : null);
-  }, [fullMode, config, mediaSource, plexArea, navidromeArea, playerReturnSection]);
+  }, [config, mediaSource, playerReturnSection, sqliteMode]);
 
   const editionNavigation = useRef<(anchor: EditionAnchor) => void>(() => {});
   editionNavigation.current = anchor => {
-    if (!experimental || !config || config.first_run || showSettings || showAbout) return;
+    if (!config || config.first_run || showSettings || showAbout) return;
     resetAllNavigation(); setEditionAnchor(anchor); mainSectionPreference.navigate("editions");
   };
   useEffect(() => subscribeAlbumEditions(anchor => editionNavigation.current(anchor)), []);
@@ -2272,12 +2299,11 @@ export function App() {
   const isPlexConnected = Boolean(sourceEnabled(config, "plex") && config?.plex_token && config.plex_token.trim().length > 0);
   const localExploreConfigured = Boolean(sourceEnabled(config, "local")
     && (sqliteMode ? config : config?.local_folders.length));
-  const exploreSources = config && fullMode ? configuredExploreSources(config,navidromeConfiguration.configured) : [];
+  const exploreSources = config ? configuredExploreSources(config,navidromeConfiguration.configured) : [];
   const isExploreSection = centralSection === "explore" || centralSection === "plex" && plexArea === "discover" || centralSection === "navidrome" && navidromeArea === "explore";
   const showExploreTabs = isExploreSection && exploreSources.length > 1;
   const activeExploreSource: ExploreSource = centralSection === "explore" ? "local" : centralSection === "navidrome" ? "navidrome" : "plex";
   const navigateExplore = (preferred: ExploreSource = exploreSource) => {
-    if (!fullMode) return;
     const source = exploreSourceFor(exploreSources, preferred);
     resetAllNavigation();
     setExploreSource(source);
@@ -2289,7 +2315,7 @@ export function App() {
     sourceNavigation: showExploreTabs
       ? <ExploreSourceTabs source={activeExploreSource} sources={exploreSources} onChange={navigateExplore} compact />
       : undefined,
-    onPrepareSession: experimental ? () => { resetAllNavigation(); mainSectionPreference.navigate("sessions"); } : undefined,
+    onPrepareSession: () => { resetAllNavigation(); mainSectionPreference.navigate("sessions"); },
   } : undefined;
   const { state: localExploreState, activity: exploreLoadingActivity } = localExplorePresentation({
     configured: localExploreConfigured, starting: sqliteMode ? false : mpdHealth.state === "starting", available: sqliteMode || isPlaybackAvailable,
@@ -2564,12 +2590,7 @@ export function App() {
   const openApplianceExplore = () => {
     setAppliancePage("explore");
     setApplianceLocalAlbumId(null);
-    if (fullMode) navigateExplore();
-    else {
-      resetAllNavigation();
-      setExploreSource("local");
-      mainSectionPreference.navigate("explore");
-    }
+    navigateExplore();
   };
   const openApplianceSource = (source: MusicSource) => {
     setAppliancePage("library");
@@ -2593,13 +2614,9 @@ export function App() {
     ...(sourceEnabled(config, "local") ? ["library-refresh"] as const : []),
     ...(applianceHasMusicSource ? ["sources", "albums", "explore"] as const : []),
     ...(sourceEnabled(config, "local") || sourceEnabled(config, "plex") ? ["artists", "genres", "decades"] as const : []),
-    ...(experimental ? ["sessions", "compare"] as const : []),
+    "sessions", "compare",
   ];
   const openApplianceEqualizer = () => {
-    if (!fullMode) {
-      if (!configSaveInProgressRef.current) { setSettingsInitialPage("audio"); setShowSettings(true); }
-      return;
-    }
     eqReturnSectionRef.current = centralSection && centralSection !== "equalizer" && centralSection !== "autoeq" ? centralSection : "local";
     resetAllNavigation();
     mainSectionPreference.navigate("equalizer");
@@ -2725,7 +2742,7 @@ export function App() {
 
   const localBrowserCatalogContext: LocalBrowserCatalogContext = {
     sqliteBacked: sqliteMode,
-    sqliteTagEditorEarlyAccessEnabled: sqliteMode && experimental,
+    sqliteTagEditorEarlyAccessEnabled: sqliteMode,
     sqliteIndexing,
     sqliteProgress,
     sqliteSources,
@@ -2740,7 +2757,7 @@ export function App() {
   };
 
   return (
-    <PersonalCollectionSelectionProvider enabled={sqliteMode} onViewCollection={id => { resetAllNavigation(); setCollectionToOpen(id); mainSectionPreference.navigate("collections"); }}><ExperimentalFeaturesContext.Provider value={experimental}><div className="h-screen w-screen flex flex-col bg-[var(--theme-surface-base,#121212)] text-[color:var(--theme-fg-primary,#E0E0E0)] overflow-hidden select-none"
+    <PersonalCollectionSelectionProvider enabled={sqliteMode} onViewCollection={id => { resetAllNavigation(); setCollectionToOpen(id); mainSectionPreference.navigate("collections"); }}><div className="h-screen w-screen flex flex-col bg-[var(--theme-surface-base,#121212)] text-[color:var(--theme-fg-primary,#E0E0E0)] overflow-hidden select-none"
       onClickCapture={() => playerNavigationRequests.invalidate()}
       onChangeCapture={() => playerNavigationRequests.invalidate()}>
       <div className="min-h-0 flex-1 flex overflow-hidden" data-interface-mode={interfaceMode}>
@@ -2806,10 +2823,10 @@ export function App() {
                     mainSectionPreference.navigate("favorites");
                   }}
                 />
-                {experimental && <SidebarNavItem icon={Headphones} label={t("sessions.title")} active={mediaSource === "sessions"}
-                  onClick={() => { resetAllNavigation(); mainSectionPreference.navigate("sessions"); }} />}
-                {experimental && <SidebarNavItem icon={Layers3} label={t("editions.menu")} active={mediaSource === "editions"}
-                  onClick={() => { resetAllNavigation(); setEditionAnchor(null); mainSectionPreference.navigate("editions"); }} />}
+                <SidebarNavItem icon={Headphones} label={t("sessions.title")} active={mediaSource === "sessions"}
+                  onClick={() => { resetAllNavigation(); mainSectionPreference.navigate("sessions"); }} />
+                <SidebarNavItem icon={Layers3} label={t("editions.menu")} active={mediaSource === "editions"}
+                  onClick={() => { resetAllNavigation(); setEditionAnchor(null); mainSectionPreference.navigate("editions"); }} />
                 <SidebarNavItem icon={History} label={t("history.title")} active={mediaSource === "history"}
                   onClick={() => { resetAllNavigation(); mainSectionPreference.navigate("history"); }} />
                 <SidebarNavItem diagnosticAction="playlists"
@@ -2828,13 +2845,13 @@ export function App() {
           </div>
 
           <nav aria-label={t("sidebar.utilitiesGroup")} className="mt-auto shrink-0 space-y-0.5 pt-2">
-            {fullMode && <SidebarNavItem icon={SlidersHorizontal} label={t("equalizer.title")}
+            <SidebarNavItem icon={SlidersHorizontal} label={t("equalizer.title")}
               active={mediaSource === "equalizer" || mediaSource === "autoeq"} sourceEnabled={equalizerActive || Boolean(coordinatedAudio)}
               onClick={() => {
                 if (mediaSource && mediaSource !== "equalizer" && mediaSource !== "autoeq") eqReturnSectionRef.current = mediaSource;
                 resetAllNavigation();
                 mainSectionPreference.navigate("equalizer");
-              }} />}
+              }} />
             <SidebarNavItem diagnosticAction="settings"
               icon={Settings}
               label={t("sidebar.preferences")}
@@ -2878,6 +2895,8 @@ export function App() {
           {appliancePage === "player" && <div className="appliance-playback-layout" data-queue-open={queueTargets.integrated ? "true" : "false"}>
             <div className="appliance-playback-main">
               <AppliancePlayer
+                immersiveView={screenLayout}
+                onChooseImmersiveView={chooseScreenLayout}
                 status={presentationPlayback}
                 health={mpdHealth}
                 route={configuredSignalRoute(config)}
@@ -2901,7 +2920,7 @@ export function App() {
         <div style={{ display: interfaceMode === "appliance" && appliancePage !== "library" && appliancePage !== "explore" && appliancePage !== "search" && appliancePage !== "equalizer" ? "none" : "contents" }}>
 
 
-        {fullMode && (mediaSource === "equalizer" || mediaSource === "autoeq") && (
+        {(mediaSource === "equalizer" || mediaSource === "autoeq") && (
           <div className={nowPlayingEmbedded || playerTarget || !showManualEqualizer ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col"}
             id="equalizer-page"
             inert={nowPlayingEmbedded || playerTarget || !showManualEqualizer ? true : undefined} data-equalizer-page>
@@ -2942,16 +2961,16 @@ export function App() {
         {/* Painel Central */}
         <div className={playerTarget ? "hidden" : "contents"}>
         <div className={isExploreSection ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" : "contents"}>
-        {interfaceMode !== "appliance" && experimental && isExploreSection && <div className="flex justify-end border-b border-[color:var(--theme-border-soft,#292929)] px-8 py-2"><button type="button" className="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold text-[color:var(--theme-fg-accent,#E5A00D)] hover:bg-[var(--theme-surface-raised,#242424)]" onClick={() => { resetAllNavigation(); mainSectionPreference.navigate("sessions"); }}><Headphones size={15} />{t("sessions.prepare")}</button></div>}
+        {interfaceMode !== "appliance" && isExploreSection && <div className="flex justify-end border-b border-[color:var(--theme-border-soft,#292929)] px-8 py-2"><button type="button" className="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold text-[color:var(--theme-fg-accent,#E5A00D)] hover:bg-[var(--theme-surface-raised,#242424)]" onClick={() => { resetAllNavigation(); mainSectionPreference.navigate("sessions"); }}><Headphones size={15} />{t("sessions.prepare")}</button></div>}
         {interfaceMode !== "appliance" && showExploreTabs && <ExploreSourceTabs source={activeExploreSource} sources={exploreSources} onChange={navigateExplore} />}
         <div id={showExploreTabs && interfaceMode !== "appliance" ? "explore-source-panel" : undefined} role={showExploreTabs && interfaceMode !== "appliance" ? "tabpanel" : undefined}
           aria-labelledby={showExploreTabs && interfaceMode !== "appliance" ? `explore-source-${activeExploreSource}` : undefined}
           className={isExploreSection ? `flex min-h-0 min-w-0 flex-1 ${interfaceMode === "appliance" ? "flex-col" : ""}` : "contents"}>
-        {(!fullMode && isAdvancedSection(centralSection)) || (!experimental && isExperimentalSection(centralSection)) ? null : centralSection && (centralSection === 'local' || centralSection === 'plex' || centralSection === 'navidrome' || centralSection === 'explore') && !sourceEnabled(config, centralSection === 'explore' ? 'local' : centralSection) ? <main className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center"><p className="text-sm text-[color:var(--theme-fg-secondary,#999)]">{t('sources.disabledNotice')}</p><button type="button" className="rounded-lg bg-[var(--theme-control-accent,#E5A00D)] px-4 py-2 text-sm font-semibold text-[color:var(--theme-control-on-accent,#000)]" onClick={() => configureSource(centralSection === 'explore' ? 'local' : centralSection)}>{t('sources.enableConfigure')}</button></main> : centralSection === "collections" && sqliteMode ? <PersonalCollectionsView sourceContext={collectionSourceContext} requestedCollectionId={collectionToOpen} onRequestHandled={() => setCollectionToOpen(null)} onOpenAlbum={(member, target) => { void openCollectionAlbum(member, target); }} onContextChange={() => { collectionNavigationGeneration.current++; }} /> : fullMode && centralSection === "navidrome" && navidromeArea === "explore" ? <NavidromeExploreView playbackStatus={playbackStatus} available={isPlaybackAvailable} active={!playerTarget && !showSettings && !showAbout && !nowPlayingEmbedded} revision={navidromeConfiguration.revision} onConfigure={() => configureSource("navidrome")} applianceNavigation={applianceExploreNavigation} /> : centralSection === "navidrome" ? <NavidromeView playbackStatus={playbackStatus} onCatalogAvailability={phase => sourceReadiness.report('navidrome', phase)} available={isPlaybackAvailable} active={!playerTarget&&!showSettings&&!showAbout&&!nowPlayingEmbedded} onConfigure={() => configureSource("navidrome")} appliance={interfaceMode === "appliance"} applianceSourceNavigation={applianceLibrarySourceNavigation} /> : centralSection === "search" ? (
+        {centralSection && (centralSection === 'local' || centralSection === 'plex' || centralSection === 'navidrome' || centralSection === 'explore') && !sourceEnabled(config, centralSection === 'explore' ? 'local' : centralSection) ? <main className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center"><p className="text-sm text-[color:var(--theme-fg-secondary,#999)]">{t('sources.disabledNotice')}</p><button type="button" className="rounded-lg bg-[var(--theme-control-accent,#E5A00D)] px-4 py-2 text-sm font-semibold text-[color:var(--theme-control-on-accent,#000)]" onClick={() => configureSource(centralSection === 'explore' ? 'local' : centralSection)}>{t('sources.enableConfigure')}</button></main> : centralSection === "collections" && sqliteMode ? <PersonalCollectionsView sourceContext={collectionSourceContext} requestedCollectionId={collectionToOpen} onRequestHandled={() => setCollectionToOpen(null)} onOpenAlbum={(member, target) => { void openCollectionAlbum(member, target); }} onContextChange={() => { collectionNavigationGeneration.current++; }} /> : centralSection === "navidrome" && navidromeArea === "explore" ? <NavidromeExploreView playbackStatus={playbackStatus} available={isPlaybackAvailable} active={!playerTarget && !showSettings && !showAbout && !nowPlayingEmbedded} revision={navidromeConfiguration.revision} onConfigure={() => configureSource("navidrome")} applianceNavigation={applianceExploreNavigation} /> : centralSection === "navidrome" ? <NavidromeView playbackStatus={playbackStatus} onCatalogAvailability={phase => sourceReadiness.report('navidrome', phase)} available={isPlaybackAvailable} active={!playerTarget&&!showSettings&&!showAbout&&!nowPlayingEmbedded} onConfigure={() => configureSource("navidrome")} appliance={interfaceMode === "appliance"} applianceSourceNavigation={applianceLibrarySourceNavigation} /> : centralSection === "search" ? (
           <UnifiedSearchView config={config} navidromeConfigured={navidromeConfiguration.configured} navidromeRevision={navidromeConfiguration.revision} plexIdentity={plexConnectionIdentity} status={playbackStatus}
             sqliteBacked={sqliteMode}
             sqliteIndexing={sqliteIndexing} sqliteSources={sqliteSources}
-            sqliteTagEditorEarlyAccessEnabled={sqliteMode && experimental}
+            sqliteTagEditorEarlyAccessEnabled={sqliteMode}
             isPlaybackAvailable={isPlaybackAvailable} catalogRefreshRevision={localCatalogRevision}
             active={!playerTarget && !showSettings && !showAbout && !nowPlayingEmbedded}
             onFavoritesChanged={refreshPlexFavorites} />
@@ -2979,12 +2998,12 @@ export function App() {
               catalogRefreshRevision={localCatalogRevision} isPlaybackAvailable={isPlaybackAvailable} isLibraryUpdating={playbackStatus.is_updating}
               onlineArtworkEnabled={(sourceEnabled(config, "local") && config?.online_artwork_enabled) ?? false} configuredLocalFolders={config?.local_folders ?? []} />}
           </div>
-        ) : experimental && centralSection === "editions" ? (
+        ) : centralSection === "editions" ? (
           <AlbumEditionsView readiness={sourceReadiness.statuses} retrySource={sourceReadiness.retry} reportSource={sourceReadiness.report} config={config} available={isPlaybackAvailable} status={playbackStatus} anchor={editionAnchor}
             active={!playerTarget && !showSettings && !showAbout && !nowPlayingEmbedded}
             sourceIdentity={plexConnectionIdentity} navidromeRevision={navidromeConfiguration.revision} catalogRefreshRevision={localCatalogRevision}
             localBrowserCatalogContext={localBrowserCatalogContext} />
-        ) : experimental && centralSection === "sessions" ? (
+        ) : centralSection === "sessions" ? (
           <ListeningSessionsView config={config} available={isPlaybackAvailable} status={playbackStatus}
             active={!playerTarget && !showSettings && !showAbout && !nowPlayingEmbedded} />
         ) : centralSection === "radio" ? (
@@ -3045,7 +3064,7 @@ export function App() {
               <span>{t("plex.connectBtn")}</span>
             </button>
           </main>
-        ) : fullMode && plexArea === "discover" ? (
+        ) : plexArea === "discover" ? (
           <div data-plex-discover className="contents">
             <div className={(discoverAlbum?.identity === discoverIdentity || discoverArtist?.identity === discoverIdentity) ? "hidden" : "contents"}>
               <PlexDiscoverView session={plexDiscover} scope={discoverScope} active={!discoverAlbum && !discoverArtist && !playerTarget}
@@ -3742,7 +3761,7 @@ export function App() {
         </div>
         </div>
         {nowPlayingEmbedded && <div className={analyzerOnlyHost ? "hidden" : "flex-1 min-h-0 min-w-0"} data-now-playing-embedded>
-          <NowPlayingHost snapshot={{ usageMode: config?.usage_mode, selectedOutputName: getRememberedAudioDeviceName(config?.alsa_device), route: configuredSignalRoute(config), health: mpdHealth, playback: presentationPlayback, sourceInfo, queueArtwork }} owner={hosting.owner} embedded busy={hosting.busy} hostingError={hosting.error}
+          <NowPlayingHost snapshot={{ selectedOutputName: getRememberedAudioDeviceName(config?.alsa_device), route: configuredSignalRoute(config), health: mpdHealth, playback: presentationPlayback, sourceInfo, queueArtwork }} owner={hosting.owner} embedded busy={hosting.busy} hostingError={hosting.error}
             analyzerRequested={applianceAnalyzerDemand} analyzerOnly={analyzerOnlyHost}
             onAnalyzerFrame={(data: AudioLevelFrame) => { if (applianceAnalyzerDemand) publishApplianceAnalyzerFrame(data); }}
             onAnalyzerStatus={(data: AnalyzerStatus) => { if (applianceAnalyzerDemand) publishApplianceAnalyzerStatus(data); }}
@@ -3912,7 +3931,7 @@ export function App() {
           onInterfaceModeChange={changeInterfaceMode}
           initialDraft={localFoldersDraft}
           initialFolderOverlap={Boolean(localFoldersDraft)}
-          equalizerAvailable={mpdHealth.state === "starting" ? null : fullMode && mpdHealth.state === "available"}
+          equalizerAvailable={mpdHealth.state === "starting" ? null : mpdHealth.state === "available"}
           equalizerShared={equalizerShared}
           coordinatedAudio={coordinatedAudio ? {
             confirmed: coordinatedAudio.confirmed,
@@ -3967,7 +3986,7 @@ export function App() {
       {updateNotice && <UpdateAvailableNotice update={updateNotice} onDismiss={dismissUpdateNotice} />}
       {showAbout && <AboutModal onClose={() => setShowAbout(false)} />}
       <DirectVolumeChoiceDialog />
-    </div></ExperimentalFeaturesContext.Provider></PersonalCollectionSelectionProvider>
+    </div></PersonalCollectionSelectionProvider>
   );
 }
 

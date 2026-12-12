@@ -31,3 +31,10 @@ test("preserves source-specific format error messages", () => {
   assert.equal(playbackNoticePresentation(diagnostic("format_unsupported"), "direct", "navidrome").key, "navidrome.streamError");
   assert.equal(playbackNoticePresentation(diagnostic("format_unsupported"), "direct", "radio").key, "radio.directError");
 });
+
+test("DSD conversion rejection is reported without obsolete consent instructions", () => {
+  assert.deepEqual(playbackNoticePresentation(diagnostic("dsd_conversion_requires_authorization"), "shared", null), {
+    key: "player.playbackError.dsd_conversion_requires_authorization",
+    openAudioSettings: false,
+  });
+});

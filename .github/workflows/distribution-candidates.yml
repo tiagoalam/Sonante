@@ -14,6 +14,9 @@ on:
       inputs_url:
         description: HTTPS archive for the selected target (phase A)
         type: string
+      inputs_asset_id:
+        description: Private release asset ID in this repository (alternative to inputs_url)
+        type: string
       inputs_sha256:
         description: Reviewed archive digest (phase A)
         type: string
@@ -68,12 +71,11 @@ jobs:
         env:
           INPUT_URL: ${{ inputs.inputs_url }}
           INPUT_SHA: ${{ inputs.inputs_sha256 }}
+          INPUT_ASSET_ID: ${{ inputs.inputs_asset_id }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          [[ "$INPUT_URL" == https://* && "$INPUT_SHA" =~ ^[0-9a-f]{64}$ ]]
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-            --max-time 900 --max-filesize 1073741824 --output "$WORK/inputs.tar" -- "$INPUT_URL"
-          printf '%s  %s\n' "$INPUT_SHA" "$WORK/inputs.tar" | sha256sum -c
+          bash scripts/fetch-distribution-inputs.sh "$WORK/inputs.tar"
           python3 scripts/ci-distribution.py unpack "$WORK/inputs.tar" "$WORK/inputs"
           rm "$WORK/inputs.tar"
       - name: Run preflight and optionally build
@@ -130,7 +132,7 @@ jobs:
           if [[ "$TARGET" == rpm-x86_64 && "$BUILD_RUN" == 48763720067 && "$source" == c0b1969ec6e29ee64532e44037383229d0a9095f ]]; then
             git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.2/redistribution.json' ':(exclude).github/workflows/distribution-candidates.yml'
           else
-            git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.2/redistribution.json'
+            git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.3/redistribution.json'
           fi
           printf 'source=%s\n' "$source" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4

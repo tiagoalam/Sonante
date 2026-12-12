@@ -68,7 +68,7 @@ fn random_id() -> Result<String, String> {
     getrandom::fill(&mut bytes).map_err(|_| "REMOTE_RANDOM")?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
-fn valid_id(value: &str) -> bool {
+pub(crate) fn valid_id(value: &str) -> bool {
     value.len() == 32
         && value
             .bytes()
@@ -113,6 +113,8 @@ pub(crate) struct Snapshot {
     pub muted: bool,
     pub volume_writable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub playback_error: Option<crate::audio::PlaybackDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub playback_options: Option<crate::playback_options::PlaybackOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_transport: Option<crate::signal_processing::OutputTransport>,
@@ -134,9 +136,46 @@ pub(crate) struct QueuePage {
     pub offset: usize,
     pub tracks: Vec<QueueTrack>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ScreenLayout { Cover, Vu, Spectrum, Technical, Lyrics }
+
+#[derive(Clone, Serialize)]
+pub(crate) struct Screen {
+    pub layout: Option<ScreenLayout>,
+    pub confirmation: Option<String>,
+    pub revision: String,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EquipmentPresetEdit {
+    Add,
+    Remove,
+    Prefer,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Command {
+    AudioEqualizer { revision: String },
+    AudioApplyPreset { revision: String },
+    AudioApplyDraft { revision: String, preset: crate::equalizer::EqPreset },
+    AudioCompare {
+        revision: String,
+        side: crate::shared_dsp::comparison::Action,
+        token: Option<String>,
+    },
+    AudioEquipmentPreset {
+        revision: String,
+        id: String,
+        edit: EquipmentPresetEdit,
+        reference: Option<crate::equalizer::PresetRef>,
+    },
+    AudioPreset { revision: String, reference: crate::equalizer::PresetRef },
+    AudioPresetCreate { revision: String, name: String, source: Option<crate::equalizer::PresetRef>, preset: crate::equalizer::EqPreset },
+    AudioPresetUpdate { revision: String, id: String, preset: crate::equalizer::EqPreset },
+    ScreenLayout { layout: ScreenLayout, revision: String, intent: String },
     Play { media: String },
     Pause { media: String },
     Next { media: String },
@@ -154,6 +193,9 @@ pub(crate) enum Command {
 impl Command {
     pub(crate) fn valid(&self) -> bool {
         let media = |v: &str| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit());
+        let valid_reference = |reference: &crate::equalizer::PresetRef| match reference {
+            crate::equalizer::PresetRef::BuiltIn { id } | crate::equalizer::PresetRef::User { id } => crate::equalizer::valid_id(id),
+        };
         match self {
             Self::Play { media: m }
             | Self::Pause { media: m }
@@ -162,6 +204,43 @@ impl Command {
             Self::Seek { media: m, seconds } => {
                 media(m) && seconds.is_finite() && (0.0..=86400.0).contains(seconds)
             }
+            Self::AudioEqualizer { revision } | Self::AudioApplyPreset { revision } => media(revision),
+            Self::AudioApplyDraft { revision, preset } =>
+                media(revision) && crate::equalizer::validate_v1(preset).is_ok(),
+            Self::AudioCompare { revision, side, token } => {
+                let valid_token = token.as_deref().is_some_and(|token| {
+                    token.len() <= 45 && token.strip_prefix("cmp_")
+                        .and_then(|parts| parts.split_once('_'))
+                        .is_some_and(|(session, comparison)| {
+                            [session, comparison].iter().all(|part| {
+                                !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                            })
+                        })
+                });
+                media(revision) && (valid_token
+                    || (*side == crate::shared_dsp::comparison::Action::Reference && token.is_none()))
+            }
+            Self::AudioEquipmentPreset { revision, id, edit, reference } =>
+                media(revision) && crate::equalizer::valid_id(id) && match edit {
+                    EquipmentPresetEdit::Add | EquipmentPresetEdit::Remove =>
+                        reference.as_ref().is_some_and(valid_reference),
+                    EquipmentPresetEdit::Prefer => reference.as_ref().is_none_or(valid_reference),
+                },
+            Self::AudioPreset { revision, reference } => media(revision) && valid_reference(reference),
+            Self::AudioPresetCreate { revision, name, source, preset } => {
+                media(revision)
+                    && !name.trim().is_empty()
+                    && name.trim() == name
+                    && name.chars().count() <= 80
+                    && !name.chars().any(char::is_control)
+                    && source.as_ref().is_none_or(valid_reference)
+                    && crate::equalizer::validate_v1(preset).is_ok()
+            }
+            Self::AudioPresetUpdate { revision, id, preset } => {
+                media(revision) && crate::equalizer::valid_id(id) && preset.id == *id
+                    && crate::equalizer::validate_v1(preset).is_ok()
+            }
+            Self::ScreenLayout { revision, intent, .. } => valid_screen_revision(revision) && valid_screen_revision(intent),
             Self::Volume { value } => *value <= 100,
             Self::QueueRemove { occurrence, revision } | Self::QueueNext { occurrence, revision } =>
                 opaque(occurrence) && queue_revision(revision),
@@ -195,8 +274,49 @@ impl Control {
             && self.command.valid()
     }
 }
+pub(crate) fn valid_screen_revision(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Equipment {
+    pub name: Option<String>,
+    pub mode: Option<InterfaceMode>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InterfaceMode { Desktop, Appliance }
+
+impl Equipment {
+    pub(crate) fn mode_key(&self) -> &'static str {
+        match self.mode {
+            Some(InterfaceMode::Appliance) => "appliance",
+            Some(InterfaceMode::Desktop) => "desktop",
+            None => "unknown",
+        }
+    }
+    pub(crate) fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(match self.mode {
+            Some(InterfaceMode::Appliance) => "Sonante Appliance",
+            Some(InterfaceMode::Desktop) => "Sonante Desktop",
+            None => "Sonante",
+        })
+    }
+}
+
+pub(crate) fn normalize_equipment_name(name: Option<&str>) -> Result<Option<String>, String> {
+    let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else { return Ok(None); };
+    if name.chars().count() > 48 || name.chars().any(char::is_control) {
+        return Err("REMOTE_EQUIPMENT_NAME_INVALID".into());
+    }
+    Ok(Some(name.to_owned()))
+}
+
 pub(crate) trait Backend: Send + Sync + 'static {
     fn active(&self) -> bool;
+    fn equipment(&self) -> Equipment { Equipment::default() }
+    fn screen(&self) -> Option<Screen> { None }
     fn credential_path(&self) -> Option<PathBuf> {
         None
     }
@@ -231,7 +351,19 @@ fn constant(a: &str, b: &str) -> bool {
     x.iter().zip(y).fold(0u8, |v, (a, b)| v | (a ^ b)) == 0
 }
 pub(crate) fn public_error(error: &str) -> String {
-    if error.contains("QUEUE_EDIT_CHANGED") || error.contains("REMOTE_CHANGED") {
+    if matches!(error, "REMOTE_AUDIO_CHANGED" | "EQ_STORE_CHANGED" | "EQ_ComparisonStale" | "EQ_ComparisonInterrupted") {
+        "audio_changed"
+    } else if matches!(error, "EQ_PRESET_INVALID" | "EQ_UNSAFE_HEADROOM" | "EQ_PULSEAUDIO_UNSUPPORTED"
+        | "EQ_CAMILLA_RUNTIME_MISSING" | "EQ_CAMILLA_RUNTIME_UNTRUSTED" | "EQ_MPD_RUNTIME_MISSING"
+        | "EQ_ApplyFailed") {
+        "audio_rejected"
+    } else if error == "REMOTE_AUDIO_PLAYING" {
+        "audio_playing"
+    } else if error == "EQ_DSD_CONVERSION_REQUIRES_AUTHORIZATION" {
+        "desktop_required"
+    } else if error == "REMOTE_SCREEN_CHANGED" {
+        "screen_changed"
+    } else if error.contains("QUEUE_EDIT_CHANGED") || error.contains("REMOTE_CHANGED") {
         "changed"
     } else if error.contains("DIRECT")
         || error.contains("VOLUME_POLICY")
@@ -396,6 +528,19 @@ struct SavedClients {
     schema: u8,
     clients: Vec<SavedClient>,
 }
+// Validate the durable format with the same rules as normal admission.
+pub(crate) fn migration_client_replacement(bytes: &[u8], revoke: bool) -> Result<Option<Vec<u8>>, String> {
+    let saved: SavedClients = serde_json::from_slice(bytes).map_err(|_| "REMOTE_PREFERENCES")?;
+    let was_empty = saved.clients.is_empty();
+    Auth::restore(saved)?;
+    if !revoke || was_empty {
+        return Ok(None);
+    }
+    serde_json::to_vec(&SavedClients { schema: 1, clients: Vec::new() })
+        .map(Some)
+        .map_err(|_| "REMOTE_PREFERENCES".into())
+}
+
 impl Auth {
     fn saved(&self) -> SavedClients {
         SavedClients {
@@ -695,6 +840,17 @@ impl State {
         }
     }
 
+    // Called under the operation lock. Loading an inactive service is not
+    // an explicit disable and does not change its durable grants.
+    pub(crate) fn load_inactive_preferences(&self, prefs: Preferences) -> Result<(), String> {
+        if prefs.enabled || prefs.port < 1024 {
+            return Err("REMOTE_PREFERENCES".into());
+        }
+        self.suspend_under_operation();
+        self.runtime.lock().map_err(|_| "REMOTE_BUSY")?.preferences = prefs;
+        Ok(())
+    }
+
     pub(crate) fn configure(
         &self,
         mut prefs: Preferences,
@@ -762,6 +918,7 @@ impl State {
                 prefs.port,
                 instance_id,
                 remote_available,
+                &backend.equipment(),
                 network_generation,
             )
             .map_err(|error| {
@@ -956,6 +1113,12 @@ impl Auth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lyrics_is_a_mechanical_screen_layout_value() {
+        assert_eq!(serde_json::to_string(&ScreenLayout::Lyrics).unwrap(), "\"lyrics\"");
+        assert_eq!(serde_json::from_str::<ScreenLayout>("\"lyrics\"").unwrap(), ScreenLayout::Lyrics);
+    }
+
     #[test]
     fn mode_suspension_keeps_saved_grants_and_requested_preferences() {
         let dir = Scratch::new(); let file = dir.0.join("clients.json");
@@ -1224,6 +1387,45 @@ mod tests {
         assert_eq!(public_error("/private/path?token=secret"), "unavailable");
     }
     #[test]
+    fn remote_equalizer_draft_commands_validate_bounded_presets_and_revision_tokens() {
+        let revision = "a".repeat(64);
+        let mut preset = crate::equalizer::flat_preset();
+        preset.id = "remote_draft".into();
+        preset.name = "Remote draft".into();
+        let create = Command::AudioPresetCreate {
+            revision: revision.clone(),
+            name: "Remote draft".into(),
+            source: Some(crate::equalizer::PresetRef::BuiltIn { id: "flat".into() }),
+            preset: preset.clone(),
+        };
+        assert!(create.valid());
+        let update = Command::AudioPresetUpdate {
+            revision: revision.clone(),
+            id: preset.id.clone(),
+            preset: preset.clone(),
+        };
+        assert!(update.valid());
+
+        let mut invalid = preset.clone();
+        invalid.bands[0].gain_db = f64::NAN;
+        assert!(!Command::AudioPresetCreate {
+            revision: revision.clone(), name: "Remote draft".into(), source: None, preset: invalid.clone(),
+        }.valid());
+        assert!(!Command::AudioPresetUpdate {
+            revision: revision.clone(), id: preset.id.clone(), preset: invalid,
+        }.valid());
+        assert!(!Command::AudioPresetCreate {
+            revision: revision.clone(), name: "  ".into(), source: None, preset: preset.clone(),
+        }.valid());
+        assert!(!Command::AudioPresetCreate {
+            revision: "stale".into(), name: "Remote draft".into(), source: None, preset: preset.clone(),
+        }.valid());
+        assert!(!Command::AudioPresetUpdate {
+            revision, id: "different".into(), preset,
+        }.valid());
+    }
+
+    #[test]
     fn remote_cached_telemetry_becomes_unavailable_without_background_player_reads() {
         let shared = Shared::default();
         assert!(!shared.snapshot().available);
@@ -1295,6 +1497,67 @@ mod tests {
             .lock()
             .unwrap()
             .allowed(&token));
+    }
+    #[test]
+    fn equipment_name_persists_without_touching_instance_or_grants() {
+        let dir = Scratch::new();
+        let config_path = dir.0.join("config.json");
+        let clients_path = dir.0.join("remote-clients.json");
+        let prefs_path = dir.0.join("remote-control.json");
+        let shared = Shared::with_store(Some(clients_path.clone())).unwrap();
+        let token = paired(&shared);
+        let clients = std::fs::read(&clients_path).unwrap();
+        let prefs = serde_json::to_vec(&Preferences {
+            enabled: true, port: 8222, instance_id: Some("a".repeat(32)),
+        }).unwrap();
+        std::fs::write(&prefs_path, &prefs).unwrap();
+
+        let mut config = crate::config::AppConfig::default();
+        config.equipment_name = normalize_equipment_name(Some("  Sonante — Sala  ")).unwrap();
+        config.save_to_path(&config_path).unwrap();
+        assert_eq!(crate::config::AppConfig::load_from_path(&config_path).unwrap().equipment_name, Some("Sonante — Sala".into()));
+        assert!(normalize_equipment_name(Some("line\nbreak")).is_err());
+        assert!(normalize_equipment_name(Some(&"x".repeat(49))).is_err());
+        assert_eq!(normalize_equipment_name(Some(" ")).unwrap(), None);
+        assert_eq!(std::fs::read(prefs_path).unwrap(), prefs);
+        assert_eq!(std::fs::read(&clients_path).unwrap(), clients);
+        assert!(Shared::with_store(Some(clients_path)).unwrap().auth.lock().unwrap().allowed(&token));
+    }
+
+    #[test]
+    fn migrated_inactive_remote_load_and_explicit_reactivation_keep_admitted_grants() {
+        let dir = Scratch::new();
+        let clients = dir.0.join("remote-clients.json");
+        let prefs = dir.0.join("remote-control.json");
+        let config = crate::config::AppConfig {
+            first_run: false,
+            usage_mode: crate::config::UsageMode::Simple,
+            experimental_features: true,
+            ..Default::default()
+        };
+        config.save_to_path(&dir.0.join("config.json")).unwrap();
+        let enabled = Preferences { enabled: true, port: 8222, instance_id: Some("a".repeat(32)) };
+        let shared = Shared::with_store(Some(clients.clone())).unwrap();
+        let token = paired(&shared);
+        let bytes = std::fs::read(&clients).unwrap();
+        std::fs::write(&prefs, serde_json::to_vec(&enabled).unwrap()).unwrap();
+
+        crate::usage_mode_migration::migrate(&dir.0).unwrap();
+        let migrated: Preferences = serde_json::from_slice(&std::fs::read(&prefs).unwrap()).unwrap();
+        let restored = State::default();
+        restored.load_inactive_preferences(migrated).unwrap();
+        assert!(!restored.enabled.load(Ordering::Acquire));
+        let inactive = restored.preferences().unwrap();
+        assert!(!inactive.enabled);
+        assert_eq!(inactive.port, enabled.port);
+        assert_eq!(inactive.instance_id, enabled.instance_id);
+        assert_eq!(std::fs::read(&clients).unwrap(), bytes);
+
+        // Simulate a successful explicit enable at the persistence boundary.
+        std::fs::write(&prefs, serde_json::to_vec(&enabled).unwrap()).unwrap();
+        crate::usage_mode_migration::migrate(&dir.0).unwrap();
+        assert!(serde_json::from_slice::<Preferences>(&std::fs::read(prefs).unwrap()).unwrap().enabled);
+        assert!(Shared::with_store(Some(clients)).unwrap().auth.lock().unwrap().allowed(&token));
     }
     #[test]
     fn remote_expired_or_malformed_saved_grants_never_authorize_a_device() {

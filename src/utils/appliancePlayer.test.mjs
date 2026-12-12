@@ -60,6 +60,9 @@ async function fixture(language = "en") {
     ...common,
     "../PlaybackOptionsControls": { repeatMode: playbackOptions.repeatMode },
     "../TrackArtwork": { TrackArtwork: artwork.TrackArtwork },
+    "../TrackLyrics": { TrackLyrics: ({ track, presentation }) => React.createElement("div", {
+      "data-track-lyrics": track?.current_media?.uri ?? "none", "data-presentation": presentation,
+    }) },
     "./ApplianceAnalyzerVisual": { ApplianceAnalyzerVisual },
   });
   const player = playerModule.AppliancePlayer;
@@ -71,17 +74,13 @@ async function fixture(language = "en") {
     options: { repeat: false, single: "off", random: false },
     volume: { value: 100, muted: false, writable: true, available: true, backend: "mpd_software" }, is_updating: false,
   };
-  const props = { status, health: { state: "available" }, route: { mode: "direct", endpoint: "hw:CARD=Fixture,DEV=0" }, selectedOutputName: "Fixture USB DAC", onOpenLibrary() {} };
+  const props = { immersiveView: "cover", onChooseImmersiveView() {}, status, health: { state: "available" }, route: { mode: "direct", endpoint: "hw:CARD=Fixture,DEV=0" }, selectedOutputName: "Topping E70 Velvet", onOpenLibrary() {} };
   return {
     i18n, player, miniPlayer, props, calls, diagnostics,
     render: changes => renderToStaticMarkup(React.createElement(player, { ...props, ...changes })),
-    renderWithView: (view, changes) => {
-      const previous = globalThis.window;
-      const storage = { getItem: () => view, setItem: () => {} };
-      globalThis.window = { localStorage: storage };
-      try { return renderToStaticMarkup(React.createElement(player, { ...props, ...changes })); }
-      finally { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; }
-    },
+    renderWithView: (view, changes) => renderToStaticMarkup(
+      React.createElement(player, { ...props, immersiveView: view, ...changes }),
+    ),
     renderMini: changes => renderToStaticMarkup(React.createElement(miniPlayer, {
       status, health: props.health, onOpenPlayer() {}, onOpenQueue() {}, ...changes,
     })),
@@ -145,7 +144,7 @@ test("idle and paused playback are distinct, and an idle player offers the real 
   assert.ok(!idle.includes(i18n.t("appliance.artistUnavailable")));
   assert.ok(!idle.includes("data-audio-format"));
   assert.ok(idle.includes('data-appliance-view="cover"'));
-  for (const view of ["cover", "vu", "spectrum", "technical"]) assert.ok(idle.includes(i18n.t(`appliance.views.${view}`)));
+  for (const view of ["cover", "vu", "spectrum", "technical", "lyrics"]) assert.ok(idle.includes(i18n.t(`appliance.views.${view}`)));
 
   const paused = render({ status: { ...props.status, state: "pause" } });
   assert.ok(paused.includes(i18n.t("player.play")));
@@ -159,7 +158,7 @@ test("the persisted Appliance view accepts only supported choices and analyzer d
   const values = new Map();
   const storage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
   assert.equal(presentation.readAppliancePlayerView(storage), "cover");
-  for (const view of ["cover", "vu", "spectrum", "technical"]) {
+  for (const view of ["cover", "vu", "spectrum", "technical", "lyrics"]) {
     presentation.saveAppliancePlayerView(view, storage);
     assert.equal(presentation.readAppliancePlayerView(storage), view);
   }
@@ -172,6 +171,17 @@ test("the persisted Appliance view accepts only supported choices and analyzer d
   }
   assert.equal(presentation.applianceAnalyzerDemand("cover", true, "play"), false);
   assert.equal(presentation.applianceAnalyzerDemand("technical", true, "play"), false);
+  assert.equal(presentation.applianceAnalyzerDemand("lyrics", true, "play"), false);
+});
+
+test("Appliance Lyrics reuses the current track identity and shows an empty state without stale lyrics", async () => {
+  const { renderWithView, props } = await fixture();
+  const playing = renderWithView("lyrics");
+  assert.ok(playing.includes('data-track-lyrics="fixture.flac"'));
+  assert.ok(playing.includes('data-presentation="appliance"'));
+  const empty = renderWithView("lyrics", { status: { ...props.status, current_media: null, state: "stop" } });
+  assert.ok(empty.includes('data-track-lyrics="none"'));
+  assert.match(empty, /class="appliance-player-art" aria-label="[^"]+"><div class="appliance-lyrics-panel">/);
 });
 
 test("playing screen keeps all five main controls ordered, accessible, and reflects shuffle/repeat state", async () => {
@@ -184,7 +194,7 @@ test("playing screen keeps all five main controls ordered, accessible, and refle
   assert.deepEqual([...positions].sort((a, b) => a - b), positions);
   assert.equal((html.match(/aria-pressed="true"/g) ?? []).length, 3);
   assert.ok(html.includes(status.title));
-  assert.ok(html.includes("Fixture USB DAC"));
+  assert.ok(html.includes("Topping E70 Velvet"));
   assert.ok(!html.includes("hw:CARD=Fixture"));
   assert.ok(html.includes("44.1 kHz / 16 bit"));
   assert.ok(html.includes("PCM · stereo"));

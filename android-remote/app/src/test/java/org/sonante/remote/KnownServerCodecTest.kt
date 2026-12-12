@@ -38,6 +38,7 @@ class KnownServerCodecTest {
             "Desktop",
             ServerEndpoint("192.168.1.20", 8787),
             "0123456789abcdef0123456789abcdef",
+            "appliance",
         )
         assertEquals(server, KnownServerCodec.decode(KnownServerCodec.encode(listOf(server))).single())
     }

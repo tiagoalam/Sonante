@@ -35,43 +35,60 @@ test(`active product manifests and package recipe agree on Sonante ${productVers
   assert.doesNotMatch(read("src/components/AboutModal.tsx"), /version: "0\.7\.2"/);
 });
 
-test("public candidate artifact names derive from the canonical package version", () => {
-  const sourceGate = read("scripts/verify-candidate-source.py");
+test("development CI validates canonical package metadata without producing installers", () => {
   const ci = read(".github/workflows/ci.yml");
-  assert.ok(sourceGate.includes('re.fullmatch(r"\\d+\\.\\d+\\.\\d+", version)'));
-  assert.doesNotMatch(sourceGate, /0\.7\.2/);
-  assert.ok(ci.includes("version: ${{ steps.product.outputs.version }}"));
-  assert.ok(ci.includes("sonante-${{ needs.linux.outputs.version }}-candidate-${{ inputs.candidate_sha || github.sha }}"));
-  assert.ok(ci.includes("sonante-${{ needs.complete.outputs.version }}-candidate-${{ inputs.candidate_sha || github.sha }}"));
-  assert.ok(ci.includes('sonante_${SONANTE_VERSION}-${SONANTE_REVISION}_amd64.deb'));
-  assert.ok(ci.includes('sonante-${SONANTE_VERSION}-${SONANTE_REVISION}.x86_64.rpm'));
-  assert.ok(ci.includes('sonante-${SONANTE_VERSION}-${SONANTE_REVISION}-x86_64.pkg.tar.zst'));
-  assert.ok(ci.includes('"${SONANTE_VERSION}-${SONANTE_REVISION}"'));
+  assert.ok(ci.includes("node scripts/verify-packaging.mjs"));
+  assert.ok(ci.includes("require('./package.json').version"));
+  assert.ok(ci.includes("sonante-arch/PKGBUILD"));
+  assert.doesNotMatch(ci, /actions\/upload-artifact|workflow_call:/);
 });
 
-test("current internal candidate and latest public release are distinct from retained historical notes", () => {
+test("private package candidates retain version-scoped historical and 0.8.1 contracts", () => {
+  const helper = read("scripts/ci-private-release.py");
+  const privateWorkflow = read(".github/workflows/private-test-packages.yml");
+  const rpmAssembler = read("scripts/complete-packages.py");
+  assert.ok(helper.includes("VERSION = '0.7.2'"));
+  assert.match(helper, /'0\.7\.2': 'test\/linux-0\.7\.2-packages'/);
+  assert.match(helper, /'0\.8\.1': 'test\/linux-0\.8\.1-packages'/);
+  assert.ok(privateWorkflow.includes("test/linux-0.7.2-packages"), "historical package branch remains supported");
+  assert.ok(privateWorkflow.includes("test/linux-0.7.2-arch-only"), "historical Arch-only branch remains supported");
+  assert.ok(privateWorkflow.includes("test/linux-0.8.1-packages"), "current package branch is supported");
+  assert.ok(privateWorkflow.includes('sonante_${version}-${revision}_amd64.deb'));
+  assert.ok(privateWorkflow.includes('sonante-${version}-${revision}.x86_64.rpm'));
+  assert.ok(privateWorkflow.includes('sonante-${version}-${revision}-x86_64.pkg.tar.zst'));
+  assert.match(privateWorkflow, /dpkg-deb -f "\$deb" Version\)" = "\$version-\$revision"/);
+  assert.match(privateWorkflow, /rpm -q --qf '[^']*' sonante\)" = "\$\{version\}-\$\{revision\}\.x86_64"/);
+  assert.match(privateWorkflow, /pacman -Q sonante\)" = "sonante \$\{version\}-\$\{revision\}"/);
+  assert.match(read("src-tauri/tauri.conf.json"), /Local, Plex and Subsonic\/OpenSubsonic libraries/);
+  assert.match(read("sonante-arch/PKGBUILD"), /Local, Plex, and Subsonic libraries/);
+  assert.match(rpmAssembler, /Summary: Sonante music player for Local, Plex and Subsonic libraries/);
+  assert.match(rpmAssembler, /compatible Subsonic\/OpenSubsonic servers/);
+  assert.ok(read("packaging/COMPLETE_PACKAGES.md").includes("test/linux-0.7.2-packages"));
+});
+
+test("distribution preparation stays distinct from published installers and historical notes", () => {
   const readme = read("README.md");
   const changelog = read("CHANGELOG.md");
-  const releaseNotes = read("RELEASE-NOTES.md");
-  const publicVersion = "0.7.4";
-  const publicReleaseLink = `https://github.com/tiagoalam/Sonante/releases/tag/v${publicVersion}`;
-  assert.match(readme, new RegExp(`${escapedVersion} internal validation candidate — not published`, "i"));
-  assert.ok(readme.includes(`latest public release remains [v${publicVersion}](${publicReleaseLink})`));
-  assert.ok(readme.includes(`latest Linux release is v${publicVersion}`));
-  assert.match(changelog, new RegExp(`^## ${escapedVersion} — internal validation candidate \\(not published\\)$`, "m"));
+  const releaseNotes = read("release-preparation/RELEASE-NOTES-0.8.2.md");
+  const archivedNotes = read("RELEASE-NOTES.md");
+  assert.ok(readme.includes(`Sonante ${productVersion} is being prepared for distribution`));
+  assert.ok(readme.includes("https://github.com/tiagoalam/Sonante/releases/latest"));
+  assert.match(changelog, new RegExp(`^## ${escapedVersion} — distribution preparation$`, "m"));
+  assert.match(changelog, /^## 0\.8\.2$/m);
   assert.match(changelog, /^## 0\.7\.4$/m);
   assert.match(changelog, /## 0\.7\.2 — validation candidate \(not published\)/);
   assert.match(changelog, /## 0\.7\.0 — homologation candidate \(not published\)/);
   assert.match(changelog, /subsequently published as v0\.7\.4/i);
-  assert.match(releaseNotes, new RegExp(`^# Sonante ${escapedVersion} — internal validation candidate$`, "m"));
-  assert.ok(releaseNotes.includes(`latest published release remains [v${publicVersion}](${publicReleaseLink})`));
-  assert.match(releaseNotes, /## Archived notes — 0\.7\.0 homologation candidate/);
+  assert.match(releaseNotes, /^# Sonante 0\.8\.2 — release notes$/m);
+  assert.match(releaseNotes, /brings the Desktop player and its Appliance interface forward/);
+  assert.doesNotMatch(releaseNotes, /Archived notes/);
+  assert.match(archivedNotes, /## Archived notes — 0\.7\.0 homologation candidate/);
   for (const document of [readme, releaseNotes]) {
     assert.match(document, /manual(?:ly)? import/i);
     assert.match(document, /queue is not automatically|old queue is not automatically/i);
     assert.match(document, /favorites?.{0,100}(exact|safe)|exact safe match/i);
   }
-  assert.match(releaseNotes, /DSD64 mono\/stereo/i);
-  assert.match(releaseNotes, /(?:converted to PCM|conversion to PCM)/i);
+  assert.match(archivedNotes, /DSD64 mono\/stereo/i);
+  assert.match(archivedNotes, /(?:converted to PCM|conversion to PCM)/i);
   assert.match(releaseNotes, /bit-perfect/i);
 });

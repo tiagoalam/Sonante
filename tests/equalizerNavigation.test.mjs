@@ -48,22 +48,12 @@ test('Equalizer shows one manual page and legacy AutoEQ navigation falls back to
  assert.equal(published.at(-1),'autoeq');assert.deepEqual(saved,[]);
  preference.navigate('autoeq');assert.equal(published.at(-1),'autoeq');assert.deepEqual(saved,['autoeq']);
  assert.match(source,/mediaSource === "equalizer" \|\| mediaSource === "autoeq"/);
- assert.match(source,/disabledAutoEqFallback\(mediaSource, experimental\)/);
- assert.match(source,/disabledAutoEqFallback\(playerReturnSection, experimental\)/);
  assert.match(source,/!showManualEqualizer \? "hidden"/);
 });
 
-test('Beta settings remain available but never expose or mount AutoEQ',()=>{
- assert.equal(disabledAutoEqFallback('autoeq',false),'equalizer');
- assert.equal(disabledAutoEqFallback('autoeq',true),null);
- assert.equal(disabledAutoEqFallback('equalizer',false),null);
- assert.match(source,/const experimental = experimentalFeaturesEnabled\(config\) && !config\?\.first_run/);
- assert.doesNotMatch(source,/AutoEqView|OpraCatalogBrowser|opra_catalog/);
- const settings=readFileSync(new URL('../src/components/SettingsModal.tsx',import.meta.url),'utf8');
- assert.match(settings,/ExperimentalFeaturesSetting enabled=\{config\.experimental_features === true\}/);
- assert.doesNotMatch(source,/setConfig\([^)]*autoeq|experimental_features[^;]*autoeq/);
+test("Equalizer retains its manual page independently of the legacy preferences", () => {
+ assert.doesNotMatch(source,/AutoEqView|OpraCatalogBrowser|opra_catalog|fullModeEnabled|experimentalFeaturesEnabled/);
 });
-
 test('Equalizer navigation remembers the source page and stays clickable while EQ is off',()=>{
  const item=navItem('equalizer.title');assert.ok(item);
  const attrs=Object.fromEntries(item.attributes.properties.map(p=>[p.name.getText(ast),p.initializer?.getText(ast)]));
@@ -85,7 +75,7 @@ test('legacy inactive Equalizer links to settings; coordinated mode can open the
  assert.doesNotMatch(source,/label=\{t\("settings\.pages\.audio"\)\}/);
  assert.match(source,/active=\{mediaSource === "equalizer" \|\| mediaSource === "autoeq"\} sourceEnabled=\{equalizerActive \|\| Boolean\(coordinatedAudio\)\}/);
  assert.match(source,/mediaSource === "equalizer" \|\| mediaSource === "autoeq" \? "hidden"/);
- assert.equal(expression('equalizerActive'),'fullMode && equalizerIsActive(playbackStatus.shared_dsp, playbackStatus.audio_route)');
+ assert.equal(expression('equalizerActive'),'equalizerIsActive(playbackStatus.shared_dsp, playbackStatus.audio_route)');
 });
 
 test('Equalizer goes directly to Local even when Local is the hidden return section',()=>{
@@ -129,7 +119,7 @@ test('Equalizer can return to the previous section after opening from navigation
 });
 
 test('legacy AutoEQ route only exposes the existing manual page and does not load catalog UI',()=>{
- assert.match(source,/fullMode && \(mediaSource === "equalizer" \|\| mediaSource === "autoeq"\)/);
+ assert.match(source,/\(mediaSource === "equalizer" \|\| mediaSource === "autoeq"\)/);
  assert.match(source,/data-equalizer-page/);
  assert.doesNotMatch(source,/data-autoeq-page|AutoEqView|OpraCatalogBrowser/);
  assert.match(source,/active=\{mediaSource === "equalizer" \|\| mediaSource === "autoeq"\} sourceEnabled=\{equalizerActive \|\| Boolean\(coordinatedAudio\)\}/);
@@ -167,11 +157,11 @@ test("mode requests reject a concurrent touch and read back actual backend state
   ]);
 });
 
-test("DSD requires explicit authorization and sends it only on the authorized retry", async () => {
+test("Equalizer selection issues a single request without a DSD consent dialog", async () => {
   const code = ts.transpileModule(`return (${expression("requestAudioMode")});`, {
     compilerOptions: { target: ts.ScriptTarget.ES2020 },
   }).outputText;
-  for (const choice of [true, false, null]) {
+  for (const reject of [true, false]) {
     const events = [];
     const request = new Function(
       "coordinatedAudio", "audioModeBusy", "audioModeBusyRef", "configSaveInProgressRef",
@@ -180,15 +170,13 @@ test("DSD requires explicit authorization and sends it only on the authorized re
     )({ confirmed: "direct" }, false, { current: false }, { current: false }, () => {}, () => {},
       { coordinateMode: async (mode, authorized) => {
         events.push([mode, authorized]);
-        if (choice !== null && !authorized) throw "EQ_DSD_CONVERSION_REQUIRES_AUTHORIZATION";
+        if (reject) throw "EQ_DSD_CONVERSION_REQUIRES_AUTHORIZATION";
       } },
-      { confirm: message => { events.push(message); return choice; } }, key => key,
+      { confirm: message => { events.push(message); return true; } }, key => key,
       () => {}, () => {}, async () => {}, { current: async () => {} });
     await request("equalizer");
     assert.deepEqual(events, [
       ["equalizer", undefined],
-      ...(choice === null ? [] : ["audioExperience.coordinated.authorizeDsd"]),
-      ...(choice === true ? [["equalizer", true]] : []),
     ]);
   }
 });

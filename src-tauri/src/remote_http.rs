@@ -330,10 +330,13 @@ fn route(
         return error(401, "unauthorized");
     }
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/api/v1/state") => response(
-            200,
-            serde_json::to_value(shared.snapshot()).unwrap_or_default(),
-        ),
+        ("GET", "/api/v1/state") => {
+            let mut snapshot = serde_json::to_value(shared.snapshot()).unwrap_or_default();
+            if let Some(screen) = backend.screen() {
+                snapshot["screen"] = serde_json::to_value(screen).unwrap_or_default();
+            }
+            response(200, snapshot)
+        }
         ("GET", path) if path.starts_with("/api/v1/queue?") => {
             let offset = path
                 .strip_prefix("/api/v1/queue?offset=")
@@ -537,7 +540,7 @@ fn route(
             if !control.valid() {
                 return error(400, "invalid");
             }
-            if !shared.snapshot().available {
+            if !matches!(&control.command, crate::remote::Command::ScreenLayout { .. }) && !shared.snapshot().available {
                 return error(409, "unavailable");
             }
             let claimed = match shared.auth.lock() {
@@ -750,6 +753,8 @@ pub(crate) fn serve_network(
     effective_enabled: Arc<AtomicBool>,
 ) {
     let mut bindings = Some(initial);
+    let mut advertised_equipment = None;
+    let mut identity_checked = Instant::now();
     let mut tasks: Vec<thread::JoinHandle<()>> = Vec::new();
     let mut budgets: BTreeMap<IpAddr, (Instant, u32)> = BTreeMap::new();
     while !stop.load(Ordering::Acquire) {
@@ -783,6 +788,7 @@ pub(crate) fn serve_network(
                     port,
                     &instance_id,
                     backend.active(),
+                    &backend.equipment(),
                     next,
                 ) {
                     Ok(new_bindings) => {
@@ -807,6 +813,14 @@ pub(crate) fn serve_network(
             thread::sleep(Duration::from_millis(25));
             continue;
         };
+        if advertised_equipment.is_none() || identity_checked.elapsed() >= Duration::from_secs(1) {
+            identity_checked = Instant::now();
+            let current = backend.equipment();
+            if advertised_equipment.as_ref() != Some(&current) {
+                active.refresh_equipment(port, &instance_id, &current);
+                advertised_equipment = Some(current);
+            }
+        }
         let snapshot = Arc::new(active.snapshot.clone());
         let active_generation = active.generation;
         debug_assert_eq!(snapshot.generation(), active_generation);
@@ -1034,6 +1048,55 @@ mod tests {
             Arc::new(|| true),
         )
     }
+    #[test]
+    fn screen_control_requires_pairing_and_valid_layout_without_audio_readiness() {
+        let (shared, backend, token) = scene();
+        *shared.snapshot.lock().unwrap() = None;
+        let screen = |layout: &str, index: usize| serde_json::json!({
+            "request_id": format!("screen-{index:02}"),
+            "command": {
+                "action": "screen_layout",
+                "layout": layout,
+                "revision": if index < 2 { "a".repeat(32) } else { "c".repeat(32) },
+                "intent": if index < 2 { "b".repeat(32) } else { "d".repeat(32) }
+            }
+        });
+        for (index, bearer, layout, expected) in [
+            (0, "", "lyrics", 401),
+            (1, &token, "unknown", 400),
+            (2, &token, "lyrics", 200),
+            (3, &token, "vu", 200),
+        ] {
+            let req = request("POST", "/api/v1/control", bearer, Some(screen(layout, index)));
+            assert_eq!(run(req, shared.clone(), backend.clone()).status, expected);
+        }
+        assert_eq!(backend.effects.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn audio_controls_require_pairing_and_reject_unknown_outputs_and_replays() {
+        let (shared, backend, token) = scene();
+        let audio = |action: serde_json::Value| serde_json::json!({
+            "request_id": "audio-test-01", "command": action
+        });
+        let eq = audio(serde_json::json!({"action": "audio_equalizer", "revision": "a".repeat(64)}));
+        let req = request("POST", "/api/v1/control", "", Some(eq.clone()));
+        assert_eq!(run(req, shared.clone(), backend.clone()).status, 401);
+        let unknown = audio(serde_json::json!({
+            "action": "audio_equalizer", "revision": "a".repeat(64), "device": "hw:1,0"
+        }));
+        let req = request("POST", "/api/v1/control", &token, Some(unknown));
+        assert_eq!(run(req, shared.clone(), backend.clone()).status, 400);
+        for _ in 0..2 {
+            let req = request("POST", "/api/v1/control", &token, Some(eq.clone()));
+            assert_eq!(run(req, shared.clone(), backend.clone()).status, 200);
+        }
+        shared.revoke().unwrap();
+        let req = request("POST", "/api/v1/control", &token, Some(eq));
+        assert_eq!(run(req, shared, backend.clone()).status, 401);
+        assert_eq!(backend.effects.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn stale_network_generation_is_rejected_before_pairing_mutates_auth_state() {
         let (shared, backend, _) = scene();
@@ -1318,6 +1381,44 @@ mod tests {
         );
         assert_eq!(backend.effects.load(Ordering::SeqCst), 1);
     }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn remote_live_eq_commands_require_pairing_validate_inputs_and_deduplicate_effects() {
+        let (shared, backend, token) = scene();
+        let revision = "a".repeat(64);
+        let preset = crate::equalizer::flat_preset();
+        for (number, command) in [
+            serde_json::json!({"action":"audio_apply_preset","revision":revision}),
+            serde_json::json!({"action":"audio_apply_draft","revision":revision,"preset":preset}),
+            serde_json::json!({"action":"audio_compare","revision":revision,"side":"reference","token":null}),
+            serde_json::json!({"action":"audio_compare","revision":revision,"side":"finish","token":"cmp_1_1"}),
+            serde_json::json!({"action":"audio_equipment_preset","revision":revision,"id":"fixture-dac",
+                "edit":"add","reference":{"kind":"built_in","id":"flat"}}),
+        ].into_iter().enumerate() {
+            let body = serde_json::json!({"request_id":format!("eq-command-{number}"),"command":command});
+            let send = |bearer| {
+                run(request("POST", "/api/v1/control", bearer, Some(body.clone())), shared.clone(), backend.clone())
+            };
+            assert_eq!(send("").status, 401);
+            assert_eq!(send(&token).status, 200);
+            assert_eq!(send(&token).status, 200);
+            assert_eq!(backend.effects.load(Ordering::SeqCst), number + 1);
+        }
+        for command in [
+            serde_json::json!({"action":"audio_apply_draft","revision":revision,"preset":{"bands":[]}}),
+            serde_json::json!({"action":"audio_compare","revision":revision,"side":"finish","token":null}),
+            serde_json::json!({"action":"audio_compare","revision":revision,"side":"equalized","token":"stale"}),
+            serde_json::json!({"action":"audio_equipment_preset","revision":revision,"id":"fixture-dac",
+                "edit":"remove","reference":null}),
+        ] {
+            let body = serde_json::json!({"request_id":"invalid-eq-command","command":command});
+            assert_eq!(run(request("POST", "/api/v1/control", &token, Some(body)),
+                shared.clone(), backend.clone()).status, 400);
+        }
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 5);
+    }
+
     #[test]
     fn remotely_presented_individually_revoked_token_is_rejected_before_backend_access() {
         let (shared, backend, token) = scene();

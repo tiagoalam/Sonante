@@ -54,19 +54,19 @@ test('presentation renders long metadata, all controls and confirmed horizontal 
   for(const label of [i18n.t('player.previous'),i18n.t('player.pause'),i18n.t('player.next'),i18n.t('nowPlaying.seek'),i18n.t('signalPath.volume')])assert.ok(html.includes(label),label);
  }}await i18n.changeLanguage('en');
 });
-test('Simple mode keeps the selected live visualizer accessible in a compact layout without changing playback controls',()=>{
+test('Simple mode keeps the selected live visualizer accessible in the standard layout without changing playback controls',()=>{
  const simple={...props,snapshot:{...snapshot,usageMode:'simple'}};
  const audiophile=renderToStaticMarkup(React.createElement(View,simple));
   assert.match(audiophile,/class="np-audiophile-meta"/);
- assert.match(audiophile,/data-usage-mode="simple"/);
- assert.match(audiophile,/data-visualizer-density="compact"/);
+ assert.doesNotMatch(audiophile,/data-usage-mode/);
+ assert.match(audiophile,/data-visualizer-density="standard"/);
  assert.match(audiophile,/aria-label="Level meters \+ Spectrum"/);
  assert.ok(audiophile.includes(i18n.t('nowPlaying.visualizer.previousMode')));
  assert.ok(audiophile.includes(i18n.t('nowPlaying.visualizer.nextMode')));
  for(const label of [i18n.t('player.previous'),i18n.t('player.pause'),i18n.t('player.next'),i18n.t('nowPlaying.seek')])assert.ok(audiophile.includes(label));
  const simplePsycho=renderToStaticMarkup(React.createElement(View,{...simple,layout:'psycho'}));
- assert.match(simplePsycho,/data-psycho-density="compact"/);
- assert.match(simplePsycho,/data-usage-mode="simple"/);
+ assert.doesNotMatch(simplePsycho,/data-psycho-density="compact"/);
+ assert.doesNotMatch(simplePsycho,/data-usage-mode/);
  const full=renderToStaticMarkup(React.createElement(View,{...props,layout:'audiophile'}));
  assert.match(full,/data-visualizer-density="standard"/);
  assert.doesNotMatch(full,/data-psycho-density="compact"/);
@@ -1020,7 +1020,7 @@ test('Psycho uses analyzer availability in both modes and keeps its pause guidan
   const tree=View({...props,embedded,layout:'psycho',analyzerAvailable,snapshot:{...snapshot,usageMode,playback:{...snapshot.playback,state}}});
   const scene=nodes(tree,node=>node.type===dependencies['./visualizer/PsychoVisualizer'].PsychoVisualizer)[0];
   assert.equal(scene.props.active,state==='play'&&analyzerAvailable);
-  if(usageMode==='simple'&&state==='pause')assert.equal(scene.props.inactiveLabel,i18n.t('nowPlaying.visualizer.paused'));
+  assert.notEqual(scene.props.compact, true);
   const unavailable=View({...props,embedded,layout:'psycho',analyzerAvailable,snapshot:{...snapshot,usageMode,health:{state:'unavailable'},playback:{...snapshot.playback,state}}});
   assert.equal(nodes(unavailable,node=>node.type===dependencies['./visualizer/PsychoVisualizer'].PsychoVisualizer)[0].props.active,false);
  }

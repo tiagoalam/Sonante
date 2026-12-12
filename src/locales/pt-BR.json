@@ -42,7 +42,8 @@
       "cover": "Capa",
       "vu": "VU analógico",
       "spectrum": "Espectro",
-      "technical": "Informações técnicas"
+      "technical": "Informações técnicas",
+      "lyrics": "Letras"
     },
     "technicalAudio": "Informações de áudio",
     "idleTitle": "Seu espaço para ouvir",
@@ -70,6 +71,7 @@
   },
   "equalizer": {
     "invalidDraft": "Há valores fora da faixa ou campos vazios. Corrija-os antes de aplicar; a rota atual não mudou.",
+    "dsdConversion": "DSD convertido para PCM pelo Equalizador",
     "sharedProcessingHelp": "Processamento PCM do Sonante em Shared, com conversão e ajuste de taxa quando necessários. Não é bit-perfect nem DSD nativo; os dados da origem continuam separados desta rota.",
     "title": "Equalizador",
     "disabledTitle": "Equalizador desativado",
@@ -502,7 +504,6 @@
     "coordinated": {
       "useDirect": "Voltar ao Direct",
       "useShared": "Usar Shared sem EQ",
-      "authorizeDsd": "O EQ converte DSD nativo para PCM. Autoriza essa conversão ao usar o EQ?",
       "busy": "Outra alteração de áudio está em andamento. Tente novamente quando ela terminar.",
       "chooseDevice": "Selecione um dispositivo para Direct nas configurações de Áudio e tente novamente.",
       "dopDirect": "Esta faixa usa DoP. Use Direct para continuar a reprodução.",
@@ -752,6 +753,8 @@
       "output_busy": "Saída de áudio ocupada. Não foi possível iniciar a reprodução.",
       "output_unavailable": "Saída de áudio indisponível. Não foi possível iniciar a reprodução.",
       "format_unsupported": "O DAC não aceitou este formato em Direct estrito. Escolha um formato compatível ou use Shared.",
+      "dop_unsupported": "Esta faixa DSD usa DoP, incompatível com a rota de saída ativa.",
+      "dsd_conversion_requires_authorization": "O motor do Equalizador rejeitou a conversão de DSD para PCM.",
       "playback_error": "O MPD informou um erro de reprodução.",
       "queue_uncertain": "Não foi possível confirmar a reprodução. Selecione uma faixa novamente para restabelecer a fila.",
       "persistence_failed": "A reprodução mudou, mas não foi possível confirmar o salvamento da fila."
@@ -1275,7 +1278,7 @@
     "unchangedFile": "Sem alterações",
     "removed": "Removido",
     "invalidPlan": "A prévia não corresponde à inspeção. Suas edições foram mantidas; recarregue antes de tentar novamente.",
-    "accessDisabled": "Acesso Antecipado foi desativado. Nenhuma nova gravação foi iniciada; ative-o novamente para editar tags SQLite.",
+    "accessDisabled": "A edição de tags está indisponível. Nenhuma nova gravação foi iniciada.",
     "catalogReconcilePending": "Os arquivos gravados foram alterados, mas o catálogo ainda não foi reconciliado. Feche este painel e use Verificar alterações antes de continuar navegando."
   },
   "plex": {
@@ -1447,7 +1450,6 @@
       "audio": "Áudio",
       "sources": "Fontes",
       "network": "Rede e serviços",
-      "experimental": "Experimental",
       "local": "Biblioteca Local",
       "plex": "Plex",
       "navigation": "Páginas das preferências"
@@ -1583,9 +1585,6 @@
     "plexDesc": "Integração Plex por PIN/OAuth, descoberta na LAN, navegação da biblioteca e reprodução de partes de mídia pelo MPD.",
     "devTitle": "Desenvolvido com",
     "devDesc": "Rust, Tauri, React, SQLite e MPD.",
-    "testersTitle": "Agradecimentos a quem testou",
-    "testersDescription": "Obrigado pela colaboração nos testes e pelas sugestões que ajudam a melhorar o Sonante.",
-    "channelOpenError": "Não foi possível abrir o canal no navegador. Tente novamente.",
     "supportDevelopment": "Apoiar o desenvolvimento",
     "sponsorOpenError": "Não foi possível abrir o GitHub Sponsors. Tente novamente.",
     "builtWith": "Desenvolvido com",
@@ -3051,15 +3050,12 @@
     }
   },
   "experimental": {
-    "title": "Recursos experimentais",
-    "enable": "Experimentar recursos em desenvolvimento",
     "beta": "Beta",
-    "description": "Acesse novidades em versão beta. Esses recursos podem apresentar erros e serão aprimorados nas próximas versões. Você pode mudar esta opção nas Preferências.",
-    "features": "Inclui Comparar versões (com comparação A/B), Sessões de escuta e Controle remoto. O controle remoto exige ativação separada. Desativar preserva suas sessões salvas e análises em cache.",
     "notice": "Recurso em desenvolvimento, em versão beta e sujeito a erros. Será aprimorado nas próximas versões."
   },
   "remote": {
-    "saveBetaFirst": "Salve as preferências para configurar a versão beta do Sonante Remote.",
+    "equipmentName": "Nome do equipamento",
+    "equipmentNameHelp": "Aparece no Sonante Remote e na descoberta na rede local.",
     "portNote": "Porta {{port}}. Acesse pelo IP e pela porta abaixo, na mesma rede.",
     "title": "SONANTE REMOTE",
     "help": "Controle a biblioteca, a fila e a reprodução do Sonante pelo celular, tablet ou navegador. O áudio continua sendo reproduzido neste computador.",
@@ -3099,15 +3095,6 @@
       "preferences": "Não foi possível carregar ou gravar as preferências do Sonante Remote.",
       "unavailable": "Não foi possível configurar o controle remoto. Tente novamente."
     }
-  },
-  "usageMode": {
-    "title": "Modo de uso",
-    "simple": "Simples",
-    "full": "Completo",
-    "simpleDescription": "Todas as suas fontes, busca, favoritos, fila e playlists. Uma interface focada em ouvir música.",
-    "fullDescription": "Todos os recursos do Sonante, incluindo Explorar, equalizador e playlists inteligentes. Recursos beta continuam opcionais.",
-    "help": "Shared e Direct estão disponíveis nos dois modos. Trocar o modo preserva a reprodução, as configurações e os itens salvos. No Simples, VUs, espectro, controle remoto e UPnP ficam suspensos.",
-    "saveFirst": "Salve o modo Completo para configurar os recursos de rede."
   },
   "windowsPreview": {
     "preview": "Prévia de reprodução · Windows",

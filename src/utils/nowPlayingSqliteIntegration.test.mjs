@@ -6,7 +6,7 @@ import { NowPlayingHosting } from "./nowPlayingHosting.ts";
 test("SQLite mode mounts the original embedded Now Playing host after the user opens it", async () => {
   const app = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
   assert.match(app, /const nowPlayingEmbedded = hosting\.mode === "embedded"/);
-  assert.match(app, /\{nowPlayingEmbedded && <div[^]*?<NowPlayingHost snapshot=\{\{ usageMode:[^]*?onNavigate=\{view => void navigateFromNowPlaying\(view\)\}/);
+  assert.match(app, /\{nowPlayingEmbedded && <div[^]*?<NowPlayingHost snapshot=\{\{ selectedOutputName:[^]*?onNavigate=\{view => void navigateFromNowPlaying\(view\)\}/);
   assert.match(app, /onOpenNowPlaying=\{showNowPlaying\}/);
   const readyStart = app.indexOf("listen(NOW_PLAYING_READY_EVENT");
   const readyEnd = app.indexOf("LOCAL_LIBRARY_RECONCILED_EVENT", readyStart);

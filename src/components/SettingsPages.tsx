@@ -1,9 +1,9 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { FlaskConical, Languages, Network, Palette, Radio, Server } from "lucide-react";
+import { Languages, Network, Palette, Radio, Server } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import "./settings.css";
 
-export type SettingsPage = "interface" | "appearance" | "audio" | "sources" | "network" | "experimental" | "local" | "plex" | "navidrome";
+export type SettingsPage = "interface" | "appearance" | "audio" | "sources" | "network" | "local" | "plex" | "navidrome";
 
 interface SettingsPagesProps {
   interfacePage: React.ReactNode;
@@ -11,7 +11,6 @@ interface SettingsPagesProps {
   audio: React.ReactNode;
   sources: React.ReactNode;
   network: React.ReactNode;
-  experimental: React.ReactNode;
   initialPage?: SettingsPage;
   readOnly?: boolean;
   disabledPages?: SettingsPage[];
@@ -19,12 +18,12 @@ interface SettingsPagesProps {
 
 // All panels stay mounted: changing pages must not reset drafts or async work.
 export function SettingsPages({
-  initialPage = "interface", interfacePage, appearance, audio, sources, network, experimental,
+  initialPage = "interface", interfacePage, appearance, audio, sources, network,
   readOnly = false, disabledPages = [],
 }: SettingsPagesProps) {
   const { t } = useTranslation();
   const requestedPage = (["local", "plex", "navidrome"].includes(initialPage) ? "sources" : initialPage) as SettingsPage;
-  const firstEnabledPage = (["interface", "appearance", "audio", "sources", "network", "experimental"] as SettingsPage[])
+  const firstEnabledPage = (["interface", "appearance", "audio", "sources", "network"] as SettingsPage[])
     .find(page => !disabledPages.includes(page)) ?? "interface";
   // Consume the destination once on mount; polling must not override user navigation.
   const [active, setActive] = useState<SettingsPage>(disabledPages.includes(requestedPage) ? firstEnabledPage : requestedPage);
@@ -42,7 +41,6 @@ export function SettingsPages({
     { id: "audio" as const, label: t("settings.pages.audio"), icon: Radio, content: audio },
     { id: "sources" as const, label: t("settings.pages.sources"), icon: Server, content: sources },
     { id: "network" as const, label: t("settings.pages.network"), icon: Network, content: network },
-    { id: "experimental" as const, label: t("settings.pages.experimental"), icon: FlaskConical, content: experimental },
   ];
   function select(index: number, focus = false) {
     if (disabledPages.includes(pages[index].id)) return;

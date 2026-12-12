@@ -9,7 +9,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{collections::HashMap, sync::{Arc, Mutex}, time::{Duration, Instant}};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 #[cfg(target_os = "linux")]
 use crate::sqlite_artwork::SqliteArtworkState;
 #[derive(Clone)]
@@ -20,7 +20,27 @@ struct Media {
     plex: Option<plex::PlexImageRef>,
 }
 #[derive(Default)]
+struct ScreenState {
+    confirmed: Option<remote::Screen>,
+    requested: bool,
+}
+
+impl ScreenState {
+    fn request(&mut self, revision: &str, emit: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let confirmed = self.confirmed.as_ref().ok_or("REMOTE_UNAVAILABLE")?;
+        if self.requested || confirmed.revision != revision {
+            return Err("REMOTE_SCREEN_CHANGED".into());
+        }
+        emit()?;
+        self.requested = true;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct MediaState {
+    screen: Mutex<ScreenState>,
+    interface: Mutex<Option<remote::InterfaceMode>>,
     current: Mutex<Option<Media>>,
     art: Mutex<Option<(String, String, Vec<u8>)>>,
     queue_art: Mutex<QueueArtworkIndex>,
@@ -164,6 +184,7 @@ fn public(status: &PlaybackStatus) -> Snapshot {
         volume_writable: status.volume.available
             && status.volume.writable
             && !matches!(status.volume.backend, VolumeBackend::DirectEquipment),
+        playback_error: status.playback_error,
         playback_options: status.options,
         output_transport: status.processing.as_ref().and_then(|processing| processing.transport.clone()),
     }
@@ -198,11 +219,39 @@ fn require_main(window: &tauri::WebviewWindow) -> Result<(), String> {
         Err("REMOTE_UNAVAILABLE".into())
     }
 }
+#[tauri::command]
+pub(crate) fn publish_appliance_screen(
+    window: tauri::WebviewWindow,
+    revision: Option<String>,
+    layout: Option<remote::ScreenLayout>,
+    confirmation: Option<String>,
+) -> Result<(), String> {
+    require_main(&window)?;
+    if [revision.as_deref(), confirmation.as_deref()].into_iter().flatten()
+        .any(|value| !remote::valid_screen_revision(value))
+    {
+        return Err("REMOTE_CHANGED".into());
+    }
+    let state = window.state::<MediaState>();
+    *state.screen.lock().map_err(|_| "REMOTE_BUSY")? = ScreenState {
+        confirmed: revision.map(|revision| remote::Screen { layout, revision, confirmation }),
+        requested: false,
+    };
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn publish_remote_interface(window: tauri::WebviewWindow, mode: remote::InterfaceMode) -> Result<(), String> {
+    require_main(&window)?;
+    *window.state::<MediaState>().interface.lock().map_err(|_| "REMOTE_BUSY")? = Some(mode);
+    Ok(())
+}
+
 fn configured(app: &AppHandle) -> Result<(), String> {
     require_network_services_enabled()?;
     let state = app.state::<ConfigState>();
     let config = state.0.lock().map_err(|_| "REMOTE_BUSY")?;
-    if !config.experimental_features_enabled() {
+    if config.first_run {
         Err("REMOTE_UNAVAILABLE".into())
     } else {
         Ok(())
@@ -1162,8 +1211,20 @@ impl Adapter {
     }
 }
 impl Backend for Adapter {
+    fn equipment(&self) -> remote::Equipment {
+        let state = self.0.state::<ConfigState>();
+        let name = state.0.lock().ok().and_then(|config| {
+            remote::normalize_equipment_name(config.equipment_name.as_deref()).unwrap_or_default()
+        });
+        let mode = self.0.state::<MediaState>().interface.lock().ok().and_then(|mode| *mode);
+        remote::Equipment { name, mode }
+    }
+
     fn credential_path(&self) -> Option<std::path::PathBuf> {
         Some(crate::persistence::sonante_config_dir().join("remote-clients.json"))
+    }
+    fn screen(&self) -> Option<remote::Screen> {
+        self.0.state::<MediaState>().screen.lock().ok()?.confirmed.clone()
     }
     fn active(&self) -> bool {
         configured(&self.0).is_ok()
@@ -1188,6 +1249,39 @@ impl Backend for Adapter {
         let transactions = app.state::<ConfigTransactionState>();
         if transactions.shutdown_requested() || transactions.shutdown_started() {
             return Err("REMOTE_BUSY".into());
+        }
+        match &command {
+            Command::AudioEqualizer { revision } => return tauri::async_runtime::block_on(
+                crate::equalizer_commands::remote_enable_equalizer(app.clone(), revision.clone(), current)),
+            Command::AudioApplyPreset { revision } => return tauri::async_runtime::block_on(
+                crate::equalizer_commands::remote_edit_live_equalizer(
+                    app.clone(), revision.clone(), crate::equalizer_commands::RemoteLiveEqEdit::Apply(None), current)),
+            Command::AudioApplyDraft { revision, preset } => return tauri::async_runtime::block_on(
+                crate::equalizer_commands::remote_edit_live_equalizer(
+                    app.clone(), revision.clone(), crate::equalizer_commands::RemoteLiveEqEdit::Apply(Some(preset.clone())), current)),
+            Command::AudioCompare { revision, side, token } => return tauri::async_runtime::block_on(
+                crate::equalizer_commands::remote_edit_live_equalizer(
+                    app.clone(), revision.clone(), crate::equalizer_commands::RemoteLiveEqEdit::Compare { action: *side, token: token.clone() }, current)),
+            Command::AudioEquipmentPreset { revision, id, edit, reference } => return tauri::async_runtime::block_on(
+                crate::equalizer_commands::remote_edit_equipment_preset(
+                    app.clone(), revision.clone(), id.clone(), *edit, reference.clone(), current)),
+            Command::AudioPreset { revision, reference } => return tauri::async_runtime::block_on(
+                crate::equalizer_commands::remote_select_preset(app.clone(), revision.clone(), reference.clone(), current)),
+            Command::AudioPresetCreate { revision, name, source, preset } => return tauri::async_runtime::block_on(
+                crate::equalizer_commands::remote_create_preset(app.clone(), revision.clone(), name.clone(), source.clone(), preset.clone(), current)),
+            Command::AudioPresetUpdate { revision, id, preset } => return tauri::async_runtime::block_on(
+                crate::equalizer_commands::remote_update_preset(app.clone(), revision.clone(), id.clone(), preset.clone(), current)),
+            _ => {}
+        }
+        if let Command::ScreenLayout { layout, revision, intent } = &command {
+            return remote::authorized_effect(&current, || {
+                let media = app.state::<MediaState>();
+                let mut screen = media.screen.lock().map_err(|_| "REMOTE_BUSY")?;
+                screen.request(revision, || {
+                    app.emit_to("main", "remote-appliance-screen", (layout, revision, intent))
+                        .map_err(|_| "REMOTE_UNAVAILABLE".into())
+                })
+            });
         }
         transactions.operations.reject_playback()?;
         let audio = app.state::<AudioState>();
@@ -1527,8 +1621,10 @@ impl Backend for Adapter {
         if path == "/api/v1/library/capabilities" {
             let sources = self.library("/api/v1/library/sources", current.clone())?;
             let source_count = sources.get("items").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
+            let equipment = self.equipment();
             return Ok(serde_json::json!({
-                "serverName": "Sonante Desktop",
+                "serverName": equipment.display_name(),
+                "equipmentMode": equipment.mode_key(),
                 "desktopVersion": env!("CARGO_PKG_VERSION"),
                 "protocolVersion": remote::DISCOVERY_PROTOCOL_VERSION,
                 "features": {
@@ -1549,6 +1645,17 @@ impl Backend for Adapter {
             let route = snapshot.audio_route.as_ref();
             let route_snapshot = route.and_then(|projection| projection.route.as_ref());
             let confirmed = route_snapshot.and_then(|value| value.confirmed.as_ref());
+            let mode = confirmed.map(|value| match (value.access, value.processing) {
+                (_, crate::audio_route::AudioProcessing::Equalizer) => "equalizer",
+                (crate::audio_route::AudioAccess::Exclusive, _) => "direct",
+                _ => "shared",
+            });
+            let output_device = confirmed.and_then(|value| match &value.destination {
+                crate::audio_route::AudioDestination::Device(id) => crate::list_audio_devices()
+                    .into_iter().find(|device| &device.id == id).map(|device| clean(&device.name, 96)),
+                crate::audio_route::AudioDestination::SystemDefault => None,
+            });
+            let controls = crate::equalizer_commands::remote_audio_controls(&self.0).ok();
             let route_data = route.map(|projection| serde_json::json!({
                 "state": route_snapshot.map(|value| value.state),
                 "operation": projection.operation,
@@ -1575,6 +1682,9 @@ impl Backend for Adapter {
                 "inputFormat": playback.map(|value| clean(&value.audio_format, 100)),
                 "playbackOptions": playback.and_then(|value| value.options),
                 "route": route_data,
+                "mode": mode,
+                "outputDevice": output_device,
+                "controls": controls,
                 "dsp": dsp,
                 "signalPath": null,
                 "signalPathDetails": browse::signal_path(&snapshot)
@@ -2251,46 +2361,29 @@ fn path() -> std::path::PathBuf {
 fn status(app: &AppHandle) -> Result<remote::Status, String> {
     app.state::<remote::State>().status()
 }
-// Config publication never joins a worker while holding config/audio locks.
-// API admission reads the accepted flag immediately; cleanup then closes the port.
-pub(crate) fn beta_preference_changed(app: &AppHandle, previous: bool, next: bool) {
-    if crate::null_output_test_mode() {
-        return;
+fn load_preferences() -> Result<Option<remote::Preferences>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    if !path().try_exists().map_err(|_| "REMOTE_PREFERENCES")? {
+        return Ok(None);
     }
-    if !previous || next {
-        return;
+    crate::persistence::prepare_private_file_for_load(&path(), "remote-control.json")
+        .map_err(|_| "REMOTE_PREFERENCES")?;
+    let mut bytes = Vec::new();
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path())
+        .map_err(|_| "REMOTE_PREFERENCES")?
+        .take(4097)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "REMOTE_PREFERENCES")?;
+    if bytes.len() > 4096 {
+        return Err("REMOTE_PREFERENCES".into());
     }
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let result = (|| -> Result<(), String> {
-            let state = app.state::<remote::State>();
-            let _serial = state.operation.lock().map_err(|_| "REMOTE_BUSY")?;
-            // A newer accepted preference and explicit network enable supersede cleanup.
-            if configured(&app).is_ok() {
-                return Ok(());
-            }
-            let current = state.preferences()?;
-            let prefs = remote::Preferences {
-                enabled: false,
-                port: current.port,
-                instance_id: current.instance_id,
-            };
-            state.configure(prefs.clone(), Arc::new(Adapter(app.clone())))?;
-            crate::persistence::atomic_write_private(
-                &path(),
-                &serde_json::to_vec(&prefs).map_err(|_| "REMOTE_PREFERENCES")?,
-                "remote-control.json",
-            )
-            .map_err(|_| "REMOTE_PREFERENCES".to_string())
-        })();
-        if result.is_err() {
-            eprintln!("[Remote] disable=unavailable");
-        }
-    });
-}
-pub(crate) fn usage_mode_changed(app: &AppHandle) {
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || restore(&app));
+    let prefs = serde_json::from_slice::<remote::Preferences>(&bytes)
+        .map_err(|_| "REMOTE_PREFERENCES")?;
+    Ok(Some(prefs))
 }
 pub(crate) fn restore(app: &AppHandle) {
     if crate::null_output_test_mode() {
@@ -2301,46 +2394,21 @@ pub(crate) fn restore(app: &AppHandle) {
     if transactions.shutdown_requested() || transactions.shutdown_started() {
         return;
     }
-    // Repair a shutdown/crash between saving beta=false and asynchronous network
-    // cleanup: disabled beta must not restore an old durable grant on re-enable.
     let result = (|| -> Result<(), String> {
         let state = app.state::<remote::State>();
         let _serial = state.operation.lock().map_err(|_| "REMOTE_BUSY")?;
         if transactions.shutdown_requested() || transactions.shutdown_started() {
             return Ok(());
         }
-        if !app.state::<crate::ConfigState>().0.lock().map_err(|_| "REMOTE_BUSY")?.full_mode() {
-            state.suspend_under_operation();
-            return Ok(());
-        }
-        let beta_enabled = configured(app).is_ok();
-        use std::io::Read;
-        use std::os::unix::fs::OpenOptionsExt;
-        if !path().try_exists().map_err(|_| "REMOTE_PREFERENCES")? {
-            return Ok(());
-        }
-        crate::persistence::prepare_private_file_for_load(&path(), "remote-control.json")
-            .map_err(|_| "REMOTE_PREFERENCES")?;
-        let mut bytes = Vec::new();
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path())
-            .map_err(|_| "REMOTE_PREFERENCES")?
-            .take(4097)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "REMOTE_PREFERENCES")?;
-        if bytes.len() > 4096 {
-            return Err("REMOTE_PREFERENCES".into());
-        }
-        let mut prefs = serde_json::from_slice::<remote::Preferences>(&bytes)
-            .map_err(|_| "REMOTE_PREFERENCES")?;
-        if !beta_enabled {
-            prefs.enabled = false;
+        crate::admit_network_preferences(app)?;
+        configured(app)?;
+        let Some(prefs) = load_preferences()? else { return Ok(()); };
+        if !prefs.enabled {
+            return state.load_inactive_preferences(prefs);
         }
         state.configure(prefs.clone(), Arc::new(Adapter(app.clone())))?;
         let applied = state.preferences()?;
-        if !beta_enabled || applied.instance_id != prefs.instance_id {
+        if applied.instance_id != prefs.instance_id {
             crate::persistence::atomic_write_private(
                 &path(),
                 &serde_json::to_vec(&applied).map_err(|_| "REMOTE_PREFERENCES")?,
@@ -2382,27 +2450,21 @@ pub(crate) async fn set_remote_control(
         if transactions.shutdown_requested() || transactions.shutdown_started() {
             return Err("REMOTE_BUSY".into());
         }
+        crate::admit_network_preferences(&app)?;
         let previous = state.preferences()?;
         let next = remote::Preferences {
             enabled,
             port,
-            instance_id: previous.instance_id.clone(),
+            instance_id: load_preferences()?.and_then(|prefs| prefs.instance_id).or_else(|| previous.instance_id.clone()),
         };
         let backend = Arc::new(Adapter(app.clone()));
         if let Err(error) = state.configure(next, backend.clone()) {
-            let _ = state.configure(previous, backend);
+            let _ = if previous.enabled { state.configure(previous, backend) } else { state.load_inactive_preferences(previous) };
             return Err(error);
         }
         let next = state.preferences()?;
         if transactions.shutdown_requested() {
-            let _ = state.configure(
-                remote::Preferences {
-                    enabled: false,
-                    port,
-                    instance_id: next.instance_id.clone(),
-                },
-                backend,
-            );
+            state.suspend_under_operation();
             return Err("REMOTE_BUSY".into());
         }
         if crate::persistence::atomic_write_private(
@@ -2412,7 +2474,7 @@ pub(crate) async fn set_remote_control(
         )
         .is_err()
         {
-            let _ = state.configure(previous, backend);
+            let _ = if previous.enabled { state.configure(previous, backend) } else { state.load_inactive_preferences(previous) };
             return Err("REMOTE_PREFERENCES".into());
         }
         status(&app)
@@ -2965,6 +3027,17 @@ mod tests {
         assert!(!public(&value).volume_writable);
     }
     #[test]
+    fn remote_projection_exposes_only_allowlisted_dsd_consent_diagnostic() {
+        let mut value = status();
+        value.playback_error = Some(crate::audio::PlaybackDiagnostic::DsdConversionRequiresAuthorization);
+        let projected = public(&value);
+        assert!(!projected.available);
+        assert_eq!(projected.playback_error, Some(crate::audio::PlaybackDiagnostic::DsdConversionRequiresAuthorization));
+        let wire = serde_json::to_string(&projected).unwrap();
+        assert!(wire.contains("dsd_conversion_requires_authorization"));
+        assert!(!wire.contains("SONANTE_EQ_DSD_CONVERSION_NOT_AUTHORIZED"));
+    }
+    #[test]
     fn remote_artwork_accepts_only_bounded_raster_payloads_never_a_url_or_svg() {
         use base64::Engine;
         assert!(image("http://private/cover?token=private").is_none());
@@ -3038,4 +3111,29 @@ mod tests {
         assert!(!payload.contains("sqlite-track://") && !payload.contains("private/audio") && !payload.contains("fixture-server"));
         assert_eq!(index.entries.len(), 12);
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn remote_screen_revision_allows_one_request_until_appliance_confirms() {
+    let initial = remote::Screen { layout: Some(remote::ScreenLayout::Vu), revision: "first".into(), confirmation: None };
+    let mut state = ScreenState { confirmed: Some(initial), requested: false };
+    assert!(state.request("first", || Err("emit failed".into())).is_err());
+    assert!(state.request("first", || Ok(())).is_ok());
+    assert_eq!(state.confirmed.as_ref().unwrap().layout, Some(remote::ScreenLayout::Vu));
+    assert!(state.request("first", || panic!("duplicate must not emit")).is_err());
+    state = ScreenState {
+        confirmed: Some(remote::Screen { layout: Some(remote::ScreenLayout::Spectrum), revision: "second".into(), confirmation: None }),
+        requested: false,
+    };
+    let stale = state.request("first", || panic!("stale client must not emit")).unwrap_err();
+    assert_eq!(remote::public_error(&stale), "screen_changed");
+    assert_eq!(remote::public_error("QUEUE_EDIT_CHANGED"), "changed");
+    assert!(state.request("second", || Ok(())).is_ok());
+    state = ScreenState {
+        confirmed: Some(remote::Screen { layout: Some(remote::ScreenLayout::Lyrics), revision: "lyrics".into(), confirmation: None }),
+        requested: false,
+    };
+    assert_eq!(state.confirmed.as_ref().unwrap().layout, Some(remote::ScreenLayout::Lyrics));
 }

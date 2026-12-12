@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage the 0.8.2 runtime payload for a target without building or installing it."""
+"""Stage the release runtime payload for a target without building or installing it."""
 import argparse
 import hashlib
 import json
@@ -7,7 +7,9 @@ from pathlib import Path
 import shutil
 import stat
 
-PROFILES = Path(__file__).resolve().parents[1] / 'packaging/distribution-0.8.2'
+ROOT = Path(__file__).resolve().parents[1]
+VERSION = json.loads((ROOT / 'package.json').read_text())['version']
+PROFILES = ROOT / 'packaging' / f'distribution-{VERSION}'
 INSTALL_ROOT = Path('usr/lib/sonante/runtimes/v1')
 MACHINES = {'x86_64': 62, 'aarch64': 183}
 

@@ -5,6 +5,7 @@ internal data class DiscoveredServer(
     val advertisedId: String,
     val name: String,
     val endpoint: ServerEndpoint,
+    val mode: String? = null,
 )
 
 internal object DiscoveryAdvertisementParser {
@@ -18,6 +19,7 @@ internal object DiscoveryAdvertisementParser {
         fallbackName: String,
         addresses: List<String>,
         port: Int,
+        advertisedMode: String? = null,
     ): DiscoveredServer? {
         if (protocol != "1" || advertisedId == null || !advertisedIdPattern.matches(advertisedId)) {
             return null
@@ -30,8 +32,8 @@ internal object DiscoveryAdvertisementParser {
         val endpoint = ServerEndpoint.parse(address, port.toString()) ?: return null
         val name = KnownServerCodec.normalizeName(advertisedName.orEmpty())
             ?: KnownServerCodec.normalizeName(fallbackName)
-            ?: "Sonante Desktop"
-        return DiscoveredServer(serviceKey, advertisedId, name, endpoint)
+            ?: "Sonante"
+        return DiscoveredServer(serviceKey, advertisedId, name, endpoint, equipmentMode(advertisedMode))
     }
 }
 
@@ -53,7 +55,9 @@ internal class DiscoveryRegistry {
 
     fun hasServices(): Boolean = services.isNotEmpty()
 
-    fun containsEndpoint(endpoint: ServerEndpoint): Boolean = services.values.any { it.endpoint == endpoint }
+    fun detected(endpoint: ServerEndpoint): DiscoveredServer? = services.values.firstOrNull { it.endpoint == endpoint }
+
+    fun containsEndpoint(endpoint: ServerEndpoint): Boolean = detected(endpoint) != null
 
     fun snapshot(known: Collection<KnownServer>): List<DiscoveredServer> {
         val knownEndpoints = known.mapTo(mutableSetOf()) { it.endpoint }
@@ -89,4 +93,15 @@ internal class ServiceResolutionEpochs {
     fun isCurrent(serviceKey: String, revision: Int): Boolean = revisions[serviceKey] == revision
 
     fun clear() = revisions.clear()
+}
+
+internal fun equipmentMode(mode: String?): String? = when (mode) {
+    "desktop", "appliance" -> mode
+    else -> null
+}
+
+internal fun equipmentModeLabel(mode: String?): String? = when (mode) {
+    "desktop" -> "Desktop"
+    "appliance" -> "Appliance"
+    else -> null
 }

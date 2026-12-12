@@ -832,8 +832,8 @@ impl MpdSupervisor {
             && cfg.coordinated_audio_mode == Some(crate::config::CoordinatedAudioMode::Equalizer)
             && engine.supports_coordinated_eq()
         {
-            let dsd_policy = if cfg.dsd_to_pcm_authorized == Some(true) { "allow" } else { "reject" };
-            format!("{extra_options}\nsonante_eq_guard \"yes\"\nsonante_eq_dsd_policy \"{dsd_policy}\"\n")
+            // Selecting or restoring this guarded route opts into its PCM processing.
+            format!("{extra_options}\nsonante_eq_guard \"yes\"\nsonante_eq_dsd_policy \"allow\"\n")
         } else {
             extra_options.to_string()
         };

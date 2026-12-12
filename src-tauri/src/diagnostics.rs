@@ -145,6 +145,11 @@ fn mpd_error_shape(error: &str) -> MpdErrorShape {
     let clauses: Vec<_> = error.split("; ").collect();
     let class = if clauses
         .iter()
+        .any(|s| s.contains("SONANTE_EQ_DSD_CONVERSION_NOT_AUTHORIZED"))
+    {
+        "eq_dsd_conversion_not_authorized"
+    } else if clauses
+        .iter()
         .any(|s| s.starts_with("Failed to write to FIFO "))
     {
         "fifo_write"
@@ -165,7 +170,9 @@ fn mpd_error_shape(error: &str) -> MpdErrorShape {
     } else {
         "unclassified"
     };
-    let output_hint = if clauses
+    let output_hint = if class == "eq_dsd_conversion_not_authorized" {
+        "shared_eq_fifo"
+    } else if clauses
         .iter()
         .any(|s| s.starts_with("Failed to open \"Sonante Analyzer\" (fifo)"))
     {
@@ -612,12 +619,19 @@ mod tests {
             ("Failed to open \"Sonante Output\" (alsa); Failed to open ALSA device \"hw:private\": Invalid argument", "alsa_open", "main_alsa_named"),
             ("Failed to open \"Sonante Shared\" (alsa); Failed to open ALSA device \"default\": Device or resource busy", "alsa_open", "main_alsa_named"),
             ("Failed to open ALSA device \"hw:private\": Device or resource busy", "alsa_open", "alsa_unspecified"),
+            ("Failed to filter for \"Sonante Shared EQ\" (fifo): SONANTE_EQ_DSD_CONVERSION_NOT_AUTHORIZED", "eq_dsd_conversion_not_authorized", "shared_eq_fifo"),
             ("All audio outputs are disabled", "all_outputs_disabled", "unattributed"),
             ("Failed to decode /private/Sonante Analyzer fifo.flac", "decode", "unattributed"),
             ("Unexpected /private/Sonante Analyzer fifo", "unclassified", "unattributed"),
         ] {
             assert_eq!(mpd_error_shape(raw), MpdErrorShape { class, output_hint });
         }
+    }
+
+    #[test]
+    fn eq_dsd_consent_rejection_has_a_specific_safe_classification() {
+        assert_eq!(mpd_error_shape("Failed to filter for \"Sonante Shared EQ\" (fifo): SONANTE_EQ_DSD_CONVERSION_NOT_AUTHORIZED"),
+            MpdErrorShape { class: "eq_dsd_conversion_not_authorized", output_hint: "shared_eq_fifo" });
     }
 
     #[test]

@@ -1,6 +1,22 @@
 # Changelog
 
-## 0.8.2 — 2026-12-11
+## 0.8.3 — distribution preparation
+
+### User changes
+
+- Simplify preferences by retiring Simple and Full usage modes while keeping the Desktop and Appliance interfaces.
+- Discover and identify Sonante players in Remote. Browse with the new menu, customize Home shortcuts, and control the Appliance display independently.
+- Use Remote to select Equalizer presets, edit parametric filters, apply adjustments during playback, and compare reference and equalized sound.
+- Play native DSD input through the Equalizer with automatic conversion to PCM. Direct and Shared retain their own route policies.
+- Read synchronized or plain lyrics in the Appliance player, with a dedicated horizontal layout.
+- Recover the saved queue automatically when MPD becomes ready slowly, and improve compact Remote layouts and preset editor usability.
+
+### Internal changes
+
+- Separate development checks from official distribution and reuse qualified runtime inputs for the four Linux package profiles. Each 0.8.3 build requires its own reviewed receipt.
+- Preserve network service preferences during migration, with admission checks before starting listeners.
+
+## 0.8.2
 
 - Add coordinated Direct, Shared and Shared+EQ transitions, with clearer route feedback and recovery.
 - Expand the Appliance interface, Local library maintenance, source-aware navigation, Remote controls and Now Playing presentation.

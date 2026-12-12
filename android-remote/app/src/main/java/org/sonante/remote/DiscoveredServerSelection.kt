@@ -21,6 +21,7 @@ internal fun selectDiscoveredServer(
         name = existing?.name ?: discoveredName,
         endpoint = endpoint,
         advertisedInstanceId = candidate.advertisedId,
+        mode = candidate.mode,
     )
     val servers = if (existing == null) knownServers + selected else knownServers.map {
         if (it.id == existing.id) selected else it

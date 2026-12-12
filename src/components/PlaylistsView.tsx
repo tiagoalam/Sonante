@@ -1,6 +1,5 @@
 import type { AppConfig } from "../types/config";
 import { sourceLocatorEnabled } from "../utils/musicSources";
-import { fullModeEnabled } from "../utils/usageMode";
 import { deferredView } from "./deferredViews";
 const SmartPlaylists = deferredView<React.ComponentProps<typeof import("./SmartPlaylists").SmartPlaylists>>(() => import("./SmartPlaylists").then(module => ({ default: module.SmartPlaylists })));
 import { useTrackSelection } from "./TrackSelection";
@@ -298,7 +297,7 @@ export const PlaylistsView: React.FC<{ config: AppConfig; isPlaybackAvailable: b
             <p className="mt-0.5 text-xs text-[color:var(--theme-fg-muted,#888888)]">
               {selected
                 ? t("playlists.itemCount", { count: selected.items.length })
-                : t("playlists.count", { count: playlists.length + (fullModeEnabled(config) ? smartCount : 0) })}
+                : t("playlists.count", { count: playlists.length + smartCount })}
             </p>
           </div>
         </div>
@@ -338,7 +337,7 @@ export const PlaylistsView: React.FC<{ config: AppConfig; isPlaybackAvailable: b
       )}
 
       <div className="min-h-0 flex-1 overflow-y-auto p-8">
-        {fullModeEnabled(config) && !selected && <SmartPlaylists config={config} isPlaybackAvailable={isPlaybackAvailable} onCount={setSmartCount} onSelectionSaved={playlist => { setPlaylists(current => [...current, playlist]); setSelectedId(playlist.id); }} />}
+        {!selected && <SmartPlaylists config={config} isPlaybackAvailable={isPlaybackAvailable} onCount={setSmartCount} onSelectionSaved={playlist => { setPlaylists(current => [...current, playlist]); setSelectedId(playlist.id); }} />}
         {loading ? (
           <div className="flex h-full items-center justify-center text-[color:var(--theme-fg-muted,#777777)]">
             <LoaderCircle size={24} className="animate-spin" />

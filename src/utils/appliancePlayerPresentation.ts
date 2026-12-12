@@ -3,7 +3,7 @@ import type { SourceAudioFacts } from "../types/sourceAudio";
 import { parseReportedMpdFormat } from "./signalPath.ts";
 import { sourceAudioBadge } from "./sourceAudio.ts";
 
-export type AppliancePlayerView = "cover" | "vu" | "spectrum" | "technical";
+export type AppliancePlayerView = "cover" | "vu" | "spectrum" | "technical" | "lyrics";
 export const APPLIANCE_PLAYER_VIEW_KEY = "sonante.appliance.immersive-view";
 
 type ViewStorage = Pick<Storage, "getItem" | "setItem">;
@@ -16,7 +16,7 @@ function browserViewStorage(): ViewStorage | null {
 export function readAppliancePlayerView(storage: ViewStorage | null = browserViewStorage()): AppliancePlayerView {
   try {
     const value = storage?.getItem(APPLIANCE_PLAYER_VIEW_KEY);
-    return value === "vu" || value === "spectrum" || value === "technical" ? value : "cover";
+    return value === "vu" || value === "spectrum" || value === "technical" || value === "lyrics" ? value : "cover";
   } catch { return "cover"; }
 }
 

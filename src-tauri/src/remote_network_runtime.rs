@@ -40,7 +40,7 @@ pub(crate) struct Bindings {
     pub(crate) generation: u64,
     pub(crate) listeners: Vec<BoundListener>,
     pub(crate) addresses: Vec<Ipv4Addr>,
-    _discovery: Option<crate::remote_discovery::Advertiser>,
+    discovery: Option<crate::remote_discovery::Advertiser>,
 }
 
 impl Bindings {
@@ -48,10 +48,11 @@ impl Bindings {
         port: u16,
         instance_id: &str,
         advertise: bool,
+        equipment: &crate::remote::Equipment,
         generation: u64,
     ) -> io::Result<Self> {
         for attempt in 0..3 {
-            match Self::build_once(port, instance_id, advertise, generation) {
+            match Self::build_once(port, instance_id, advertise, equipment, generation) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock && attempt < 2 => {
                     thread::sleep(Duration::from_millis(30));
                 }
@@ -65,6 +66,7 @@ impl Bindings {
         port: u16,
         instance_id: &str,
         advertise: bool,
+        equipment: &crate::remote::Equipment,
         generation: u64,
     ) -> io::Result<Self> {
         let snapshot = linux_snapshot(generation)?;
@@ -108,7 +110,7 @@ impl Bindings {
             if lan_addresses.is_empty() {
                 None
             } else {
-                crate::remote_discovery::Advertiser::start(port, instance_id, lan_addresses).ok()
+                crate::remote_discovery::Advertiser::start(port, instance_id, lan_addresses, equipment).ok()
             }
         } else {
             None
@@ -118,8 +120,17 @@ impl Bindings {
             generation,
             listeners,
             addresses,
-            _discovery: discovery,
+            discovery: discovery,
         })
+    }
+
+    pub(crate) fn refresh_equipment(&self, port: u16, id: &str, equipment: &crate::remote::Equipment) {
+        if let Some(discovery) = &self.discovery {
+            let lan_addresses: Vec<_> = self.addresses.iter().copied().filter(|address| !address.is_loopback()).collect();
+            if discovery.update(port, id, &lan_addresses, equipment).is_err() {
+                eprintln!("[Remote] discovery_identity=unavailable");
+            }
+        }
     }
 
     #[cfg(test)]
@@ -156,7 +167,7 @@ impl Bindings {
                 interface,
             }],
             addresses: vec![bound_address],
-            _discovery: None,
+            discovery: None,
         })
     }
 }

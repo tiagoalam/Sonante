@@ -5,10 +5,10 @@ use serde::Deserialize;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
 #[serde(rename_all="snake_case")]
 pub(crate) enum Side { Reference, Equalized }
-#[derive(Clone,Copy,Debug,PartialEq,Eq,Deserialize)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Deserialize,Serialize)]
 #[serde(rename_all="snake_case")]
 pub(crate) enum Action { Reference, Equalized, Finish }
-#[derive(Clone,Debug,Serialize)]
+#[derive(Clone,Debug,PartialEq,Serialize)]
 pub(crate) struct Comparison {
  pub token:String,
  pub side:Side,

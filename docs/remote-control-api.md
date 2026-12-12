@@ -8,13 +8,7 @@ Library browsing and audio-reactive visualizers are outside this first phase.
 
 ## Enable and pair
 
-Enable and save **Preferences → General → Experimental features**, then reopen
-preferences and enable **Remote control**. Apply an unprivileged port (default
-8787). These are separate opt-ins; enabling experimental features alone does not
-start a network listener. Saving experimental features as disabled stops remote
-access, closes the listener, revokes paired devices and turns off its saved
-network preference. Open the displayed IPv4 address from a device
-on the same local network. Sonante must remain running.
+In 0.8.3, enable **Remote control** in Preferences and apply an unprivileged port (default 8787). Open the displayed IPv4 address from a device on the same trusted local network. Sonante must remain running.
 
 Generate a pairing code on the desktop. It lasts 120 seconds, permits one pairing,
 and closes after five incorrect guesses. The QR code contains the access URL and

@@ -14,7 +14,6 @@ interface Props {
 
 export const AboutModal: React.FC<Props> = ({ onClose, initialTab = "about" }) => {
   const { t } = useTranslation();
-  const [channelError, setChannelError] = useState(false);
   const [sponsorError, setSponsorError] = useState(false);
   const [activeTab, setActiveTab] = useState<AboutTab>(initialTab);
   const [installedVersion, setInstalledVersion] = useState("—");
@@ -92,10 +91,6 @@ export const AboutModal: React.FC<Props> = ({ onClose, initialTab = "about" }) =
     }
   };
 
-  const openChannel = async (url: string) => {
-    setChannelError(false);
-    try { await openUrl(url); } catch { setChannelError(true); }
-  };
   const openSponsor = async () => {
     setSponsorError(false);
     try { await openUrl("https://github.com/sponsors/tiagoalam"); } catch { setSponsorError(true); }
@@ -246,25 +241,6 @@ export const AboutModal: React.FC<Props> = ({ onClose, initialTab = "about" }) =
                     : t("updates.unavailable")}
             </p>}
             {updateOpenError && <p role="alert" className="mt-2 text-xs text-[color:var(--theme-fg-error,#f87171)]">{t("updates.releaseOpenError")}</p>}
-          </section>
-          <section className="p-4 rounded-xl bg-[var(--theme-surface-base,#131313)] border border-[color:var(--theme-border-soft,#222222)] space-y-3" aria-labelledby="about-testers-title">
-            <h3 id="about-testers-title" className="flex items-center gap-2 text-[11px] font-bold text-[color:var(--theme-fg-secondary,#CCCCCC)] uppercase tracking-wider">
-              <Heart size={15} className="text-[color:var(--theme-fg-accent,#E5A00D)] shrink-0" />
-              {t("about.testersTitle")}
-            </h3>
-            <p className="text-[11px] text-[color:var(--theme-fg-muted,#888888)] leading-relaxed">{t("about.testersDescription")}</p>
-            <div className="flex flex-wrap gap-2">
-              {[
-                { name: "Eduardo Monks", url: "https://www.youtube.com/@emmonks" },
-                { name: "Digão Reviews", url: "https://www.youtube.com/channel/UCeQ57U46cZQBMVDnKM3SbEg" },
-              ].map(({ name, url }) => (
-                <button key={url} type="button" onClick={() => void openChannel(url)}
-                  className="inline-flex items-center gap-2 rounded-lg border border-[color:var(--theme-border-soft,#2B2B2B)] px-3 py-2 text-[color:var(--theme-fg-accent,#E5A00D)] hover:bg-[var(--theme-surface-raised,#252525)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--theme-fg-accent,#E5A00D)] transition-colors cursor-pointer">
-                  {name}<ExternalLink size={12} aria-hidden="true" />
-                </button>
-              ))}
-            </div>
-            {channelError && <p role="alert" className="text-[11px] text-red-300">{t("about.channelOpenError")}</p>}
           </section>
           <LocalDiagnostics />
           <p className="text-[11px] text-[color:var(--theme-fg-muted,#888888)] leading-relaxed">

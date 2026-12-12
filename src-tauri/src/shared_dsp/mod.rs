@@ -628,18 +628,12 @@ impl State {
                             };
                             match result {
                                 Ok(active) => {
-                                    let mut current = snapshot_of(&status);
-                                    current.comparison=s.comparison_view();
-                                    if current.phase != Phase::Updating {
-                                        current.phase =
-                                            if active && transport.load(Ordering::Acquire) != 0 {
-                                                Phase::Active
-                                            } else {
-                                                Phase::Ready
-                                            };
-                                        current.verified = true;
-                                        set(&status, current);
-                                    }
+                                    let phase = if active && transport.load(Ordering::Acquire) != 0 {
+                                        Phase::Active
+                                    } else {
+                                        Phase::Ready
+                                    };
+                                    publish_health(&status, phase, s.comparison_view());
                                 }
                                 Err(error) => {
                                     fail_health_check(
@@ -856,6 +850,21 @@ fn set(status: &Mutex<Snapshot>, mut value: Snapshot) {
         *s = value;
     }
 }
+fn publish_health(status: &Mutex<Snapshot>, phase: Phase, comparison: Option<comparison::Comparison>) {
+    if let Ok(mut current) = status.lock() {
+        // A health tick with the same evidence must not invalidate a revision
+        // observed by a client between rendering the button and clicking it.
+        if current.phase != Phase::Updating
+            && (current.phase != phase || !current.verified || current.comparison != comparison)
+        {
+            current.phase = phase;
+            current.verified = true;
+            current.comparison = comparison;
+            current.revision = current.revision.saturating_add(1);
+        }
+    }
+}
+
 fn snapshot_of(status: &Mutex<Snapshot>) -> Snapshot {
     status.lock().map(|s| s.clone()).unwrap_or_default()
 }
@@ -1556,6 +1565,34 @@ fn camilla_stderr_diagnostic_keeps_only_allowlisted_markers() {
 
 #[cfg(test)]
 mod probe_tests;
+
+#[cfg(test)]
+#[test]
+fn dsp_health_ticks_only_change_revision_when_observed_state_changes() {
+    let status = Mutex::new(Snapshot {
+        phase: Phase::Active,
+        revision: 13,
+        verified: true,
+        ..Snapshot::default()
+    });
+    publish_health(&status, Phase::Active, None);
+    assert_eq!(snapshot_of(&status).revision, 13);
+    publish_health(&status, Phase::Ready, None);
+    assert_eq!(snapshot_of(&status).revision, 14);
+    let mut comparison = comparison::Comparison {
+        token: "cmp_1_1".into(),
+        side: comparison::Side::Reference,
+        source: crate::equalizer::flat_preset(),
+        effective_gain_db: -1.0,
+        interrupted: false,
+    };
+    publish_health(&status, Phase::Ready, Some(comparison.clone()));
+    publish_health(&status, Phase::Ready, Some(comparison.clone()));
+    assert_eq!(snapshot_of(&status).revision, 15);
+    comparison.interrupted = true;
+    publish_health(&status, Phase::Ready, Some(comparison));
+    assert_eq!(snapshot_of(&status).revision, 16);
+}
 
 #[cfg(test)]
 #[test]

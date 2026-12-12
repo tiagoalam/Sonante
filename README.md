@@ -18,7 +18,7 @@ A modern, open-source music player for enjoying your own albums, Plex and Navidr
 
 </div>
 
-**Sonante 0.8.2 is the latest stable release.** [Download the installers](https://github.com/tiagoalam/Sonante/releases/tag/v0.8.2) or use the link below for the latest stable release.
+**Sonante 0.8.3 is being prepared for distribution.** For published installers, use the latest stable GitHub release.
 
 ## More music. Less searching.
 
@@ -28,7 +28,7 @@ Browse your favorite artists, rediscover forgotten albums and spend more time li
 
 | Discover | Enjoy | Make it yours |
 | --- | --- | --- |
-| Explore albums, artists, decades and genres. | Build queues and playlists, save favorites and discover new combinations of music you already own. | Choose your themes, cover layouts, Now Playing views, and Simple or Full mode. |
+| Explore albums, artists, decades and genres. | Build queues and playlists, save favorites and discover new combinations of music you already own. | Choose your themes, cover layouts, and Now Playing views. |
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/tiagoalam/Sonante/gh-pages/assets/explore.webp" alt="Explore music in Sonante" width="48%" />
@@ -40,18 +40,18 @@ Browse your favorite artists, rediscover forgotten albums and spend more time li
 - **Bring your libraries together:** a persistent SQLite catalog for local folders and mounted shares, plus Plex and Navidrome.
 - **Rediscover your collection:** Explore, suggestions, albums, artists, genres and decades.
 - **Create your own listening experience:** queues, favorites, manual playlists and smart playlists.
-- **Customize your player:** Simple and Full modes, six themes, library layouts and immersive Now Playing screens.
+- **Customize your player:** Six themes, library layouts and immersive Now Playing screens.
 - **Look after your music:** local album diagnostics and reviewed FLAC metadata editing.
 - **Choose how to listen:** Shared and Direct audio-output options, EQ, audio-device selection and playback controls.
-- **Choose how to use Sonante:** switch between Desktop and Appliance interfaces, with Simple and Full usage modes.
-- **Control playback remotely:** opt in to Sonante Remote on a trusted local network; audio continues playing on the desktop.
+- **Choose how to use Sonante:** switch between Desktop and Appliance interfaces.
+- **Control playback remotely:** opt in to Sonante Remote on a trusted local network. In 0.8.3, customize Home, control the Appliance display independently, and adjust Equalizer presets during playback.
 - **Go further when you want:** online radio, Last.fm and ListenBrainz, and optional advanced features.
 
 Some features are specific to certain music sources or interface modes. [See all the details](docs/LINUX_GUIDE.md).
 
 ## Download Sonante
 
-The prepared 0.8.2 package set covers the Linux targets below. Until it is published, the automatic download link continues to serve the latest stable version, currently v0.7.4.
+The 0.8.3 distribution targets are listed below. The download link serves published stable installers.
 
 [**Get the latest release for Linux**](https://github.com/tiagoalam/Sonante/releases/latest)
 
@@ -62,7 +62,7 @@ The prepared 0.8.2 package set covers the Linux targets below. Until it is publi
 | Fedora 44 validation target · x86_64 | `.rpm` |
 | Arch Linux / Manjaro · x86_64 rolling releases | `.pkg.tar.zst` |
 
-Download the package that matches your distribution and install it using your package manager. Release assets include a checksum file. These are compatibility targets, not a claim that every derivative or device was tested. Each package passed dedicated automated build, installation and runtime checks. The public [build provenance record](release-preparation/BUILD-PROVENANCE.md) describes their validation scope and source commits. Native library and audio-session requirements still apply.
+Download the package that matches your distribution and install it using your package manager. Release assets include a checksum file. These are compatibility targets, not a claim that every derivative or device was tested. For the 0.8.2 packages, the public [build provenance record](release-preparation/BUILD-PROVENANCE.md) describes their validation scope and source commits. Native library and audio-session requirements still apply.
 
 **Windows is being developed** and does not have a desktop installer in this release.
 
@@ -74,19 +74,11 @@ Existing favorites are preserved, but a Local favorite without an exact safe mat
 
 [New to Sonante? Start here.](docs/GETTING_STARTED.md) · [Installation requirements](docs/LINUX_GUIDE.md#system-requirements) · [Sonante 0.8.2 release notes](release-preparation/RELEASE-NOTES-0.8.2.md)
 
-## A player that fits the way you listen
-
-**Simple mode** puts everyday listening first.
-
-**Full mode** opens more ways to explore your collection, build smart playlists and customize your experience. Advanced experimental features remain optional.
-
-Switch between modes without losing your music collection, playback state or saved preferences.
-
 ## Help shape Sonante
 
 Sonante is open source and actively evolving. If you try it, we'd like to know how it works with your distribution, music library and audio setup.
 
-[**Report a problem**](https://github.com/tiagoalam/Sonante/issues/new/choose) · [Release notes](RELEASE-NOTES.md) · [Full Linux documentation](docs/LINUX_GUIDE.md)
+[**Report a problem**](https://github.com/tiagoalam/Sonante/issues/new/choose) · [Changelog](CHANGELOG.md) · [Full Linux documentation](docs/LINUX_GUIDE.md)
 
 Please review logs and screenshots before posting them publicly, and remove any personal information or credentials.
 

@@ -79,7 +79,6 @@ test("SQLite settings lists the catalog source and delegates all management to S
 test("SQLite Settings exposes the source page and does not point Local management at folders.json or MPD", () => {
   const modal = readFileSync(new URL("../components/SettingsModal.tsx", import.meta.url), "utf8");
   const app = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
-  assert.match(modal, /disabledPages=\{fullModeEnabled\(config\) \? \[\] : \["experimental"\]\}/);
   assert.match(modal, /sqliteExperimental \? <SqliteSourcesSettings/);
   assert.match(modal, /onVerify=\{sourceId => onSqliteVerifySource/);
   assert.match(modal, /onRemove=\{sourceId => onSqliteRemoveSource/);

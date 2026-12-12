@@ -18,7 +18,8 @@ import distribution_packages as distribution
 
 legacy = importlib.import_module('complete-packages')
 ROOT = distribution.ROOT
-PROFILES = ROOT / 'packaging/distribution-0.8.2'
+# Reused runtime source and dependency pins, not an approval of a new build.
+INPUT_LEDGER = ROOT / 'packaging/distribution-0.8.2/REDISTRIBUTION-02-RECEIPTS-DRAFT.json'
 APP_LIMIT = {'deb-arm64': '2.39', 'deb-amd64': '2.35',
              'rpm-x86_64': '2.35', 'arch-x86_64': '2.43'}
 
@@ -280,7 +281,7 @@ def reviewed_deb_dependencies(target, inputs, reviewed):
 
 
 def provision_deb(target, inputs):
-    ledger = json.loads((PROFILES / 'REDISTRIBUTION-02-RECEIPTS-DRAFT.json').read_text())
+    ledger = json.loads(INPUT_LEDGER.read_text())
     depends = reviewed_deb_dependencies(target, inputs, ledger['targets'][target])
     def inventory():
         result = legacy.run('dpkg-query', '-W', '-f=${binary:Package}\t${Version}\n')
@@ -298,13 +299,13 @@ def provision_deb(target, inputs):
 def stage_inputs(target, inputs, output):
     arch, profile = distribution.TARGETS[target]
     descriptor, manifest = distribution.runtime.descriptor(arch, profile)
-    ledger = json.loads((PROFILES / 'REDISTRIBUTION-02-RECEIPTS-DRAFT.json').read_text())
+    ledger = json.loads(INPUT_LEDGER.read_text())
     reviewed = ledger['targets'][target]
     output.mkdir()
     materials = output / 'materials'
     materials.mkdir()
     receipt = {
-        'schema': 1, 'target': target, 'manifest_sha256': hashlib.sha256(descriptor).hexdigest(),
+        'schema': 1, 'version': distribution.VERSION, 'target': target, 'manifest_sha256': hashlib.sha256(descriptor).hexdigest(),
         'binaries': manifest['binaries'],
         'materials': reviewed['materials'], 'source_archives': reviewed['source_archives'],
         'notices': reviewed['notices'],
@@ -417,7 +418,7 @@ def prepare(target, inputs, output, app, probe, commit):
         'application': copy_build_output(app, app_copy, 'application'),
         'probe': copy_build_output(probe, probe_copy, 'probe'),
     }
-    receipt.update(application_sha256=copies['application']['sha256'],
+    receipt.update(receipt_kind='phase-a-build', application_sha256=copies['application']['sha256'],
                    probe_sha256=copies['probe']['sha256'], source_commit=commit,
                    build_output_copies=copies)
     dynamic = legacy.run('readelf', '-dW', app_copy)
@@ -442,6 +443,8 @@ def verify(target, candidate, source_commit):
     receipt = json.loads((candidate / 'materials/receipt.json').read_text())
     if receipt['target'] != target or receipt['source_commit'] != source_commit:
         raise ValueError('Candidate source or target mismatch')
+    if receipt.get('version') != distribution.VERSION or receipt.get('receipt_kind') != 'phase-a-build':
+        raise ValueError('Candidate build receipt version or kind mismatch')
     copies = receipt.get('build_output_copies')
     if not isinstance(copies, dict):
         raise ValueError('Candidate build output copy diagnostics missing')

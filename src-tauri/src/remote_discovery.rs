@@ -13,7 +13,7 @@ use std::{
 
 const SERVICE_TYPE: &str = "_sonante._tcp.local.";
 
-fn descriptor(port: u16, instance_id: &str, addresses: &[Ipv4Addr]) -> Result<ServiceInfo, ()> {
+fn descriptor(port: u16, instance_id: &str, addresses: &[Ipv4Addr], equipment: &crate::remote::Equipment) -> Result<ServiceInfo, ()> {
     if port < 1024
         || instance_id.len() != 32
         || !instance_id
@@ -29,7 +29,8 @@ fn descriptor(port: u16, instance_id: &str, addresses: &[Ipv4Addr]) -> Result<Se
     let properties = [
         ("protocol", DISCOVERY_PROTOCOL_VERSION),
         ("instance_id", instance_id),
-        ("name", "Sonante Desktop"),
+        ("name", equipment.display_name()),
+        ("mode", equipment.mode_key()),
     ];
     let ips = addresses
         .iter()
@@ -69,8 +70,9 @@ impl Advertiser {
         port: u16,
         instance_id: &str,
         addresses: Vec<Ipv4Addr>,
+        equipment: &crate::remote::Equipment,
     ) -> Result<Self, ()> {
-        let service = descriptor(port, instance_id, &addresses)?;
+        let service = descriptor(port, instance_id, &addresses, equipment)?;
         let fullname = service.get_fullname().to_owned();
         let daemon = ServiceDaemon::new().map_err(|_| ())?;
         let _ = daemon.disable_interface(IfKind::IPv6);
@@ -109,6 +111,11 @@ impl Advertiser {
         })
     }
 
+    pub(crate) fn update(&self, port: u16, instance_id: &str, addresses: &[Ipv4Addr], equipment: &crate::remote::Equipment) -> Result<(), ()> {
+        let service = descriptor(port, instance_id, addresses, equipment)?;
+        self.daemon.as_ref().ok_or(())?.register(service).map_err(|_| ())
+    }
+
     pub(crate) fn shutdown(mut self) {
         self.stop();
     }
@@ -144,23 +151,39 @@ mod tests {
     fn descriptor_advertises_only_public_connection_metadata() {
         let id = "0123456789abcdef0123456789abcdef";
         let address = Ipv4Addr::new(192, 168, 50, 10);
-        let service = descriptor(8787, id, &[address]).unwrap();
+        let service = descriptor(8787, id, &[address], &crate::remote::Equipment::default()).unwrap();
         assert_eq!(service.get_type(), SERVICE_TYPE);
         assert_eq!(service.get_port(), 8787);
         assert_eq!(service.get_property_val_str("protocol"), Some("1"));
         assert_eq!(service.get_property_val_str("instance_id"), Some(id));
-        assert_eq!(service.get_property_val_str("name"), Some("Sonante Desktop"));
-        assert_eq!(service.get_properties().len(), 3);
+        assert_eq!(service.get_property_val_str("name"), Some("Sonante"));
+        assert_eq!(service.get_properties().len(), 4);
         assert!(service.get_hostname().contains(id));
         assert_eq!(service.get_addresses_v4(), [address].iter().collect());
         assert!(!service.is_addr_auto());
     }
 
     #[test]
+    fn descriptor_rename_keeps_dns_identity_and_advertises_appliance() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let addresses = [Ipv4Addr::new(192, 168, 50, 10)];
+        let original = descriptor(8787, id, &addresses, &crate::remote::Equipment::default()).unwrap();
+        let renamed = descriptor(8787, id, &addresses, &crate::remote::Equipment {
+            name: Some("Sonante — Sala".into()),
+            mode: Some(crate::remote::InterfaceMode::Appliance),
+        }).unwrap();
+        assert_eq!(original.get_fullname(), renamed.get_fullname());
+        assert_eq!(original.get_hostname(), renamed.get_hostname());
+        assert_eq!(renamed.get_property_val_str("instance_id"), Some(id));
+        assert_eq!(renamed.get_property_val_str("name"), Some("Sonante — Sala"));
+        assert_eq!(renamed.get_property_val_str("mode"), Some("appliance"));
+    }
+
+    #[test]
     fn descriptor_rejects_invalid_identity_or_port() {
-        assert!(descriptor(8787, "not-a-server-id", &[Ipv4Addr::new(192, 168, 1, 2)]).is_err());
-        assert!(descriptor(80, "0123456789abcdef0123456789abcdef", &[Ipv4Addr::new(192, 168, 1, 2)]).is_err());
-        assert!(descriptor(8787, "0123456789abcdef0123456789abcdef", &[]).is_err());
-        assert!(descriptor(8787, "0123456789abcdef0123456789abcdef", &[Ipv4Addr::new(203, 0, 113, 2)]).is_err());
+        assert!(descriptor(8787, "not-a-server-id", &[Ipv4Addr::new(192, 168, 1, 2)], &crate::remote::Equipment::default()).is_err());
+        assert!(descriptor(80, "0123456789abcdef0123456789abcdef", &[Ipv4Addr::new(192, 168, 1, 2)], &crate::remote::Equipment::default()).is_err());
+        assert!(descriptor(8787, "0123456789abcdef0123456789abcdef", &[], &crate::remote::Equipment::default()).is_err());
+        assert!(descriptor(8787, "0123456789abcdef0123456789abcdef", &[Ipv4Addr::new(203, 0, 113, 2)], &crate::remote::Equipment::default()).is_err());
     }
 }

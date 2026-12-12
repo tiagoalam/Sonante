@@ -595,17 +595,6 @@ test("Navidrome-only setup waits for a saved connection and saves the actual sou
 });
 
 
-test("wizard summary offers one opt-in for both beta tools and persists the chosen value",async()=>{
- for(const enabled of [true,false]){
-  const f=audioWizard();selectSources(f,true,false);next(f);
-  const option=find(f.tree,node=>node.type?.name==='ExperimentalFeaturesSetting');assert.equal(option.props.enabled,false);option.props.onChange(enabled);f.render();
-  await button(f,'wizard.start').props.onClick();assert.equal(f.calls.saves.length,1);assert.equal(f.calls.saves[0].experimental_features,enabled);assert.equal(f.calls.finished[0].experimental_features,enabled);assert.equal(f.calls.saves[0].first_run,false);f.dispose();
- }
-});
-test("reopening the wizard preserves a previously selected experimental preference",async()=>{
- const f=audioWizard({config:{...base,first_run:false,sources:{local:true,plex:false,navidrome:false},experimental_features:true},onCancel:()=>{}});next(f);next(f);
- const option=find(f.tree,node=>node.type?.name==='ExperimentalFeaturesSetting');assert.equal(option.props.enabled,true);f.dispose();
-});
 
 
 test("failed completion exposes the existing safe report before Settings is available", async () => {
@@ -623,14 +612,15 @@ test("failed completion exposes the existing safe report before Settings is avai
   assert.doesNotMatch(text(f.tree), /private|token|SECRET/);
 });
 
-test('wizard can choose Simple while retaining both audio routes and a previously saved beta opt-in', async () => {
- for(const audio_output_type of ['alsa','pipewire']){
-  const f=audioWizard({config:{...base,audio_output_type,experimental_features:true}});selectSources(f,true,false);next(f);
-  const option=find(f.tree,node=>node.type?.name==='UsageModeSetting');option.props.onChange('simple');f.render();
-  assert.equal(nodes(f.tree).some(node=>node.type?.name==='ExperimentalFeaturesSetting'),false);
+test("onboarding saves either audio route without presenting the retired selectors", async () => {
+ for (const audio_output_type of ['alsa', 'pipewire']) {
+  const f = audioWizard({config:{...base,audio_output_type}});
+  selectSources(f,true,false); next(f);
+  assert.equal(nodes(f.tree).some(node => ['UsageModeSetting','ExperimentalFeaturesSetting'].includes(node.type?.name)), false);
   await button(f,'wizard.start').props.onClick();
-  assert.equal(f.calls.saves.length,1);assert.equal(f.calls.saves[0].usage_mode,'simple');
-  assert.equal(f.calls.saves[0].audio_output_type,audio_output_type);assert.equal(f.calls.saves[0].experimental_features,true);
-  assert.equal(f.calls.finished[0].usage_mode,'simple');f.dispose();
+  assert.equal(f.calls.saves.length,1);
+  assert.equal(f.calls.saves[0].audio_output_type,audio_output_type);
+  assert.equal(f.calls.finished[0].first_run,false);
+  f.dispose();
  }
 });

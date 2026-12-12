@@ -97,7 +97,7 @@ export interface VolumeStatus {
 }
 
 export interface PlaybackDiagnostic {
-  code: "output_busy" | "output_unavailable" | "playback_error" | "queue_uncertain" | "persistence_failed" | "format_unsupported";
+  code: "output_busy" | "output_unavailable" | "playback_error" | "queue_uncertain" | "persistence_failed" | "format_unsupported" | "dop_unsupported" | "dsd_conversion_requires_authorization";
 }
 
 export interface PlaybackOptions {

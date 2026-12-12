@@ -31,9 +31,6 @@ import { audioService } from "../services/audio";
 import { configService } from "../services/config";
 import { plexService } from "../services/plex";
 import { AudioModeSelector } from "./AudioModeSelector";
-import { UsageModeSetting } from "./UsageModeSetting";
-import { fullModeEnabled } from "../utils/usageMode";
-import { ExperimentalFeaturesSetting } from "./ExperimentalFeatures";
 import { AppearanceSetting } from "./AppearanceSetting";
 import { createDeviceAvailabilityQuery, shouldCheckContextualDevice, type AvailabilityQueryState } from "../utils/deviceAvailability";
 import { interpretLegacyAudioRoute } from "../utils/audioRoute.ts";
@@ -719,8 +716,6 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
                   <span>{t(useNavidrome && navidromeReady ? 'sources.connectionSaved' : 'wizard.disabled')}</span>
                 </div>
               </div>
-              <UsageModeSetting value={config.usage_mode} disabled={isFinishing || connectionBusy} onChange={usage_mode => setConfig({ ...config, usage_mode })} />
-              {fullModeEnabled(config) && <ExperimentalFeaturesSetting enabled={config.experimental_features === true} disabled={isFinishing || connectionBusy} onChange={enabled => setConfig({ ...config, experimental_features: enabled })} />}
             </div>
           )}
 

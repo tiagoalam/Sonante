@@ -71,6 +71,8 @@ fn is_full_mode(value: &UsageMode) -> bool { *value == UsageMode::Full }
 pub struct AppConfig {
     #[serde(default, skip_serializing_if = "is_full_mode")]
     pub usage_mode: UsageMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equipment_name: Option<String>,
     // Omission preserves the serialized shape of legacy recovery fingerprints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sources: Option<EnabledSources>,
@@ -150,6 +152,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             usage_mode: UsageMode::Full,
+            equipment_name: None,
             first_run: true,
             sources: None,
             experimental_features: false,
@@ -176,9 +179,6 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub(crate) fn full_mode(&self) -> bool { self.usage_mode == UsageMode::Full }
-    pub(crate) fn experimental_features_enabled(&self) -> bool {
-        self.full_mode() && self.experimental_features && !self.first_run
-    }
 
     pub(crate) fn direct_context(&self) -> Option<DirectVolumeChoice> {
         (crate::audio_route::interpret_legacy_route(&self.audio_output_type, &self.alsa_device).route.access
@@ -302,8 +302,6 @@ mod tests {
         for route in ["pipewire", "alsa"] {
             let mut full = legacy.clone(); full.audio_output_type = route.into(); full.experimental_features = true;
             let mut simple = full.clone(); simple.usage_mode = UsageMode::Simple;
-            assert!(full.experimental_features_enabled());
-            assert!(!simple.experimental_features_enabled());
             assert!(simple.experimental_features);
             assert!(!crate::route_save_resume_requested(&full, &simple));
             let decoded: AppConfig = serde_json::from_slice(&serde_json::to_vec(&simple).unwrap()).unwrap();
@@ -357,7 +355,6 @@ mod tests {
         let legacy: AppConfig = serde_json::from_str(LEGACY_CONFIG).unwrap();
         assert!(!legacy.experimental_features);
         assert!(!AppConfig::default().experimental_features);
-        assert!(!AppConfig::default().experimental_features_enabled());
         let original = serde_json::to_vec(&legacy).unwrap();
         assert!(!String::from_utf8_lossy(&original).contains("experimental_features"));
         let mut enabled = legacy.clone(); enabled.experimental_features = true;

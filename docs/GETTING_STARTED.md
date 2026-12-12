@@ -4,7 +4,7 @@ Welcome to Sonante! This guide covers the basics so you can get from installatio
 
 ## 1. Download Sonante
 
-Sonante 0.8.2 is prepared for **Linux x86_64 and ARM64**. It is not published yet; the latest public stable version remains v0.7.4. Windows is in development.
+Sonante 0.8.3 is being prepared for **Linux x86_64 and ARM64**. Use the latest stable release page for published installers.
 
 Visit the [latest release](https://github.com/tiagoalam/Sonante/releases/latest) and download the package for your distribution:
 
@@ -17,7 +17,7 @@ Visit the [latest release](https://github.com/tiagoalam/Sonante/releases/latest)
 
 Install it with your system's package manager, then open **Sonante** from the application menu.
 
-The prepared packages passed automated installation and runtime checks for their target distributions. Compatible derivatives may work, but every distribution version and device has not been tested. Check the [system requirements](LINUX_GUIDE.md#system-requirements) before installing. An AppImage isn't available.
+The 0.8.2 packages passed automated installation and runtime checks for their target distributions. Compatible derivatives may work, but every distribution version and device has not been tested. Check the [system requirements](LINUX_GUIDE.md#system-requirements) before installing. An AppImage isn't available.
 
 ## 2. Tell Sonante where your music lives
 
@@ -47,12 +47,7 @@ Add tracks to your queue or create a playlist when you want to save a selection.
 
 ## 5. Make it yours
 
-Choose between two interface modes:
-
-- **Simple:** the everyday listening essentials.
-- **Full:** more ways to explore, organize and customize your experience.
-
-You can switch between the Desktop and Appliance interfaces, separately from Simple and Full usage modes. You can also change themes, album layouts and the Now Playing display. The optional Sonante Remote controls the desktop player over a trusted local network; it does not stream audio.
+In 0.8.3, choose Desktop for a conventional window or Appliance for a larger player that you can operate at a distance. Appliance also offers a Lyrics view. Enable Sonante Remote explicitly to pair from a trusted local network. The browser controls the player while audio stays on the Sonante device.
 
 ## Need help?
 

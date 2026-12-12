@@ -1,0 +1,146 @@
+{
+  "schema": 1,
+  "release": "0.8.3",
+  "build_commit": "bfe4f4ae2a6cf81a6ce61f3020e93e174c4057fe",
+  "packaging_commit": "3aeeae557ca0d715107db5e3bf9518cc0642c1ce",
+  "targets": {
+    "deb-amd64": {
+      "package": {
+        "filename": "sonante_0.8.3-1_amd64.deb",
+        "size_bytes": 96837408,
+        "sha256": "4643a74d4ec122ef1a464207081c533fcf4a57353c2a61e06c068101dfb0e5ed"
+      },
+      "receipt_filename": "BUILD-RECEIPT-deb-amd64.json",
+      "receipt_sha256": "5168d05ed8ac08129e395e471975a4fda5ac58cdee55251514b7fc90e735dc06",
+      "sources_and_notices": {
+        "sonante-0.8.2-runtime-sources.tar.zst": "a05898e2abb647b3977a80ea4d49b61f8bfff53f6c5b3445fb4fb53c30239538",
+        "sonante-runtime-third-party-copyrights.txt": "5d5dfc1147671f5259056d6c31e822da673c141c3976d18a30efd40c28156d98"
+      },
+      "build_image": "ghcr.io/tiagoalam/sonante-jammy-amd64-build@sha256:6f59317ec76e14c2baa5a41045bcfaba535ff8f21bbff9b7557462237f800ef5",
+      "installation_image": "ghcr.io/tiagoalam/sonante-jammy-amd64-deb-test@sha256:46875e8724e781b77b9eb119ca228fe0a59f4c2f71e1d8e717d96888c8a92f75",
+      "application_sha256": "fe6f05bb0be968c82bd6ddafd8a221f88da945f6843c5c22d6c89dc3dc2442f1",
+      "probe_sha256": "295a1dd7a92343d047411300b2540ae5a4a3abfeb8970c9c835b67df2b49af5a",
+      "manifest_sha256": "59c3c4158331cdd13a54a4963b4659249d3c66b6546df710554773346e33d0c6",
+      "binaries": {
+        "camilladsp": "820dc36491dfffb6ccf02afe1b804add6968095bf5e649918c5d523fdabfeb85",
+        "mpd-direct": "63b9906909ee2781860c2f8acbe29b527351a28d22bed89065ba942447efdacc",
+        "mpd-eq": "55da6c03c4907261815ed40046a195be5e847e9a068bcdc6ff97d6443b0bac74"
+      },
+      "phase_a": {
+        "run_id": 48973276693,
+        "artifact_id": 16617186280,
+        "artifact_digest": "sha256:c506a317b3ba514a9c30ce5bb9f9900ffa78de0722c2189e41aa8974a408516b",
+        "candidate_tar_sha256": "31666784795cbc3e6c253e280d61132af32b9280f2e1e18a4d93adc64a468a89"
+      },
+      "phase_b": {
+        "run_id": 48979168004,
+        "artifact_id": 16618626956,
+        "artifact_digest": "sha256:a74bc7bffb7a73e3d8b9ffdf634c44cebe0e170be0c7e4dbedc1095ceca10ce3"
+      }
+    },
+    "deb-arm64": {
+      "package": {
+        "filename": "sonante_0.8.3-1_arm64.deb",
+        "size_bytes": 44030144,
+        "sha256": "328772f4fde3f72c469080825ede356e9c5d51ed1e847c60784a4b2637db302b"
+      },
+      "receipt_filename": "BUILD-RECEIPT-deb-arm64.json",
+      "receipt_sha256": "1dd3698022510da76970960695131031108c94a30e72a559a66d7d2fa1e3980d",
+      "sources_and_notices": {
+        "sonante-0.8.2-runtime-sources.tar.zst": "a05898e2abb647b3977a80ea4d49b61f8bfff53f6c5b3445fb4fb53c30239538",
+        "sonante-runtime-third-party-copyrights.txt": "5d5dfc1147671f5259056d6c31e822da673c141c3976d18a30efd40c28156d98"
+      },
+      "build_image": "ghcr.io/tiagoalam/sonante-deb-arm64-build@sha256:7b8b05849d6520a6c6f5beead968a492512ef8af930b4fe4679c7e927e78cce9",
+      "installation_image": "ghcr.io/tiagoalam/sonante-deb-arm64-test@sha256:7d0399d2c387d6b4153530a189f6670a4d1d95910b417b390b9714887a3057bb",
+      "application_sha256": "72c6437bfdd3d3c1526a1f1bf40a9d116ead8a84910338de40c9044ba4dcb716",
+      "probe_sha256": "3e8044af9df27e73d7e3743448107993e34598d055a1fb1d901b36443f9d7b60",
+      "manifest_sha256": "99956a01a0ca549fbce8360ea452d273eb18204c656c489535930d01cfe6978d",
+      "binaries": {
+        "camilladsp": "9ef7245210ed3155afa06754f97aff15be56b8f53d15e4381a9a9fb47291c488",
+        "mpd-direct": "4a9c83261d16d97823c37cf1dfc5fdac42137e77b18947d9dc410ec2db110c5a",
+        "mpd-eq": "6dffe4d120833581ff0b5a4ec14019a60c0b43c725a209b6c7bd4e70ad6e6019"
+      },
+      "phase_a": {
+        "run_id": 48975687618,
+        "artifact_id": 16617713944,
+        "artifact_digest": "sha256:6409fb9c888db5aae12d2b742e9d787fdaa3f5634033d072d7b25e85e6e6ddbf",
+        "candidate_tar_sha256": "e149073b79e8c059224350304ca9344d9af546c981fe5cf4722d9b402f457814"
+      },
+      "phase_b": {
+        "run_id": 48979170814,
+        "artifact_id": 16619137021,
+        "artifact_digest": "sha256:d8d80eec59a73956d480c915b62eb5847b476ddb1f24cd8f934b2a597289459e"
+      }
+    },
+    "arch-x86_64": {
+      "package": {
+        "filename": "sonante-0.8.3-1-x86_64.pkg.tar.zst",
+        "size_bytes": 109493293,
+        "sha256": "d559fa5ba7f95db8cae099150adf44f3c5f3e853aea44db145b3f8a8f3738d8c"
+      },
+      "receipt_filename": "BUILD-RECEIPT-arch-x86_64.json",
+      "receipt_sha256": "4420007036532856d5f8f94d7f998bbaef08a4ea662ab250139ae7b7e132a4ab",
+      "sources_and_notices": {
+        "sonante-0.8.2-runtime-sources.tar.zst": "a05898e2abb647b3977a80ea4d49b61f8bfff53f6c5b3445fb4fb53c30239538",
+        "sonante-runtime-third-party-copyrights.txt": "5d5dfc1147671f5259056d6c31e822da673c141c3976d18a30efd40c28156d98"
+      },
+      "build_image": "ghcr.io/tiagoalam/sonante-arch-x86_64-build@sha256:e18c9e79b36c32410cfd8e29155ae513dc27e498667e9a93027e4509c1a5fd31",
+      "installation_image": "ghcr.io/tiagoalam/sonante-arch-x86_64-test@sha256:03ee20ac9997a863a29615039915ca7a7e05460fee384d8477f4ab0953bef1b0",
+      "application_sha256": "05ba1189b0b5e0bce56cb587dc0c80f5507f6921e2ee04afe8e2bcb568611c1a",
+      "probe_sha256": "f9c2843a4a53d51158667c46ad39bcf825d4f7e0597131f1e8d6296dfb5aa139",
+      "manifest_sha256": "4a1ade72cbb4bb83193d2aaac56b82b85fb5c6c2d3342fea5c439b4363c92918",
+      "binaries": {
+        "camilladsp": "820dc36491dfffb6ccf02afe1b804add6968095bf5e649918c5d523fdabfeb85",
+        "mpd-direct": "63b9906909ee2781860c2f8acbe29b527351a28d22bed89065ba942447efdacc",
+        "mpd-eq": "55da6c03c4907261815ed40046a195be5e847e9a068bcdc6ff97d6443b0bac74"
+      },
+      "phase_a": {
+        "run_id": 48975711518,
+        "artifact_id": 16618351007,
+        "artifact_digest": "sha256:fec62d9463315d3fcc70d9e1f8cfbc312610db6c8b28678a19465f85344da5a1",
+        "candidate_tar_sha256": "f9c240b78fa10ddfb25a78fea1736b7257b68a8984d87fadc4392f30fe60bc81"
+      },
+      "phase_b": {
+        "run_id": 48979173749,
+        "artifact_id": 16618912453,
+        "artifact_digest": "sha256:9e95d10d3dc416a26d3c06f370246566711256f823e39ccb46279777c1c5ad2d"
+      }
+    },
+    "rpm-x86_64": {
+      "package": {
+        "filename": "sonante-0.8.3-1.x86_64.rpm",
+        "size_bytes": 88303829,
+        "sha256": "e15da4ae01776e45954c6639a588e1ec30ad3a7e053d5ee3c79069d30a9651b5"
+      },
+      "receipt_filename": "BUILD-RECEIPT-rpm-x86_64.json",
+      "receipt_sha256": "70e862f626665a89c62c1c65efdc9f9d4054df166519d03afc66a102715faa40",
+      "sources_and_notices": {
+        "fedora-compat-source-materials-20261020.3.tar.zst": "b6ed25e1c11614ab5e07c3112710f9309a1ad211a321d05220dc18c187880533",
+        "sonante-0.8.2-runtime-sources.tar.zst": "a05898e2abb647b3977a80ea4d49b61f8bfff53f6c5b3445fb4fb53c30239538",
+        "sonante-bzip2-copyright.txt": "832ed535ff3c3d025a8d2348eb1b697b89addcf2eaadbc17650262040b9145e2",
+        "sonante-runtime-third-party-copyrights.txt": "5d5dfc1147671f5259056d6c31e822da673c141c3976d18a30efd40c28156d98"
+      },
+      "build_image": "ghcr.io/tiagoalam/sonante-jammy-amd64-build@sha256:6f59317ec76e14c2baa5a41045bcfaba535ff8f21bbff9b7557462237f800ef5",
+      "installation_image": "ghcr.io/tiagoalam/sonante-jammy-amd64-rpm-test@sha256:f3d91b932eaa1133feb1d5b1840ab68df908dc1ce380cbf5b62659b74cc65671",
+      "application_sha256": "c734264a67a02e166957b00835dc4ee26b31d55fdfd4654af520a65c2f75e278",
+      "probe_sha256": "75818a80dfd68df943d80117fbc1f3f2c6d25f39342075fbe1d1cbcd64ac7790",
+      "manifest_sha256": "9efc6ab7a92e7250657bb4864e290f9f84cc504bd6ec261eab96ded55556c027",
+      "binaries": {
+        "camilladsp": "820dc36491dfffb6ccf02afe1b804add6968095bf5e649918c5d523fdabfeb85",
+        "mpd-direct": "63b9906909ee2781860c2f8acbe29b527351a28d22bed89065ba942447efdacc",
+        "mpd-eq": "55da6c03c4907261815ed40046a195be5e847e9a068bcdc6ff97d6443b0bac74"
+      },
+      "phase_a": {
+        "run_id": 48975727300,
+        "artifact_id": 16617264725,
+        "artifact_digest": "sha256:2dabcbab9b54f4bc7234678ad6da34df5816bcbb5a4b9dd08c8f611ea3990aaa",
+        "candidate_tar_sha256": "c1f435192a8c901caee70c56fe83525f75a708b5f14dbdbfdff1e0deb57d497a"
+      },
+      "phase_b": {
+        "run_id": 48979176531,
+        "artifact_id": 16618796808,
+        "artifact_digest": "sha256:2faaed614a0c0e9510b2b01e83064f910176304d7082d19824d6dd3a06d90672"
+      }
+    }
+  }
+}

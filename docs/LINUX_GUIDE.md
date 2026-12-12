@@ -24,18 +24,13 @@ Sonante is a desktop music player built for people who want to **listen to, navi
 
 Sonante is designed for substantial, imperfect real-world libraries: multiple storage locations, multi-disc albums, CUE-based albums, varying metadata, and sources that may temporarily become unavailable.
 
-## Simple and Full modes
+## Desktop and Appliance
 
-Choose a usage mode in **Settings → General** or during the welcome wizard. Existing configurations retain **Full** mode.
+Sonante 0.8.3 keeps the Desktop and Appliance interfaces and retires the separate Simple and Full usage modes. Remote and UPnP retain their own opt-ins.
 
-- **Simple** keeps all music sources, search, favorites, recent history, ordinary playlists, queue controls, themes, Now Playing, the sleep timer and optional scrobbling. Shared and Direct outputs remain available. Psico keeps lightweight visual animation without PCM analysis; audiophile meters and spectrum are omitted.
-- **Full** keeps the complete experience, including Explore, smart playlists, EQ controls and UPnP. Experimental tools and the web remote still require their separate opt-in.
+## Installation
 
-Switching modes preserves playback, the audio route, saved settings and collection data. An already applied EQ is preserved rather than changing the sound during a mode switch. Simple suspends advanced network services and analysis; returning to Full restores their saved settings.
-
-## Installation — 0.8.2
-
-The prepared 0.8.2 release contains one complete package for each qualified target. Until publication, the [latest release page](https://github.com/tiagoalam/Sonante/releases/latest) continues to resolve to v0.7.4. When 0.8.2 is published, download the matching package and `SHA256SUMS.txt` from that release:
+Download the matching published package and `SHA256SUMS.txt` from the [latest stable release](https://github.com/tiagoalam/Sonante/releases/latest). These commands use the published 0.8.2 package names as examples. The 0.8.3 candidates are pending:
 
 - Ubuntu 22.04 or newer, and compatible derivatives · x86_64: `sonante_0.8.2-1_amd64.deb` (`sudo apt install ./sonante_0.8.2-1_amd64.deb`).
 - Debian 13 · ARM64: `sonante_0.8.2-2_arm64.deb` (`sudo apt install ./sonante_0.8.2-2_arm64.deb`).
@@ -44,7 +39,7 @@ The prepared 0.8.2 release contains one complete package for each qualified targ
 
 Verify the files with `sha256sum -c SHA256SUMS.txt` before installing. These are compatibility targets, not a promise that every version, derivative or device has been tested. Automated package installation/runtime checks and physical hardware homologation are separate evidence; the [public build provenance](../release-preparation/BUILD-PROVENANCE.md) describes the scope of the automated checks.
 
-Sonante 0.8.2 provides Desktop and Appliance interfaces, with separate Simple and Full usage modes. Playback offers Direct, Shared and Shared with Equalizer. The optional Remote controls the desktop player over a trusted local network; it does not stream audio. See the [release notes](../RELEASE-NOTES.md) for changes since v0.7.4.
+Sonante 0.8.3 offers Direct, Shared and Equalizer. The Equalizer converts native DSD input to PCM for processing. The optional Remote controls the player over a trusted local network while audio stays on the Sonante device. See the [changelog](../CHANGELOG.md).
 
 Close Sonante before upgrading, and install with your distribution's package manager. Packages contain their pinned audio runtimes and do not enable a system MPD service. Corresponding runtime source sidecars accompany the packages; they are not installed into `/usr`.
 
@@ -126,16 +121,14 @@ Choose from six themes: Dark, Light, Cyber, Summer, Zen, and Nocturne. Compact p
 
 The optional [UPnP receiver](UPNP_RECEIVER.md) lets compatible controllers such as BubbleUPnP send music to Sonante. It is disabled by default and uses the selected audio output. This is a renderer, not a media server or a TIDAL/Qobuz Connect implementation.
 
-## Experimental features — opt in
+## Listening tools and Remote
 
-Enable **Preferences → General → Experimental features** to try the beta tools. The first-run wizard offers the same choice. They remain hidden by default; disabling them preserves saved listening sessions and version-analysis caches.
+Listening sessions and version comparison are available without a separate experimental setting in 0.8.3. Remote still requires explicit activation.
 
 - **Listening sessions:** build a source-specific listening selection around a genre and an approximate 30, 60 or 90 minute target. Complete albums remain intact, so actual duration varies. Preview, play and explicitly save a session; playback alone does not save it.
 - **Compare versions:** find album editions within each enabled Local, Plex or Navidrome source. Analysis checks edition labels and track lists, groups matching file-size copies, caches its results and shows scanning progress. Results are suggestions based on available metadata, not proof of a different mastering.
 - **Continuous A/B:** inside Compare versions, prepare 30, 60 or 90 second samples with an optional level balance and timing adjustment. The comparator uses PCM at 48 kHz through the system's shared audio output, with its own volume and without the normal player EQ. Direct output is outside this first phase. Format support can differ from normal playback.
-- **Web remote:** separately enable Remote control in General, then open the displayed IP address and port (default **8787**) on the same trusted local network. Pair with the temporary desktop code or QR. Control playback, position, supported volume and the queue, with Artwork and Poster layouts. Audio continues playing on the computer. Pairing survives normal restarts for up to 30 days; revoking access or disabling the listener clears it. This beta uses local HTTP and is not intended for Internet exposure. See the [remote API and pairing guide](remote-control-api.md).
-
-These tools are in development and may contain errors. Enabling experimental features alone does not start the remote listener. General is now the first Preferences page.
+- **Web remote:** separately enable Remote control in General, then open the displayed IP address and port (default **8787**) on the same trusted local network. Pair with the temporary desktop code or QR. Control playback, the queue, the Appliance display and supported Equalizer settings. Audio continues playing on the computer. Pairing survives normal restarts for up to 30 days; revoking access or disabling the listener clears it. This beta uses local HTTP and is not intended for Internet exposure. See the [remote API and pairing guide](remote-control-api.md).
 
 ## Navidrome
 

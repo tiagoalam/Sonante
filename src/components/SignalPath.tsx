@@ -140,6 +140,8 @@ export const SignalPath: React.FC<Props> = ({ route, status, health, compact = f
         <div className="np-signal-dsp-summary">
           <p className="font-semibold text-[color:var(--theme-fg-primary,rgb(255_255_255_/_0.88))]">{t("equalizer.title")} · {t(`equalizer.state.${status.shared_dsp?.phase ?? "off"}`)}</p>
           {status.shared_dsp?.verified && status.shared_dsp.applied && <p>{status.shared_dsp.applied.name} · {t("equalizer.pcmFormat")} · {t("equalizer.stereo")}</p>}
+          {status.shared_dsp?.verified && status.shared_dsp.applied && status.snapshot_consistent && status.state === "play"
+            && !status.playback_error && format.kind === "dsd" && <p>{t("equalizer.dsdConversion")}</p>}
           {status.shared_dsp?.verified && status.shared_dsp.protection && <p>{t("equalizer.appliedGain", { effective: status.shared_dsp.protection.effective_preamp_db.toFixed(1), requested: status.shared_dsp.protection.requested_preamp_db.toFixed(1) })}</p>}
           {status.shared_dsp?.comparison && <p>{t(status.shared_dsp.comparison.interrupted ? "equalizer.compare.interrupted" : status.shared_dsp.comparison.side === "reference" ? "equalizer.compare.referenceInRoute" : "equalizer.compare.equalized")}</p>}
         </div>

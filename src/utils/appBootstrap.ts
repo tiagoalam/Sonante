@@ -78,7 +78,7 @@ export function createMainSectionPreference(
   let restoringPlex = false;
   let fallback: MainSection = "local";
   return {
-    restore(config: Pick<AppConfig, "first_run" | "plex_token" | "sources" | "usage_mode"> | null) {
+    restore(config: Pick<AppConfig, "first_run" | "plex_token" | "sources"> | null) {
       navigationEnabled = Boolean(config && !config.first_run);
       let preferred: unknown = null;
       if (navigationEnabled) {
@@ -90,7 +90,7 @@ export function createMainSectionPreference(
         || preferred === "plex" && (!sourceEnabled(config, "plex") || !config?.plex_token?.trim())
         || preferred === "navidrome" && !sourceEnabled(config, "navidrome");
       const section = navigationEnabled && isMainSection(preferred)
-        ? config?.usage_mode === "simple" && (preferred === "equalizer" || preferred === "autoeq") ? initial : preferred === "editions" || preferred === "sessions" ? initial : preferred === "explore" ? (sourceEnabled(config, 'local') ? 'local' : initial) :
+        ? preferred === "explore" ? (sourceEnabled(config, 'local') ? 'local' : initial) :
           preferredSourceUnavailable ? initial : preferred
         : initial;
       restoringPlex = navigationEnabled && preferred === "plex" && section === "plex";

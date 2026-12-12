@@ -82,6 +82,7 @@ class MainActivity : Activity() {
     private var defaultNetwork: Network? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
+    private val failedEndpoints = mutableSetOf<ServerEndpoint>()
     private var knownServers = emptyList<KnownServer>()
     private var editingServerId: String? = null
     private var activeServerId: String? = null
@@ -128,8 +129,7 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.addServerButton).setOnClickListener { showServerForm(null) }
         findViewById<Button>(R.id.discoverButton).setOnClickListener { startDiscovery() }
         findViewById<Button>(R.id.discoverFromFormButton).setOnClickListener {
-            showServerPicker()
-            startDiscovery()
+            showServerPicker(search = true)
         }
         findViewById<Button>(R.id.cancelFormButton).setOnClickListener { showServerPicker() }
         retryButton.setOnClickListener { reconnectSelectedServer() }
@@ -205,6 +205,7 @@ class MainActivity : Activity() {
 
             override fun onPageFinished(view: WebView, url: String) {
                 if (activeOrigin?.permits(Uri.parse(url)) == true && !apiUnavailable) {
+                    activeOrigin?.let { failedEndpoints.remove(it) }
                     statusPanel.visibility = View.GONE
                 }
             }
@@ -215,7 +216,8 @@ class MainActivity : Activity() {
                 error: WebResourceError,
             ) {
                 logRemoteConnectionFailure("web-error", request.url.path.orEmpty(), error.errorCode)
-                if (RemoteWebFailurePolicy.shouldShowUnavailable(request.isForMainFrame)) {
+                if (activeOrigin?.permits(request.url) == true && RemoteWebFailurePolicy.shouldShowUnavailable(request.isForMainFrame)) {
+                    activeOrigin?.let { failedEndpoints.add(it) }
                     apiUnavailable = true
                     showUnavailable(R.string.unavailable)
                 }
@@ -229,7 +231,8 @@ class MainActivity : Activity() {
                 logRemoteConnectionFailure("http-error", request.url.path.orEmpty(), errorResponse.statusCode)
                 val failedDocument = RemoteWebFailurePolicy.shouldShowUnavailable(request.isForMainFrame)
                     && errorResponse.statusCode >= 400
-                if (failedDocument) {
+                if (failedDocument && activeOrigin?.permits(request.url) == true) {
+                    activeOrigin?.let { failedEndpoints.add(it) }
                     apiUnavailable = true
                     showUnavailable(R.string.unavailable)
                 }
@@ -281,7 +284,7 @@ class MainActivity : Activity() {
 
     private fun showInitialScreen() {
         when (knownServers.size) {
-            0 -> showServerForm(null)
+            0 -> showServerPicker()
             1 -> connectTo(knownServers.single())
             else -> showServerPicker()
         }
@@ -290,6 +293,7 @@ class MainActivity : Activity() {
     private fun renderServerList() {
         serverList.removeAllViews()
         knownServers.forEach { server ->
+            val detected = discoveryRegistry.detected(server.endpoint)
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(16), dp(14), dp(16), dp(12))
@@ -298,23 +302,19 @@ class MainActivity : Activity() {
                 setOnClickListener { connectTo(server) }
             }
             val name = TextView(this).apply {
-                text = server.name
+                text = detected?.name ?: server.name
                 setTextColor(0xFFF6F5F2.toInt())
                 textSize = 17f
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
             }
-            val address = TextView(this).apply {
-                text = server.endpoint.authority
-                setTextColor(0xFFA4A3A0.toInt())
-                textSize = 13f
-                setPadding(0, dp(4), 0, dp(3))
-            }
             val availability = TextView(this).apply {
-                text = getString(when {
-                    discoveryRegistry.containsEndpoint(server.endpoint) -> R.string.discovery_detected
+                val status = getString(when {
+                    detected != null -> R.string.discovery_detected
+                    server.endpoint in failedEndpoints -> R.string.last_connection_failed
                     discoveryFinished -> R.string.discovery_not_found
                     else -> R.string.discovery_not_checked
                 })
+                text = listOfNotNull(equipmentModeLabel(detected?.mode ?: server.mode), status).joinToString(" · ")
                 setTextColor(0xFFB6B4AF.toInt())
                 textSize = 11f
                 setPadding(0, 0, 0, dp(8))
@@ -324,7 +324,6 @@ class MainActivity : Activity() {
             actions.addView(actionButton(R.string.edit_server) { showServerForm(server) }, weightedParams())
             actions.addView(actionButton(R.string.remove_server) { confirmRemove(server) }, weightedParams())
             card.addView(name)
-            card.addView(address)
             card.addView(availability)
             card.addView(actions)
             card.addView(actionButton(R.string.clear_pairing) { confirmClearPairing(server) })
@@ -357,7 +356,7 @@ class MainActivity : Activity() {
         weight,
     ).apply { marginEnd = dp(3) }
 
-    private fun showServerPicker() {
+    private fun showServerPicker(search: Boolean = Build.VERSION.SDK_INT < LOCAL_NETWORK_API || hasLocalNetworkPermission()) {
         stopDiscovery(clearResults = true)
         if (fullscreenView != null) exitFullscreen()
         webView.stopLoading()
@@ -372,29 +371,21 @@ class MainActivity : Activity() {
         renderServerList()
         discoveryStatus.setText(R.string.discovery_idle)
         clearConnectionError()
-        startDiscovery()
+        if (search) startDiscovery()
     }
 
     private fun showServerForm(server: KnownServer?, discovered: DiscoveredServer? = null) {
         stopDiscovery(clearResults = false)
-        if (knownServers.isNotEmpty()) {
-            connectionScreen.visibility = View.VISIBLE
-            remoteScreen.visibility = View.GONE
-            serverListPanel.visibility = View.GONE
-        } else {
-            connectionScreen.visibility = View.VISIBLE
-            remoteScreen.visibility = View.GONE
-            serverListPanel.visibility = View.GONE
-            findViewById<Button>(R.id.cancelFormButton).visibility = View.GONE
-        }
+        connectionScreen.visibility = View.VISIBLE
+        remoteScreen.visibility = View.GONE
+        serverListPanel.visibility = View.GONE
         editingServerId = server?.id
         formAdvertisedInstanceId = discovered?.advertisedId ?: server?.advertisedInstanceId
         formTitle.setText(if (server == null) R.string.add_server_title else R.string.edit_server_title)
         nameInput.setText(discovered?.name ?: server?.name.orEmpty())
         addressInput.setText(discovered?.endpoint?.address ?: server?.endpoint?.address.orEmpty())
         portInput.setText(discovered?.endpoint?.port?.toString() ?: server?.endpoint?.port?.toString() ?: DEFAULT_PORT)
-        findViewById<Button>(R.id.cancelFormButton).visibility =
-            if (knownServers.isEmpty()) View.GONE else View.VISIBLE
+        findViewById<Button>(R.id.cancelFormButton).visibility = View.VISIBLE
         serverFormPanel.visibility = View.VISIBLE
         clearConnectionError()
         nameInput.requestFocus()
@@ -426,7 +417,7 @@ class MainActivity : Activity() {
         }
 
         val id = editingServerId ?: UUID.randomUUID().toString()
-        val updated = KnownServer(id, name, endpoint, formAdvertisedInstanceId)
+        val updated = KnownServer(id, name, endpoint, formAdvertisedInstanceId, knownServers.firstOrNull { it.id == id && it.endpoint == endpoint }?.mode)
         knownServers = if (editingServerId == null) {
             knownServers + updated
         } else {
@@ -446,7 +437,7 @@ class MainActivity : Activity() {
             .setPositiveButton(R.string.remove_server) { _, _ ->
                 knownServers = knownServers.filterNot { it.id == server.id }
                 serverStore.write(knownServers)
-                if (knownServers.isEmpty()) showServerForm(null) else showServerPicker()
+                showServerPicker()
             }
             .show()
     }
@@ -708,6 +699,7 @@ class MainActivity : Activity() {
             protocol = attributes.utf8("protocol"),
             advertisedId = attributes.utf8("instance_id"),
             advertisedName = attributes.utf8("name"),
+            advertisedMode = attributes.utf8("mode"),
             fallbackName = info.serviceName,
             addresses = serviceAddresses(info),
             port = info.port,
@@ -809,7 +801,7 @@ class MainActivity : Activity() {
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
             }
             val detail = TextView(this).apply {
-                text = getString(R.string.discovered_server_found) + " · ${candidate.endpoint.authority}"
+                text = listOfNotNull(equipmentModeLabel(candidate.mode), getString(R.string.discovered_server_found)).joinToString(" · ")
                 setTextColor(0xFFA4A3A0.toInt())
                 textSize = 11f
                 setPadding(0, dp(3), 0, dp(6))
@@ -826,9 +818,16 @@ class MainActivity : Activity() {
     }
 
     private fun confirmDiscoveredServer(candidate: DiscoveredServer) {
+        val changedAddress = knownServers.none { it.endpoint == candidate.endpoint } &&
+            knownServers.any { it.advertisedInstanceId == candidate.advertisedId }
+        val message = if (changedAddress) {
+            getString(R.string.connect_changed_address_message, candidate.name, candidate.endpoint.authority)
+        } else {
+            getString(R.string.connect_discovered_message, candidate.name)
+        }
         AlertDialog.Builder(this)
             .setTitle(R.string.connect_discovered_title)
-            .setMessage(getString(R.string.connect_discovered_message, candidate.name, candidate.endpoint.authority))
+            .setMessage(message)
             .setNegativeButton(R.string.cancel, null)
             .setPositiveButton(R.string.use_discovered_server) { _, _ ->
                 val selection = selectDiscoveredServer(knownServers, candidate)

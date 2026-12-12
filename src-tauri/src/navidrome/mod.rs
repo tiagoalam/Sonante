@@ -513,7 +513,7 @@ async fn detail(c: &Connection, id: &str) -> Result<Detail, String> {
 }
 #[tauri::command]
 pub(crate) async fn navidrome_edition_catalog(app: tauri::AppHandle,connection_id:String,account_id:String)->Result<Vec<Album>,String> {
-    crate::require_experimental_features(&app)?;
+    crate::require_completed_setup(&app)?;
     library::edition_catalog(&connection_id,&account_id).await
 }
 pub(crate) async fn edition_profile(connection_id:&str,account_id:&str,id:&str)->Result<Option<crate::album_file_sizes::Profile>,String> {

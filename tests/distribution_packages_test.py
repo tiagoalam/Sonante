@@ -1,3 +1,4 @@
+import argparse
 import hashlib
 import importlib
 import json
@@ -23,9 +24,66 @@ def native_aarch64_available():
 
 
 class DistributionPackagesTest(unittest.TestCase):
+    def test_assembly_requires_a_new_reviewed_build_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            profiles = root / 'packaging' / f'distribution-{distribution.VERSION}'
+            profiles.mkdir(parents=True)
+            approval = profiles / 'redistribution.json'
+            receipt = root / 'receipt.json'
+            args = argparse.Namespace(target='deb-amd64', layout_only=False,
+                                      receipt=receipt, app=root / 'app')
+            ledger = {'schema': 1, 'version': distribution.VERSION, 'approved_receipts': {}}
+            with patch.object(distribution, 'ROOT', root):
+                approval.write_text(json.dumps(ledger))
+                receipt.write_text(json.dumps({'version': distribution.VERSION,
+                                               'receipt_kind': 'phase-a-build'}))
+                with self.assertRaisesRegex(ValueError, 'No matching reviewed'):
+                    distribution.assemble(args, legacy)
+                for fields in [{'version': '0.8.2'}, {'version': distribution.VERSION,
+                                                      'receipt_kind': 'preflight-materials-only'}]:
+                    receipt.write_text(json.dumps(fields))
+                    ledger['approved_receipts']['deb-amd64'] = legacy.digest(receipt)
+                    approval.write_text(json.dumps(ledger))
+                    with self.assertRaisesRegex(ValueError, 'phase A build receipt'):
+                        distribution.assemble(args, legacy)
+
+    def test_distribution_manifest_contract(self):
+        # Pins are the descriptors recorded in the approved 0.8.2 receipts.
+        profiles = {
+            'deb-amd64': ('x86_64', '', '59c3c4158331cdd13a54a4963b4659249d3c66b6546df710554773346e33d0c6'),
+            'deb-arm64': ('aarch64', '', '99956a01a0ca549fbce8360ea452d273eb18204c656c489535930d01cfe6978d'),
+            'arch-x86_64': ('x86_64', 'arch', '4a1ade72cbb4bb83193d2aaac56b82b85fb5c6c2d3342fea5c439b4363c92918'),
+            'rpm-x86_64': ('x86_64', 'fedora', '9efc6ab7a92e7250657bb4864e290f9f84cc504bd6ec261eab96ded55556c027'),
+        }
+        rust = Path('src-tauri/src/installed_runtimes.rs').read_text()
+        build = Path('scripts/ci-distribution.sh').read_text()
+        selectors = dict(re.findall(
+            r'(?m)^#\[cfg\((.*)\)\]\nconst DISTRIBUTION_MANIFEST:.*'
+            r'include_bytes!\("../../packaging/distribution-0.8.3/([^"]+)"\);$', rust))
+        self.assertEqual(len(selectors), len(profiles))
+        self.assertEqual(set(distribution.TARGETS), set(profiles))
+        for target, (arch, suffix, pin) in profiles.items():
+            with self.subTest(target=target):
+                profile = suffix or 'linux'
+                self.assertEqual(distribution.TARGETS[target], (arch, profile))
+                data, _ = distribution.runtime.descriptor(arch, profile)
+                self.assertEqual(hashlib.sha256(data).hexdigest(), pin)
+                cfg = ('all(not(debug_assertions), not(any(feature = "homologation-package", '
+                       f'feature = "experimental-package")), target_arch = "{arch}"')
+                if suffix:
+                    feature = 'rpm-runtime-profile' if suffix == 'fedora' else 'arch-runtime-profile'
+                    cfg += f', feature = "{feature}"'
+                    self.assertIn(f'if [[ $target == {target} ]]; then features+=,{feature}; fi', build)
+                elif arch == 'x86_64':
+                    cfg += ', not(any(feature = "arch-runtime-profile", feature = "rpm-runtime-profile"))'
+                filename = f'{arch}-{suffix}.runtime.json' if suffix else f'{arch}.runtime.json'
+                self.assertEqual(selectors.get(cfg + ')'), filename)
+        self.assertIn('Ok(&[DISTRIBUTION_MANIFEST])', rust)
+
     @unittest.skipUnless(os.geteuid() == 0, 'Run in a root-mapped user namespace')
     def test_deb_preinst_checks_existing_runtime_ancestry(self):
-        script = distribution.ROOT / 'packaging/distribution-0.8.2/deb-runtime-preinst'
+        script = distribution.ROOT / 'packaging/distribution-0.8.3/deb-runtime-preinst'
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             usr = root / 'usr'
@@ -98,8 +156,8 @@ class DistributionPackagesTest(unittest.TestCase):
                                  profile == 'arch')
 
     def test_fedora_profile_isolated_and_pins_bzip_for_both_mpd_engines(self):
-        base_path = distribution.ROOT / 'packaging/distribution-0.8.2/x86_64.runtime.json'
-        fedora_path = distribution.ROOT / 'packaging/distribution-0.8.2/x86_64-fedora.runtime.json'
+        base_path = distribution.ROOT / 'packaging/distribution-0.8.3/x86_64.runtime.json'
+        fedora_path = distribution.ROOT / 'packaging/distribution-0.8.3/x86_64-fedora.runtime.json'
         base_bytes = base_path.read_bytes()
         descriptor, manifest = distribution.runtime.descriptor('x86_64', 'fedora')
         self.assertEqual(hashlib.sha256(descriptor).hexdigest(),
@@ -224,6 +282,7 @@ class DistributionPackagesTest(unittest.TestCase):
             receipt = {
                 'schema': 1,
                 'target': 'deb-arm64',
+                'version': distribution.VERSION, 'receipt_kind': 'phase-a-build',
                 'manifest_sha256': hashlib.sha256(descriptor).hexdigest(),
                 'binaries': manifest['binaries'],
                 'application_sha256': legacy.digest(app),
@@ -240,9 +299,10 @@ class DistributionPackagesTest(unittest.TestCase):
             receipt_path.write_text(json.dumps(receipt))
 
             distribution_root = root / 'repo'
-            config = distribution_root / 'packaging/distribution-0.8.2'
+            config = distribution_root / 'packaging/distribution-0.8.3'
             config.mkdir(parents=True)
             (config / 'redistribution.json').write_text(json.dumps({
+                'schema': 1, 'version': distribution.VERSION,
                 'approved_receipts': {'deb-arm64': legacy.digest(receipt_path)},
             }))
             output = root / 'output'
@@ -295,8 +355,8 @@ class DistributionPackagesTest(unittest.TestCase):
                 'packaging/debian-copyright': b'fixture copyright',
                 'LICENSE': b'fixture license',
                 'THIRD_PARTY_NOTICES': b'fixture notices',
-                'packaging/distribution-0.8.2/deb-runtime-preinst': (
-                    distribution.ROOT / 'packaging/distribution-0.8.2/deb-runtime-preinst'
+                'packaging/distribution-0.8.3/deb-runtime-preinst': (
+                    distribution.ROOT / 'packaging/distribution-0.8.3/deb-runtime-preinst'
                 ).read_bytes(),
             }
             for name, data in source_files.items():
@@ -312,6 +372,7 @@ class DistributionPackagesTest(unittest.TestCase):
             receipt = {
                 'schema': 1,
                 'target': 'deb-arm64',
+                'version': distribution.VERSION, 'receipt_kind': 'phase-a-build',
                 'manifest_sha256': hashlib.sha256(descriptor).hexdigest(),
                 'binaries': manifest['binaries'],
                 'application_sha256': legacy.digest(app),
@@ -326,8 +387,9 @@ class DistributionPackagesTest(unittest.TestCase):
             }
             receipt_path = materials / 'receipt.json'
             receipt_path.write_text(json.dumps(receipt))
-            config = repository / 'packaging/distribution-0.8.2'
+            config = repository / 'packaging/distribution-0.8.3'
             (config / 'redistribution.json').write_text(json.dumps({
+                'schema': 1, 'version': distribution.VERSION,
                 'approved_receipts': {'deb-arm64': legacy.digest(receipt_path)},
             }))
 
@@ -387,9 +449,9 @@ class DistributionPackagesTest(unittest.TestCase):
             preinst = control / 'preinst'
             self.assertEqual(preinst.stat().st_mode & 0o777, 0o755)
             self.assertEqual(preinst.read_bytes(), source_files[
-                'packaging/distribution-0.8.2/deb-runtime-preinst'])
+                'packaging/distribution-0.8.3/deb-runtime-preinst'])
             self.assertEqual(legacy.run('dpkg-deb', '-f', package, 'Architecture').strip(), 'arm64')
-            self.assertEqual(legacy.run('dpkg-deb', '-f', package, 'Version').strip(), '0.8.2-1')
+            self.assertEqual(legacy.run('dpkg-deb', '-f', package, 'Version').strip(), '0.8.3-1')
             self.assertIn('libssl3t64 (>= 3.2.0)',
                           legacy.run('dpkg-deb', '-f', package, 'Depends'))
             payload, _ = legacy.inspect_package(package, 'ubuntu')

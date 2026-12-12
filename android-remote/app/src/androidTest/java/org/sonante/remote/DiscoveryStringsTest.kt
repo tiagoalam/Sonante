@@ -20,25 +20,25 @@ class DiscoveryStringsTest {
             setLocale(Locale.forLanguageTag("pt-BR"))
         })
 
-        assertEquals("Server found", english.getString(R.string.discovered_server_found))
+        assertEquals("Device found", english.getString(R.string.discovered_server_found))
         assertEquals("Connect", english.getString(R.string.use_discovered_server))
-        assertEquals("Search for servers", english.getString(R.string.discover_servers))
-        assertEquals("Add a server manually", english.getString(R.string.add_server))
+        assertEquals("Find devices", english.getString(R.string.discover_servers))
+        assertEquals("Add a device manually", english.getString(R.string.add_server))
         assertEquals(
             "Use Sonante Remote on a trusted local network. HTTP communication is not encrypted.",
             english.getString(R.string.http_warning),
         )
-        assertEquals("Servidor encontrado", portuguese.getString(R.string.discovered_server_found))
+        assertEquals("Equipamento encontrado", portuguese.getString(R.string.discovered_server_found))
         assertEquals("Conectar", portuguese.getString(R.string.use_discovered_server))
-        assertEquals("Buscar servidores", portuguese.getString(R.string.discover_servers))
-        assertEquals("Adicionar servidor manualmente", portuguese.getString(R.string.add_server))
+        assertEquals("Buscar equipamentos", portuguese.getString(R.string.discover_servers))
+        assertEquals("Adicionar equipamento manualmente", portuguese.getString(R.string.add_server))
         assertEquals(
             "Utilize o Sonante Remote em uma rede local confiável. A comunicação HTTP não é criptografada.",
             portuguese.getString(R.string.http_warning),
         )
-        assertEquals("Search complete. Select a server to connect.", english.getString(R.string.discovery_finished))
-        assertEquals("Busca concluída. Selecione um servidor para conectar.", portuguese.getString(R.string.discovery_finished))
-        assertEquals("No Sonante servers found. You can add one manually.", english.getString(R.string.discovery_empty))
-        assertEquals("Nenhum servidor Sonante encontrado. Você pode adicionar um manualmente.", portuguese.getString(R.string.discovery_empty))
+        assertEquals("Search complete. Select a device to connect.", english.getString(R.string.discovery_finished))
+        assertEquals("Busca concluída. Selecione um equipamento para conectar.", portuguese.getString(R.string.discovery_finished))
+        assertEquals("No Sonante devices found. You can add one manually.", english.getString(R.string.discovery_empty))
+        assertEquals("Nenhum equipamento Sonante encontrado. Você pode adicionar um manualmente.", portuguese.getString(R.string.discovery_empty))
     }
 }

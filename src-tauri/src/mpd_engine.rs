@@ -622,12 +622,13 @@ mod tests {
     fn distribution_manifests_match_owned_engine_and_capability_pins() {
         #[cfg(target_arch = "x86_64")]
         let manifests = [
-            include_str!("../../packaging/distribution-0.8.2/x86_64.runtime.json"),
-            include_str!("../../packaging/distribution-0.8.2/x86_64-arch.runtime.json"),
+            include_str!("../../packaging/distribution-0.8.3/x86_64.runtime.json"),
+            include_str!("../../packaging/distribution-0.8.3/x86_64-arch.runtime.json"),
+            include_str!("../../packaging/distribution-0.8.3/x86_64-fedora.runtime.json"),
         ];
         #[cfg(target_arch = "aarch64")]
         let manifests = [
-            include_str!("../../packaging/distribution-0.8.2/aarch64.runtime.json"),
+            include_str!("../../packaging/distribution-0.8.3/aarch64.runtime.json"),
         ];
         for manifest in manifests {
             let value: serde_json::Value = serde_json::from_str(manifest).unwrap();

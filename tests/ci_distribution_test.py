@@ -105,7 +105,7 @@ class DistributionCITest(unittest.TestCase):
                        'libjack-jackd2-0 (>= 1.9) | libjack-0.125')
             path = root / 'deb-depends.txt'
             path.write_text(depends + '\n')
-            with (patch.object(ci, 'PROFILES', root),
+            with (patch.object(ci, 'INPUT_LEDGER', ledger),
                   patch.object(ci.legacy, 'run', return_value='libc6:arm64\t2.41\n'),
                   patch.object(ci.subprocess, 'run') as run):
                 ci.provision_deb('deb-arm64', root)
@@ -257,6 +257,7 @@ class DistributionCITest(unittest.TestCase):
             (root / 'probe').write_bytes(probe)
             (root / 'materials/receipt.json').write_text(json.dumps({
                 'source_commit': 'commit', 'target': 'deb-arm64',
+                'version': ci.distribution.VERSION, 'receipt_kind': 'phase-a-build',
                 'application_sha256': hashlib.sha256(application).hexdigest(),
                 'probe_sha256': hashlib.sha256(probe).hexdigest(),
                 'build_output_copies': {
@@ -270,6 +271,13 @@ class DistributionCITest(unittest.TestCase):
             for target, commit in [('deb-amd64', 'commit'), ('deb-arm64', 'other')]:
                 with self.assertRaisesRegex(ValueError, 'source or target'):
                     ci.verify(target, root, commit)
+            receipt_path = root / 'materials/receipt.json'
+            original = receipt_path.read_text()
+            for change in [{'version': '0.8.2'}, {'receipt_kind': 'preflight-materials-only'}]:
+                receipt_path.write_text(json.dumps({**json.loads(original), **change}))
+                with self.assertRaisesRegex(ValueError, 'receipt version or kind'):
+                    ci.verify('deb-arm64', root, 'commit')
+            receipt_path.write_text(original)
             (root / 'probe').write_bytes(b'different')
             with self.assertRaisesRegex(ValueError, 'probe copy identity'):
                 ci.verify('deb-arm64', root, 'commit')

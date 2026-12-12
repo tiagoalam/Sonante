@@ -309,18 +309,34 @@ pub(crate) async fn edit_equalizer(
     edit: Edit,
     app: AppHandle,
 ) -> Result<Catalog, String> {
+    edit_equalizer_preference(app.clone(), expected_revision, edit, None).await?;
+    get_equalizer(app).await
+}
+
+async fn edit_equalizer_preference(
+    app: AppHandle, expected_revision: String, edit: Edit, current: Option<crate::remote::Guard>,
+) -> Result<(), String> {
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
         let transactions = app2.state::<ConfigTransactionState>();
         let _guard = transactions.begin()?;
+        if let Some(guard) = &current {
+            if !guard() { return Err("REMOTE_AUDIO_CHANGED".into()); }
+            managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
+            crate::audio_transition_journal::AudioTransitionJournal::ensure_no_recovery_pending()?;
+        }
         if matches!(&edit,Edit::Select{..}|Edit::Import{..}|Edit::Create{..}|Edit::Update{..}|Edit::Delete{..}) {
             app2.state::<AudioState>().0.lock().map_err(|_|"EQ_AUDIO_UNAVAILABLE")?.note_eq_intervention();
+        }
+        if let Some(current) = current {
+            return crate::remote::authorized_effect(&current, || {
+                edit_store(&EqualizerStore::default(), &expected_revision, edit)
+            });
         }
         edit_store(&EqualizerStore::default(), &expected_revision, edit)
     })
     .await
-    .map_err(|_| "EQ_STORE_WRITE_UNCONFIRMED")??;
-    get_equalizer(app).await
+    .map_err(|_| "EQ_STORE_WRITE_UNCONFIRMED")?
 }
 
 #[derive(Serialize)]
@@ -661,6 +677,16 @@ pub(crate) async fn apply_equalizer(
     result
 }
 
+fn apply_hot_preset(
+    app: &AppHandle,
+    transaction: &config_save_operation::Transaction<'_>,
+    preset: EqPreset,
+) -> Result<(), String> {
+    app.state::<shared_dsp::State>()
+        .for_transaction(transaction).apply(preset)
+        .map_err(|error| error.to_string())
+}
+
 async fn apply_equalizer_inner(
     enabled: bool,
     preset: Option<EqPreset>,
@@ -720,10 +746,7 @@ async fn apply_equalizer_inner(
                 let _guard = tx.begin()?;
                 update_preference(&EqualizerStore::default(), &preference)?;
                 shared_config(&worker)?;
-                worker
-                    .state::<shared_dsp::State>()
-                    .for_transaction(&_guard).apply(preset)
-                    .map_err(|e| e.to_string())
+                apply_hot_preset(&worker, &_guard, preset)
             })
             .await
             .map_err(|_| "EQ_APPLY_FAILED")??;
@@ -957,10 +980,31 @@ pub(crate) async fn compare_equalizer(action:shared_dsp::comparison::Action,toke
         let _guard=if action==shared_dsp::comparison::Action::Finish{tx.operations.begin_dsp_finish()?}else{tx.begin()?};
         shared_config(&worker)?;
         if worker.state::<SupervisorState>().0.lock().map_err(|_|"EQ_SUPERVISOR_UNAVAILABLE")?.shared_eq_pipe().is_none(){return Err("EQ_COMPARISON_UNAVAILABLE".into())}
-        let watch=worker.state::<AudioState>().0.lock().map_err(|_|"EQ_AUDIO_UNAVAILABLE")?.watch_eq_transition();
-        worker.state::<shared_dsp::State>().for_transaction(&_guard).compare(action,token,expected,Some(watch)).map_err(|e|e.to_string())
+        compare_hot_preset(&worker, &_guard, action, token, expected, None)
     }).await.map_err(|_|"EQ_COMPARISON_UNCONFIRMED")??;
     Ok(runtime_snapshot(&app))
+}
+
+fn compare_hot_preset(
+    app: &AppHandle,
+    transaction: &config_save_operation::Transaction<'_>,
+    action: shared_dsp::comparison::Action,
+    token: Option<String>,
+    expected: Option<EqPreset>,
+    current: Option<&crate::remote::Guard>,
+) -> Result<(), String> {
+    let watch = app.state::<AudioState>().0.lock()
+        .map_err(|_| "EQ_AUDIO_UNAVAILABLE")?.watch_eq_transition();
+    let effect = || {
+        app.state::<shared_dsp::State>().for_transaction(transaction)
+            .compare(action, token, expected, Some(watch))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    match current {
+        Some(current) => crate::remote::authorized_effect(current, effect),
+        None => effect(),
+    }
 }
 
 fn confirm_level_return(
@@ -1421,9 +1465,9 @@ fn same_dsp_observation(a: &shared_dsp::Snapshot, b: &shared_dsp::Snapshot) -> b
         && a.verified == b.verified
 }
 
-fn confirmed_mode_source(
+fn observe_mode_source(
     app: &AppHandle,
-) -> Result<(crate::audio_route::AudioRoute, u32, crate::supervisor::AudioRouteObservation), String> {
+) -> Result<(u32, crate::supervisor::AudioRouteObservation, shared_dsp::Snapshot), String> {
     let supervisor_state = app.state::<SupervisorState>();
     let (before, pid) = {
         let supervisor = supervisor_state.0.lock().map_err(|_| "AUDIO_TRANSITION_SUPERVISOR_UNAVAILABLE")?;
@@ -1444,8 +1488,15 @@ fn confirmed_mode_source(
     {
         return Err("AUDIO_TRANSITION_SOURCE_CHANGED".into());
     }
-    let route = crate::audio_transition::confirmed_effective_route(&after, &dsp_after)?;
-    Ok((route, pid, after))
+    Ok((pid, after, dsp_after))
+}
+
+fn confirmed_mode_source(
+    app: &AppHandle,
+) -> Result<(crate::audio_route::AudioRoute, u32, crate::supervisor::AudioRouteObservation), String> {
+    let (pid, observation, runtime) = observe_mode_source(app)?;
+    let route = crate::audio_transition::confirmed_effective_route(&observation, &runtime)?;
+    Ok((route, pid, observation))
 }
 
 fn route_without_processing(route: &crate::audio_route::AudioRoute) -> crate::audio_route::AudioRoute {
@@ -1463,6 +1514,10 @@ fn playback_state(value: &str) -> Result<audio::PlaybackState, String> {
     }
 }
 
+fn live_eq_playback_snapshot_is_usable(state: &str, consistent: bool) -> bool {
+    consistent && playback_state(state).is_ok()
+}
+
 fn playback_queue_index(status: &audio::PlaybackStatus) -> Option<usize> {
     match status.current_media.as_ref()? {
         audio::CurrentMedia::Navidrome { queue_index, .. }
@@ -1476,7 +1531,6 @@ fn playback_queue_index(status: &audio::PlaybackStatus) -> Option<usize> {
 fn validate_selected_eq_input(
     status: &audio::PlaybackStatus,
     transport: Option<&crate::signal_processing::OutputTransport>,
-    dsd_to_pcm_authorized: bool,
 ) -> Result<(), String> {
     if !status.snapshot_consistent {
         return Err("AUDIO_TRANSITION_PLAYBACK_CONTEXT_UNCONFIRMED".into());
@@ -1492,8 +1546,7 @@ fn validate_selected_eq_input(
     use crate::audio_transition::EqInputCompatibility as Input;
     match crate::audio_transition::classify_eq_input(state, selected, &status.audio_format, transport) {
         Input::Pcm | Input::NoSelectedTrack | Input::Unknown => Ok(()),
-        Input::NativeDsd if dsd_to_pcm_authorized => Ok(()),
-        Input::NativeDsd => Err("EQ_DSD_CONVERSION_REQUIRES_AUTHORIZATION".into()),
+        Input::NativeDsd => Ok(()),
         Input::Dop => Err("EQ_DOP_REQUIRES_DIRECT".into()),
     }
 }
@@ -1502,7 +1555,7 @@ fn observe_mode_preflight(
     app: &AppHandle,
     route: &crate::audio_route::AudioRoute,
     pid: u32,
-    dsd_to_pcm_authorized: bool,
+    entering_eq: bool,
 ) -> Result<audio::PlaybackStatus, String> {
     let audio_state = app.state::<AudioState>();
     let audio = audio_state.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
@@ -1530,9 +1583,9 @@ fn observe_mode_preflight(
     let socket = audio.local_album_socket_path();
     drop(audio);
 
-    if route.processing != crate::audio_route::AudioProcessing::Equalizer && status.current_media.is_some() {
+    if entering_eq && route.processing != crate::audio_route::AudioProcessing::Equalizer && status.current_media.is_some() {
         let transport = crate::signal_processing::read_output_transport(std::path::Path::new(&socket), pid);
-        validate_selected_eq_input(&status, transport.as_ref(), dsd_to_pcm_authorized)?;
+        validate_selected_eq_input(&status, transport.as_ref())?;
     }
     Ok(status)
 }
@@ -1675,6 +1728,282 @@ pub(crate) async fn coordinate_audio_mode(
     mode: CoordinatedAudioMode,
     dsd_to_pcm_authorized: Option<bool>,
 ) -> Result<(), String> {
+    // Retain the legacy command argument for callers. The route determines policy.
+    let _ = dsd_to_pcm_authorized;
+    coordinate_audio_mode_request(app, mode, None).await
+}
+
+fn remote_mode_revision(config: &AppConfig, eq: &EqualizerConfig, pid: u32, generation: u64) -> Result<String, String> {
+    let inputs = (&config.audio_output_type, &config.alsa_device, config.dop_enabled,
+        config.direct_muted, config.dsd_to_pcm_authorized, revision(eq)?, pid, generation);
+    serde_json::to_vec(&inputs).map(|bytes| crate::remote::digest(&bytes))
+        .map_err(|_| "EQ_CONFIG_UNAVAILABLE".into())
+}
+
+fn remote_apply_revision(mode_revision: &str, runtime: &shared_dsp::Snapshot) -> String {
+    crate::remote::digest(format!("{mode_revision}:{}", runtime.revision).as_bytes())
+}
+
+fn remote_live_eq_confirmed(
+    config: &AppConfig,
+    eq: &EqualizerConfig,
+    observation: &crate::supervisor::AudioRouteObservation,
+    runtime: &shared_dsp::Snapshot,
+) -> bool {
+    use crate::audio_route::{AudioAccess, AudioProcessing, RouteOperationState};
+    if config.first_run || !eq.enabled || observation.null_output_test
+        || observation.operation != RouteOperationState::Stable || !observation.eq_pipe_configured
+        || !runtime.verified || !matches!(runtime.phase, shared_dsp::Phase::Ready | shared_dsp::Phase::Active)
+        || !matches!(runtime.error, None | Some(shared_dsp::Error::ApplyFailed))
+    {
+        return false;
+    }
+    let route_confirmed = observation.applied.as_ref().is_some_and(|route| {
+        route.access == AudioAccess::Shared && route.validate().is_ok()
+            && crate::configured_audio_route(config, AudioProcessing::Off)
+                .is_ok_and(|configured| route_without_processing(route) == configured)
+    });
+    // During A/B the reference profile deliberately has no applied preset,
+    // but its verified filters still run within the same supervisor-owned FIFO.
+    let preset_confirmed = match &runtime.comparison {
+        Some(comparison) if comparison.side == shared_dsp::comparison::Side::Reference => runtime.applied.is_none(),
+        Some(comparison) => runtime.applied.as_ref() == Some(&comparison.source),
+        None => runtime.applied.is_some(),
+    };
+    route_confirmed && preset_confirmed
+}
+
+fn remote_live_eq_revisions(
+    config: &AppConfig,
+    eq: &EqualizerConfig,
+    pid: u32,
+    observation: &crate::supervisor::AudioRouteObservation,
+    runtime: &shared_dsp::Snapshot,
+) -> Result<(Option<String>, Option<String>), String> {
+    if !remote_live_eq_confirmed(config, eq, observation, runtime) {
+        return Ok((None, None));
+    }
+    let revision = remote_apply_revision(
+        &remote_mode_revision(config, eq, pid, observation.generation)?, runtime,
+    );
+    let interrupted = runtime.comparison.as_ref().is_some_and(|value| value.interrupted);
+    let apply = (runtime.comparison.is_none() || interrupted).then(|| revision.clone());
+    let compare = (!interrupted && runtime.error.is_none()).then_some(revision);
+    Ok((apply, compare))
+}
+
+pub(crate) fn remote_audio_controls(app: &AppHandle) -> Result<serde_json::Value, String> {
+    let (eq, preset_revision) = load()?;
+    let mut mode_revision = None;
+    let mut apply_revision = None;
+    let mut compare_revision = None;
+    let runtime = if let Ok((pid, observation, mut runtime)) = observe_mode_source(app) {
+        if crate::mpd_engine::COORDINATED_MODE_AVAILABLE {
+            let state = app.state::<ConfigState>();
+            let config = state.0.lock().map_err(|_| "EQ_CONFIG_UNAVAILABLE")?;
+            if !config.first_run && !observation.null_output_test {
+                (apply_revision, compare_revision) =
+                    remote_live_eq_revisions(&config, &eq, pid, &observation, &runtime)?;
+                if crate::audio_transition::confirmed_effective_route(&observation, &runtime)
+                    .is_ok_and(|route| current_mode(&route) != Some(CoordinatedAudioMode::Equalizer))
+                {
+                    mode_revision = Some(remote_mode_revision(&config, &eq, pid, observation.generation)?);
+                }
+            }
+        }
+        if observation.operation == crate::audio_route::RouteOperationState::Stable {
+            runtime.in_path = Some(observation.eq_pipe_configured);
+        }
+        runtime
+    } else {
+        // A racing or unconfirmed supervisor observation cannot advertise the
+        // previous DSP snapshot as being in the current signal path.
+        app.state::<shared_dsp::State>().snapshot()
+    };
+    let verified = runtime.verified && matches!(runtime.phase, shared_dsp::Phase::Ready | shared_dsp::Phase::Active);
+    let applied_selected = eq.preset(&eq.active_preset).ok().is_some_and(|preset| {
+        verified && runtime.in_path == Some(true) && runtime.applied.as_ref() == Some(&preset)
+    });
+    let presets: Vec<_> = crate::equalizer::catalog_built_ins(&eq).iter().map(|preset| {
+        (PresetRef::BuiltIn { id: preset.id.clone() }, preset.name.clone())
+    }).chain(eq.user_presets.iter().map(|preset| {
+        (PresetRef::User { id: preset.id.clone() }, preset.name.clone())
+    })).map(|(reference, name)| serde_json::json!({"reference": reference, "name": name})).collect();
+    let built_ins = crate::equalizer::catalog_built_ins(&eq);
+    Ok(serde_json::json!({
+        "modeRevision": mode_revision, "applyRevision": apply_revision, "compareRevision": compare_revision,
+        "appliedSelected": applied_selected, "presetRevision": preset_revision,
+        "selectedPreset": eq.active_preset, "presets": presets,
+        "builtIns": built_ins,
+        "userPresets": eq.user_presets,
+        "equipmentProfiles": eq.equipment_profiles,
+        "runtime": {
+            "applied": runtime.applied,
+            "verified": verified,
+            "inPath": runtime.in_path,
+            "protection": runtime.protection,
+            "comparison": runtime.comparison
+        }
+    }))
+}
+
+pub(crate) async fn remote_enable_equalizer(app: AppHandle, revision: String, current: crate::remote::Guard) -> Result<(), String> {
+    if !crate::mpd_engine::COORDINATED_MODE_AVAILABLE || crate::null_output_test_mode() {
+        return Err("REMOTE_UNAVAILABLE".into());
+    }
+    coordinate_audio_mode_request(app, CoordinatedAudioMode::Equalizer, Some(RemoteModeRequest { revision, current })).await
+}
+
+pub(crate) async fn remote_select_preset(app: AppHandle, revision: String, reference: PresetRef, current: crate::remote::Guard) -> Result<(), String> {
+    let owner = app.state::<profile_lease::State>().lease()?;
+    owner.validate()?;
+    managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
+    crate::audio_transition_journal::AudioTransitionJournal::ensure_no_recovery_pending()?;
+    require_completed_setup(&app)?;
+    edit_equalizer_preference(app.clone(), revision, Edit::Select { reference }, Some(current)).await?;
+    let _ = app.emit_to("main", "remote-eq-preset-selected", ());
+    Ok(())
+}
+
+pub(crate) async fn remote_create_preset(
+    app: AppHandle,
+    revision: String,
+    name: String,
+    source: Option<PresetRef>,
+    preset: EqPreset,
+    current: crate::remote::Guard,
+) -> Result<(), String> {
+    let owner = app.state::<profile_lease::State>().lease()?;
+    owner.validate()?;
+    managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
+    crate::audio_transition_journal::AudioTransitionJournal::ensure_no_recovery_pending()?;
+    require_completed_setup(&app)?;
+    edit_equalizer_preference(app.clone(), revision, Edit::Create { name, source, preset: Some(preset) }, Some(current)).await?;
+    let _ = app.emit_to("main", "remote-eq-preset-selected", ());
+    Ok(())
+}
+
+pub(crate) async fn remote_update_preset(
+    app: AppHandle,
+    revision: String,
+    id: String,
+    preset: EqPreset,
+    current: crate::remote::Guard,
+) -> Result<(), String> {
+    let owner = app.state::<profile_lease::State>().lease()?;
+    owner.validate()?;
+    managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
+    crate::audio_transition_journal::AudioTransitionJournal::ensure_no_recovery_pending()?;
+    require_completed_setup(&app)?;
+    edit_equalizer_preference(app.clone(), revision, Edit::Update { id, preset }, Some(current)).await?;
+    let _ = app.emit_to("main", "remote-eq-preset-selected", ());
+    Ok(())
+}
+
+pub(crate) async fn remote_edit_equipment_preset(
+    app: AppHandle,
+    revision: String,
+    id: String,
+    edit: crate::remote::EquipmentPresetEdit,
+    reference: Option<PresetRef>,
+    current: crate::remote::Guard,
+) -> Result<(), String> {
+    use crate::remote::EquipmentPresetEdit;
+    let owner = app.state::<profile_lease::State>().lease()?;
+    owner.validate()?;
+    require_completed_setup(&app)?;
+    let edit = match (edit, reference) {
+        (EquipmentPresetEdit::Add, Some(reference)) =>
+            Edit::AddEquipmentPreset { id, reference, preferred: false },
+        (EquipmentPresetEdit::Remove, Some(reference)) =>
+            Edit::RemoveEquipmentPreset { id, reference },
+        (EquipmentPresetEdit::Prefer, reference) =>
+            Edit::SetPreferredEquipmentPreset { id, reference },
+        _ => return Err("EQ_PRESET_INVALID".into()),
+    };
+    edit_equalizer_preference(app.clone(), revision, edit, Some(current)).await?;
+    let _ = app.emit_to("main", "remote-eq-preset-selected", ());
+    Ok(())
+}
+
+pub(crate) enum RemoteLiveEqEdit {
+    Apply(Option<EqPreset>),
+    Compare { action: shared_dsp::comparison::Action, token: Option<String> },
+}
+
+// These operations share the local DSP transaction and do not activate or
+// replace an audio route. The revision binds the catalog, owned route and DSP.
+pub(crate) async fn remote_edit_live_equalizer(
+    app: AppHandle,
+    expected: String,
+    edit: RemoteLiveEqEdit,
+    current: crate::remote::Guard,
+) -> Result<(), String> {
+    use shared_dsp::comparison::Action;
+    if !crate::mpd_engine::COORDINATED_MODE_AVAILABLE || crate::null_output_test_mode() {
+        return Err("REMOTE_UNAVAILABLE".into());
+    }
+    let owner = app.state::<profile_lease::State>().lease()?;
+    owner.validate()?;
+    let finish = matches!(&edit, RemoteLiveEqEdit::Compare { action: Action::Finish, .. });
+    if !finish {
+        require_eq_server_supported().await?;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let transactions = app.state::<ConfigTransactionState>();
+        // A pending operation stays fenced. Local recovery can stop the owned
+        // engine after an uncertain request, which is not a live Remote effect.
+        let transaction = if finish { transactions.operations.begin_dsp_finish()? }
+            else { transactions.begin()? };
+        owner.validate()?;
+        managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
+        crate::audio_transition_journal::AudioTransitionJournal::ensure_no_recovery_pending()?;
+        let config = shared_config(&app)?;
+        let (eq, _) = load()?;
+        if matches!(&edit, RemoteLiveEqEdit::Apply(_)) {
+            let state = app.state::<AudioState>();
+            let audio = state.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+            let status = audio.get_telemetry_status()?;
+            if !live_eq_playback_snapshot_is_usable(&status.state, status.snapshot_consistent) {
+                return Err("REMOTE_AUDIO_CHANGED".into());
+            }
+        }
+        let (pid, observation, runtime) = observe_mode_source(&app)
+            .map_err(|_| "REMOTE_AUDIO_CHANGED")?;
+        let (apply_revision, compare_revision) =
+            remote_live_eq_revisions(&config, &eq, pid, &observation, &runtime)?;
+        match edit {
+            RemoteLiveEqEdit::Apply(draft) if apply_revision.as_deref() == Some(expected.as_str()) => {
+                let preset = match draft {
+                    Some(draft) => draft,
+                    None => eq.preset(&eq.active_preset).map_err(|_| "EQ_PRESET_INVALID")?,
+                };
+                validate_eq_activation_preset(&preset).map_err(|error| match error {
+                    EqActivationPresetError::Invalid => "EQ_PRESET_INVALID",
+                    EqActivationPresetError::UnsafeHeadroom => "EQ_UNSAFE_HEADROOM",
+                })?;
+                crate::remote::authorized_effect(&current, || apply_hot_preset(&app, &transaction, preset))
+            }
+            RemoteLiveEqEdit::Compare { action, token }
+                if compare_revision.as_deref() == Some(expected.as_str()) =>
+            {
+                let source = if runtime.comparison.is_none() { runtime.applied } else { None };
+                compare_hot_preset(&app, &transaction, action, token, source, Some(&current))
+            }
+            _ => Err("REMOTE_AUDIO_CHANGED".into()),
+        }
+    }).await.map_err(|_| "EQ_LIVE_UPDATE_UNCONFIRMED")?
+}
+
+struct RemoteModeRequest {
+    revision: String,
+    current: crate::remote::Guard,
+}
+
+async fn coordinate_audio_mode_request(
+    app: AppHandle, mode: CoordinatedAudioMode,
+    remote: Option<RemoteModeRequest>,
+) -> Result<(), String> {
     let mut trace = shared_dsp::diagnostics::Attempt::begin_audio_mode();
     let started = std::time::Instant::now();
     let requested_mode = match mode {
@@ -1687,7 +2016,7 @@ pub(crate) async fn coordinate_audio_mode(
         Some(0),
         serde_json::json!({"requested_mode": requested_mode}),
     );
-    let result = coordinate_audio_mode_inner(app.clone(), mode, dsd_to_pcm_authorized).await;
+    let result = coordinate_audio_mode_inner(app.clone(), mode, remote).await;
     if result.is_ok() {
         let _ = app.emit_to("main", "audio-mode-changed", ());
     }
@@ -1715,7 +2044,7 @@ pub(crate) async fn coordinate_audio_mode(
 async fn coordinate_audio_mode_inner(
     app: AppHandle,
     mode: CoordinatedAudioMode,
-    dsd_to_pcm_authorized: Option<bool>,
+    remote: Option<RemoteModeRequest>,
 ) -> Result<(), String> {
     let profile_owner = app.state::<profile_lease::State>().lease()?;
     profile_owner.validate()?;
@@ -1747,7 +2076,17 @@ async fn coordinate_audio_mode_inner(
     {
         return Err("AUDIO_TRANSITION_CONFIG_DIVERGED".into());
     }
-    let (origin, source_pid, _) = confirmed_mode_source(&app)?;
+    let (origin, source_pid, observation) = confirmed_mode_source(&app)?;
+    if let Some(request) = &remote {
+        if !(request.current)() || request.revision != remote_mode_revision(
+            &origin_config, &origin_eq, source_pid, observation.generation,
+        )? {
+            return Err("REMOTE_AUDIO_CHANGED".into());
+        }
+        if current_mode(&origin) == Some(mode) {
+            return Ok(());
+        }
+    }
     // The selected library preset can differ from the sound currently in use.
     // Rollback restores the confirmed live preset and the original preference.
     let origin_preset = if origin.processing == crate::audio_route::AudioProcessing::Equalizer {
@@ -1772,17 +2111,6 @@ async fn coordinate_audio_mode_inner(
     }
     let (mut target_config, target_eq, destination) =
         target_mode_configuration(mode, &origin_config, origin_eq.clone())?;
-    if mode == CoordinatedAudioMode::Equalizer {
-        if let Some(explicit_choice) = dsd_to_pcm_authorized {
-            target_config.dsd_to_pcm_authorized = Some(explicit_choice);
-        }
-    }
-    if currently_active == Some(CoordinatedAudioMode::Equalizer)
-        && target_config.dsd_to_pcm_authorized != origin_config.dsd_to_pcm_authorized
-    {
-        return Err("EQ_DSD_POLICY_CHANGE_REQUIRES_MODE_CYCLE".into());
-    }
-
     let target_preset = if mode == CoordinatedAudioMode::Equalizer {
         let preset = target_eq.preset(&target_eq.active_preset).map_err(|_| "EQ_PRESET_INVALID")?;
         validate_eq_activation_preset(&preset).map_err(|error| match error {
@@ -1798,8 +2126,11 @@ async fn coordinate_audio_mode_inner(
     };
 
     let preflight_status = observe_mode_preflight(
-        &app, &origin, source_pid, target_config.dsd_to_pcm_authorized == Some(true),
+        &app, &origin, source_pid, mode == CoordinatedAudioMode::Equalizer,
     )?;
+    if remote.is_some() && preflight_status.state == "play" {
+        return Err("REMOTE_AUDIO_PLAYING".into());
+    }
     let source_muted = observe_source_mute(&app, &origin, &origin_config)?;
     if mode == CoordinatedAudioMode::Direct {
         target_config.direct_muted = source_muted;
@@ -1883,9 +2214,16 @@ async fn coordinate_audio_mode_inner(
             return (CoordinatedFlowOutcome::FailedBeforeMutation,
                 Some(failure), None, playback);
         };
+        // Order the admission of the already validated transaction against
+        // revocation. Once admitted, the coordinator owns completion/rollback.
+        if remote.as_ref().is_some_and(|request| crate::remote::authorized_effect(&request.current, || Ok(())).is_err()) {
+            let failure = coordinated_flow_error("audio_mode.remote_admission", "REMOTE_AUDIO_CHANGED".into());
+            return (CoordinatedFlowOutcome::FailedBeforeMutation, Some(failure), None, playback);
+        }
         let mut driver = CoordinatedAudioModeDriver {
             app: app_worker.clone(),
             mode: mode_worker,
+            remote_request: remote.is_some(),
             origin: origin_worker,
             destination: destination_worker,
             origin_config: origin_config_worker,
@@ -1960,6 +2298,7 @@ async fn coordinate_audio_mode_inner(
 }
 
 struct CoordinatedAudioModeDriver {
+    remote_request: bool,
     app: AppHandle,
     mode: CoordinatedAudioMode,
     origin: crate::audio_route::AudioRoute,
@@ -2110,8 +2449,7 @@ impl CoordinatedAudioModeDriver {
             && status.current_media.is_some()
         {
             let transport = crate::signal_processing::read_output_transport(std::path::Path::new(&socket), pid);
-            validate_selected_eq_input(&status, transport.as_ref(),
-                self.target_config.dsd_to_pcm_authorized == Some(true))?;
+            validate_selected_eq_input(&status, transport.as_ref())?;
         }
         if observation.operation != crate::audio_route::RouteOperationState::Stable {
             return Err("AUDIO_TRANSITION_SOURCE_CHANGED".into());
@@ -2183,6 +2521,9 @@ impl CoordinatedFlowDriver for CoordinatedAudioModeDriver {
     fn capture_playback(&mut self) -> Result<(), String> {
         self.check_current()?;
         let status = self.current_status_and_input()?;
+        if self.remote_request && status.state == "play" {
+            return Err("REMOTE_AUDIO_PLAYING".into());
+        }
         let audio_state = self.app.state::<AudioState>();
         let mut audio = audio_state.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
         let captured = self.playback.capture(&mut audio);
@@ -2971,6 +3312,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn eq_input_accepts_native_dsd_and_pcm() {
+        let mut status = audio::PlaybackStatus {
+            snapshot_consistent: true,
+            processing: None,
+            options: None,
+            state: "play".into(),
+            elapsed: 0.0,
+            duration: 180.0,
+            audio_format: "2822400:dsd:2".into(),
+            current_media: Some(audio::CurrentMedia::Local { uri: "fixture.dsf".into(), queue_index: 0 }),
+            title: "Fixture".into(), artist: String::new(), album: String::new(), thumb: None, plex_image: None,
+            volume: audio::VolumeStatus { value: 20, muted: false, writable: true, available: true,
+                backend: audio::VolumeBackend::MpdSoftware, direct_gain: None, direct_token: None, shared_token: None },
+            is_updating: false,
+            playback_error: None,
+        };
+        assert!(validate_selected_eq_input(&status, None).is_ok(), "selecting Equalizer permits native DSD conversion");
+
+        let dop = crate::signal_processing::OutputTransport {
+            kind: crate::signal_processing::TransportKind::Dop,
+            source_rate: 2_822_400,
+            output_rate: 176_400,
+            channels: 2,
+            epoch: 1,
+        };
+        assert_eq!(validate_selected_eq_input(&status, Some(&dop)), Err("EQ_DOP_REQUIRES_DIRECT".into()));
+        status.audio_format = "44100:16:2".into();
+        assert!(validate_selected_eq_input(&status, None).is_ok(), "PCM remains supported");
+        status.audio_format = "2822400:dsd:2".into();
+        status.state = "pause".into();
+        assert!(validate_selected_eq_input(&status, None).is_ok(), "a paused queue is not converted until the decoder later opens under policy");
+        status.state = "stop".into();
+        status.current_media = None;
+        assert!(validate_selected_eq_input(&status, None).is_ok());
+    }
+
+    #[test]
     fn coordinated_mode_targets_change_only_route_and_explicit_eq_intent() {
         let mut source = AppConfig::default();
         source.first_run = false;
@@ -3019,6 +3397,22 @@ mod tests {
 
         let shared_off = crate::configured_audio_route(&source, crate::audio_route::AudioProcessing::Off).unwrap();
         assert_eq!(current_mode(&shared_off), None, "Shared without EQ stays a distinct state");
+    }
+
+    #[test]
+    fn target_equalizer_route_preserves_legacy_dsd_preferences() {
+        for legacy in [None, Some(false), Some(true)] {
+            let mut source = AppConfig::default();
+            source.first_run = false;
+            source.audio_output_type = "pipewire".into();
+            source.alsa_device = "hw:CARD=Fixture,DEV=0".into();
+            source.dsd_to_pcm_authorized = legacy;
+            let (target, _, route) = target_mode_configuration(
+                CoordinatedAudioMode::Equalizer, &source, EqualizerConfig::default(),
+            ).unwrap();
+            assert_eq!(target.dsd_to_pcm_authorized, legacy);
+            assert_eq!(current_mode(&route), Some(CoordinatedAudioMode::Equalizer));
+        }
     }
 
     #[test]
@@ -3111,6 +3505,129 @@ mod tests {
         fn restore_origin(&mut self) -> Result<(), String> { self.recovery("restore_origin") }
         fn restore_origin_paused(&mut self) -> Result<(), String> { self.recovery("restore_origin_queue") }
         fn confirm_origin(&mut self) -> Result<(), String> { self.recovery("confirm_origin") }
+    }
+
+    #[test]
+    fn remote_audio_revisions_reject_earlier_route_preset_and_dsp_state() {
+        let config = AppConfig::default();
+        let mut eq = EqualizerConfig::default();
+        let baseline = remote_mode_revision(&config, &eq, 45, 1).unwrap();
+        assert_ne!(baseline, remote_mode_revision(&config, &eq, 46, 1).unwrap());
+        assert_ne!(baseline, remote_mode_revision(&config, &eq, 45, 2).unwrap());
+        eq.set_enabled(true).unwrap();
+        assert_ne!(baseline, remote_mode_revision(&config, &eq, 45, 1).unwrap());
+        let mut dsp = shared_dsp::Snapshot::default();
+        let apply = remote_apply_revision(&baseline, &dsp);
+        dsp.revision += 1;
+        assert_ne!(apply, remote_apply_revision(&baseline, &dsp));
+    }
+
+    #[test]
+    fn remote_live_eq_requires_the_confirmed_owned_route_and_dsp() {
+        use crate::audio_route::{AudioProcessing, RouteOperationState};
+        use shared_dsp::{Phase, Snapshot};
+        let config = AppConfig { first_run: false, audio_output_type: "pipewire".into(), ..Default::default() };
+        let mut eq = EqualizerConfig::default();
+        eq.set_enabled(true).unwrap();
+        let mut observation = crate::supervisor::AudioRouteObservation {
+            generation: 3,
+            operation: RouteOperationState::Stable,
+            applied: Some(crate::configured_audio_route(&config, AudioProcessing::Off).unwrap()),
+            null_output_test: false,
+            eq_pipe_configured: true,
+        };
+        let mut dsp = Snapshot {
+            phase: Phase::Active,
+            applied: Some(crate::equalizer::flat_preset()),
+            verified: true,
+            revision: 7,
+            ..Default::default()
+        };
+        let revisions = remote_live_eq_revisions(&config, &eq, 45, &observation, &dsp).unwrap();
+        assert!(revisions.0.is_some(), "a running DSP can be updated");
+        assert_eq!(revisions.0, revisions.1);
+        // In-path evidence comes from the owned MPD FIFO, not the raw DSP snapshot.
+        assert_eq!(dsp.in_path, None);
+        dsp.phase = Phase::Ready;
+        assert!(remote_live_eq_confirmed(&config, &eq, &observation, &dsp));
+        dsp.verified = false;
+        assert!(!remote_live_eq_confirmed(&config, &eq, &observation, &dsp));
+        dsp.verified = true;
+        observation.operation = RouteOperationState::Transitioning;
+        assert!(!remote_live_eq_confirmed(&config, &eq, &observation, &dsp));
+        observation.operation = RouteOperationState::Stable;
+        observation.eq_pipe_configured = false;
+        assert!(!remote_live_eq_confirmed(&config, &eq, &observation, &dsp));
+        observation.eq_pipe_configured = true;
+        dsp.error = Some(shared_dsp::Error::RollbackFailed);
+        assert_eq!(remote_live_eq_revisions(&config, &eq, 45, &observation, &dsp).unwrap(), (None, None));
+        dsp.error = Some(shared_dsp::Error::ApplyFailed);
+        assert!(remote_live_eq_revisions(&config, &eq, 45, &observation, &dsp).unwrap().0.is_some());
+    }
+
+    #[test]
+    fn remote_live_eq_accepts_consistent_playing_snapshots_but_rejects_unknown_or_stale_state() {
+        assert!(live_eq_playback_snapshot_is_usable("play", true));
+        assert!(live_eq_playback_snapshot_is_usable("pause", true));
+        assert!(live_eq_playback_snapshot_is_usable("stop", true));
+        assert!(!live_eq_playback_snapshot_is_usable("unknown", true));
+        assert!(!live_eq_playback_snapshot_is_usable("play", false));
+    }
+
+    #[test]
+    fn remote_live_eq_comparison_keeps_reference_in_path_and_advances_revisions() {
+        use crate::audio_route::{AudioProcessing, RouteOperationState};
+        use shared_dsp::{comparison::{Comparison, Side}, Phase, Snapshot};
+        let config = AppConfig { first_run: false, audio_output_type: "pipewire".into(), ..Default::default() };
+        let mut eq = EqualizerConfig::default();
+        eq.set_enabled(true).unwrap();
+        let observation = crate::supervisor::AudioRouteObservation {
+            generation: 3,
+            operation: RouteOperationState::Stable,
+            applied: Some(crate::configured_audio_route(&config, AudioProcessing::Off).unwrap()),
+            null_output_test: false,
+            eq_pipe_configured: true,
+        };
+        let preset = crate::equalizer::flat_preset();
+        let mut dsp = Snapshot {
+            phase: Phase::Active,
+            applied: Some(preset.clone()),
+            verified: true,
+            revision: 7,
+            ..Default::default()
+        };
+        let (_, original) = remote_live_eq_revisions(&config, &eq, 45, &observation, &dsp).unwrap();
+        dsp.revision += 1;
+        dsp.applied = None;
+        dsp.comparison = Some(Comparison {
+            token: "cmp_1_1".into(), side: Side::Reference, source: preset,
+            effective_gain_db: -1.0, interrupted: false,
+        });
+        let (apply, compare) = remote_live_eq_revisions(&config, &eq, 45, &observation, &dsp).unwrap();
+        assert!(apply.is_none(), "an active comparison cannot be overwritten by Apply");
+        assert!(compare.is_some(), "A remains in the verified Equalizer route");
+        assert_ne!(compare, original);
+        dsp.revision += 1;
+        dsp.comparison.as_mut().unwrap().interrupted = true;
+        let (apply, compare) = remote_live_eq_revisions(&config, &eq, 45, &observation, &dsp).unwrap();
+        assert!(apply.is_some(), "an explicit Apply can end an interrupted comparison");
+        assert!(compare.is_none(), "an interrupted watch cannot be reused for A/B");
+    }
+
+    #[test]
+    fn remote_live_eq_draft_preflight_rejects_invalid_parameters_and_unsafe_headroom() {
+        let mut draft = crate::equalizer::flat_preset();
+        draft.preamp_db = -3.0;
+        draft.bands[0].gain_db = 3.0;
+        assert_eq!(validate_eq_activation_preset(&draft), Ok(()));
+        for band in &mut draft.bands {
+            band.enabled = true;
+            band.frequency_hz = 1000.0;
+            band.gain_db = 15.0;
+        }
+        assert_eq!(validate_eq_activation_preset(&draft), Err(EqActivationPresetError::UnsafeHeadroom));
+        draft.bands[0].q = f64::NAN;
+        assert_eq!(validate_eq_activation_preset(&draft), Err(EqActivationPresetError::Invalid));
     }
 
     #[test]

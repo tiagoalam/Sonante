@@ -155,14 +155,14 @@ globalThis.document = { activeElement: null };
 globalThis.HTMLElement = class {};
 test.after(() => { globalThis.document = previousDocument; globalThis.HTMLElement = previousHTMLElement; });
 
-test("six settings categories stay mounted and support keyboard navigation", () => {
+test("five settings categories stay mounted and support keyboard navigation", () => {
   const h = component("SettingsPages");
-  const pageIds = ["interface", "appearance", "audio", "sources", "network", "experimental"];
+  const pageIds = ["interface", "appearance", "audio", "sources", "network"];
   const contentProps = Object.fromEntries(pageIds.map(id => [id === "interface" ? "interfacePage" : id, React.createElement("input", { defaultValue: id })]));
   let tree = h.render(contentProps);
   const panels = () => nodes(tree).filter(node => node.props.role === "tabpanel");
   const tabs = () => nodes(tree).filter(node => node.props.role === "tab");
-  assert.equal(panels().length, 6);
+  assert.equal(panels().length, 5);
   assert.deepEqual(tabs().map(node => node.props.id.match(/tab-(.+)$/)?.[1]), pageIds);
   assert.deepEqual(panels().map(node => node.props.hidden), pageIds.map((_, index) => index !== 0));
   const retained = panels().map(node => node.props.children[1]);
@@ -175,13 +175,13 @@ test("six settings categories stay mounted and support keyboard navigation", () 
   }
   let focused = false, prevented = false;
   tabs()[0].props.ref({ focus() { focused = true; } });
-  tabs()[5].props.onKeyDown({ key: "ArrowDown", preventDefault() { prevented = true; } });
+  tabs()[4].props.onKeyDown({ key: "ArrowDown", preventDefault() { prevented = true; } });
   tree = h.render(contentProps);
   assert.equal(panels()[0].props.hidden, false);
   assert.equal(focused && prevented, true);
   tabs()[0].props.onKeyDown({ key: "End", preventDefault() {} }); tree = h.render(contentProps);
-  assert.equal(panels()[5].props.hidden, false);
-  tabs()[5].props.onKeyDown({ key: "Home", preventDefault() {} }); tree = h.render(contentProps);
+  assert.equal(panels()[4].props.hidden, false);
+  tabs()[4].props.onKeyDown({ key: "Home", preventDefault() {} }); tree = h.render(contentProps);
   assert.equal(panels()[0].props.hidden, false);
   const scroll = find(tree, node => node.props.className?.includes("overflow-y-auto"));
   scroll.props.ref.current = { scrollTop: 200 };
@@ -200,22 +200,22 @@ test("SQLite Settings opens on audio and keeps isolated pages inaccessible", () 
     sources: React.createElement("input", { defaultValue: "sources" }),
     network: React.createElement("input", { defaultValue: "network" }),
     experimental: React.createElement("input", { defaultValue: "experimental" }),
-    disabledPages: ["interface", "appearance", "sources", "network", "experimental"],
+    disabledPages: ["interface", "appearance", "sources", "network"],
   });
   const tabs = nodes(tree).filter(node => node.props.role === "tab");
   const panels = nodes(tree).filter(node => node.props.role === "tabpanel");
-  assert.deepEqual(tabs.map(tab => tab.props.disabled === true), [true, true, false, true, true, true]);
-  assert.deepEqual(panels.map(panel => panel.props.hidden), [true, true, false, true, true, true]);
+  assert.deepEqual(tabs.map(tab => tab.props.disabled === true), [true, true, false, true, true]);
+  assert.deepEqual(panels.map(panel => panel.props.hidden), [true, true, false, true, true]);
   assert.equal(panels[3].props.children[1].props.inert, true);
   tabs[0].props.onClick();
   assert.deepEqual(nodes(h.render({
     initialPage: "sources", interfacePage: null, appearance: null, audio: null, sources: null, network: null, experimental: null,
-    disabledPages: ["interface", "appearance", "sources", "network", "experimental"],
-  })).filter(node => node.props.role === "tabpanel").map(panel => panel.props.hidden), [true, true, false, true, true, true]);
+    disabledPages: ["interface", "appearance", "sources", "network"],
+  })).filter(node => node.props.role === "tabpanel").map(panel => panel.props.hidden), [true, true, false, true, true]);
   h.dispose();
 });
 
-test("changing to Simple while Experimental is selected moves focusable navigation to an enabled page", () => {
+test("disabling Network while it is selected moves focusable navigation to an enabled page", () => {
   const h = component("SettingsPages");
   const props = {
     interfacePage: null, appearance: null, audio: null, sources: null, network: null, experimental: null,
@@ -224,15 +224,15 @@ test("changing to Simple while Experimental is selected moves focusable navigati
   let tree = h.render(props); h.effects();
   const tabs = () => nodes(tree).filter(node => node.props.role === "tab");
   const panels = () => nodes(tree).filter(node => node.props.role === "tabpanel");
-  tabs()[5].props.onClick(); tree = h.render(props); h.effects();
-  assert.equal(tabs()[5].props["aria-selected"], true);
+  tabs()[4].props.onClick(); tree = h.render(props); h.effects();
+  assert.equal(tabs()[4].props["aria-selected"], true);
 
-  tree = h.render({ ...props, disabledPages: ["experimental"] });
+  tree = h.render({ ...props, disabledPages: ["network"] });
   assert.equal(tabs()[0].props["aria-selected"], true);
-  assert.equal(tabs()[5].props.disabled, true);
+  assert.equal(tabs()[4].props.disabled, true);
   assert.equal(panels()[0].props.hidden, false);
   h.effects(); tree = h.render({ ...props, disabledPages: [] });
-  assert.equal(tabs()[0].props["aria-selected"], true, "reenabling Full mode does not unexpectedly reopen Experimental");
+  assert.equal(tabs()[0].props["aria-selected"], true, "reenabling Network does not unexpectedly reopen it");
   h.dispose();
 });
 
@@ -817,7 +817,7 @@ test("initial page survives config loading, tab selection survives rerenders, an
     const check = expected => {
       const tabs = nodes(tree).filter(node => node.props.role === "tab");
       const panels = nodes(tree).filter(node => node.props.role === "tabpanel");
-      assert.equal(tabs.length, 6); assert.equal(panels.length, 6);
+      assert.equal(tabs.length, 5); assert.equal(panels.length, 5);
       for (let i = 0; i < tabs.length; i++) {
         const active = tabs[i].props.id.endsWith(`-tab-${expected}`);
         assert.equal(tabs[i].props["aria-selected"], active);
@@ -881,21 +881,7 @@ test("refusing to disable a queued source preserves its complete settings draft 
 });
 
 
-test("experimental tools opt in and out through their category without restarting audio, scanning or altering sources", async () => {
-  for (const enabled of [true, false]) {
-    const config={...base, experimental_features: !enabled, plex_token:'fixture-token'};
-    const f=await modal({config});
-    const option=find(pageProps(f.tree()).experimental,node=>node.type?.name==='ExperimentalFeaturesSetting');
-    assert.equal(option.props.enabled,!enabled); option.props.onChange(enabled); f.render();
-    await button(f.tree(),'settings.save').props.onClick();
-    assert.equal(f.calls.save.length,1);assert.equal(f.calls.save[0].experimental_features,enabled);
-    const {experimental_features,...rest}=f.calls.save[0];const {experimental_features:previous,...expected}=config;assert.deepEqual(rest,expected);
-    assert.deepEqual(f.calls.started,[false]);assert.deepEqual(f.calls.saved,[false]);assert.equal(f.calls.scans,0);assert.equal(f.calls.local.length,0);f.h.dispose();
-  }
-});
-test("legacy settings leave experimental tools disabled until explicitly enabled",async()=>{
- const f=await modal();const option=find(pageProps(f.tree()).experimental,node=>node.type?.name==='ExperimentalFeaturesSetting');assert.equal(option.props.enabled,false);f.h.dispose();
-});
+
 
 test("SQLite experimental settings expose writable audio without triggering provider discovery", async () => {
   const config = { ...base, audio_output_type: "pipewire", alsa_device: "hw:CARD=K17,DEV=0" };
@@ -906,7 +892,7 @@ test("SQLite experimental settings expose writable audio without triggering prov
     onSqliteReindexSource: async id => sqliteCalls.push(["reindex", id]), onSqliteRemoveSource: async id => sqliteCalls.push(["remove", id]) } });
   const pages = pageProps(f.tree());
   assert.equal(pages.readOnly, false);
-  assert.deepEqual(pages.disabledPages, []);
+  assert.equal(pages.disabledPages, undefined);
   const sourceSettings = find(f.tree(), node => node.type?.name === "SqliteSourcesSettings");
   assert.deepEqual(sourceSettings.props.sources, sqliteSources);
   sourceSettings.props.onAddFolder();
@@ -914,9 +900,6 @@ test("SQLite experimental settings expose writable audio without triggering prov
   await sourceSettings.props.onReindex("sqlite-11");
   await sourceSettings.props.onRemove("sqlite-11");
   assert.deepEqual(sqliteCalls, ["add", ["verify", "sqlite-11"], ["reindex", "sqlite-11"], ["remove", "sqlite-11"]]);
-  const earlyAccess = find(pages.experimental, node => node.type?.name === "ExperimentalFeaturesSetting");
-  assert.equal(earlyAccess.props.enabled, false);
-  earlyAccess.props.onChange(true); f.render();
   assert.doesNotMatch(text(f.tree()), /sqliteLibrary\.profileAudioSettings/);
   assert.doesNotMatch(source("SettingsModal"), /profileAudioSettings/);
   assert.equal(f.calls.devices, 1);
@@ -926,15 +909,14 @@ test("SQLite experimental settings expose writable audio without triggering prov
   button(f.tree(), "settings.save").props.onClick(); await flush(); f.render();
   assert.equal(f.calls.save.length, 1);
   assert.equal(f.calls.save[0].audio_output_type, "alsa");
-  assert.equal(f.calls.save[0].experimental_features, true);
   assert.equal(f.calls.pins, 0);
   assert.equal(f.calls.servers, 0);
   assert.equal(f.calls.availability, 0);
   f.h.dispose();
 });
 
-test("SQLite profile exposes original service controls only after saved Full and beta preferences", async () => {
-  const config = { ...base, usage_mode: "full", experimental_features: true };
+test("SQLite profile exposes original service controls regardless of legacy preferences", async () => {
+  const config = { ...base, usage_mode: "simple", experimental_features: false };
   const f = await modal({ config, props: { sqliteExperimental: true } });
   const network = pageProps(f.tree()).network;
   assert.ok(find(network, node => node.type?.name === "UpnpSetting"));
@@ -945,7 +927,7 @@ test("SQLite profile exposes original service controls only after saved Full and
 });
 
 test("SQLite null-output profile keeps network restrictions in the Network category", async () => {
-  const config = { ...base, usage_mode: "full", experimental_features: true };
+  const config = { ...base, usage_mode: "simple", experimental_features: false };
   const f = await modal({ config, nullOutputTestMode: true, props: { sqliteExperimental: true } });
   const network = pageProps(f.tree()).network;
   assert.equal(nodes(network).some(node => ["UpnpSetting", "RemoteControlSetting", "ScrobblingSetting"].includes(node.type?.name)), false);
@@ -961,7 +943,7 @@ test("interface language and usage mode are the Interface settings; appearance h
   assert.equal(primarySettings.props["data-settings-interface-primary"], true);
   assert.match(primarySettings.props.className, /settings-section-list/);
   const sections = React.Children.toArray(primarySettings.props.children);
-  assert.deepEqual(sections.map(section => section.type === "fieldset" ? "language" : section.type.name), ["language", "UsageModeSetting", "UpdateCheckPreference"]);
+  assert.deepEqual(sections.map(section => section.type === "fieldset" ? "language" : section.type.name), ["language", undefined, "UpdateCheckPreference"]);
   assert.equal(pages.appearance.type.name, "AppearanceSetting");
   assert.match(sections[0].props.className, /settings-section/);
   const languageBlock = sections[0];
@@ -1005,31 +987,27 @@ test("null-output test mode disables physical route and device actions", async (
 });
 
 
-test("usage mode is a reversible draft and mode-only Save preserves both audio routes and beta choice", async () => {
-  for (const audio_output_type of ['alsa', 'pipewire']) {
-    const config = { ...base, audio_output_type, experimental_features: true };
-    const f = await modal({ config });
-    let option = find(f.tree(), n => n.type?.name === 'UsageModeSetting');
-    assert.equal(option.props.value, undefined);
-    option.props.onChange('simple'); f.render();
-    assert.equal(f.calls.save.length, 0);
-    assert.equal(nodes(f.tree()).some(n => n.type?.name === 'ExperimentalFeaturesSetting'), false);
-    assert.equal(nodes(f.tree()).some(n => n.type?.name === 'UpnpSetting'), false);
-    assert.equal(nodes(f.tree()).some(n => n.type?.name === 'RemoteControlSetting'), false);
-    button(f.tree(), 'settings.save').props.onClick(); await flush(); f.render();
-    assert.equal(f.calls.save.length, 1);
-    const saved = f.calls.save[0];
-    assert.deepEqual(saved, { ...config, usage_mode: 'simple' });
-    assert.deepEqual(f.calls.started, [false]);
-    assert.deepEqual(f.calls.saved, [false]);
-    f.h.dispose();
-    const back = await modal({ config: saved });
-    find(back.tree(), n => n.type?.name === 'UsageModeSetting').props.onChange('full'); back.render();
-    assert.equal(nodes(back.tree()).some(n => n.type?.name === 'ExperimentalFeaturesSetting'), true);
-    assert.equal(nodes(back.tree()).some(n => n.type?.name === 'UpnpSetting'), false); // Save first.
-    button(back.tree(), 'settings.save').props.onClick(); await flush(); back.render();
-    assert.deepEqual(back.calls.save[0], { ...config, usage_mode: 'full' });
-    assert.deepEqual(back.calls.started, [false]);
-    back.h.dispose();
-  }
+test("legacy Simple preferences expose network controls without saving or changing audio", async () => {
+  const config = { ...base, usage_mode: "simple", experimental_features: false };
+  const f = await modal({ config });
+  const pages = pageProps(f.tree());
+  assert.ok(find(pages.network, node => node.type?.name === "RemoteControlSetting"));
+  assert.ok(find(pages.network, node => node.type?.name === "UpnpSetting"));
+  assert.equal(nodes(f.tree()).some(node => ["UsageModeSetting", "ExperimentalFeaturesSetting"].includes(node.type?.name)), false);
+  assert.equal(f.calls.save.length, 0);
+  f.h.dispose();
+});
+
+test("equipment name uses ordinary Preferences Save without changing audio or sources", async () => {
+  const config = { ...base, equipment_name: "Sala", audio_output_type: "alsa" };
+  const f = await modal({ config });
+  const field = () => find(pageProps(f.tree()).interfacePage, node => node.type === "input" && node.props.placeholder === "Sonante");
+  assert.equal(field().props.value, "Sala");
+  field().props.onChange({ target: { value: "Escritório" } });
+  f.render();
+  assert.equal(f.calls.save.length, 0);
+  await button(f.tree(), "settings.save").props.onClick();
+  assert.deepEqual(f.calls.save, [{ ...config, equipment_name: "Escritório" }]);
+  assert.deepEqual(f.calls.started, [false]);
+  f.h.dispose();
 });

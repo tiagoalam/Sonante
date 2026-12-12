@@ -37,6 +37,11 @@ test("suggested Remote device names use browser and platform labels without a ho
 
 test("Remote navigation keeps the primary destinations and exposes settings and audio", () => {
   assert.match(appSource, /<nav className="bottom-nav"/u);
+  assert.match(appSource, /\["queue", t\.queue, ListMusic\]/u);
+  assert.match(appSource, /\["now", t\.player, Disc3\]/u);
+  assert.match(appSource, /homeShortcuts/u);
+  assert.match(appSource, /className="remote-navigation-drawer"/u);
+  assert.match(styles, /\.bottom-nav \{ display: grid; grid-template-columns: repeat\(4, minmax\(0, 1fr\)\); \}/u);
   assert.match(appSource, /onClick=\{\(\) => setViewMode\("settings"\)\}/u);
   assert.match(appSource, /audio: t\.signalPath/u);
   assert.match(appSource, /setViewMode\("audio"\)/u);
@@ -180,4 +185,60 @@ test("state restoration does not reset the Remote route and unauthorized state c
   assert.match(appSource, /setSnapshot\(next\);\s*setConnection\("connected"\)/u);
   assert.match(appSource, /if \(code === "unauthorized"\) stopSession\(code\)/u);
   assert.match(appSource, /stateFailureCount\.current >= 3|remoteConnectionFailureState\(stateFailureCount\.current\)/u);
+});
+
+test("Screen selection has a separate path from navigation and playback", () => {
+  const remote = readFileSync("src-tauri/remote-web-ui/src/App.tsx", "utf8");
+  const desktop = readFileSync("src/App.tsx", "utf8");
+  const bridge = readFileSync("src-tauri/src/remote_bridge.rs", "utf8");
+  const screen = remote.split("const sendScreen =")[1].split("const addToQueue")[0];
+  assert.match(screen, /sendControl\(\{ action: "screen_layout", layout, revision, intent \}/);
+  assert.doesNotMatch(screen, /runPlaybackAction|setSnapshot|setView/);
+  const navigation = remote.split("const openDestination =")[1].split("const changeLayout")[0];
+  assert.doesNotMatch(navigation, /sendControl|chooseScreen/);
+  assert.match(remote, /onClick=\{\(\) => setScreenOverlayOpen\(true\)\}/u);
+  assert.match(remote, /navigateFromDrawer\("screen"\)/u);
+  assert.match(remote, /if \(screenOverlayOpen\) \{ setScreenOverlayOpen\(false\); return true; \}/u);
+  assert.match(desktop, /screenRevision.current !== revision\) return/);
+  assert.match(desktop, /publish_appliance_screen/);
+  const dispatch = bridge.split("if let Command::ScreenLayout")[1].split("transactions.operations.reject_playback")[0];
+  assert.match(dispatch, /authorized_effect/);
+  assert.doesNotMatch(dispatch, /AudioState|Volume|\.play\(/);
+});
+
+test("Screen reconciles confirmed results without exposing playback errors", () => {
+  const remote = readFileSync("src-tauri/remote-web-ui/src/App.tsx", "utf8");
+  assert.match(remote, /view === "screen" \? null : errorText\(locale, remoteError\)/);
+  assert.match(remote, /screen\.confirmation === screenNotice\?\.intent\) setScreenNotice\(null\)/);
+  assert.match(remote, /if \(!active\?\.outcome .*\) return/);
+  assert.match(remote, /screen_changed: "screenConflict"/);
+  assert.match(remote, /changed: "errorChanged"/);
+});
+
+test("the Android header opens the device picker and Screen shows only confirmed selections", () => {
+  const remote = readFileSync("src-tauri/remote-web-ui/src/App.tsx", "utf8");
+  const paired = remote.split('className={`topbar paired')[1].split('className="topbar pairing-header"')[0];
+  assert.match(paired, /androidRemote \? <a [^>]*href="\/remote\/select-server"/);
+  const screen = remote.split("function ScreenControls(")[1].split("function SourcesPanel(")[0];
+  assert.doesNotMatch(screen, /screenOther/u);
+  assert.match(screen, /aria-pressed=\{snapshot\?\.screen\?\.layout === layout\}/u);
+  assert.match(remote, /screen-backdrop/u);
+  assert.match(remote, /onClick=\{\(event\) => event\.stopPropagation\(\)\}/u);
+});
+
+test("Remote audio controls are separate from the informational Signal Path", () => {
+  assert.match(appSource, /view === "equalizer" \? \([\s\S]*?showControls/u);
+  assert.match(appSource, /view === "audio" \? \([\s\S]*?showControls=\{false\}/u);
+  assert.match(appSource, /onShortcutsChange/);
+  assert.match(appSource, /sonante\.remote\.home-shortcuts\.v1/u);
+});
+
+test("audio controls use confirmed backend data and never send screen or playback commands", () => {
+  const source = readFileSync("src-tauri/remote-web-ui/src/App.tsx", "utf8");
+  const audio = source.split("function AudioPanel(")[1].split("function SourcesPanel(")[0];
+  assert.match(audio, /await client.sendControl\(command, requestId\(\)\)/);
+  assert.match(audio, /if \(commandRef.current\) return/);
+  assert.match(audio, /setInfo\(value\)/);
+  assert.match(audio, /snapshot\?\.state === "play"/);
+  assert.doesNotMatch(audio, /screen_layout|action: "play"|action: "volume"|setView/);
 });

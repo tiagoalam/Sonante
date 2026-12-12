@@ -1,0 +1,97 @@
+{
+  "application_elf": {
+    "needed": [
+      "libasound.so.2",
+      "libc.so.6",
+      "libcairo.so.2",
+      "libcrypto.so.3",
+      "libdbus-1.so.3",
+      "libgcc_s.so.1",
+      "libgdk-3.so.0",
+      "libgdk_pixbuf-2.0.so.0",
+      "libgio-2.0.so.0",
+      "libglib-2.0.so.0",
+      "libgobject-2.0.so.0",
+      "libgtk-3.so.0",
+      "libjavascriptcoregtk-4.1.so.0",
+      "libm.so.6",
+      "libsoup-3.0.so.0",
+      "libssl.so.3",
+      "libwayland-client.so.0",
+      "libwebkit2gtk-4.1.so.0"
+    ],
+    "version_needs": [
+      "GLIBC_2.10",
+      "GLIBC_2.14",
+      "GLIBC_2.15",
+      "GLIBC_2.16",
+      "GLIBC_2.17",
+      "GLIBC_2.18",
+      "GLIBC_2.2.5",
+      "GLIBC_2.25",
+      "GLIBC_2.27",
+      "GLIBC_2.28",
+      "GLIBC_2.29",
+      "GLIBC_2.3",
+      "GLIBC_2.3.2",
+      "GLIBC_2.3.4",
+      "GLIBC_2.30",
+      "GLIBC_2.32",
+      "GLIBC_2.33",
+      "GLIBC_2.34",
+      "GLIBC_2.35",
+      "GLIBC_2.4",
+      "GLIBC_2.5",
+      "GLIBC_2.7",
+      "GLIBC_2.9",
+      "OPENSSL_3.0.0"
+    ]
+  },
+  "application_sha256": "c734264a67a02e166957b00835dc4ee26b31d55fdfd4654af520a65c2f75e278",
+  "binaries": {
+    "camilladsp": "820dc36491dfffb6ccf02afe1b804add6968095bf5e649918c5d523fdabfeb85",
+    "mpd-direct": "63b9906909ee2781860c2f8acbe29b527351a28d22bed89065ba942447efdacc",
+    "mpd-eq": "55da6c03c4907261815ed40046a195be5e847e9a068bcdc6ff97d6443b0bac74"
+  },
+  "build_output_copies": {
+    "application": {
+      "copy_file": "sonante",
+      "copy_nlink": 1,
+      "copy_type": "regular",
+      "sha256": "c734264a67a02e166957b00835dc4ee26b31d55fdfd4654af520a65c2f75e278",
+      "source_file": "sonante",
+      "source_nlink": 2,
+      "source_type": "regular"
+    },
+    "probe": {
+      "copy_file": "probe",
+      "copy_nlink": 1,
+      "copy_type": "regular",
+      "sha256": "75818a80dfd68df943d80117fbc1f3f2c6d25f39342075fbe1d1cbcd64ac7790",
+      "source_file": "runtime_resources_probe",
+      "source_nlink": 2,
+      "source_type": "regular"
+    }
+  },
+  "manifest_sha256": "9efc6ab7a92e7250657bb4864e290f9f84cc504bd6ec261eab96ded55556c027",
+  "materials": {
+    "fedora-compat-source-materials-20261020.3.tar.zst": "b6ed25e1c11614ab5e07c3112710f9309a1ad211a321d05220dc18c187880533",
+    "sonante-0.8.2-runtime-sources.tar.zst": "a05898e2abb647b3977a80ea4d49b61f8bfff53f6c5b3445fb4fb53c30239538",
+    "sonante-bzip2-copyright.txt": "832ed535ff3c3d025a8d2348eb1b697b89addcf2eaadbc17650262040b9145e2",
+    "sonante-runtime-third-party-copyrights.txt": "5d5dfc1147671f5259056d6c31e822da673c141c3976d18a30efd40c28156d98"
+  },
+  "notices": [
+    "sonante-bzip2-copyright.txt",
+    "sonante-runtime-third-party-copyrights.txt"
+  ],
+  "probe_sha256": "75818a80dfd68df943d80117fbc1f3f2c6d25f39342075fbe1d1cbcd64ac7790",
+  "receipt_kind": "phase-a-build",
+  "schema": 1,
+  "source_archives": [
+    "sonante-0.8.2-runtime-sources.tar.zst",
+    "fedora-compat-source-materials-20261020.3.tar.zst"
+  ],
+  "source_commit": "bfe4f4ae2a6cf81a6ce61f3020e93e174c4057fe",
+  "target": "rpm-x86_64",
+  "version": "0.8.3"
+}

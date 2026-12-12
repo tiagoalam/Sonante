@@ -2,11 +2,13 @@
 """Verify that the Arch build selected and embedded the exact runtime manifest."""
 
 import argparse
+import json
 from pathlib import Path
 
 
 def verify(source: Path) -> None:
-    distribution = source / 'packaging/distribution-0.8.2/x86_64-arch.runtime.json'
+    version = json.loads((source / 'package.json').read_text())['version']
+    distribution = source / 'packaging' / f'distribution-{version}' / 'x86_64-arch.runtime.json'
     manifest = distribution.read_bytes()
     executable = (source / 'src-tauri/target/release/sonante').read_bytes()
 
