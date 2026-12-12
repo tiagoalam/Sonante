@@ -18,7 +18,7 @@ A modern, open-source music player for enjoying your own albums, Plex and Navidr
 
 </div>
 
-**Sonante 0.8.3 is being prepared for distribution.** For published installers, use the latest stable GitHub release.
+**Sonante 0.8.3 is available.** The universal Linux installer is the recommended installation method; direct package downloads remain available below.
 
 ## More music. Less searching.
 
@@ -45,26 +45,41 @@ Browse your favorite artists, rediscover forgotten albums and spend more time li
 - **Choose how to listen:** Shared and Direct audio-output options, EQ, audio-device selection and playback controls.
 - **Choose how to use Sonante:** switch between Desktop and Appliance interfaces.
 - **Control playback remotely:** opt in to Sonante Remote on a trusted local network. In 0.8.3, customize Home, control the Appliance display independently, and adjust Equalizer presets during playback.
-- **Go further when you want:** online radio, Last.fm and ListenBrainz, and optional advanced features.
+- **Go further when you want:** online radio, Last.fm and ListenBrainz, plus listening sessions and version comparison.
 
 Some features are specific to certain music sources or interface modes. [See all the details](docs/LINUX_GUIDE.md).
 
-## Download Sonante
+## Install Sonante on Linux
+
+Download the installer and run it as your normal user:
+
+```bash
+curl -fsSLO https://tiagoalam.github.io/Sonante/install.sh
+bash install.sh
+```
+
+The installer needs Bash, curl, Python 3, GNU coreutils, awk, sed, and pgrep. It uses the native package tools (including vercmp and bsdtar on Arch) and requires sudo only for installation. If the GitHub API is unavailable, retry later or use the manual release downloads.
+
+The installer detects a supported distribution, fetches the latest stable package from the official GitHub release, verifies its SHA-256 against `SHA256SUMS.txt`, and asks before installing with the native package manager. Review the script before running it if you prefer. SHA-256 detects file mismatch; it is not an independent cryptographic signature.
+
+Use `bash install.sh --dry-run` to check compatibility, release selection and package integrity without requesting `sudo` or changing the system.
+
+## Manual package downloads
 
 The 0.8.3 distribution targets are listed below. The download link serves published stable installers.
 
-[**Get the latest release for Linux**](https://github.com/tiagoalam/Sonante/releases/latest)
+[**Browse all release assets and checksums**](https://github.com/tiagoalam/Sonante/releases/latest)
 
 | Distribution | Download |
 | --- | --- |
-| Ubuntu 22.04 or newer, and compatible derivatives · x86_64 | `.deb` |
-| Debian 13 and compatible systems · ARM64 | `.deb` |
+| Ubuntu 22.04+ or Linux Mint based on Ubuntu 22.04/24.04 · x86_64 | `.deb` |
+| Debian 13 · ARM64 | `.deb` |
 | Fedora 44 validation target · x86_64 | `.rpm` |
-| Arch Linux / Manjaro · x86_64 rolling releases | `.pkg.tar.zst` |
+| Arch Linux / Manjaro / CachyOS · x86_64 | `.pkg.tar.zst` |
 
-Download the package that matches your distribution and install it using your package manager. Release assets include a checksum file. These are compatibility targets, not a claim that every derivative or device was tested. For the 0.8.2 packages, the public [build provenance record](release-preparation/BUILD-PROVENANCE.md) describes their validation scope and source commits. Native library and audio-session requirements still apply.
+Download the package that matches your distribution and install it using your package manager. Release assets include a checksum file and public build-provenance records. These are compatibility targets, not a claim that every derivative or device was tested. Native library and audio-session requirements still apply.
 
-**Windows is being developed** and does not have a desktop installer in this release.
+A Windows installer is not available.
 
 ### Updating from an earlier public version
 
@@ -72,7 +87,7 @@ After completing initial setup, open **Local** and use **Import saved folders** 
 
 Existing favorites are preserved, but a Local favorite without an exact safe match may need to be added again from the Local screen. The old queue is not automatically migrated or rebound to SQLite locators. Experimental development profiles are not imported.
 
-[New to Sonante? Start here.](docs/GETTING_STARTED.md) · [Installation requirements](docs/LINUX_GUIDE.md#system-requirements) · [Sonante 0.8.2 release notes](release-preparation/RELEASE-NOTES-0.8.2.md)
+[New to Sonante? Start here.](docs/GETTING_STARTED.md) · [Installation requirements](docs/LINUX_GUIDE.md#system-requirements) · [Sonante 0.8.3 release notes](docs/releases/0.8.3/README.md)
 
 ## Help shape Sonante
 

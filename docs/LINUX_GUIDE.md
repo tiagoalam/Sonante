@@ -30,14 +30,24 @@ Sonante 0.8.3 keeps the Desktop and Appliance interfaces and retires the separat
 
 ## Installation
 
-Download the matching published package and `SHA256SUMS.txt` from the [latest stable release](https://github.com/tiagoalam/Sonante/releases/latest). These commands use the published 0.8.2 package names as examples. The 0.8.3 candidates are pending:
+The [universal Linux installer](https://tiagoalam.github.io/Sonante/install.sh) is the recommended method. Run it as your normal user; it discovers the latest stable release, selects the matching official package, verifies its SHA-256, and asks before using your distribution's package manager:
 
-- Ubuntu 22.04 or newer, and compatible derivatives · x86_64: `sonante_0.8.2-1_amd64.deb` (`sudo apt install ./sonante_0.8.2-1_amd64.deb`).
-- Debian 13 · ARM64: `sonante_0.8.2-2_arm64.deb` (`sudo apt install ./sonante_0.8.2-2_arm64.deb`).
-- Fedora 44 validation target · x86_64: `sonante-0.8.2-1.x86_64.rpm` (`sudo dnf install ./sonante-0.8.2-1.x86_64.rpm`).
-- Arch Linux / Manjaro · x86_64 rolling releases: `sonante-0.8.2-1-x86_64.pkg.tar.zst` (`sudo pacman -U ./sonante-0.8.2-1-x86_64.pkg.tar.zst`).
+```bash
+curl -fsSLO https://tiagoalam.github.io/Sonante/install.sh
+bash install.sh
+```
 
-Verify the files with `sha256sum -c SHA256SUMS.txt` before installing. These are compatibility targets, not a promise that every version, derivative or device has been tested. Automated package installation/runtime checks and physical hardware homologation are separate evidence; the [public build provenance](../release-preparation/BUILD-PROVENANCE.md) describes the scope of the automated checks.
+The installer needs Bash, curl, Python 3, GNU coreutils, awk, sed, and pgrep. It uses the native package tools (including vercmp and bsdtar on Arch) and requires sudo only for installation. If the GitHub API is unavailable, retry later or use the manual release downloads.
+
+Use `bash install.sh --dry-run` to check compatibility and package integrity without requesting administrator privileges or changing the system. SHA-256 detects file mismatch; it is not an independent cryptographic signature.
+
+The installer supports Ubuntu 22.04 or newer and Linux Mint on Ubuntu 22.04 or 24.04 bases on x86_64, Debian 13 on ARM64, Arch Linux/Manjaro/CachyOS on x86_64, and Fedora 44 on x86_64. It rejects other distributions and architectures. For a manual installation, download the matching package and `SHA256SUMS.txt` from the [latest stable release](https://github.com/tiagoalam/Sonante/releases/latest), verify with `sha256sum -c SHA256SUMS.txt`, then install with APT, Pacman, or DNF as appropriate. The release page retains direct downloads and current filenames.
+
+These are compatibility targets, not a promise that every derivative or device has been tested. Automated package installation/runtime checks and physical hardware homologation are separate evidence; the [0.8.3 public build provenance](releases/0.8.3/BUILD-PROVENANCE.md) describes the scope of the automated checks.
+
+On Arch-family systems the installer does not run a partial or global system upgrade. If a required Arch dependency is missing or too old, the installer stops before installing. Bring the system up to date through the normal Arch maintenance process and retry.
+
+Sonante Remote advertises itself using an embedded mDNS/DNS-SD implementation when Remote is explicitly enabled. Avahi is not required by the installer, which does not enable Remote, install network services, or change firewall rules. Network multicast filtering may prevent automatic discovery; manual equipment entry remains available.
 
 Sonante 0.8.3 offers Direct, Shared and Equalizer. The Equalizer converts native DSD input to PCM for processing. The optional Remote controls the player over a trusted local network while audio stays on the Sonante device. See the [changelog](../CHANGELOG.md).
 
@@ -200,10 +210,10 @@ Configuration directories and sensitive files are created with restrictive Linux
 
 Development requires **Node.js 22**, npm, a stable Rust toolchain, and the native development dependencies for Tauri 2, GTK 3, WebKitGTK 4.1, ALSA, and OpenSSL. See the [Tauri Linux prerequisites](https://v2.tauri.app/start/prerequisites/) and the [CI workflow](https://github.com/tiagoalam/Sonante/blob/main/.github/workflows/ci.yml) for the Ubuntu build environment.
 
-For an application source build, use the exact public source commit recorded for the package in the 0.8.2 provenance document. Package commits are target-specific; a development build from the current branch is not a reconstruction of any approved package. This compiles the application only and does not create a complete installer.
+For an application source build, use the exact public source commit recorded for the package in that release's provenance document. Package commits are target-specific; a development build from the current branch is not a reconstruction of any approved package. This compiles the application only and does not create a complete installer.
 
 ```bash
-# Check out the target's source commit from the public provenance document.
+# Check out the target's source commit from the matching public provenance document.
 cd sonante
 npm ci
 npm run tauri -- build --no-bundle -- --locked
@@ -227,13 +237,13 @@ cargo check --manifest-path src-tauri/Cargo.toml --locked
 python3 -m unittest discover -s tests -p '*packaging_test.py'
 ```
 
-The 0.8.2 package set contains DEB ARM64, DEB amd64, Arch x86_64 and Fedora/RPM x86_64 installers. Each has a target-specific source commit, manifest, receipt and successful installation workflow. Build and installation checks demonstrate automated compatibility for those environments; they do not replace physical testing across devices and distributions. See [release provenance](../release-preparation/BUILD-PROVENANCE.md) and [complete-package assembly](../packaging/COMPLETE_PACKAGES.md). AppImage is outside this release.
+The 0.8.3 package set contains DEB ARM64, DEB amd64, Arch x86_64 and Fedora/RPM x86_64 installers. Each has a target-specific source commit, manifest, receipt and successful installation workflow. Build and installation checks demonstrate automated compatibility for those environments; they do not replace physical testing across devices and distributions. See [0.8.3 release provenance](releases/0.8.3/BUILD-PROVENANCE.md) and [complete-package assembly](../packaging/COMPLETE_PACKAGES.md). AppImage is not provided.
 
 ## Project status and scope
 
 Sonante prioritizes **reliable playback, conservative MPD lifecycle management, safe library changes, and clear audio reporting** over claiming support for every possible codec or audio feature. Platform and hardware behavior must be tested rather than inferred from a successful build.
 
-Local tag editing is limited to supported physical FLAC files and reports independent per-file results. Availability of codecs, network sources, and DAC capabilities depends on the configured system. The 0.8.2 x86_64 and ARM64 targets passed their package-specific automated checks; physical hardware and audio-path validation remains limited to the systems documented in the homologation record.
+Local tag editing is limited to supported physical FLAC files and reports independent per-file results. Availability of codecs, network sources, and DAC capabilities depends on the configured system. The 0.8.3 x86_64 and ARM64 targets passed their package-specific automated checks; physical hardware and audio-path validation remains limited to the systems documented in the release record.
 
 Bug reports and reproducible feedback can be submitted through [GitHub Issues](https://github.com/tiagoalam/Sonante/issues).
 

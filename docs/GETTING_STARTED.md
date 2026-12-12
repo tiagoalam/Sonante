@@ -2,22 +2,29 @@
 
 Welcome to Sonante! This guide covers the basics so you can get from installation to your first album.
 
-## 1. Download Sonante
+## 1. Install Sonante
 
-Sonante 0.8.3 is being prepared for **Linux x86_64 and ARM64**. Use the latest stable release page for published installers.
+The recommended method is the [universal Linux installer](https://tiagoalam.github.io/Sonante/install.sh). Download it and run it as your normal user:
 
-Visit the [latest release](https://github.com/tiagoalam/Sonante/releases/latest) and download the package for your distribution:
+```bash
+curl -fsSLO https://tiagoalam.github.io/Sonante/install.sh
+bash install.sh
+```
 
-| Linux distribution | What to download |
+The installer needs Bash, curl, Python 3, GNU coreutils, awk, sed, and pgrep. It uses the native package tools (including vercmp and bsdtar on Arch) and requires sudo only for installation. If the GitHub API is unavailable, retry later or use the manual release downloads.
+
+It detects a supported system, selects the matching package from the latest stable release, checks its SHA-256 against the release checksum file, and asks before using your native package manager. Try `bash install.sh --dry-run` first to check the selected package without `sudo` or system changes. The checksum is an integrity check, not an independent cryptographic signature.
+
+### Supported installer profiles
+
+| Linux distribution | Architecture |
 | --- | --- |
-| Ubuntu 22.04 or newer and compatible derivatives · x86_64 | The amd64 `.deb` file |
-| Debian 13 · ARM64 | The ARM64 `.deb` file |
-| Fedora 44 validation target · x86_64 | The `.rpm` file |
-| Arch Linux / Manjaro · x86_64 rolling releases | The `.pkg.tar.zst` file |
+| Ubuntu 22.04 or newer; Linux Mint on Ubuntu 22.04 or 24.04 bases | x86_64 |
+| Debian 13 | ARM64 |
+| Arch Linux, Manjaro or CachyOS | x86_64 |
+| Fedora 44 | x86_64 |
 
-Install it with your system's package manager, then open **Sonante** from the application menu.
-
-The 0.8.2 packages passed automated installation and runtime checks for their target distributions. Compatible derivatives may work, but every distribution version and device has not been tested. Check the [system requirements](LINUX_GUIDE.md#system-requirements) before installing. An AppImage isn't available.
+Other distribution and architecture combinations are not force-installed. For manual downloads, checksums and package-specific instructions, use the [latest stable release](https://github.com/tiagoalam/Sonante/releases/latest). These are qualified compatibility profiles, not a claim that every device or derivative was tested. Check the [system requirements](LINUX_GUIDE.md#system-requirements) before installing. An AppImage isn't available.
 
 ## 2. Tell Sonante where your music lives
 
