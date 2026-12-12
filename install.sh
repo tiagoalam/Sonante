@@ -257,7 +257,10 @@ installed_version() {
   case "$MANAGER" in
     apt) dpkg-query -W -f='${db:Status-Status} ${Version}\n' sonante 2>/dev/null | awk '$1 == "installed" {print $2}' || true ;;
     pacman) pacman -Q sonante 2>/dev/null | awk 'NR==1 {print $2}' || true ;;
-    dnf) rpm -q --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}' sonante 2>/dev/null | sed 's/^0://' || true ;;
+    dnf)
+      local packages
+      packages="$(rpm -qa --qf '%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n')" || return "$?"
+      awk -F '\t' '$1 == "sonante" {sub(/^0:/, "", $2); print $2}' <<< "$packages" ;;
   esac
 }
 read_confirmation() {
@@ -323,7 +326,7 @@ main() {
     msg unsupported "${OS_PRETTY:-$OS_ID}" "$arch"; return 2
   fi
   msg detected "$OS_PRETTY" "$OS_VERSION" "$arch"
-  current="$(installed_version)"
+  current="$(installed_version)" || die 'Could not query the installed Sonante version; no changes were made.'
   if [[ -n "$current" ]]; then msg installed "$current"; else msg absent; fi
   umask 077
   temp="$(mktemp -d "${TMPDIR:-/tmp}/sonante-install.XXXXXXXX")" || die 'Could not create a private temporary directory.'
