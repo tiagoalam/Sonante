@@ -30,8 +30,9 @@ test('EQ launcher defaults to the isolated 0.6.4 private runtime directory', () 
   const bootstrap = readFileSync(path.join(repo, 'src-tauri/src/lib.rs'), 'utf8');
   const ambientClear = bootstrap.match(/for key in \[([\s\S]*?)\] \{\s*std::env::remove_var\(key\)/)?.[1];
   assert.match(ambientClear, /"SONANTE_DEV_MPD_PATH"/);
-  assert.doesNotMatch(ambientClear, /SONANTE_EQ_MPD_PATH/);
-  assert.match(bootstrap, /if null_output_test\s*\{[\s\S]*?SONANTE_EQ_MPD_PATH[\s\S]*?SONANTE_EQ_CAMILLA_PATH/);
+  for (const key of ['SONANTE_DEV_MPD_PATH', 'SONANTE_EQ_MPD_PATH', 'SONANTE_EQ_CAMILLA_PATH']) {
+    assert.match(ambientClear, new RegExp(`"${key}"`), `${key} is cleared before verified runtime startup`);
+  }
 });
 test('EQ launcher refuses null mode before checking or launching runtimes', () => {
   const result = spawnSync(launcher, ['/missing/mpd-eq', '/missing/camilladsp'], {

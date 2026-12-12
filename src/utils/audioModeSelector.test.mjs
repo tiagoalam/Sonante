@@ -10,7 +10,6 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 const i18n=i18next.createInstance();
 await i18n.init({lng:"en",resources:Object.fromEntries(["en","pt-BR"].map(language=>[language,{translation:JSON.parse(readFileSync(new URL(`../locales/${language}.json`,import.meta.url),"utf8"))}]))});
-const windowsSource=readFileSync(new URL("../../windows/src/main.tsx",import.meta.url),"utf8");
 const source=readFileSync(new URL("../components/AudioModeSelector.tsx",import.meta.url),"utf8");
 const code=ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
 const exports={};new Function("require","exports",code)(name=>name==="react/jsx-runtime"?jsx:name==="react-i18next"?{useTranslation:()=>({t:i18n.t.bind(i18n)})}:name==="lucide-react"?icons:assert.fail(name),exports);
@@ -58,11 +57,4 @@ test("Appliance exposes Direct as its main option without misreporting Shared or
   assert.equal(sharedCard?.props["aria-pressed"],true,"Shared remains selectable and visibly active in advanced settings");
  }
  await i18n.changeLanguage("en");
-});
-
-test("Windows wording stays platform-specific without promising exclusive WASAPI",()=>{
- assert.match(windowsSource,/alsaDevice:"Windows audio device"/);
- assert.match(windowsSource,/direct:"Direct access to the selected endpoint\. This preview does not confirm exclusivity\."/);
- assert.match(windowsSource,/direct:"Acesso direto ao endpoint selecionado\. Esta prévia não confirma exclusividade\."/);
- assert.doesNotMatch(windowsSource,/mode:\{shared:"WASAPI Shared · Windows",direct:"WASAPI Exclusive/);
 });

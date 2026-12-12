@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 const read = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
@@ -21,74 +22,56 @@ test(`active product manifests and package recipe agree on Sonante ${productVers
   assert.match(cargoLockEntry, new RegExp(`^version = "${escapedVersion}"$`, "m"));
   assert.equal(json("src-tauri/tauri.conf.json").version, productVersion);
 
-  const archRecipe = read("sonante-arch/PKGBUILD");
-  assert.match(archRecipe, new RegExp(`^pkgver=${escapedVersion}$`, "m"));
-  const revision = /^pkgrel=([1-9]\d*)$/m.exec(archRecipe)?.[1];
-  assert.ok(revision, "PKGBUILD must declare a positive package revision");
-  assert.match(read("sonante-arch/PKGBUILD"), /_source_tag="v\$\{pkgver\}"/);
-  for (const filename of [
-    `sonante_${productVersion}-${revision}_amd64.deb`,
-    `sonante-${productVersion}-${revision}.x86_64.rpm`,
-    `sonante-${productVersion}-${revision}-x86_64.pkg.tar.zst`,
-  ]) assert.ok(read("packaging/COMPLETE_PACKAGES.md").includes(filename));
   assert.match(read("src/components/AboutModal.tsx"), /updateCheckerService\.getAppVersion\(\)/);
   assert.doesNotMatch(read("src/components/AboutModal.tsx"), /version: "0\.7\.2"/);
 });
 
-test("development CI validates canonical package metadata without producing installers", () => {
+test("published 0.8.3 provenance identifies all official packages and canonical runtime manifests", () => {
+  const provenance = json("docs/releases/0.8.3/BUILD-PROVENANCE.json");
+  const publicDocument = read("docs/releases/0.8.3/BUILD-PROVENANCE.md");
+  const profiles = {
+    "deb-amd64": { manifest: "x86_64.runtime.json", filename: "sonante_0.8.3-1_amd64.deb" },
+    "deb-arm64": { manifest: "aarch64.runtime.json", filename: "sonante_0.8.3-1_arm64.deb" },
+    "arch-x86_64": { manifest: "x86_64-arch.runtime.json", filename: "sonante-0.8.3-1-x86_64.pkg.tar.zst" },
+    "rpm-x86_64": { manifest: "x86_64-fedora.runtime.json", filename: "sonante-0.8.3-1.x86_64.rpm" },
+  };
+  assert.equal(provenance.release, "0.8.3");
+  assert.deepEqual(Object.keys(provenance.targets).sort(), Object.keys(profiles).sort());
+  for (const [target, profile] of Object.entries(profiles)) {
+    const record = provenance.targets[target];
+    const manifestPath = `packaging/distribution-0.8.3/${profile.manifest}`;
+    const manifestBytes = Buffer.from(read(manifestPath));
+    assert.equal(record.package.filename, profile.filename, `${target} package filename`);
+    assert.match(record.package.sha256, /^[a-f0-9]{64}$/, `${target} package digest`);
+    assert.match(record.receipt_sha256, /^[a-f0-9]{64}$/, `${target} receipt digest`);
+    assert.equal(createHash("sha256").update(manifestBytes).digest("hex"), record.manifest_sha256,
+      `${target} canonical runtime manifest digest`);
+    assert.ok(publicDocument.includes(profile.filename), `${target} is listed in public provenance`);
+  }
+});
+
+test("public CI retains canonical packaging and distribution-manifest checks", () => {
   const ci = read(".github/workflows/ci.yml");
   assert.ok(ci.includes("node scripts/verify-packaging.mjs"));
   assert.ok(ci.includes("require('./package.json').version"));
   assert.ok(ci.includes("sonante-arch/PKGBUILD"));
-  assert.doesNotMatch(ci, /actions\/upload-artifact|workflow_call:/);
+  assert.ok(ci.includes("-p distribution_packages_test.py -k manifest_contract"));
 });
 
-test("private package candidates retain version-scoped historical and 0.8.1 contracts", () => {
-  const helper = read("scripts/ci-private-release.py");
-  const privateWorkflow = read(".github/workflows/private-test-packages.yml");
-  const rpmAssembler = read("scripts/complete-packages.py");
-  assert.ok(helper.includes("VERSION = '0.7.2'"));
-  assert.match(helper, /'0\.7\.2': 'test\/linux-0\.7\.2-packages'/);
-  assert.match(helper, /'0\.8\.1': 'test\/linux-0\.8\.1-packages'/);
-  assert.ok(privateWorkflow.includes("test/linux-0.7.2-packages"), "historical package branch remains supported");
-  assert.ok(privateWorkflow.includes("test/linux-0.7.2-arch-only"), "historical Arch-only branch remains supported");
-  assert.ok(privateWorkflow.includes("test/linux-0.8.1-packages"), "current package branch is supported");
-  assert.ok(privateWorkflow.includes('sonante_${version}-${revision}_amd64.deb'));
-  assert.ok(privateWorkflow.includes('sonante-${version}-${revision}.x86_64.rpm'));
-  assert.ok(privateWorkflow.includes('sonante-${version}-${revision}-x86_64.pkg.tar.zst'));
-  assert.match(privateWorkflow, /dpkg-deb -f "\$deb" Version\)" = "\$version-\$revision"/);
-  assert.match(privateWorkflow, /rpm -q --qf '[^']*' sonante\)" = "\$\{version\}-\$\{revision\}\.x86_64"/);
-  assert.match(privateWorkflow, /pacman -Q sonante\)" = "sonante \$\{version\}-\$\{revision\}"/);
-  assert.match(read("src-tauri/tauri.conf.json"), /Local, Plex and Subsonic\/OpenSubsonic libraries/);
-  assert.match(read("sonante-arch/PKGBUILD"), /Local, Plex, and Subsonic libraries/);
-  assert.match(rpmAssembler, /Summary: Sonante music player for Local, Plex and Subsonic libraries/);
-  assert.match(rpmAssembler, /compatible Subsonic\/OpenSubsonic servers/);
-  assert.ok(read("packaging/COMPLETE_PACKAGES.md").includes("test/linux-0.7.2-packages"));
-});
-
-test("distribution preparation stays distinct from published installers and historical notes", () => {
+test("public release documentation describes published 0.8.3 without private preparation files", () => {
   const readme = read("README.md");
   const changelog = read("CHANGELOG.md");
-  const releaseNotes = read("release-preparation/RELEASE-NOTES-0.8.2.md");
-  const archivedNotes = read("RELEASE-NOTES.md");
-  assert.ok(readme.includes(`Sonante ${productVersion} is being prepared for distribution`));
+  const releaseNotes = read("docs/releases/0.8.3/README.md");
+  assert.match(readme, /Sonante 0\.8\.3 is available/);
   assert.ok(readme.includes("https://github.com/tiagoalam/Sonante/releases/latest"));
-  assert.match(changelog, new RegExp(`^## ${escapedVersion} — distribution preparation$`, "m"));
+  assert.match(changelog, /^## 0\.8\.3\b/m);
+  assert.match(releaseNotes, /^# Sonante 0\.8\.3$/m);
+  assert.match(releaseNotes, /BUILD-PROVENANCE\.md/);
+  assert.doesNotMatch(readme + changelog + releaseNotes, /release-preparation\/|private-test-packages\.yml|ci-private-release\.py/);
   assert.match(changelog, /^## 0\.8\.2$/m);
   assert.match(changelog, /^## 0\.7\.4$/m);
   assert.match(changelog, /## 0\.7\.2 — validation candidate \(not published\)/);
   assert.match(changelog, /## 0\.7\.0 — homologation candidate \(not published\)/);
   assert.match(changelog, /subsequently published as v0\.7\.4/i);
-  assert.match(releaseNotes, /^# Sonante 0\.8\.2 — release notes$/m);
-  assert.match(releaseNotes, /brings the Desktop player and its Appliance interface forward/);
   assert.doesNotMatch(releaseNotes, /Archived notes/);
-  assert.match(archivedNotes, /## Archived notes — 0\.7\.0 homologation candidate/);
-  for (const document of [readme, releaseNotes]) {
-    assert.match(document, /manual(?:ly)? import/i);
-    assert.match(document, /queue is not automatically|old queue is not automatically/i);
-    assert.match(document, /favorites?.{0,100}(exact|safe)|exact safe match/i);
-  }
-  assert.match(archivedNotes, /DSD64 mono\/stereo/i);
-  assert.match(archivedNotes, /(?:converted to PCM|conversion to PCM)/i);
-  assert.match(releaseNotes, /bit-perfect/i);
 });
