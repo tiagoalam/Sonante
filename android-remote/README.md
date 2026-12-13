@@ -1,4 +1,7 @@
-# Sonante Remote for Android (experimental)
+# Sonante Remote for Android
+
+Sonante Remote 0.1.0 is available on [Google Play](https://play.google.com/store/apps/details?id=org.sonante.remote).
+Its [privacy policy](https://tiagoalam.github.io/Sonante/privacy.html) is available online.
 
 This standalone Kotlin app wraps the desktop's existing Sonante Remote web UI in
 a native Android WebView. Playback controls, pairing, and the remote API remain
@@ -37,10 +40,11 @@ Install over USB with Android platform tools:
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-## Connect to Sonante 0.8.3
+## Compatibility with Sonante Linux 0.8.3
 
-Run Sonante on another device and enable **Preferences → Network & Services →
-Remote control**. Connect the phone to the local network that can reach Sonante.
+Sonante Remote 0.1.0 connects to Sonante Linux 0.8.3 when **Preferences →
+Network & Services → Remote control** is enabled. Connect the phone to the
+local network that can reach Sonante.
 Use **Find devices** or choose **Add a device manually** and enter the private
 IPv4 address and port shown in Sonante. Open the selected device and enter the
 temporary pairing code generated in Sonante. A single saved device reconnects
@@ -48,8 +52,7 @@ automatically when local network access is available.
 
 **Help and privacy** on the connection screen opens the official website,
 source repository, issue tracker, and privacy policy in an external app. The
-[privacy policy URL](https://tiagoalam.github.io/Sonante/privacy.html) is reserved
-for the publication step.
+privacy policy is also linked at the top of this document.
 
 ## Pairing and local data
 
@@ -107,3 +110,28 @@ The Gradle Wrapper verifies the Gradle 9.6.0 distribution checksum. The first
 build also resolves AGP and Kotlin build dependencies from Google's and
 Maven Central's repositories. AGP 9.5 supports API 37 and requires Gradle
 9.6.0; see the [official compatibility table](https://developer.android.com/build/releases/about-agp).
+
+## Build and sign a release bundle
+
+Build an Android App Bundle with:
+
+```sh
+./gradlew bundleRelease
+```
+
+The bundle is written to `app/build/outputs/bundle/release/app-release.aab`.
+The project has no release signing configuration, so this bundle is unsigned.
+To sign with your own upload key, keep the keystore outside the source tree and
+set `ANDROID_SIGNING_KEYSTORE` to its path and `ANDROID_SIGNING_ALIAS` to the key
+alias. Then sign the bundle with `jarsigner`; it prompts for passwords instead
+of placing them in shell history:
+
+```sh
+jarsigner -keystore "$ANDROID_SIGNING_KEYSTORE" \
+  app/build/outputs/bundle/release/app-release.aab \
+  "$ANDROID_SIGNING_ALIAS"
+```
+
+Do not commit the keystore or store its passwords in this repository. With
+Google Play App Signing enabled, the upload key is separate from the app-signing
+key managed by Google Play.

@@ -49,6 +49,12 @@ Browse your favorite artists, rediscover forgotten albums and spend more time li
 
 Some features are specific to certain music sources or interface modes. [See all the details](docs/LINUX_GUIDE.md).
 
+## Sonante Remote for Android
+
+Install [Sonante Remote on Google Play](https://play.google.com/store/apps/details?id=org.sonante.remote).
+It requires Sonante Linux 0.8.3 with Remote control enabled. See the [Android
+source and build instructions](android-remote/README.md).
+
 ## Install Sonante on Linux
 
 Download the installer and run it as your normal user:

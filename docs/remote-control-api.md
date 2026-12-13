@@ -1,8 +1,9 @@
 # Sonante LAN remote — API v1 (beta)
 
 The desktop application remains the player. The web controller sends commands;
-no audio is streamed to the browser. The same versioned HTTP API is intended for
-a future Android controller. The initial web UI has artwork and poster layouts,
+no audio is streamed to the browser. Sonante Remote Android 0.1.0 uses this
+versioned HTTP API when paired with Sonante Linux 0.8.3. The initial web UI has
+artwork and poster layouts,
 transport, seeking, supported volume control, and a paginated playback queue.
 Library browsing and audio-reactive visualizers are outside this first phase.
 
