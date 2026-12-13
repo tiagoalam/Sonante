@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111310">
+  <meta name="description" content="Privacy policy for Sonante Remote, the open-source Android companion for Sonante.">
+  <title>Sonante Remote — Privacy Policy</title>
+  <link rel="icon" type="image/svg+xml" href="assets/icon.svg">
+  <style>
+    :root{color-scheme:dark;--bg:#111310;--ink:#f0f1e8;--muted:#b2b8aa;--gold:#e9b84a;--line:#34382d}
+    *{box-sizing:border-box}
+    body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 system-ui,sans-serif}
+    .wrap{width:min(800px,calc(100% - 40px));margin-inline:auto}
+    header,footer{border-bottom:1px solid var(--line)}
+    nav{min-height:76px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+    .brand{display:flex;align-items:center;gap:11px;color:var(--ink);letter-spacing:.17em;font-size:16px;font-weight:800;text-decoration:none}
+    .brand img{display:block}
+    a{color:var(--gold);text-underline-offset:.18em;overflow-wrap:anywhere}
+    a:focus-visible{outline:2px solid var(--gold);outline-offset:4px}
+    main{padding-block:64px 72px}
+    .eyebrow{font-size:11px;font-weight:700;letter-spacing:.18em;color:var(--gold);text-transform:uppercase}
+    h1{font-size:clamp(36px,6vw,58px);line-height:1.12;letter-spacing:-.045em;margin:12px 0 20px}
+    h2{font-size:clamp(20px,3vw,25px);line-height:1.3;letter-spacing:-.025em;margin:36px 0 12px;padding-top:24px;border-top:1px solid var(--line)}
+    p,li{color:var(--muted)}
+    p{margin:0 0 14px}
+    ul{padding-left:22px}
+    li{margin-bottom:6px}
+    .meta{border-left:2px solid var(--gold);padding-left:16px;font-size:14px}
+    .meta strong{color:var(--ink)}
+    footer{border-top:1px solid var(--line);border-bottom:0;padding-block:24px;font-size:13px}
+    @media(max-width:480px){main{padding-block:40px 48px}nav{min-height:64px}.brand{font-size:14px}}
+  </style>
+</head>
+<body>
+<header><nav class="wrap" aria-label="Main navigation">
+  <a class="brand" href="./"><img src="assets/icon.svg" width="30" height="30" alt=""><span>SONANTE</span></a>
+  <a href="./">Back to Sonante</a>
+</nav></header>
+<main class="wrap">
+  <p class="eyebrow">Sonante Remote / Android</p>
+  <h1>Privacy Policy</h1>
+  <div class="meta">
+    <strong>Developer:</strong> Tiagoalam Software<br>
+    <strong>Application:</strong> Sonante Remote<br>
+    <strong>Package name:</strong> org.sonante.remote<br>
+    <strong>Effective date:</strong> December 12, 2026
+  </div>
+
+  <h2>1. Overview</h2>
+  <p>Sonante Remote is a free and open-source companion application for Sonante, a music player for Linux.</p>
+  <p>The application enables users to control their own Sonante installations over a local network. It does not require a centralized Sonante account or a cloud service operated by the developer.</p>
+
+  <h2>2. Information processed by the application</h2>
+  <p>To provide its functionality, Sonante Remote processes:</p>
+  <ul>
+    <li>Local network addresses, server names, ports and instance identifiers.</li>
+    <li>Device names, pairing codes and authentication tokens.</li>
+    <li>Music library metadata and artwork.</li>
+    <li>Playback information, queues, favorites, playlists and listening history available from the connected Sonante instance.</li>
+    <li>Search queries, playback commands and application preferences.</li>
+  </ul>
+  <p>This information is used to establish connections, authenticate devices, display music collections and provide remote control functionality.</p>
+
+  <h2>3. Network communication</h2>
+  <p>Sonante Remote discovers and communicates directly with the Sonante installation selected by the user.</p>
+  <p>Communication with Sonante uses HTTP over the local network. This connection is not encrypted at the transport layer.</p>
+  <p>The application does not require a developer-operated server to process music library information, playback commands or pairing credentials.</p>
+
+  <h2>4. Advertising, analytics and tracking</h2>
+  <p>Sonante Remote does not include advertising, advertising trackers, dedicated analytics SDKs or integrated third-party crash reporting services.</p>
+  <p>Tiagoalam Software does not sell user data or operate a centralized service that receives users' music collections or playback history from the application.</p>
+
+  <h2>5. External services</h2>
+  <p>Sonante installations may be configured by their owners to use external music sources, including Plex and Subsonic-compatible servers. Interactions with these services are handled by the connected Sonante installation and are subject to the configuration and privacy practices of those services.</p>
+  <p>Sonante Remote uses Android's system WebView, including platform-provided security features such as Safe Browsing. Android, Google Play and the WebView provider may process information according to their respective privacy policies and settings.</p>
+  <p>External support and documentation links are opened outside the application's remote control interface.</p>
+
+  <h2>6. Permissions</h2>
+  <p>Sonante Remote uses network-related Android permissions to discover compatible Sonante installations, establish connections and monitor network availability.</p>
+  <p>On supported Android versions, local network access is requested through the operating system's permission mechanism. These permissions are used to provide the application's remote control functionality.</p>
+
+  <h2>7. Data storage, retention and deletion</h2>
+  <p>Server connection settings, authentication tokens and interface preferences may be stored on the Android device. These settings and preferences remain until removed or cleared.</p>
+  <p>Pairing tokens are associated with the selected Sonante server. With Sonante 0.8.3, authorization tokens expire after 30 days unless revoked earlier. Pairing codes are temporary and expire after 120 seconds or are invalidated by use or failed attempts. The Sonante server manages its own paired-device records.</p>
+  <p>Users can clear locally stored pairing credentials, remove configured servers or clear application data through Android settings. Removing a server from the list does not itself revoke authorization on the Sonante server. Users can revoke paired devices through their Sonante installation.</p>
+  <p>Uninstalling the Android application removes its locally stored application data. Music libraries, playback history and other information stored on the Sonante installation are managed separately by the owner of that installation.</p>
+  <p>Sonante Remote does not provide centralized user accounts.</p>
+
+  <h2>8. Open-source software</h2>
+  <p>The Sonante project and Android application source code are available through the <a href="https://github.com/tiagoalam/Sonante">public Sonante repository</a>.</p>
+
+  <h2>9. Changes to this policy</h2>
+  <p>This privacy policy may be updated to reflect changes in application functionality, data processing practices or applicable requirements. The current version will remain available on the official Sonante website.</p>
+
+  <h2>10. Contact</h2>
+  <p>For privacy-related inquiries, contact Tiagoalam Software at <a href="mailto:sonanteplayer@gmail.com">sonanteplayer@gmail.com</a>.</p>
+  <p>Official website: <a href="https://tiagoalam.github.io/Sonante/">https://tiagoalam.github.io/Sonante/</a></p>
+</main>
+<footer class="wrap"><p>© 2026 Tiago Alam · <a href="./">Sonante</a> · <a href="https://github.com/tiagoalam/Sonante">Source code</a></p></footer>
+</body>
+</html>
