@@ -5,3 +5,42 @@
 
 .installer-callout{margin:1.5rem 0;padding:1rem 1.2rem;border-left:2px solid var(--gold);background:rgba(255,255,255,.035)}
 .installer-callout p{margin:.4rem 0}.installer-callout pre{overflow-x:auto;padding:.75rem 1rem;background:rgba(0,0,0,.25);border-radius:.35rem}.installer-callout code{font-size:.95em}
+
+/* Android companion: scoped additions, independent of Linux downloads. */
+.hero .actions{flex-wrap:wrap;column-gap:20px;row-gap:14px}
+.play-button{border:1px solid #62674e;background:#1b1e18;color:var(--ink);gap:12px;padding:14px 18px;white-space:normal}
+.play-button svg{color:var(--gold);flex:none}
+.play-button:hover{background:#292e23;border-color:var(--gold)}
+.hero-meta a:hover{color:var(--gold)}
+.remote-section{background:linear-gradient(150deg,#1b2017,#111310 72%);border-block:1px solid var(--line)}
+.remote-intro{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:65px;align-items:center}
+.remote-intro h2{font-size:clamp(37px,5vw,65px);margin:20px 0}
+.remote-intro p:not(.eyebrow){color:#b8c0ac;max-width:620px}
+.remote-intro .remote-lead{font-size:21px;color:var(--ink);font-weight:600;margin-bottom:16px}
+.remote-intro .remote-meta{font-size:11px;margin-top:18px;color:#a0a995}
+.remote-actions{display:flex;flex-wrap:wrap;align-items:center;gap:18px;margin-top:25px}
+.remote-actions .text-link,.remote-start .text-link,.remote-download .text-link{color:var(--gold)}
+.remote-start{padding:28px;border:1px solid #414937;background:#1a1d18;border-radius:10px}
+.remote-start h3,.remote-features h3,.remote-gallery-heading h3,.remote-download h3,.linux-download-title{font-size:23px;letter-spacing:-.04em}
+.remote-start ol{padding-left:21px;margin:20px 0;color:#c0c7b5;font-size:14px}
+.remote-start li{margin:10px 0;padding-left:4px}
+.remote-start li::marker{color:var(--gold)}
+.remote-start p{font-size:12px;margin-bottom:12px}
+.remote-features{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px;margin:44px 0 42px;padding:26px 0;border-block:1px solid var(--line)}
+.remote-features h3{font-size:20px;margin-bottom:10px}
+.remote-features p{font-size:14px;color:#a5aa9d}
+.remote-gallery-heading{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin:34px 0 17px}
+.remote-gallery-heading p{font-size:12px;color:var(--muted)}
+.remote-phones{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;max-width:920px;margin-inline:auto}
+.remote-tablets{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);align-items:start;gap:18px}
+.remote-phones figure,.remote-tablets figure{min-width:0}
+.remote-phones a,.remote-tablets a{display:block;background:#111310;border:1px solid #414937;border-radius:9px;overflow:hidden;cursor:zoom-in}
+.remote-phones img,.remote-tablets img{width:100%;height:auto}
+.remote-phones figcaption,.remote-tablets figcaption{font-size:12px;color:var(--muted);padding-top:8px}
+.remote-download{display:flex;align-items:center;justify-content:space-between;gap:24px;background:#1a1d18;border:1px solid #414937;border-radius:8px;padding:25px;margin:0 0 36px}
+.remote-download h3{margin:10px 0}
+.remote-download p:not(.eyebrow){color:var(--muted);font-size:14px}
+.remote-download>div:last-child{display:grid;justify-items:start;gap:12px;flex-shrink:0}
+.linux-download-title{margin-bottom:14px}
+@media(max-width:1000px){.nav-links{gap:15px}.remote-intro{gap:32px}}
+@media(max-width:700px){.remote-intro{grid-template-columns:1fr;gap:25px}.remote-start{padding:20px}.remote-features{grid-template-columns:1fr;gap:20px;margin:30px 0}.remote-phones{gap:8px}.remote-tablets{grid-template-columns:1fr;gap:16px}.remote-tablets figure:last-child{max-width:420px;margin-inline:auto}.remote-gallery-heading{align-items:flex-start;flex-direction:column;gap:4px}.remote-phones figcaption,.remote-tablets figcaption{font-size:10px}.remote-download{align-items:flex-start;flex-direction:column;padding:20px}.remote-download>div:last-child{flex-shrink:1}.hero .actions{align-items:flex-start}}
