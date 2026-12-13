@@ -20,6 +20,10 @@ class DiscoveryStringsTest {
             setLocale(Locale.forLanguageTag("pt-BR"))
         })
 
+        assertEquals("Help and privacy", english.getString(R.string.support_links))
+        assertEquals("Privacy policy", english.getString(R.string.privacy_policy))
+        assertEquals("Ajuda e privacidade", portuguese.getString(R.string.support_links))
+        assertEquals("Política de privacidade", portuguese.getString(R.string.privacy_policy))
         assertEquals("Device found", english.getString(R.string.discovered_server_found))
         assertEquals("Connect", english.getString(R.string.use_discovered_server))
         assertEquals("Find devices", english.getString(R.string.discover_servers))

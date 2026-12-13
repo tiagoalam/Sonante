@@ -2,7 +2,7 @@
     <string name="app_name">Sonante Remote</string>
     <string name="brand_remote">REMOTE</string>
     <string name="title">Connect to Sonante</string>
-    <string name="instructions">On your computer, enable Remote control in Preferences → Network &amp; Services. Keep Sonante running on the same trusted network.</string>
+    <string name="instructions">Sonante Remote controls Sonante running on another device. In Sonante, enable Remote control in Preferences → Network &amp; Services. Connect both devices to the same local network. If discovery finds nothing, enter the IP address and port shown in Sonante. Get the pairing code in Sonante.</string>
     <string name="servers_title">Your Sonante devices</string>
     <string name="discovery_idle">Find Sonante devices on your local network.</string>
     <string name="discover_servers">Find devices</string>
@@ -63,4 +63,14 @@
     <string name="retry">Try again</string>
     <string name="external_blocked">Navigation outside the selected Sonante server is blocked.</string>
     <string name="http_only">Sonante Remote uses HTTP on the local network.</string>
+    <string name="support_links">Help and privacy</string>
+    <string name="privacy_policy">Privacy policy</string>
+    <string name="official_site">Official website</string>
+    <string name="public_repository">Source repository</string>
+    <string name="technical_support">Technical support</string>
+    <string name="external_link_unavailable">No app is available to open this link.</string>
+    <string name="local_permission_needed">Allow local network access to find or connect to a Sonante device.</string>
+    <string name="open_app_settings">Open Android settings</string>
+    <string name="pairing_clear_failed">Could not clear the local pairing. Try again.</string>
+    <string name="pairing_cleanup_pending">Wait for local pairing cleanup before connecting.</string>
 </resources>

@@ -2,7 +2,7 @@
     <string name="app_name">Sonante Remote</string>
     <string name="brand_remote">REMOTE</string>
     <string name="title">Conecte-se ao Sonante</string>
-    <string name="instructions">No computador, ative Controle remoto em Preferências → Rede e serviços. Mantenha o Sonante aberto na mesma rede confiável.</string>
+    <string name="instructions">O Sonante Remote controla o Sonante em outro equipamento. No Sonante, ative Controle remoto em Preferências → Rede e serviços. Conecte os dois dispositivos à mesma rede local. Se a busca não encontrar o equipamento, informe o IP e a porta exibidos no Sonante. Obtenha o código de pareamento no Sonante.</string>
     <string name="servers_title">Seus equipamentos Sonante</string>
     <string name="discovery_idle">Encontre equipamentos Sonante na rede local.</string>
     <string name="discover_servers">Buscar equipamentos</string>
@@ -63,4 +63,14 @@
     <string name="retry">Tentar novamente</string>
     <string name="external_blocked">A navegação para fora do servidor Sonante selecionado foi bloqueada.</string>
     <string name="http_only">O Sonante Remote utiliza HTTP na rede local.</string>
+    <string name="support_links">Ajuda e privacidade</string>
+    <string name="privacy_policy">Política de privacidade</string>
+    <string name="official_site">Site oficial</string>
+    <string name="public_repository">Repositório do código-fonte</string>
+    <string name="technical_support">Suporte técnico</string>
+    <string name="external_link_unavailable">Nenhum aplicativo disponível para abrir este link.</string>
+    <string name="local_permission_needed">Permita o acesso à rede local para buscar um equipamento Sonante ou se conectar.</string>
+    <string name="open_app_settings">Abrir configurações do Android</string>
+    <string name="pairing_clear_failed">Não foi possível limpar o pareamento local. Tente novamente.</string>
+    <string name="pairing_cleanup_pending">Aguarde a limpeza do pareamento local antes de se conectar.</string>
 </resources>

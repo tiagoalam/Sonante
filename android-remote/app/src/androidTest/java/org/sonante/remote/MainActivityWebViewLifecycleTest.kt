@@ -52,6 +52,7 @@ class MainActivityWebViewLifecycleTest {
     @Test
     fun rotationKeepsTheSyntheticRemoteDocumentAndWebViewAlive() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeLocalNetworkAccess(context)
         val launched = ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java))
         scenario = launched
         // Keep the fixture private to this emulator; production server entry still rejects loopback.
@@ -87,6 +88,10 @@ class MainActivityWebViewLifecycleTest {
         launched.onActivity { activity -> currentUrl.set(activity.findViewById<WebView>(R.id.remoteWebView).url) }
         assertEquals("external navigation must stay blocked", fixtureServer!!.url, currentUrl.get())
 
+        launched.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+        launched.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+        assertEquals("retained", evaluateJavascript(launched, "window.__core09Fixture"))
+
         launched.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
         assertTrue("emulator should enter portrait", waitForOrientation(launched, Configuration.ORIENTATION_PORTRAIT))
         launched.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
@@ -103,6 +108,73 @@ class MainActivityWebViewLifecycleTest {
         )
         assertEquals("rotation must retain the active document state", "retained", evaluateJavascript(launched, "window.__core09Fixture"))
         assertNull("synthetic server should remain healthy", fixtureServer!!.failure)
+    }
+
+    @Test
+    fun connectionScreenOffersHelpWithoutAServer() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val launched = ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java))
+        scenario = launched
+        launched.onActivity { activity ->
+            assertTrue(activity.findViewById<android.view.View>(R.id.supportButton).isShown)
+            assertTrue(activity.findViewById<android.view.View>(R.id.connectionInstructions).isShown)
+        }
+    }
+
+    @Test
+    fun blocksDirectExternalResourcesAndKeepsTheSelectedDocument() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeLocalNetworkAccess(context)
+        val launched = ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java))
+        scenario = launched
+        val fixture = KnownServer("fixture", "Synthetic server", ServerEndpoint("127.0.0.1", fixtureServer!!.port))
+        val connect = MainActivity::class.java.getDeclaredMethod("connectTo", KnownServer::class.java)
+            .apply { isAccessible = true }
+        SyntheticHttpServer().use { external ->
+            launched.onActivity { connect.invoke(it, fixture) }
+            assertTrue(waitForJavascript(launched, "window.__core09Fixture === 'loaded'"))
+            evaluateJavascript(launched, """
+                window.externalResourceDone = false;
+                const script = document.createElement('script');
+                script.onerror = () => window.externalResourceDone = true;
+                script.onload = () => window.externalResourceDone = true;
+                script.src = '${external.url}external.js';
+                document.head.appendChild(script);
+            """.trimIndent())
+            assertTrue(waitForJavascript(launched, "window.externalResourceDone"))
+            assertEquals(0, external.requests.get())
+            assertEquals("loaded", evaluateJavascript(launched, "window.__core09Fixture"))
+        }
+    }
+
+    @Test
+    fun blocksTopLevelRedirectToAnotherOrigin() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeLocalNetworkAccess(context)
+        val launched = ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java))
+        scenario = launched
+        val fixture = KnownServer("fixture", "Synthetic server", ServerEndpoint("127.0.0.1", fixtureServer!!.port))
+        val connect = MainActivity::class.java.getDeclaredMethod("connectTo", KnownServer::class.java)
+            .apply { isAccessible = true }
+        SyntheticHttpServer().use { external ->
+            fixtureServer!!.redirectTarget = external.url
+            launched.onActivity { connect.invoke(it, fixture) }
+            assertTrue(waitForJavascript(launched, "window.__core09Fixture === 'loaded'"))
+            evaluateJavascript(launched, "location.assign('/fixture-redirect'); true")
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+            while (fixtureServer!!.redirects.get() == 0 && System.nanoTime() < deadline) Thread.sleep(100)
+            assertEquals(1, fixtureServer!!.redirects.get())
+            assertTrue(waitForJavascript(launched, "location.origin === '${fixture.endpoint.origin}'"))
+            assertEquals(0, external.requests.get())
+        }
+    }
+
+    private fun assumeLocalNetworkAccess(context: Context) {
+        org.junit.Assume.assumeTrue(
+            android.os.Build.VERSION.SDK_INT < 37 ||
+                context.checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED,
+        )
     }
 
     @After
@@ -167,6 +239,9 @@ class MainActivityWebViewLifecycleTest {
             start()
         }
 
+        val requests = java.util.concurrent.atomic.AtomicInteger()
+        val redirects = java.util.concurrent.atomic.AtomicInteger()
+        @Volatile var redirectTarget: String? = null
         val port: Int get() = server.localPort
         val url: String get() = "http://${server.inetAddress.hostAddress}:$port/"
 
@@ -174,9 +249,18 @@ class MainActivityWebViewLifecycleTest {
             while (running) {
                 try {
                     server.accept().use { client ->
+                        requests.incrementAndGet()
                         client.soTimeout = 2_000
                         val reader = BufferedReader(InputStreamReader(client.getInputStream(), StandardCharsets.US_ASCII))
+                        val requestLine = reader.readLine()
                         while (reader.readLine()?.isNotEmpty() == true) Unit
+                        val redirect = redirectTarget
+                        if (requestLine == "GET /fixture-redirect HTTP/1.1" && redirect != null) {
+                            val headers = "HTTP/1.1 302 Found\r\nLocation: $redirect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            redirects.incrementAndGet()
+                            client.getOutputStream().write(headers.toByteArray(StandardCharsets.US_ASCII))
+                            return@use
+                        }
                         val body = """<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>CORE-09 fixture</title><script>window.__core09Fixture='loaded';</script></head><body><main>Synthetic Android WebView fixture</main></body></html>"""
                         val bytes = body.toByteArray(StandardCharsets.UTF_8)
                         val output = client.getOutputStream()

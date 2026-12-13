@@ -79,6 +79,16 @@
                     android:textSize="24sp"
                     android:textStyle="bold" />
 
+                <TextView
+                    android:id="@+id/connectionInstructions"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:lineSpacingExtra="3dp"
+                    android:text="@string/instructions"
+                    android:textColor="#A4A3A0"
+                    android:textSize="14sp" />
+
                 <LinearLayout
                     android:id="@+id/serverList"
                     android:layout_width="match_parent"
@@ -277,6 +287,12 @@
                 android:text="@string/http_warning"
                 android:textColor="#A4A3A0"
                 android:textSize="12sp" />
+            <Button
+                android:id="@+id/supportButton"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:layout_marginTop="8dp"
+                android:text="@string/support_links" />
         </LinearLayout>
     </ScrollView>
 

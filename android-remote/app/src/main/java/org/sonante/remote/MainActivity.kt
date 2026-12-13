@@ -1,8 +1,11 @@
 package org.sonante.remote
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.ConnectivityManager
@@ -15,6 +18,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
@@ -29,7 +33,6 @@ import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
-import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.net.wifi.WifiManager
@@ -77,7 +80,12 @@ class MainActivity : Activity() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var discoveryGeneration = 0
     private var discoveryFinished = false
-    private var pendingDiscoveryPermission = false
+    private var permissionDialog: AlertDialog? = null
+    private var permissionRequestInFlight = false
+    private var afterPermissionGranted: (() -> Unit)? = null
+    private var foreground = false
+    private var resumeServerId: String? = null
+    private var pairingCleanup: LocalPairingCleanup? = null
     private var formAdvertisedInstanceId: String? = null
     private var defaultNetwork: Network? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -86,8 +94,7 @@ class MainActivity : Activity() {
     private var knownServers = emptyList<KnownServer>()
     private var editingServerId: String? = null
     private var activeServerId: String? = null
-    private var pendingServerId: String? = null
-    private var activeOrigin: ServerEndpoint? = null
+    @Volatile private var activeOrigin: ServerEndpoint? = null
     private var apiUnavailable = false
     private var fullscreenView: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
@@ -129,10 +136,12 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.addServerButton).setOnClickListener { showServerForm(null) }
         findViewById<Button>(R.id.discoverButton).setOnClickListener { startDiscovery() }
         findViewById<Button>(R.id.discoverFromFormButton).setOnClickListener {
-            showServerPicker(search = true)
+            showServerPicker(search = false)
+            startDiscovery()
         }
         findViewById<Button>(R.id.cancelFormButton).setOnClickListener { showServerPicker() }
         retryButton.setOnClickListener { reconnectSelectedServer() }
+        findViewById<Button>(R.id.supportButton).setOnClickListener { showSupportLinks() }
         registerNetworkCallback()
         registerSystemBackCallback()
 
@@ -142,7 +151,7 @@ class MainActivity : Activity() {
             knownServers = knownServers,
         )
         if (restoredServer != null) {
-            connectTo(restoredServer)
+            connectTo(restoredServer, userInitiated = false)
         } else {
             showInitialScreen()
         }
@@ -154,6 +163,7 @@ class MainActivity : Activity() {
 
         webView.settings.apply {
             userAgentString = "$userAgentString SonanteRemoteAndroid"
+            blockNetworkLoads = true
             javaScriptEnabled = true
             domStorageEnabled = true
             allowFileAccess = false
@@ -170,8 +180,9 @@ class MainActivity : Activity() {
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                if (!request.isForMainFrame) return true
                 if (activeOrigin?.permits(request.url) == true) {
-                    if (request.isForMainFrame && request.hasGesture() && request.method == "GET" &&
+                    if (request.hasGesture() && request.method == "GET" &&
                         request.url.encodedPath == "/remote/select-server" &&
                         request.url.encodedQuery == null && request.url.encodedFragment == null
                     ) {
@@ -190,17 +201,17 @@ class MainActivity : Activity() {
             ): WebResourceResponse? {
                 val uri = request.url
                 val scheme = uri.scheme.orEmpty().lowercase()
-                if (scheme == "data" || scheme == "blob") return null
+                if (activeOrigin != null && !request.isForMainFrame && (scheme == "data" || scheme == "blob")) return null
                 return if (activeOrigin?.permits(uri) == true) null else blockedResponse()
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-                if (activeOrigin?.permits(Uri.parse(url)) != true) {
-                    view.stopLoading()
-                    showUnavailable(R.string.external_blocked)
-                    return
-                }
+                if (activeOrigin == null || !checkMainDocument(url)) return
                 showLoading()
+            }
+
+            override fun onPageCommitVisible(view: WebView, url: String) {
+                if (activeOrigin != null && checkMainDocument(url)) view.visibility = View.VISIBLE
             }
 
             override fun onPageFinished(view: WebView, url: String) {
@@ -246,6 +257,7 @@ class MainActivity : Activity() {
                 handler.cancel()
             }
 
+            @SuppressLint("NewApi")
             override fun onSafeBrowsingHit(
                 view: WebView,
                 request: WebResourceRequest,
@@ -285,12 +297,13 @@ class MainActivity : Activity() {
     private fun showInitialScreen() {
         when (knownServers.size) {
             0 -> showServerPicker()
-            1 -> connectTo(knownServers.single())
+            1 -> connectTo(knownServers.single(), userInitiated = false)
             else -> showServerPicker()
         }
     }
 
     private fun renderServerList() {
+        findViewById<View>(R.id.connectionInstructions).visibility = if (knownServers.isEmpty()) View.VISIBLE else View.GONE
         serverList.removeAllViews()
         knownServers.forEach { server ->
             val detected = discoveryRegistry.detected(server.endpoint)
@@ -358,11 +371,8 @@ class MainActivity : Activity() {
 
     private fun showServerPicker(search: Boolean = Build.VERSION.SDK_INT < LOCAL_NETWORK_API || hasLocalNetworkPermission()) {
         stopDiscovery(clearResults = true)
-        if (fullscreenView != null) exitFullscreen()
-        webView.stopLoading()
-        webView.onPause()
-        webView.pauseTimers()
-        activeOrigin = null
+        closeRemoteDocument()
+        resumeServerId = null
         activeServerId = null
         remoteScreen.visibility = View.GONE
         connectionScreen.visibility = View.VISIBLE
@@ -371,10 +381,12 @@ class MainActivity : Activity() {
         renderServerList()
         discoveryStatus.setText(R.string.discovery_idle)
         clearConnectionError()
-        if (search) startDiscovery()
+        if (!hasLocalNetworkPermission()) discoveryStatus.setText(R.string.local_permission_needed)
+        if (search && foreground && hasLocalNetworkPermission()) beginDiscovery()
     }
 
     private fun showServerForm(server: KnownServer?, discovered: DiscoveredServer? = null) {
+        resumeServerId = null
         stopDiscovery(clearResults = false)
         connectionScreen.visibility = View.VISIBLE
         remoteScreen.visibility = View.GONE
@@ -448,36 +460,35 @@ class MainActivity : Activity() {
             .setMessage(getString(R.string.clear_pairing_message, server.endpoint.authority))
             .setNegativeButton(R.string.cancel, null)
             .setPositiveButton(R.string.clear_pairing) { _, _ ->
-                WebStorage.getInstance().deleteOrigin(server.endpoint.origin)
-                Toast.makeText(this, R.string.pairing_cleared, Toast.LENGTH_LONG).show()
+                if (pairingCleanup != null) return@setPositiveButton
+                pairingCleanup = LocalPairingCleanup(this, server.endpoint) { cleared ->
+                    pairingCleanup = null
+                    Toast.makeText(this, if (cleared) R.string.pairing_cleared else R.string.pairing_clear_failed,
+                        Toast.LENGTH_LONG).show()
+                }.also { it.start() }
             }
             .show()
     }
 
-    private fun connectTo(server: KnownServer) {
-        stopDiscovery(clearResults = true)
-        clearConnectionError()
-        activeServerId = server.id
-        activeOrigin = server.endpoint
-        if (Build.VERSION.SDK_INT >= LOCAL_NETWORK_API && !hasLocalNetworkPermission()) {
-            pendingServerId = server.id
-            AlertDialog.Builder(this)
-                .setTitle(R.string.local_permission_title)
-                .setMessage(R.string.local_permission_message)
-                .setPositiveButton(R.string.local_permission_allow) { _, _ ->
-                    requestPermissions(
-                        arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK),
-                        LOCAL_NETWORK_PERMISSION_REQUEST,
-                    )
-                }
-                .setNegativeButton(R.string.local_permission_cancel) { _, _ ->
-                    pendingServerId = null
-                    showServerPicker()
-                    showConnectionError(R.string.local_permission_denied)
-                }
-                .show()
+    private fun connectTo(server: KnownServer) = connectTo(server, userInitiated = true)
+
+    private fun connectTo(server: KnownServer, userInitiated: Boolean) {
+        if (pairingCleanup != null) {
+            showConnectionError(R.string.pairing_cleanup_pending)
             return
         }
+        stopDiscovery(clearResults = true)
+        clearConnectionError()
+        if (!hasLocalNetworkPermission()) {
+            showServerPicker(search = false)
+            resumeServerId = server.id
+            if (userInitiated) requestLocalNetworkAccess(discovery = false) {
+                connectTo(server, userInitiated = false)
+            }
+            return
+        }
+        resumeServerId = null
+        activeServerId = server.id
         loadRemote(server.endpoint)
     }
 
@@ -485,32 +496,51 @@ class MainActivity : Activity() {
         Build.VERSION.SDK_INT < LOCAL_NETWORK_API ||
             checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
 
-    @Deprecated("Permission result callback is kept platform-native to avoid an AndroidX dependency.")
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray,
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != LOCAL_NETWORK_PERMISSION_REQUEST) return
-        if (pendingDiscoveryPermission) {
-            pendingDiscoveryPermission = false
-            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-                beginDiscovery()
-            } else {
-                discoveryStatus.setText(R.string.discovery_permission_denied)
-            }
+    private fun requestLocalNetworkAccess(discovery: Boolean, onGranted: () -> Unit) {
+        if (permissionDialog != null || permissionRequestInFlight) return
+        val permission = Manifest.permission.ACCESS_LOCAL_NETWORK
+        if (preferences.getBoolean(KEY_PERMISSION_REQUESTED, false) &&
+            !shouldShowRequestPermissionRationale(permission)
+        ) {
+            discoveryStatus.setText(R.string.local_permission_denied)
+            permissionDialog = AlertDialog.Builder(this)
+                .setMessage(R.string.local_permission_denied)
+                .setPositiveButton(R.string.open_app_settings) { _, _ ->
+                    openExternal(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .create().also { dialog ->
+                    dialog.setOnDismissListener { permissionDialog = null }
+                    dialog.show()
+                }
             return
         }
-        val id = pendingServerId
-        pendingServerId = null
-        val server = knownServers.firstOrNull { it.id == id }
-        if (server != null && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            connectTo(server)
-        } else {
-            showServerPicker()
-            showConnectionError(R.string.local_permission_denied)
-        }
+        permissionDialog = AlertDialog.Builder(this)
+            .setTitle(if (discovery) R.string.discovery_permission_title else R.string.local_permission_title)
+            .setMessage(if (discovery) R.string.discovery_permission_message else R.string.local_permission_message)
+            .setPositiveButton(R.string.local_permission_allow) { _, _ ->
+                if (hasLocalNetworkPermission()) {
+                    onGranted()
+                } else {
+                    permissionRequestInFlight = true
+                    afterPermissionGranted = onGranted
+                    requestPermissions(arrayOf(permission), LOCAL_NETWORK_PERMISSION_REQUEST)
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .create().also { dialog ->
+                dialog.setOnDismissListener { permissionDialog = null }
+                dialog.show()
+            }
+    }
+
+    @Deprecated("Permission result callback is kept platform-native.")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != LOCAL_NETWORK_PERMISSION_REQUEST) return
+        if (grantResults.isNotEmpty()) preferences.edit().putBoolean(KEY_PERMISSION_REQUESTED, true).apply()
+        permissionRequestInFlight = false
+        if (foreground) resumeNetworkAccess()
     }
 
     private fun reconnectSelectedServer() {
@@ -519,28 +549,13 @@ class MainActivity : Activity() {
     }
 
     private fun startDiscovery() {
-        if (Build.VERSION.SDK_INT >= LOCAL_NETWORK_API && !hasLocalNetworkPermission()) {
-            pendingDiscoveryPermission = true
-            AlertDialog.Builder(this)
-                .setTitle(R.string.discovery_permission_title)
-                .setMessage(R.string.discovery_permission_message)
-                .setPositiveButton(R.string.local_permission_allow) { _, _ ->
-                    requestPermissions(
-                        arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK),
-                        LOCAL_NETWORK_PERMISSION_REQUEST,
-                    )
-                }
-                .setNegativeButton(R.string.local_permission_cancel) { _, _ ->
-                    pendingDiscoveryPermission = false
-                    discoveryStatus.setText(R.string.discovery_permission_denied)
-                }
-                .show()
-            return
-        }
-        beginDiscovery()
+        resumeServerId = null
+        if (hasLocalNetworkPermission()) beginDiscovery()
+        else requestLocalNetworkAccess(discovery = true) { beginDiscovery() }
     }
 
     private fun beginDiscovery() {
+        if (!foreground || !hasLocalNetworkPermission()) return
         stopDiscovery(clearResults = true)
         discoveryFinished = false
         discoveryStatus.setText(R.string.discovering)
@@ -848,33 +863,31 @@ class MainActivity : Activity() {
             override fun onAvailable(network: Network) {
                 val previous = defaultNetwork
                 defaultNetwork = network
-                if (previous != null && previous != network) handleNetworkChange()
-                notifyRemoteNetworkEvent(online = true)
-                logRemoteConnectionFailure("network-restored", "", 0)
+                if (!foreground || !hasLocalNetworkPermission()) return
+                if (connectionScreen.visibility == View.VISIBLE && serverListPanel.visibility == View.VISIBLE &&
+                    previous != network && (previous != null || discoveryListener == null)
+                ) beginDiscovery()
+                if (remoteScreen.visibility == View.VISIBLE) {
+                    if (apiUnavailable) reconnectSelectedServer() else notifyRemoteNetworkEvent(online = true)
+                }
             }
 
             override fun onLost(network: Network) {
-                if (defaultNetwork == network) {
-                    defaultNetwork = null
-                    handleNetworkChange()
+                if (defaultNetwork != network) return
+                defaultNetwork = null
+                if (!foreground) return
+                stopDiscovery(clearResults = true)
+                if (connectionScreen.visibility == View.VISIBLE && serverListPanel.visibility == View.VISIBLE) {
+                    discoveryStatus.setText(R.string.discovery_network_changed)
+                    renderServerList()
+                } else {
+                    notifyRemoteNetworkEvent(online = false)
                 }
             }
         }
         networkCallback = callback
         runCatching { connectivity.registerDefaultNetworkCallback(callback, discoveryHandler) }
             .onFailure { networkCallback = null }
-    }
-
-    private fun handleNetworkChange() {
-        stopDiscovery(clearResults = true)
-        if (serverListPanel.visibility == View.VISIBLE) {
-            discoveryStatus.setText(R.string.discovery_network_changed)
-            renderServerList()
-            startDiscovery()
-        } else if (remoteScreen.visibility == View.VISIBLE) {
-            notifyRemoteNetworkEvent(online = false)
-            logRemoteConnectionFailure("network-lost", "", 0)
-        }
     }
 
     private fun logRemoteConnectionFailure(event: String, path: String, code: Int) {
@@ -904,12 +917,36 @@ class MainActivity : Activity() {
             "window.dispatchEvent(new Event('offline'))"
         }
         webView.post {
-            if (remoteScreen.visibility == View.VISIBLE) webView.evaluateJavascript(script, null)
+            if (foreground && hasLocalNetworkPermission() && activeOrigin != null &&
+                remoteScreen.visibility == View.VISIBLE && online == (defaultNetwork != null)
+            ) webView.evaluateJavascript(script, null)
         }
     }
 
+    private fun closeRemoteDocument() {
+        activeOrigin = null
+        if (fullscreenView != null) exitFullscreen()
+        webView.visibility = View.INVISIBLE
+        webView.settings.blockNetworkLoads = true
+        webView.stopLoading()
+        webView.onPause()
+        webView.loadUrl("about:blank")
+        webView.clearHistory()
+    }
+
+    private fun checkMainDocument(url: String): Boolean {
+        if (activeOrigin?.permits(Uri.parse(url)) == true) return true
+        if (url == "about:blank") return false
+        closeRemoteDocument()
+        showUnavailable(R.string.external_blocked)
+        return false
+    }
+
     private fun loadRemote(origin: ServerEndpoint) {
+        webView.visibility = View.INVISIBLE
+        webView.stopLoading()
         activeOrigin = origin
+        webView.settings.blockNetworkLoads = false
         apiUnavailable = false
         connectionStatus.visibility = View.GONE
         connectionScreen.visibility = View.GONE
@@ -930,6 +967,31 @@ class MainActivity : Activity() {
         mapOf("Cache-Control" to "no-store"),
         ByteArrayInputStream(ByteArray(0)),
     )
+
+    private fun showSupportLinks() {
+        val labels = arrayOf(R.string.privacy_policy, R.string.official_site, R.string.public_repository, R.string.technical_support)
+        val links = arrayOf(
+            "https://tiagoalam.github.io/Sonante/privacy.html",
+            "https://tiagoalam.github.io/Sonante/",
+            "https://github.com/tiagoalam/Sonante",
+            "https://github.com/tiagoalam/Sonante/issues",
+        )
+        AlertDialog.Builder(this)
+            .setTitle(R.string.support_links)
+            .setItems(labels.map { getString(it) }.toTypedArray()) { _, index ->
+                openExternal(Intent(Intent.ACTION_VIEW, Uri.parse(links[index])).addCategory(Intent.CATEGORY_BROWSABLE))
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun openExternal(intent: Intent) {
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, R.string.external_link_unavailable, Toast.LENGTH_SHORT).show()
+        }
+    }
 
     private fun showExternalNavigationMessage() {
         Toast.makeText(this, R.string.external_blocked, Toast.LENGTH_SHORT).show()
@@ -1004,30 +1066,59 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        foreground = false
         stopDiscovery(clearResults = true)
-        if (::serverListPanel.isInitialized && serverListPanel.visibility == View.VISIBLE) {
+        if (connectionScreen.visibility == View.VISIBLE && serverListPanel.visibility == View.VISIBLE) {
             discoveryStatus.setText(R.string.discovery_idle)
             renderServerList()
         }
-        if (::webView.isInitialized) {
-            webView.onPause()
-            webView.pauseTimers()
-        }
+        if (Build.VERSION.SDK_INT >= LOCAL_NETWORK_API) webView.settings.blockNetworkLoads = true
+        webView.onPause()
+        webView.pauseTimers()
         super.onPause()
     }
 
     override fun onResume() {
         super.onResume()
-        if (::webView.isInitialized && remoteScreen.visibility == View.VISIBLE) {
+        foreground = true
+        webView.resumeTimers()
+        resumeNetworkAccess()
+    }
+
+    private fun resumeNetworkAccess() {
+        if (permissionRequestInFlight) return
+        val continuation = afterPermissionGranted
+        afterPermissionGranted = null
+        if (!hasLocalNetworkPermission()) {
+            if (remoteScreen.visibility == View.VISIBLE) {
+                val serverId = activeServerId
+                showServerPicker(search = false)
+                resumeServerId = serverId
+            }
+            discoveryStatus.setText(if (continuation == null) R.string.local_permission_needed else R.string.local_permission_denied)
+            return
+        }
+        if (continuation != null) {
+            continuation()
+            return
+        }
+        knownServers.firstOrNull { it.id == resumeServerId }?.let {
+            connectTo(it, userInitiated = false)
+            return
+        }
+        if (remoteScreen.visibility == View.VISIBLE && activeOrigin != null) {
+            webView.settings.blockNetworkLoads = false
             webView.onResume()
-            webView.resumeTimers()
-            notifyRemoteNetworkEvent(online = true)
-        } else if (::serverListPanel.isInitialized && serverListPanel.visibility == View.VISIBLE && discoveryListener == null) {
-            startDiscovery()
+            if (apiUnavailable && defaultNetwork != null) reconnectSelectedServer()
+        } else if (connectionScreen.visibility == View.VISIBLE && serverListPanel.visibility == View.VISIBLE &&
+            discoveryListener == null
+        ) {
+            beginDiscovery()
         }
     }
 
     @Suppress("DEPRECATION")
+    @SuppressLint("GestureBackNavigation")
     override fun onBackPressed() {
         handleSystemBack()
     }
@@ -1056,6 +1147,9 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        permissionDialog?.dismiss()
+        pairingCleanup?.cancel()
+        pairingCleanup = null
         backInvokedCallback?.let { callback ->
             if (Build.VERSION.SDK_INT >= 33) onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
         }
@@ -1085,6 +1179,7 @@ class MainActivity : Activity() {
         private const val KEY_WAS_REMOTE = "was_remote_screen"
         private const val KEY_ACTIVE_SERVER_ID = "active_server_id"
         private const val DEFAULT_PORT = "8787"
+        private const val KEY_PERMISSION_REQUESTED = "local_network_permission_requested"
         private const val LOCAL_NETWORK_API = 37
         private const val LOCAL_NETWORK_PERMISSION_REQUEST = 37
         private const val ANDROID_13_API = 33
