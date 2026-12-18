@@ -150,6 +150,7 @@ fn prepare_private_mpd_log(directory: &Path) -> Result<PathBuf, String> {
 
 pub struct MpdSupervisor {
     process: Option<Child>,
+    analyzer_instance: Option<Arc<crate::analyzer::MpdIdentity>>,
     socket_path: String,
     pid_path: PathBuf,
     owns_runtime_files: bool,
@@ -290,6 +291,7 @@ impl MpdSupervisor {
             .join("mpd.pid");
         Self {
             process: None,
+            analyzer_instance: None,
             socket_path: socket_path.to_string_lossy().to_string(),
             pid_path,
             owns_runtime_files: false,
@@ -323,6 +325,7 @@ impl MpdSupervisor {
     pub(crate) fn new_with_runtime_paths(socket_path: &Path, pid_path: &Path) -> Self {
         Self {
             process: None,
+            analyzer_instance: None,
             socket_path: socket_path.to_string_lossy().to_string(),
             pid_path: pid_path.to_path_buf(),
             owns_runtime_files: false,
@@ -383,6 +386,17 @@ impl MpdSupervisor {
     pub(crate) fn observed_process_pid(&self) -> Option<u32> {
         if self.health != MpdHealth::Available || !self.owns_runtime_files { return None; }
         self.process.as_ref().map(Child::id)
+    }
+
+    pub(crate) fn analyzer_identity(&self) -> Option<Arc<crate::analyzer::MpdIdentity>> {
+        self.observed_process_pid()?;
+        self.analyzer_instance.clone()
+    }
+
+    fn retire_analyzer_identity(&mut self) {
+        if let Some(instance) = self.analyzer_instance.take() {
+            instance.retire();
+        }
     }
 
     /// Current route evidence from the owned supervisor only. No status probe,
@@ -529,6 +543,7 @@ impl MpdSupervisor {
                     self.read_pid_identity(child_pid),
                     Ok(PidFileIdentity::Matches)
                 );
+                self.retire_analyzer_identity();
                 self.process.take();
                 self.clear_stopped_output_association();
                 if let Some(session) = self.direct_volume.take() { session.invalidate(); }
@@ -779,14 +794,11 @@ impl MpdSupervisor {
 
         let conf_path = dir.join("mpd.conf");
         let db_path = Self::database_path();
-        let dop_flag = if cfg.dop_enabled { "yes" } else { "no" };
         let lib_dir_value = Self::escape_config_value(&library_sync.library_dir.to_string_lossy())?;
         let config_dir_value = Self::escape_config_value(&dir.to_string_lossy())?;
         let database_section = Self::database_section(&db_path)?;
         let pid_path_value = Self::escape_config_value(&self.pid_path.to_string_lossy())?;
         let socket_path_value = Self::escape_config_value(&self.socket_path)?;
-        let alsa_device_value = Self::escape_config_value(&cfg.alsa_device)?;
-        let replay_gain_value = Self::escape_config_value(&cfg.replay_gain)?;
         let analyzer_output_section = if self.null_output_test_mode {
             String::new()
         } else {
@@ -800,27 +812,11 @@ impl MpdSupervisor {
             Self::analyzer_output_section(&analyzer_fifo_path)?
         };
 
-        let is_shared = self.null_output_test_mode || cfg.audio_output_type == "pipewire"
-            || cfg.audio_output_type == "shared"
-            || cfg.alsa_device == "default";
-
+        let (is_shared, replay_gain_value, audio_output_section) =
+            self.mpd_route_config(cfg, shared_volume_backend, engine)?;
         // Direct never probes or writes the physical mixer. Its owned software
         // gain is controlled exclusively by the session's unity/mute protocol.
-        let volume_backend = Self::public_volume_backend(
-            is_shared,
-            shared_volume_backend,
-        );
-        let audio_output_section = self.selected_audio_output_section(
-            is_shared,
-            &alsa_device_value,
-            dop_flag,
-            shared_volume_backend,
-        )?;
-        let audio_output_section = if self.null_output_test_mode {
-            audio_output_section
-        } else {
-            engine.configure_output(audio_output_section, is_shared)?
-        };
+        let volume_backend = Self::public_volume_backend(is_shared, shared_volume_backend);
         let application_data_root = if self.null_output_test_mode {
             None
         } else {
@@ -1055,6 +1051,28 @@ decoder {{
         "audio_output {\n    type \"null\"\n    name \"Sonante Isolated Null Test\"\n}\n".into()
     }
 
+    fn mpd_route_config(
+        &self,
+        cfg: &AppConfig,
+        shared_volume_backend: Option<SharedVolumeBackend>,
+        engine: &crate::mpd_engine::MpdEngine,
+    ) -> Result<(bool, String, String), String> {
+        let is_shared = self.null_output_test_mode || cfg.audio_output_type == "pipewire"
+            || cfg.audio_output_type == "shared" || cfg.alsa_device == "default";
+        // Derive the global mode for this output without changing the saved
+        // preference. Direct also disables the per-output handler below.
+        let replay_gain = Self::escape_config_value(if is_shared { &cfg.replay_gain } else { "off" })?;
+        let alsa_device = Self::escape_config_value(&cfg.alsa_device)?;
+        let dop = if cfg.dop_enabled { "yes" } else { "no" };
+        let output = self.selected_audio_output_section(is_shared, &alsa_device, dop, shared_volume_backend)?;
+        let output = if self.null_output_test_mode {
+            output
+        } else {
+            engine.configure_output(output, is_shared)?
+        };
+        Ok((is_shared, replay_gain, output))
+    }
+
     fn selected_audio_output_section(
         &self,
         is_shared: bool,
@@ -1144,6 +1162,7 @@ decoder {{
     device "{}"
     dop "{}"
     mixer_type "software"
+    replay_gain_handler "none"
 }}"#,
             alsa_device_value, dop_flag
         ))
@@ -1226,6 +1245,7 @@ decoder {{
             }
             Err(error) => {
                 self.health = MpdHealth::Unavailable(MpdUnavailableReason::StartupFailed);
+                self.retire_analyzer_identity();
                 self.route_operation = crate::audio_route::RouteOperationState::Failed;
                 Err(error)
             }
@@ -1343,19 +1363,20 @@ decoder {{
         mpd_result?;
         // The isolated null profile deliberately defines no analyzer output.
         // Do not query a nonexistent physical/FIFO output or suggest fallback.
-        if self.analyzer_control_enabled() {
-            if let Err(error) = crate::analyzer::set_output_enabled(
-                &self.socket_path,
-                Self::ANALYZER_OUTPUT_NAME,
-                false,
-            ) {
-                eprintln!(
-                    "[Analyzer] Failed to confirm disabled output after MPD startup: {}",
-                    crate::diagnostics::error_summary(&error)
-                );
-            }
-        }
         let pid = self.process.as_ref().ok_or(crate::direct_volume::STALE)?.id();
+        let analyzer_instance = if self.analyzer_control_enabled() {
+            match crate::analyzer::MpdIdentity::new(pid, Some(&self.analyzer_fifo_path_for_instance())).and_then(|instance| {
+                crate::analyzer::set_output_disabled(&self.socket_path, &instance)?;
+                Ok(instance)
+            }) {
+                Ok(instance) => Some(instance),
+                Err(error) => {
+                    eprintln!("[Analyzer] Capture unavailable after MPD startup: {}",
+                        crate::diagnostics::error_summary(&error));
+                    None
+                }
+            }
+        } else { None };
         if volume_backend == VolumeBackend::DirectEquipment {
             match DirectVolumeSession::initialize(|cmd| AudioEngine::send_owned_command_to_socket(&self.socket_path, pid, cmd)) {
                 Ok(session) => {
@@ -1393,6 +1414,7 @@ decoder {{
                 gate.bind(cfg,pid,self.direct_volume.clone());
             }
         }
+        self.analyzer_instance = analyzer_instance;
         Ok(library_sync)
     }
 
@@ -2060,6 +2082,7 @@ decoder {{
     }
 
     pub fn stop(&mut self) -> Result<(), String> {
+        self.retire_analyzer_identity();
         if let Some(session) = self.direct_volume.take() { session.invalidate(); }
         if let Some(gate)=&self.playback_gate {gate.clear();}
         self.engine_evidence = None;
@@ -3238,6 +3261,73 @@ mod tests {
         assert!(config.contains(&section));
         assert!(!config.contains("db_file"));
         assert!(!config.contains("state_file"));
+    }
+
+    #[test]
+    fn rendered_mpd_config_applies_direct_replaygain_policy_without_mutating_preferences() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        // The EQ validator requires a FIFO inside the process runtime root.
+        // Isolate that environment in the test subprocess.
+        const FIXTURE_ROOT: &str = "SONANTE_REPLAYGAIN_TEST_RUNTIME";
+        let Some(root) = std::env::var_os(FIXTURE_ROOT).map(PathBuf::from) else {
+            let root = tempfile::tempdir().unwrap();
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args([std::thread::current().name().unwrap(), "--exact", "--nocapture"])
+                .env(FIXTURE_ROOT, root.path())
+                .env("SONANTE_064_RUNTIME_DIR", root.path())
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        };
+        let eq_dir = root.join(format!("shared-eq-{}", "a".repeat(32)));
+        fs::DirBuilder::new().mode(0o700).create(&eq_dir).unwrap();
+        let pipe = eq_dir.join("pcm.s32le");
+        let c_path = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let mut supervisor = MpdSupervisor::new("/fixture/mpd.sock");
+        let engine = crate::mpd_engine::MpdEngine::startup_fixture(
+            "/not-executed/mpd-direct".into(), Some("fixture-identity".into()),
+        );
+        for preference in ["off", "track", "album"] {
+            // Reuse the saved preference across a round trip and a rollback
+            // render. No runtime, real profile or audio device is opened.
+            for (direct, eq) in [(false, false), (true, false), (false, true), (true, false), (false, false)] {
+                supervisor.shared_eq_pipe = eq.then(|| pipe.clone());
+                let mut cfg = AppConfig::default();
+                cfg.replay_gain = preference.into();
+                cfg.audio_output_type = if direct { "alsa" } else { "pipewire" }.into();
+                cfg.alsa_device = if direct { "hw:Fixture,0" } else { "default" }.into();
+                cfg.dop_enabled = true;
+                let (shared, gain, output) = supervisor.mpd_route_config(&cfg, None, &engine).unwrap();
+                let config = MpdSupervisor::render_config(
+                    "/fixture/media", "/fixture/playlists", "", "/fixture/mpd.pid",
+                    "/fixture/mpd.sock", "4096", &gain, &output, "", "/dev/null", "",
+                );
+                assert_eq!(shared, !direct);
+                assert_eq!(cfg.replay_gain, preference);
+                assert_eq!(config.lines().filter(|line| line.starts_with("replaygain ")).count(), 1);
+                let expected = if direct { "off" } else { preference };
+                assert!(config.lines().any(|line| line == format!("replaygain \"{expected}\"")));
+                assert_eq!(config.matches("replay_gain_handler").count(), usize::from(direct));
+                if direct {
+                    assert!(output.contains("replay_gain_handler \"none\""));
+                    assert!(output.contains("mixer_type \"software\""));
+                    assert!(output.contains("device \"hw:Fixture,0\""));
+                    assert!(output.contains("dop \"yes\""));
+                    assert!(output.contains("pcm_eof_flush \"yes\""));
+                    assert!(output.contains("sonante_direct_strict \"no\""));
+                } else if eq {
+                    assert!(output.contains("type \"fifo\""));
+                    assert!(output.contains("format \"48000:32:2\""));
+                } else {
+                    assert!(output.contains("device \"default\""));
+                }
+            }
+        }
+        assert_eq!(engine.program(), Path::new("/not-executed/mpd-direct"));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { AboutModal } from "./AboutModal";
 import { logError } from "../utils/frontendDiagnostics";
 import React, { useEffect, useState, useRef, useId } from "react";
 import {
@@ -154,6 +155,15 @@ export const SettingsModal: React.FC<Props> = ({
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const [showAbout, setShowAbout] = useState(false);
+  const aboutButtonRef = useRef<HTMLButtonElement>(null);
+  const restoreAboutFocus = useRef(false);
+  useEffect(() => {
+    if (!showAbout && restoreAboutFocus.current) {
+      restoreAboutFocus.current = false;
+      aboutButtonRef.current?.focus({ preventScroll: true });
+    }
+  }, [showAbout]);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [pendingDirect, setPendingDirect] = useState(false);
@@ -517,6 +527,18 @@ export const SettingsModal: React.FC<Props> = ({
   const isDirect = coordinatedAudio?.confirmed
     ? coordinatedAudio.confirmed === "direct"
     : pendingDirect || effectiveIsDirect;
+  const confirmedAudioAccess = coordinatedAudio
+    ? coordinatedAudio.confirmed === "direct" ? "exclusive"
+      : coordinatedAudio.confirmed === "shared" || coordinatedAudio.confirmed === "equalizer" ? "shared" : null
+    : audioRoute?.route?.confirmed?.access ?? audioRoute?.applied?.access ?? null;
+  const replayGainRoutePending = coordinatedAudio?.busy || audioRoute?.operation === "transitioning"
+    || audioRoute?.operation === "uncertain" || audioRoute?.route?.state === "transitioning"
+    || audioRoute?.route?.state === "uncertain";
+  const replayGainDirect = !windowsPreview && !nullOutputTestMode && !saving && !replayGainRoutePending
+    && equalizerAvailable === true && confirmedAudioAccess === "exclusive";
+  const replayGainDisabled = readOnly || saving || (!windowsPreview && (nullOutputTestMode
+    || pendingDirect || routeDraftChanged || replayGainRoutePending
+    || equalizerAvailable !== true || confirmedAudioAccess !== "shared"));
   const requestOutputMode = (mode: "shared" | "direct") => {
     if (saveInProgressRef.current || nullOutputTestMode || coordinatedAudio?.busy) return;
     if (mode === "shared" && !pendingDirect && config.audio_output_type === "pipewire") return;
@@ -554,8 +576,8 @@ export const SettingsModal: React.FC<Props> = ({
     : displayedAvailability === "available" ? CheckCircle2 : displayedAvailability === "busy" ? CircleAlert : CircleHelp;
   const availabilityHelpId = `${titleId}-availability-help`;
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs select-none p-4">
+  return (<>
+    <div style={showAbout ? { display: "none" } : undefined} className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs select-none p-4">
       <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={titleId}
         onKeyDown={event => {
           if (event.key !== "Tab") return;
@@ -646,6 +668,13 @@ export const SettingsModal: React.FC<Props> = ({
                 </div>
               </fieldset>
             </div>
+            {interfaceMode === "appliance" && <button
+              ref={aboutButtonRef}
+              type="button"
+              aria-haspopup="dialog"
+              onClick={() => { restoreAboutFocus.current = true; setShowAbout(true); }}
+              className="min-h-12 rounded-lg border border-[color:var(--theme-border-soft,#262626)] px-4 py-2 text-left text-sm font-semibold focus-visible:outline-2 focus-visible:outline-[var(--theme-fg-accent,#E5A00D)]"
+            >{t("settings.applianceAbout")}</button>}
           </>}
           appearance={<AppearanceSetting />}
           network={<>
@@ -808,19 +837,24 @@ export const SettingsModal: React.FC<Props> = ({
                   <label htmlFor={`${titleId}-replaygain`} className="block text-[color:var(--theme-fg-secondary,#CCCCCC)] font-semibold mb-1">{t("settings.replayGain")}</label>
                   <select
                     id={`${titleId}-replaygain`}
-                    value={config.replay_gain}
-                    onChange={(e) =>
-                      setConfig({
+                    value={replayGainDirect ? (originalConfigRef.current?.replay_gain ?? config.replay_gain) : config.replay_gain}
+                    disabled={replayGainDisabled}
+                    aria-describedby={replayGainDirect ? `${titleId}-replaygain-direct` : undefined}
+                    onChange={(e) => {
+                      if (!replayGainDisabled) setConfig({
                         ...config,
                         replay_gain: e.target.value as "off" | "track" | "album",
-                      })
-                    }
+                      });
+                    }}
                     className="w-full bg-[var(--theme-surface-base,#121212)] border border-[color:var(--theme-border-soft,#333333)] rounded-lg px-3 py-2 text-[color:var(--theme-fg-primary,#ffffff)] outline-none focus:border-[color:var(--theme-border-accent,#E5A00D)] cursor-pointer"
                   >
                     <option value="off">{t("settings.rgOff")}</option>
                     <option value="album">{t("settings.rgAlbum")}</option>
                     <option value="track">{t("settings.rgTrack")}</option>
                   </select>
+                  {replayGainDirect && <p id={`${titleId}-replaygain-direct`} className="mt-1 text-xs text-[color:var(--theme-fg-muted,#888888)]">
+                    {t("settings.replayGainDirect")}
+                  </p>}
                 </div>
                 {/* DoP is available on each platform's Direct route. */}
                 <div
@@ -1163,7 +1197,8 @@ export const SettingsModal: React.FC<Props> = ({
         </div>
       </div>
     </div>
-  );
+    {showAbout && <AboutModal appliance onClose={() => setShowAbout(false)} />}
+  </>);
 };
 
 export function QueueClearConfirmationDialog({ onCancel, onConfirm }: {

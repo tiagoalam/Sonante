@@ -319,6 +319,21 @@ mod tests {
     }
 
     #[test]
+    fn purging_last_unavailable_track_removes_only_the_derived_album_rows() {
+        let (fixture, _root, track, id) = one_track_catalog();
+        let mut catalog = Catalog::open(fixture.db()).unwrap();
+        fs::remove_file(&track).unwrap();
+        catalog.verify_source(id).unwrap();
+        assert_eq!(catalog.source_library_view(id).unwrap().albums().len(), 1);
+
+        let result = catalog.purge_trash_source(id).unwrap();
+        assert_eq!(result.removed, 1);
+        assert_eq!(catalog.track_count_for(id).unwrap(), 0);
+        assert!(catalog.source_library_view(id).unwrap().albums().is_empty());
+        assert!(!track.exists(), "catalog cleanup only removes the stale database row");
+    }
+
+    #[test]
     fn offline_changed_and_legacy_sources_are_independently_blocked() {
         let (fixture, root, track, id) = one_track_catalog();
         let mut catalog = Catalog::open(fixture.db()).unwrap();

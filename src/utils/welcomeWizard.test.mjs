@@ -15,6 +15,7 @@ import { interpretLegacyAudioRoute } from "./audioRoute.ts";
 import * as audioDeviceNames from "./audioDeviceNames.ts";
 import { wizardPlexConnectionReady, wizardSaveErrorKey } from "./welcomeWizard.ts";
 import { createAppearance, APPEARANCE_KEY } from "./appearance.ts";
+import { readInterfaceMode, INTERFACE_MODE_KEY } from "./interfaceMode.ts";
 
 const source = readFileSync(new URL("../components/WelcomeWizard.tsx", import.meta.url), "utf8");
 const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
@@ -54,8 +55,10 @@ function wizard(overrides = {}) {
   const appearanceExports = {};
   const appearanceDeps = {react:{...React,useId:()=>"wizard-appearance-fixture",useSyncExternalStore:(_subscribe,get)=>get()},"react/jsx-runtime":jsx,"react-i18next":{useTranslation:()=>({t})},"../services/appearance":{appearance}, "../utils/appearance":appearanceModel};
   new Function("require","exports",appearanceCode)(id=>{assert.ok(id in appearanceDeps,id);return appearanceDeps[id];},appearanceExports);
+  let interfaceModeRaw = overrides.interfaceModeRaw ?? null;
+  const interfaceStorage = { getItem(key) { assert.equal(key, INTERFACE_MODE_KEY); return interfaceModeRaw; }, setItem(key, value) { assert.equal(key, INTERFACE_MODE_KEY); interfaceModeRaw = value; } };
   const previousWindow = globalThis.window, previousClear = globalThis.clearInterval;
-  globalThis.window = { location: { search: "" }, setInterval(callback, delay) { assert.equal(delay, 1500); timers.set(++timerSequence, callback); return timerSequence; } };
+  globalThis.window = { location: { search: "" }, localStorage: interfaceStorage, setInterval(callback, delay) { assert.equal(delay, 1500); timers.set(++timerSequence, callback); return timerSequence; } };
   globalThis.clearInterval = id => timers.delete(id);
   const hooks = { ...React,
     useState(initial) { const key = cursor++; if (!(key in slots)) slots[key] = typeof initial === "function" ? initial() : initial; return [slots[key], value => { slots[key] = typeof value === "function" ? value(slots[key]) : value; }]; },
@@ -68,6 +71,7 @@ function wizard(overrides = {}) {
     "../utils/frontendDiagnostics": frontendDiagnostics, "lucide-react": icons,
     "../utils/audioRoute.ts": { interpretLegacyAudioRoute },
     "../utils/audioDeviceNames": audioDeviceNames,
+    "../utils/interfaceMode": { readInterfaceMode },
     "../utils/platform": { isWindowsPreview: () => Boolean(overrides.windowsPreview) },
     "react-i18next": { useTranslation: () => ({ t, i18n: { language: "en", changeLanguage() {} } }) },
     "./AudioModeSelector": modeExports,
@@ -113,7 +117,7 @@ function wizard(overrides = {}) {
   new Function("require", "exports", js)(id => { assert.ok(id in dependencies, `Unexpected import ${id}`); return dependencies[id]; }, exports);
   let disposed = false;
   const f = { calls, timers, appearance, appearanceRaw:()=>appearanceRaw, tree: null,
-    render() { cursor = 0; f.tree = exports.WelcomeWizard({ initialConfig: overrides.config ?? base, devices: overrides.devices ?? devices, onCancel: overrides.onCancel, onSaveAccepted: overrides.onSaveAccepted, onFinish(config) { calls.finished.push(config); } }); for(const node of nodes(f.tree))if(node.type==="h2"&&node.props.ref){node.props.ref.current={focus(){calls.focused.push(text(node));}};} effects.splice(0).forEach(run => run()); return f.tree; },
+    render() { cursor = 0; f.tree = exports.WelcomeWizard({ initialConfig: overrides.config ?? base, devices: overrides.devices ?? devices, onCancel: overrides.onCancel, onSaveAccepted: overrides.onSaveAccepted, onFinish(config, mode) { calls.finished.push(config); calls.finishedMode = mode; } }); for(const node of nodes(f.tree))if(node.type==="h2"&&node.props.ref){node.props.ref.current={focus(){calls.focused.push(text(node));}};} effects.splice(0).forEach(run => run()); return f.tree; },
     async tick() { const callback = [...timers.values()][0]; assert.ok(callback, "existing PIN timer is active"); await callback(); await flush(); f.render(); },
     dispose() { if (disposed) return; disposed = true; stopAppearance(); slots.forEach(slot => slot?.cleanup?.()); globalThis.window = previousWindow; globalThis.clearInterval = previousClear; },
   };
@@ -132,7 +136,7 @@ const enterPlex = (f, local = false) => { selectSources(f, local, true); if (loc
 const auth = async f => { await button(f, "settings.connectPlex").props.onClick(); f.render(); await f.tick(); };
 const statusText = f => nodes(f.tree).filter(node => node.props.role === "status").map(text).join(" ");
 
-const audioWizard = (overrides={}) => {const f=wizard(overrides);if(!overrides.onCancel)next(f);return f;};
+const audioWizard = (overrides={}) => {const f=wizard(overrides);if(!overrides.onCancel){next(f);next(f);}return f;};
 
 test("opening preserves saved/default/missing DACs without probes, enumeration or silent replacement", () => {
   for (const id of ["default", "", "hw:CARD=Missing,DEV=0", devices[0].id]) {
@@ -240,7 +244,7 @@ test("current Direct owner, virtual/unlisted choices and page navigation do not 
 });
 
 test("source controls are semantic toggle buttons and all optional combinations reach review before Save", async () => {
-  for (const [local, plex, total] of [[true, false, 5], [false, true, 5], [true, true, 6]]) {
+  for (const [local, plex, total] of [[true, false, 6], [false, true, 6], [true, true, 7]]) {
     const f = audioWizard({ config: plex ? connected : base });
     next(f); const localToggle = sourceButton(f, "local"), plexToggle = sourceButton(f, "plex");
     assert.equal(localToggle.props.type, "button"); assert.equal(localToggle.props["aria-checked"], true);
@@ -248,7 +252,7 @@ test("source controls are semantic toggle buttons and all optional combinations 
     assert.equal(nodes(f.tree).filter(node => node.type === "input" && node.props.type === "checkbox").length, 0);
     if (!local) { localToggle.props.onClick(); f.render(); }
     if (plex) { sourceButton(f, "plex").props.onClick(); f.render(); }
-    assert.match(text(f.tree), new RegExp(`wizard.step:3/${total}`));
+    assert.match(text(f.tree), new RegExp(`wizard.step:4/${total}`));
     next(f);
     if (local) { await button(f, "settings.addFolder").props.onClick(); f.render(); assert.ok(text(f.tree).includes("/fixture/local")); next(f); }
     if (plex) { assert.match(text(f.tree), /wizard.connected/); next(f); }
@@ -536,16 +540,39 @@ const appearanceSelect = f => ({props:{
  onChange:event=>appearanceRadios(f).find(node=>node.props.value===event.target.value).props.onChange(),
 }});
 
-test("appearance is the first initial step; reconfiguration starts at Sources by identity, with correct counters and focus",()=>{
- const f=wizard();assert.match(text(f.tree),/wizard.appearanceTitle/);assert.match(text(f.tree),/wizard.step:1\/5/);
+test("appearance and interface selection precede audio; reconfiguration starts at Sources",()=>{
+ const f=wizard();assert.match(text(f.tree),/wizard.appearanceTitle/);assert.match(text(f.tree),/wizard.step:1\/6/);
  assert.equal(f.calls.focused.at(-1),"wizard.appearanceTitle");assert.equal(nodes(f.tree).some(n=>n.type==="button"&&text(n)==="wizard.back"),false);
- next(f);assert.match(text(f.tree),/wizard.step1Title/);assert.match(text(f.tree),/wizard.step:2\/5/);assert.equal(f.calls.focused.at(-1),"wizard.step1Title");
- next(f);assert.match(text(f.tree),/wizard.step2Title/);assert.match(text(f.tree),/wizard.step:3\/5/);
- back(f);back(f);assert.match(text(f.tree),/wizard.appearanceTitle/);assert.equal(f.calls.focused.at(-1),"wizard.appearanceTitle");
+ next(f);assert.match(text(f.tree),/wizard.interfaceTitle/);assert.match(text(f.tree),/wizard.step:2\/6/);
+ next(f);assert.match(text(f.tree),/wizard.step1Title/);assert.match(text(f.tree),/wizard.step:3\/6/);assert.equal(f.calls.focused.at(-1),"wizard.step1Title");
+ next(f);assert.match(text(f.tree),/wizard.step2Title/);assert.match(text(f.tree),/wizard.step:4\/6/);
+ back(f);back(f);assert.match(text(f.tree),/wizard.interfaceTitle/);assert.equal(f.calls.focused.at(-1),"wizard.interfaceTitle");
+ back(f);assert.match(text(f.tree),/wizard.appearanceTitle/);
  const reopened=wizard({config:{...connected,first_run:false,local_folders:["/fixture/retained"]},onCancel(){}});
- assert.match(text(reopened.tree),/wizard.step2Title/);assert.match(text(reopened.tree),/wizard.step:3\/6/);assert.equal(reopened.calls.focused.at(-1),"wizard.step2Title");
+ assert.match(text(reopened.tree),/wizard.step2Title/);assert.match(text(reopened.tree),/wizard.step:4\/7/);assert.equal(reopened.calls.focused.at(-1),"wizard.step2Title");
  assert.equal(sourceButton(reopened,"local").props["aria-checked"],true);assert.equal(sourceButton(reopened,"plex").props["aria-checked"],true);
- back(reopened);assert.match(text(reopened.tree),/wizard.step1Title/);back(reopened);assert.match(text(reopened.tree),/wizard.appearanceTitle/);
+ back(reopened);assert.match(text(reopened.tree),/wizard.step1Title/);back(reopened);assert.match(text(reopened.tree),/wizard.interfaceTitle/);back(reopened);assert.match(text(reopened.tree),/wizard.appearanceTitle/);
+});
+
+test("interface choice defaults to Desktop, survives back navigation, and is returned at successful completion",async()=>{
+ for(const selected of ["desktop","appliance"]){
+  const f=wizard();assert.equal(readInterfaceMode(),"desktop");next(f);
+  const radios=()=>nodes(f.tree).filter(node=>node.type==="input"&&node.props.name==="wizard-interface-mode");
+  assert.equal(radios().length,2);assert.equal(radios().find(node=>node.props.value==="desktop").props.checked,true);
+  if(selected==="appliance")radios().find(node=>node.props.value==="appliance").props.onChange();f.render();
+  assert.equal(radios().find(node=>node.props.value===selected).props.checked,true);
+  if(selected==="appliance"){next(f);back(f);assert.equal(radios().find(node=>node.props.value==="appliance").props.checked,true);}
+  next(f);next(f);next(f);next(f);await button(f,"wizard.start").props.onClick();assert.equal(f.calls.finishedMode,selected);assert.equal(f.calls.saves[0].first_run,false);f.dispose();
+ }
+});
+
+test("interface options retain touch-sized labels, native keyboard radios, scrolling, and semantic colors for all themes",()=>{
+ const f=wizard();next(f);const source=readFileSync(new URL("../components/WelcomeWizard.tsx",import.meta.url),"utf8");
+ const page=find(f.tree,node=>node.props["data-wizard-interface-mode"]!==undefined),radios=nodes(page).filter(node=>node.type==="input"&&node.props.name==="wizard-interface-mode");
+ assert.equal(radios.length,2);for(const radio of radios){assert.equal(radio.props.type,"radio");assert.equal(radio.props.readOnly,undefined);}
+ const labels=nodes(page).filter(node=>node.type==="label");assert.equal(labels.length,2);for(const label of labels){assert.match(label.props.className,/min-h-16/);assert.match(label.props.className,/focus-within:ring-2/);}
+ assert.match(source,/p-4 sm:p-6 flex-1 min-h-0 overflow-y-auto/);assert.match(source,/h-\[min\(820px,94dvh\)\]/);
+ assert.equal(appearanceModel.APPEARANCES.length,6);for(const token of ["--theme-surface-accent","--theme-border-accent","--theme-fg-primary","--theme-fg-secondary"])assert.ok(source.includes(token));
 });
 
 test("the real appearance control retains an existing choice and persists independently without completing or saving setup",()=>{
@@ -560,16 +587,16 @@ test("the real appearance control retains an existing choice and persists indepe
 
 test("Sources remains mandatory after the new opening page; Local/Plex combinations keep review final",()=>{
  const previous=globalThis.alert,alerts=[];globalThis.alert=message=>alerts.push(message);
- try{const f=wizard();next(f);next(f);sourceButton(f,"local").props.onClick();f.render();next(f);assert.match(text(f.tree),/wizard.step2Title/);assert.deepEqual(alerts,["wizard.sourceRequired"]);assert.equal(f.calls.saves.length,0);sourceButton(f,"plex").props.onClick();f.render();next(f);assert.match(text(f.tree),/wizard.step4PlexTitle/);assert.equal(button(f,"wizard.next").props.disabled,true);assert.equal(f.calls.pins,0);}finally{globalThis.alert=previous;}
- for(const language of ["en","pt-BR"]){const locale=JSON.parse(readFileSync(new URL(`../locales/${language}.json`,import.meta.url),"utf8"));assert.ok(locale.wizard.appearanceTitle);assert.ok(locale.settings.appearanceDark);assert.ok(locale.settings.appearanceLight);}
+ try{const f=wizard();next(f);next(f);next(f);sourceButton(f,"local").props.onClick();f.render();next(f);assert.match(text(f.tree),/wizard.step2Title/);assert.deepEqual(alerts,["wizard.sourceRequired"]);assert.equal(f.calls.saves.length,0);sourceButton(f,"plex").props.onClick();f.render();next(f);assert.match(text(f.tree),/wizard.step4PlexTitle/);assert.equal(button(f,"wizard.next").props.disabled,true);assert.equal(f.calls.pins,0);}finally{globalThis.alert=previous;}
+ for(const language of ["en","pt-BR"]){const locale=JSON.parse(readFileSync(new URL(`../locales/${language}.json`,import.meta.url),"utf8"));assert.ok(locale.wizard.appearanceTitle);assert.ok(locale.wizard.interfaceTitle);assert.ok(locale.wizard.interfaceDesktopDescription);assert.ok(locale.wizard.interfaceApplianceDescription);assert.ok(locale.settings.appearanceDark);assert.ok(locale.settings.appearanceLight);}
 });
 
 test("returning to appearance preserves audio/folder drafts and active Plex PIN until ordinary cancel",async()=>{
- const f=wizard();next(f);mode(f,"direct").props.onClick();f.render();choose(f,devices[0].id);f.calls.reads[0].resolve([{id:devices[0].id,state:"available"}]);await flush();f.render();
+ const f=wizard();next(f);next(f);mode(f,"direct").props.onClick();f.render();choose(f,devices[0].id);f.calls.reads[0].resolve([{id:devices[0].id,state:"available"}]);await flush();f.render();
  next(f);sourceButton(f,"plex").props.onClick();f.render();next(f);await button(f,"settings.addFolder").props.onClick();f.render();next(f);
  await button(f,"settings.connectPlex").props.onClick();f.render();assert.equal(f.timers.size,1);
- back(f);back(f);back(f);back(f);appearanceSelect(f).props.onChange({target:{value:"light"}});f.render();assert.equal(f.calls.pins,1);assert.equal(f.timers.size,1);
- next(f);assert.equal(selector(f,"-device").props.value,devices[0].id);next(f);next(f);assert.match(text(f.tree),/fixture\/local/);next(f);assert.match(text(f.tree),/PIN7/);assert.equal(f.calls.saves.length,0);assert.equal(f.calls.finished.length,0);button(f,"settings.cancel").props.onClick();f.render();assert.equal(f.timers.size,0);
+ back(f);back(f);back(f);back(f);back(f);appearanceSelect(f).props.onChange({target:{value:"light"}});f.render();assert.equal(f.calls.pins,1);assert.equal(f.timers.size,1);
+ next(f);next(f);assert.equal(selector(f,"-device").props.value,devices[0].id);next(f);next(f);assert.match(text(f.tree),/fixture\/local/);next(f);assert.match(text(f.tree),/PIN7/);assert.equal(f.calls.saves.length,0);assert.equal(f.calls.finished.length,0);button(f,"settings.cancel").props.onClick();f.render();assert.equal(f.timers.size,0);
 });
 
 test("confirmed first preferences enter the app while catalogue indexing remains pending", async () => {

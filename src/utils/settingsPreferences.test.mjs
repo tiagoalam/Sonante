@@ -72,7 +72,7 @@ function component(name, dependencies = {}) {
 function nodes(tree) {
   if (!React.isValidElement(tree)) return Array.isArray(tree) ? tree.flatMap(nodes) : [];
   const children = tree.type?.name === "SettingsPages"
-    ? [tree.props.interfacePage, tree.props.appearance, tree.props.audio, tree.props.sources, tree.props.network, tree.props.experimental]
+    ? [tree.props.interfacePage, tree.props.appearance, tree.props.audio, tree.props.sources, tree.props.network]
     : tree.type?.name === "SourcesSettings" ? [tree.props.local, tree.props.plex] : tree.props.children;
   const rendered = ["AudioModeSelector", "AudioRouteStatus", "EqualizerToggle"].includes(tree.type?.name) ? tree.type(tree.props) : children;
   return [tree, ...nodes(rendered)];
@@ -103,6 +103,7 @@ async function modal(overrides = {}) {
   const plexService = { async getServers() { calls.servers++; return []; }, async createPin() { calls.pins++; return { id: 7, code: "fixture", auth_url: "https://example.invalid" }; }, async openExternalUrl() {} };
   const h = component("SettingsModal", {
     "./SettingsPages": { SettingsPages: function SettingsPages() {} },
+    "./AboutModal": { AboutModal: function AboutModal() {} },
     "./AudioModeSelector": { AudioModeSelector: function AudioModeSelector({ selected, onSelect, disabled = false, pendingSave = false, availableModes }) {
       return React.createElement("div", { role: "group", "data-audio-mode-selector": true }, [
         ...(availableModes ?? ["direct", "shared"]),
@@ -142,7 +143,7 @@ async function modal(overrides = {}) {
     onLibraryRescanned() {}, isLibraryUpdating: false, ...overrides.props,
   };
   let tree;
-  const render = () => { tree = h.render(props); h.effects(); return tree; };
+  const render = (next = {}) => { Object.assign(props, next); tree = h.render(props); h.effects(); return tree; };
   assert.equal(render(), null);
   await flush(); render();
   return { h, calls, query, render, tree: () => tree };
@@ -199,7 +200,6 @@ test("SQLite Settings opens on audio and keeps isolated pages inaccessible", () 
     audio: React.createElement("input", { defaultValue: "audio" }),
     sources: React.createElement("input", { defaultValue: "sources" }),
     network: React.createElement("input", { defaultValue: "network" }),
-    experimental: React.createElement("input", { defaultValue: "experimental" }),
     disabledPages: ["interface", "appearance", "sources", "network"],
   });
   const tabs = nodes(tree).filter(node => node.props.role === "tab");
@@ -209,7 +209,7 @@ test("SQLite Settings opens on audio and keeps isolated pages inaccessible", () 
   assert.equal(panels[3].props.children[1].props.inert, true);
   tabs[0].props.onClick();
   assert.deepEqual(nodes(h.render({
-    initialPage: "sources", interfacePage: null, appearance: null, audio: null, sources: null, network: null, experimental: null,
+    initialPage: "sources", interfacePage: null, appearance: null, audio: null, sources: null, network: null,
     disabledPages: ["interface", "appearance", "sources", "network"],
   })).filter(node => node.props.role === "tabpanel").map(panel => panel.props.hidden), [true, true, false, true, true]);
   h.dispose();
@@ -236,8 +236,63 @@ test("disabling Network while it is selected moves focusable navigation to an en
   h.dispose();
 });
 
+test("ReplayGain keeps the preference and follows the confirmed route through transition and rollback", async () => {
+  const cfg = { ...base, replay_gain: "album" };
+  const coordinated = (confirmed, busy = false) => ({ confirmed, busy, error: null, config: cfg, request() {} });
+  const f = await modal({ config: cfg, props: {
+    equalizerAvailable: true, coordinatedAudio: coordinated("shared"),
+  } });
+  const field = () => select(f.tree(), "-replaygain");
+  const hint = () => nodes(f.tree()).find(node => node.props.id?.endsWith("-replaygain-direct"));
+  assert.equal(field().props.disabled, false);
+  f.render({ coordinatedAudio: coordinated("equalizer") });
+  assert.equal(field().props.disabled, false);
+  f.render({ coordinatedAudio: coordinated("shared", true) });
+  assert.equal(field().props.disabled, true);
+  assert.equal(hint(), undefined);
+  f.render({ coordinatedAudio: coordinated("direct") });
+  assert.equal(field().props.value, "album");
+  assert.equal(field().props.disabled, true);
+  assert.equal(text(hint()), "settings.replayGainDirect");
+  assert.equal(field().props["aria-describedby"], hint().props.id);
+  field().props.onChange({ target: { value: "off" } });
+  f.render({ equalizerAvailable: false });
+  assert.equal(field().props.value, "album");
+  assert.equal(field().props.disabled, true);
+  assert.equal(hint(), undefined);
+  f.render({ equalizerAvailable: true, coordinatedAudio: coordinated(null), audioRoute: { operation: "uncertain" } });
+  assert.equal(field().props.disabled, true);
+  assert.equal(hint(), undefined);
+  f.render({ coordinatedAudio: coordinated("equalizer"), audioRoute: { operation: "failed" } });
+  assert.equal(field().props.disabled, false);
+  assert.equal(field().props.value, "album");
+  f.h.dispose();
+
+  for (const [locale, expected] of [
+    ["en", "ReplayGain is disabled in Direct mode. Your preference will be restored when switching to Shared or Shared EQ."],
+    ["pt-BR", "O ReplayGain está desativado no modo Direct. Sua preferência será restaurada ao retornar ao Shared ou Shared EQ."],
+  ]) {
+    assert.equal(JSON.parse(readFileSync(new URL(`../locales/${locale}.json`, import.meta.url))).settings.replayGainDirect, expected);
+  }
+});
+
+test("draft Direct selection does not claim ReplayGain is disabled on the active Shared route", async () => {
+  const cfg = { ...base, audio_output_type: "pipewire", replay_gain: "track" };
+  const f = await modal({ config: cfg, props: { equalizerAvailable: true, audioRoute: {
+    operation: "stable", applied: { access: "shared" },
+  } } });
+  find(f.tree(), node => node.props["data-audio-mode"] === "direct").props.onClick();
+  const tree = f.render();
+  assert.equal(select(tree, "-replaygain").props.value, "track");
+  assert.equal(select(tree, "-replaygain").props.disabled, true);
+  assert.equal(select(tree, "-replaygain").props["aria-describedby"], undefined);
+  f.h.dispose();
+});
+
 test("audio draft survives page changes and saving retains existing controls and restart semantics", async () => {
-  const f = await modal();
+  const f = await modal({ props: { equalizerAvailable: true, audioRoute: {
+    operation: "stable", applied: { access: "shared" },
+  } } });
   const pages = component("SettingsPages");
   let tree = f.tree();
   const options = suffix => nodes(select(tree, suffix)).filter(node => node.type === "option").map(node => node.props.value);

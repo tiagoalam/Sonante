@@ -22,8 +22,11 @@ pub const AUTH: &str = "NAVIDROME_AUTH";
 pub const AUTH_METHOD_UNSUPPORTED: &str = "NAVIDROME_AUTH_METHOD_UNSUPPORTED";
 pub const PERMISSION: &str = "NAVIDROME_PERMISSION";
 pub const PROTOCOL: &str = "NAVIDROME_PROTOCOL";
+pub const DATA_NOT_FOUND: &str = "NAVIDROME_DATA_NOT_FOUND";
 pub const UNAVAILABLE: &str = "NAVIDROME_UNAVAILABLE";
 pub const STORAGE: &str = "NAVIDROME_STORAGE";
+pub(crate) fn portable_favorites_snapshot(config_dir:&std::path::Path)->Result<Vec<u8>,String>{favorites::portable_snapshot(&config_dir.join("navidrome-favorites.json"))}
+pub(crate) fn validate_portable_favorites(bytes:&[u8])->Result<(),String>{favorites::validate_portable(bytes)}
 const API_KEY_UNSUPPORTED: &str = "NAVIDROME_API_KEY_UNSUPPORTED";
 const CHANGED: &str = "NAVIDROME_CONTEXT_CHANGED";
 struct Connection {
@@ -668,6 +671,16 @@ pub(crate) async fn navidrome_play_album(
             duration: song.duration,
         });
     }
+    let admission_connection = c.clone();
+    let admission_connection_id = connection_id.clone();
+    let admission_guard: crate::remote::Guard = Arc::new(move || {
+        current(&admission_connection_id).is_ok_and(|current| {
+            Arc::ptr_eq(&current, &admission_connection) && current.active()
+        })
+    });
+    crate::wait_for_queue_replacement_admission(
+        app.clone(), &token, None, Some(admission_guard),
+    ).await?;
     tauri::async_runtime::spawn_blocking(move || {
         crate::finish_playback_intent(
             &app.state::<crate::AudioState>().0,
@@ -1192,6 +1205,8 @@ pub(crate) struct ResolvedCollectionAlbum {
     pub album_id: String,
     pub connection_id: String,
     pub cover_id: Option<String>,
+    pub remote_album: Result<Value, String>,
+    pub current: crate::remote::Guard,
 }
 
 /// Resolve only references produced by collection_capture against the active account.
@@ -1226,6 +1241,11 @@ pub(crate) async fn collection_resolve_target(
     }
     match result {
         Ok(detail) => Ok(ResolvedCollectionAlbum {
+            remote_album: remote_data(&connection_id, &detail.album),
+            current: {
+                let expected = Arc::downgrade(&c);
+                Arc::new(move || expected.upgrade().is_some_and(|connection| connection.active()))
+            },
             account_id: account.to_owned(),
             album_id,
             connection_id,

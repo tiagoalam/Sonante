@@ -1428,6 +1428,18 @@ mod tests {
     }
 
     #[test]
+    fn remote_shared_mute_rejects_stale_route_generation_and_sink_contexts() {
+        let active = "3:1234:PipeWire:52:829";
+        let wire = remote_bridge::shared_mute_context(active);
+        assert!(validate_shared_mute_context(&wire, active, true).is_ok());
+        for changed in ["4:1234:PipeWire:52:829", "3:1234:MpdSoftware", "3:1234:PipeWire:52:830"] {
+            assert_eq!(validate_shared_mute_context(&wire, changed, true), Err("SHARED_MUTE_CONTEXT_CHANGED".into()));
+        }
+        assert!(validate_shared_mute_context(active, active, true).is_err());
+        assert!(validate_shared_mute_context(active, active, false).is_ok());
+    }
+
+    #[test]
     fn direct_gradual_volume_is_rejected_centrally_and_shared_remains_available() {
         assert_eq!(require_gradual_volume(VolumeBackend::DirectEquipment), Err(direct_volume::GRADUAL.into()));
         assert!(require_gradual_volume(VolumeBackend::Unavailable).is_err());

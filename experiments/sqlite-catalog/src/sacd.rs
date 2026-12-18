@@ -1105,6 +1105,39 @@ mod tests {
         assert_eq!(remaining, 0);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_verification_refreshes_stale_sacd_device_identity_and_preserves_locator() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = TestDir::new();
+        let source_path = temp.path().join("library");
+        std::fs::create_dir_all(&source_path).unwrap();
+        let image_path = source_path.join("fixture.iso");
+        std::fs::write(&image_path, SYNTHETIC_ISO).unwrap();
+        let mut catalog = Catalog::open(temp.path().join("catalog.sqlite")).unwrap();
+        let source_id = catalog.add_source(&source_path, "SACD device fixture").unwrap().source_id;
+        let before = catalog.sacd_albums_for_source(source_id).unwrap().into_iter()
+            .find(|album| album.area_slot == SacdAreaSlot::Stereo).unwrap();
+        let locator = before.tracks[0].locator.clone();
+        let current_device = std::fs::metadata(&image_path).unwrap().dev();
+        let stale_device = current_device ^ 1;
+        catalog.db.connection.execute(
+            "UPDATE sacd_images SET device=?1 WHERE source_id=?2",
+            rusqlite::params![stale_device.to_be_bytes().as_slice(), source_id],
+        ).unwrap();
+        assert!(catalog.open_verified_sacd_image(&locator).is_err(),
+            "a persisted device mismatch must fail closed before explicit verification");
+
+        let refreshed = catalog.verify_source(source_id).unwrap();
+        assert!(refreshed.generation > before.source_generation);
+        let after = catalog.sacd_albums_for_source(source_id).unwrap().into_iter()
+            .find(|album| album.area_slot == SacdAreaSlot::Stereo).unwrap();
+        assert_eq!(after.tracks[0].locator, locator);
+        assert_eq!(after.device, current_device);
+        assert!(catalog.open_verified_sacd_image(&locator).is_ok());
+    }
+
     #[test]
     fn browsing_locator_rejects_removed_and_symlink_replaced_images() {
         let temp = TestDir::new();

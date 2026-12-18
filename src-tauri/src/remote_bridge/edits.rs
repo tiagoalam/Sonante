@@ -173,7 +173,9 @@ impl Adapter {
             ..
         } = &edit
         {
-            self.selected_tracks(album, *index, track.as_deref(), &current)?
+            // Collection selectors are scoped to playback and queue insertion.
+            known_album(self.0.state::<MediaState>().inner(), album)?;
+            self.selected_tracks(album, *index, track.as_deref(), &current)?.0
                 .into_iter()
                 .map(|track| {
                     Ok(playlists::NewPlaylistItem {
@@ -291,14 +293,11 @@ impl Adapter {
             }
             Some(CurrentMedia::Plex { server_id, part_key, queue_index }) if music_sources::plex() => {
                 let queue = tauri::async_runtime::block_on(crate::get_queue_edit_snapshot(self.0.clone()))?;
-                let track = queue.tracks.get(queue_index).ok_or("REMOTE_CHANGED")?;
-                let Some(audio::MediaLocator::Plex { server_id: locator_server, part_key: locator_part, .. }) = track.media_locator.as_ref() else {
-                    return Err("REMOTE_CHANGED".into());
-                };
-                if locator_server != &server_id || locator_part != &part_key { return Err("REMOTE_CHANGED".into()); }
+                let locator = super::current_plex_locator(&queue.tracks, queue_index, &server_id, &part_key)
+                    .ok_or("REMOTE_CHANGED")?;
                 let client = self.0.state::<PlexState>().0.lock().map_err(|_| "REMOTE_BUSY")?.clone();
                 if !client.navigation_server_is_selected(&server_id) { return Err("REMOTE_CHANGED".into()); }
-                let navigation = tauri::async_runtime::block_on(client.resolve_track_navigation(&track.media_locator.clone().ok_or("REMOTE_CHANGED")?))?;
+                let navigation = tauri::async_runtime::block_on(client.resolve_track_navigation(locator))?;
                 if navigation.album.server_id.as_deref() != Some(server_id.as_str()) { return Err("REMOTE_CHANGED".into()); }
                 Some(remember_plex_album(&media_state, &navigation.album)?)
             }
@@ -374,7 +373,7 @@ impl Adapter {
             return Err("REMOTE_UNAVAILABLE".into());
         }
         let locator = self
-            .album_tracks(&request.album, &current)?
+            .album_tracks(&request.album, &current)?.0
             .into_iter()
             .filter_map(|track| track.media_locator)
             .find(|locator| track_id(&request.album, locator) == request.track)

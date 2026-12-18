@@ -6,6 +6,7 @@ import { PlaybackOptionsControls } from "./PlaybackOptionsControls";
 import { requiresDeviceVolumeControl, canToggleMute, muteLabel, directMuteRequest, sharedMuteRequest } from "../utils/signalPath";
 import { SignalPath } from "./SignalPath";
 import { logError } from "../utils/frontendDiagnostics";
+import { isPlaybackSuperseded } from "../utils/playbackIntent";
 import React, { useEffect, useState, useRef } from "react";
 import {
   Play,
@@ -44,6 +45,8 @@ interface Props {
 }
 
 type SeekInteraction = { kind: "pointer"; pointerId: number } | { kind: "keyboard" };
+type ControlFailure = { kind: "resume-pending"; elapsed: number; mediaKey: string | null }
+  | { kind: "media-unavailable" | "output-unavailable" | "failed" };
 const SEEK_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]);
 
 export const PlayerBar: React.FC<Props> = ({
@@ -66,6 +69,7 @@ export const PlayerBar: React.FC<Props> = ({
   const [isSeeking, setIsSeeking] = useState(false);
   const [seekValue, setSeekValue] = useState(0.0);
   const [failedCover, setFailedCover] = useState<string | null>(null);
+  const [controlFailure, setControlFailure] = useState<ControlFailure | null>(null);
   const [volumePreview, setVolumePreview] = useState<number | null>(null);
   const volumePreviewTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -95,6 +99,8 @@ export const PlayerBar: React.FC<Props> = ({
   const playbackNoticeText = playbackNoticeView
     ? t(playbackNoticeView.key, playbackNoticeView.values)
     : "";
+  const specificControlFailure = controlFailure?.kind === "media-unavailable"
+    || controlFailure?.kind === "output-unavailable";
 
   useEffect(() => {
     if (isAvailable && !isSeekingRef.current) {
@@ -102,6 +108,15 @@ export const PlayerBar: React.FC<Props> = ({
       setSeekValue(status.elapsed);
     }
   }, [isAvailable, status.elapsed]);
+
+  useEffect(() => {
+    if (controlFailure?.kind === "resume-pending"
+      && status.state === "play"
+      && (status.elapsed > controlFailure.elapsed + 0.02
+        || (status.current_media && currentMediaKey(status.current_media) !== controlFailure.mediaKey))) {
+      setControlFailure(null);
+    }
+  }, [controlFailure, status.elapsed, status.state, status.current_media]);
 
   useEffect(() => {
     if (volumePreview !== null && status.volume.available && status.volume.value === volumePreview) {
@@ -115,12 +130,29 @@ export const PlayerBar: React.FC<Props> = ({
     if (volumePreviewTimer.current) clearTimeout(volumePreviewTimer.current);
   }, []);
 
+  const reportControlFailure = (operation: Parameters<typeof logError>[0], error: unknown) => {
+    if (isPlaybackSuperseded(error)) return;
+    setControlFailure(error === "PLAYBACK_RESUME_UNCONFIRMED"
+      ? {
+          kind: "resume-pending",
+          elapsed: status.elapsed,
+          mediaKey: status.current_media ? currentMediaKey(status.current_media) : null,
+        }
+      : error === "PLAYBACK_MEDIA_UNAVAILABLE"
+        ? { kind: "media-unavailable" }
+        : error === "PLAYBACK_OUTPUT_UNAVAILABLE"
+          ? { kind: "output-unavailable" }
+          : { kind: "failed" });
+    logError(operation, error);
+  };
+
   const handlePlayToggle = async () => {
     if (interactionDisabled || !isAvailable) return;
     try {
       await audioService.togglePlay();
+      setControlFailure(null);
     } catch (err) {
-      logError("player.toggle", err);
+      reportControlFailure("player.toggle", err);
     }
   };
 
@@ -128,8 +160,9 @@ export const PlayerBar: React.FC<Props> = ({
     if (interactionDisabled || !isAvailable) return;
     try {
       await audioService.next();
+      setControlFailure(null);
     } catch (err) {
-      logError("player.next", err);
+      reportControlFailure("player.next", err);
     }
   };
 
@@ -137,8 +170,9 @@ export const PlayerBar: React.FC<Props> = ({
     if (interactionDisabled || !isAvailable) return;
     try {
       await audioService.previous();
+      setControlFailure(null);
     } catch (err) {
-      logError("player.previous", err);
+      reportControlFailure("player.previous", err);
     }
   };
 
@@ -147,10 +181,11 @@ export const PlayerBar: React.FC<Props> = ({
     if (interactionDisabled || !isAvailable) return;
     try {
       await audioService.seek(val);
+      setControlFailure(null);
       seekValueRef.current = val;
       setSeekValue(val);
     } catch (err) {
-      logError("player.seek", err);
+      reportControlFailure("player.seek", err);
     }
   };
 
@@ -378,10 +413,22 @@ export const PlayerBar: React.FC<Props> = ({
         </div>
 
       <div data-player-area="transport" className="flex min-w-0 flex-col items-center justify-center gap-1">
-        {playbackNotice ? (
+        {controlFailure && (!playbackNotice || specificControlFailure) && (
+          <span data-player-control-error role="alert" aria-live="assertive" aria-atomic="true"
+            className="w-full whitespace-normal text-center text-[10px] leading-tight text-[color:var(--theme-fg-accent,#C9A45D)]">
+            {controlFailure.kind === "resume-pending"
+              ? t("nowPlaying.resumePending")
+              : controlFailure.kind === "media-unavailable"
+                ? t("nowPlaying.mediaUnavailable")
+                : controlFailure.kind === "output-unavailable"
+                  ? t("nowPlaying.outputUnavailable")
+                  : t("nowPlaying.controlFailed")}
+          </span>
+        )}
+        {playbackNotice && !specificControlFailure ? (
           <div className="flex w-full min-w-0 flex-col items-center gap-1">
             <span role="status" aria-live="polite" aria-atomic="true" title={playbackNoticeText}
-              className="w-full truncate text-center text-[10px] leading-tight text-[color:var(--theme-fg-accent,#C9A45D)]">
+              className={`w-full ${isAvailable && route?.mode === "direct" && playbackNotice.code === "output_busy" ? "whitespace-normal" : "truncate"} text-center text-[10px] leading-tight text-[color:var(--theme-fg-accent,#C9A45D)]`}>
               {playbackNoticeText}
             </span>
             {playbackNoticeView?.openAudioSettings && onOpenAudioSettings && (

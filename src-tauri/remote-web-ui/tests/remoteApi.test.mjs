@@ -16,8 +16,11 @@ import {
   makeQueuePlayCommand,
   makeSeekCommand,
   makeVolumeCommand,
+  makeSharedMuteCommand,
   playbackEnabled,
+  playCommandEnabled,
   queuePresentation,
+  queueRemovalProtected,
   remoteConnectionFailureState,
   startSacdPlaybackFeedback,
   transitionSacdPlaybackFeedback,
@@ -28,6 +31,44 @@ const media = "a".repeat(64);
 const revision = "q1:" + "b".repeat(64);
 const token = "c".repeat(64);
 const desktopVersion = JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")).version;
+
+test("shared mute requests use the confirmed state and require a live shared context", () => {
+  const context = "d".repeat(64);
+  const status = { available: true, volume_writable: true, volume: 37, muted: false };
+  assert.equal(makeSharedMuteCommand(status, true, false), null);
+  const supported = { ...status, shared_mute_context: context };
+  assert.deepEqual(makeSharedMuteCommand(supported, true, false), { action: "shared_mute", muted: true, context });
+  assert.deepEqual(makeSharedMuteCommand({ ...supported, muted: true }, true, false),
+    { action: "shared_mute", muted: false, context });
+  assert.deepEqual(makeSharedMuteCommand({ ...supported, volume: 0 }, true, false),
+    { action: "shared_mute", muted: false, context });
+  assert.equal(makeSharedMuteCommand(supported, true, true), null);
+  assert.equal(makeSharedMuteCommand(supported, false, false), null);
+  assert.equal(makeSharedMuteCommand({ ...supported, volume_writable: false }, true, false), null);
+  assert.equal(makeSharedMuteCommand({ ...supported, available: false }, true, false), null);
+  assert.equal(makeSharedMuteCommand({ ...supported, shared_mute_context: 52 }, true, false), null);
+  assert.deepEqual(makeVolumeCommand({ ...supported, muted: true }, 42, true, false), { action: "volume", value: 42 });
+});
+
+test("the authenticated client sends the desired mute state with the observed context", async () => {
+  const context = "d".repeat(64);
+  const snapshot = state({ shared_mute_context: context, muted: true, volume: 37, volume_writable: true });
+  const client = new RemoteApiClient(async (path, init) => {
+    assert.equal(path, "/api/v1/control");
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    assert.deepEqual(JSON.parse(init.body), {
+      request_id: "shared-mute-01",
+      command: { action: "shared_mute", muted: false, context },
+    });
+    return new Response(JSON.stringify({ accepted: true }), {
+      headers: { "content-type": "application/json" },
+    });
+  });
+  client.setToken(token);
+  await client.sendControl(makeSharedMuteCommand(parseRemoteSnapshot(snapshot), true, false), "shared-mute-01");
+  client.close();
+  assert.equal(snapshot.muted, true, "an ACK does not change observed mute state");
+});
 
 test("audio formats and missing artists are presented from confirmed metadata only", () => {
   assert.equal(formatAudioFormat("44100:16:2", "pt-BR"), "44,1 kHz · 16 bit · 2 canais");
@@ -308,6 +349,47 @@ test("API maps server error codes without exposing response text", async () => {
   client.close();
 });
 
+test("rediscovery reads at most ten Local albums and follows the existing detail and play routes", async () => {
+  const album = {
+    id: "d".repeat(64), artwork: "e".repeat(64), title: "Wave", artist: "Jobim",
+    artists: ["Jobim"], genres: [], sourceId: "sqlite-4", sourceName: "Local",
+    trackCount: 1, playable: true,
+  };
+  let items = [album];
+  let mode = "rediscovery";
+  const client = new RemoteApiClient(async (path, init) => {
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    if (path === "/api/v1/library/rediscovery?source=local") {
+      assert.equal(init.method, "GET");
+      return Response.json({ mode, items });
+    }
+    if (path === `/api/v1/library/albums/${album.id}`) {
+      return Response.json({ album, tracks: [{ index: 0, disc: 1, title: "Wave", artist: "Jobim", album: "Wave", duration: 180 }] });
+    }
+    assert.equal(path, "/api/v1/library/play");
+    assert.deepEqual(JSON.parse(init.body), { album: album.id, index: 0 });
+    return Response.json({ accepted: true, media });
+  });
+  client.setToken(token);
+  const result = await client.getRediscovery();
+  assert.equal(result.mode, "rediscovery");
+  const [selected] = result.items;
+  const detail = await client.getLibraryAlbum(selected.id);
+  assert.equal(await client.playLibraryAlbum(detail.album.id, detail.tracks[0].index), media);
+  mode = "collection";
+  assert.deepEqual(await client.getRediscovery(), { mode, items: [album] });
+  items = [];
+  assert.deepEqual(await client.getRediscovery(), { mode, items: [] });
+  items = Array(11).fill(album);
+  await assert.rejects(client.getRediscovery(), { code: "unavailable" });
+  items = [{ ...album, sourceId: "navidrome" }];
+  await assert.rejects(client.getRediscovery(), { code: "unavailable" });
+  mode = "unknown";
+  items = [album];
+  await assert.rejects(client.getRediscovery(), { code: "unavailable" });
+  client.close();
+});
+
 test("collection API uses authenticated same-origin paths and only sends opaque selection ids", async () => {
   const key = "d".repeat(64);
   const calls = [];
@@ -415,6 +497,11 @@ test("home, favorites, playlists, radio, and audio use bounded authenticated con
     id: album, title: "Fixture", artist: "Artist", artists: ["Artist"], year: "2024", genres: [],
     sourceId: "sqlite-2", sourceName: "Local", trackCount: 1, artwork: album, playable: true, favorite: true,
   };
+  const favoriteAlbums = [
+    albumDto,
+    { ...albumDto, id: "1".repeat(64), sourceId: "plex-" + "3".repeat(64), sourceName: "Plex" },
+    { ...albumDto, id: "2".repeat(64), sourceId: "navidrome", sourceName: "Subsonic" },
+  ];
   const playlistDto = { id: playlist, name: "Favorites", trackCount: 1, playableCount: 1, updatedAt: 5 };
   const stationDto = { id: station, name: "Fixture Radio", countryCode: "BR", tags: ["jazz"], codec: "MP3", bitrate: 128, manual: false, favorite: false };
   const calls = [];
@@ -426,7 +513,7 @@ test("home, favorites, playlists, radio, and audio use bounded authenticated con
       features: { collection: true, favorites: true, playlists: true, radio: true, audio: true, queue: true },
       sources: [{ id: "sqlite-2", name: "Local", trackCount: 12, capabilities: ["albums", "artists", "genres", "search", "favorites", "playlists"] }],
     });
-    if (url.startsWith("/api/v1/library/favorites?")) return Response.json({ items: [albumDto], offset: 0, limit: 36, total: 1 });
+    if (url.startsWith("/api/v1/library/favorites?")) return Response.json({ items: favoriteAlbums, offset: 0, limit: 36, total: favoriteAlbums.length });
     if (url === "/api/v1/library/favorites/toggle") return Response.json({ accepted: true, favorite: JSON.parse(init.body).enabled });
     if (url.startsWith("/api/v1/library/playlists?")) return Response.json({ items: [playlistDto], offset: 0, limit: 36, total: 1 });
     if (url.startsWith(`/api/v1/library/playlists/${playlist}?`)) return Response.json({
@@ -448,8 +535,13 @@ test("home, favorites, playlists, radio, and audio use bounded authenticated con
   const client = new RemoteApiClient(fetcher);
   client.setToken(token);
   assert.equal((await client.getCapabilities()).sources[0].capabilities.includes("artists"), true);
-  assert.equal((await client.getLibraryFavorites(0, undefined, "all")).items[0].favorite, true);
-  assert.equal(await client.toggleFavorite(album, false), false);
+  const favorites = await client.getLibraryFavorites(0, undefined, "all");
+  assert.deepEqual(favorites.items.map(({ sourceName }) => sourceName), ["Local", "Plex", "Subsonic"]);
+  for (const { id, favorite } of favorites.items) {
+    assert.equal(favorite, true);
+    assert.equal(await client.toggleFavorite(id, false), false);
+    assert.equal(await client.toggleFavorite(id, true), true);
+  }
   assert.equal((await client.getPlaylists()).items[0].playableCount, 1);
   assert.equal((await client.getPlaylist(playlist)).items[0].title, "Track");
   await client.playPlaylist(playlist, revision, 0);
@@ -513,22 +605,10 @@ test("queue and playlist edits transmit the displayed revision and opaque select
   client.close();
 });
 
-test("Navidrome favorite tracks and confirmed signal path are additive contracts", async () => {
-  const album = "d".repeat(64);
-  const track = "e".repeat(64);
+test("confirmed signal path validates transport rate", async () => {
   let transportRate = 192000;
   const client = new RemoteApiClient(async (path, init) => {
     assert.equal(init.headers.Authorization, `Bearer ${token}`);
-    if (path === "/api/v1/library/favorites/tracks?source=navidrome&offset=0&limit=8") {
-      return Response.json({
-        offset: 0, limit: 8, total: 1,
-        items: [{ album, index: 2, title: "Fixture", artist: "Artist", albumTitle: "Album", duration: 100, favorite: true, favoriteId: track }],
-      });
-    }
-    if (path === "/api/v1/library/favorites/track") {
-      assert.deepEqual(JSON.parse(init.body), { album, track, enabled: false });
-      return Response.json({ accepted: true, favorite: false });
-    }
     assert.equal(path, "/api/v1/library/audio");
     return Response.json({
       health: "available", playbackConsistent: true, inputFormat: null, playbackOptions: null,
@@ -543,17 +623,13 @@ test("Navidrome favorite tracks and confirmed signal path are additive contracts
     });
   });
   client.setToken(token);
-  assert.equal((await client.getTrackFavorites()).items[0].favoriteId, track);
-  await client.toggleTrackFavorite(album, track, false);
   assert.equal((await client.getAudioInfo()).signalPathDetails.output.format, "S24_LE");
   transportRate = -1;
   await assert.rejects(client.getAudioInfo(), (error) => error.code === "unavailable");
   client.close();
 });
 
-test("year navigation, current Subsonic favorite, and listening history remain bounded contracts", async () => {
-  const album = "d".repeat(64);
-  const track = "e".repeat(64);
+test("year navigation and listening history remain bounded contracts", async () => {
   const calls = [];
   const client = new RemoteApiClient(async (path, init) => {
     const url = String(path);
@@ -564,13 +640,6 @@ test("year navigation, current Subsonic favorite, and listening history remain b
     if (url.startsWith("/api/v1/library/albums?")) return Response.json({
       items: [], offset: 0, limit: 36, total: 0,
     });
-    if (url === "/api/v1/library/current-track?media=" + media) return Response.json({
-      supported: true, album, track, favorite: true,
-    });
-    if (url === "/api/v1/library/favorites/track") {
-      assert.deepEqual(JSON.parse(init.body), { album, track, enabled: false });
-      return Response.json({ accepted: true, favorite: false });
-    }
     if (url === "/api/v1/library/history?limit=2") return Response.json({
       items: [{ title: "Track", artist: "Artist", album: "Record", source: "Subsonic", playedAt: 1_700_000_000_000,
         media_locator: "private-song", file_path: "/private/music/track.flac" }],
@@ -580,13 +649,10 @@ test("year navigation, current Subsonic favorite, and listening history remain b
   client.setToken(token);
   assert.equal((await client.getLibraryYears("sqlite-2")).items[0].year, "2024");
   await client.getLibraryAlbums("sqlite-2", 0, undefined, { year: "2024", sort: "artist" });
-  assert.deepEqual(await client.getCurrentTrackFavorite(media), { supported: true, album, track, favorite: true });
-  await client.toggleTrackFavorite(album, track, false);
   const history = await client.getRecentListening(2);
-  assert.deepEqual(history, [{ title: "Track", artist: "Artist", album: "Record", source: "Subsonic", playedAt: 1_700_000_000_000 }]);
+  assert.deepEqual(history, [{ title: "Track", artist: "Artist", album: "Record", source: "Subsonic", playedAt: 1_700_000_000_000, selection: null }]);
   assert.ok(calls.some(({ url }) => url.includes("source=sqlite-2") && url.includes("year=2024") && url.includes("sort=artist")));
   assert.ok(calls.every(({ init }) => init.credentials === "omit" && init.redirect === "error"));
-  await assert.rejects(client.getCurrentTrackFavorite("../private"), (error) => error.code === "invalid");
   await assert.rejects(client.getRecentListening(9), (error) => error.code === "invalid");
   client.close();
 });
@@ -661,4 +727,88 @@ test("audio controls expose confirmed route and saved presets with bounded comma
   await client.sendControl(apply, "request-audio-2");
   assert.deepEqual(commands, [selection, apply]);
   assert.ok(headers.every(value => value === `Bearer ${token}`));
+});
+
+
+test("recent playback accepts only an opaque selection", async () => {
+  const selection = "a".repeat(64);
+  const calls = [];
+  const client = new RemoteApiClient(async (url, request) => {
+    calls.push([url, JSON.parse(request.body)]);
+    return Response.json({ accepted: true });
+  });
+  client.setToken("b".repeat(64));
+  await assert.rejects(client.playRecentListening("/private/music.flac"), { code: "invalid" });
+  await client.playRecentListening(selection);
+  assert.deepEqual(calls, [["/api/v1/library/history/play", { selection }]]);
+});
+
+
+test("Remote presents album favorites and has no individual track favorite controls", () => {
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const api = readFileSync(new URL("../src/remoteApi.ts", import.meta.url), "utf8");
+  const favorites = app.slice(app.indexOf("function FavoritesPanel("), app.indexOf("function ExplorePanel("));
+  assert.match(favorites, /getLibraryFavorites\(0, controller.signal, "all"\)/);
+  assert.match(favorites, /onFavorite=\{/);
+  assert.doesNotMatch(app, /TrackFavorites|track-favorite|favoriteId|trackFavorites/);
+  assert.doesNotMatch(api, /getCurrentTrackFavorite|toggleTrackFavorite|getTrackFavorites/);
+});
+
+test("personal collection pages keep member availability and use opaque track identities for play", async () => {
+  const collection = "1".repeat(64);
+  const album = "2".repeat(64);
+  const track = "3".repeat(64);
+  const member = "4".repeat(64);
+  const base = "/api/v1/library/personal-collections";
+  const client = new RemoteApiClient(async (path, init) => {
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    if (path === base + "?offset=0&limit=36") return Response.json({ items: [], offset: 0, limit: 36, total: 0 });
+    if (path === base + "/" + collection + "?offset=0&limit=8") return Response.json({
+      id: collection, name: "Fixture", revision: media, offset: 0, limit: 8, total: 2,
+      items: [
+        { id: member, title: "Restored", artist: "", source: "Local", status: "unresolved", album: null, scope: "private" },
+        { id: media, title: "Fixture", artist: "Artist", source: "Plex", status: "available",
+          album: { id: album, artwork: album, title: "Fixture", artist: "Artist", artists: [], genres: [],
+            trackCount: 1, sourceId: null, sourceName: "Plex", playable: true } },
+      ],
+    });
+    assert.equal(path, "/api/v1/library/play");
+    assert.deepEqual(JSON.parse(init.body), { album, index: 0, track });
+    return Response.json({ accepted: true });
+  });
+  client.setToken(token);
+  assert.deepEqual((await client.getPersonalCollections()).items, []);
+  const detail = await client.getPersonalCollection(collection);
+  assert.equal(detail.items[0].album, null);
+  assert.equal(detail.items[0].scope, undefined);
+  assert.equal(detail.items[1].album.id, album);
+  await assert.rejects(client.getPersonalCollection("../fixture"));
+  await assert.rejects(client.playLibraryAlbum(album, undefined, undefined, track));
+  assert.equal(await client.playLibraryAlbum(album, 0, undefined, track), null);
+});
+
+
+test("queue removal protects the active row across page and playback observations", () => {
+  assert.equal(queueRemovalProtected(0, null, { index: 0, state: "play" }), true);
+  assert.equal(queueRemovalProtected(0, null, { index: 0, state: "pause" }), true);
+  assert.equal(queueRemovalProtected(0, null, { index: 0, state: "stop" }), false);
+  assert.equal(queueRemovalProtected(0, 0, { index: 1, state: "play" }), true);
+  assert.equal(queueRemovalProtected(1, 0, { index: 1, state: "play" }), true);
+  assert.equal(queueRemovalProtected(2, 0, { index: 1, state: "play" }), false);
+  const page = { revision, total: 0, offset: 0, tracks: [] };
+  assert.equal(parseQueuePage({ ...page, protected_index: null }).protected_index, null);
+  assert.throws(() => parseQueuePage({ ...page, protected_index: 0 }));
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(app, /action: "queue_remove"[^\n]+\n\s+disabled: queueRemovalProtected\(/);
+});
+
+test("confirmed output contention permits only an explicit Play retry on the current media", () => {
+  const snapshot = parseRemoteSnapshot(state({ available: false, state: "stop", playback_error: { code: "output_busy" } }));
+  assert.ok(snapshot);
+  assert.equal(playbackEnabled(snapshot, true, false), false);
+  assert.equal(playCommandEnabled(snapshot, true, false), true);
+  assert.equal(playCommandEnabled(snapshot, false, false), false);
+  assert.equal(playCommandEnabled(snapshot, true, true), false);
+  assert.equal(playCommandEnabled({ ...snapshot, media: "" }, true, false), false);
+  assert.equal(playCommandEnabled({ ...snapshot, playback_error: { code: "output_unavailable" } }, true, false), false);
 });

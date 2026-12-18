@@ -80,6 +80,54 @@ impl PlaylistStore {
         self.load()
     }
 
+    pub(crate) fn portable_snapshot(&self) -> Result<Vec<u8>, String> {
+        let mut playlists=self.load()?;
+        for playlist in &mut playlists {
+            for item in &mut playlist.items {
+                match &mut item.media_locator {
+                    MediaLocator::Local{uri} => {
+                        if crate::plex::contains_plex_token(uri) || uri.starts_with("http://") || uri.starts_with("https://") || uri.contains(['?', '#', '\0', '\r', '\n']) { return Err("BACKUP_SENSITIVE_DATA".into()); }
+                    }
+                    MediaLocator::Plex{server_id,part_key,rating_key,file_path} => {
+                        *file_path=None;
+                        if server_id.is_empty() || server_id.len()>256 || part_key.len()>4096 || part_key.contains(['?', '#', '\0', '\r', '\n']) || crate::plex::contains_plex_token(part_key) || rating_key.as_ref().is_some_and(|key|key.len()>32||!key.bytes().all(|c|c.is_ascii_digit())) { return Err("BACKUP_SENSITIVE_DATA".into()); }
+                    }
+                    MediaLocator::Navidrome{connection_id,song_id,account_id} => {
+                        if connection_id.is_empty() || song_id.is_empty() || connection_id.len()>256 || song_id.len()>256 || account_id.as_ref().is_some_and(|v|v.len()>256||crate::plex::contains_plex_token(v)) { return Err("BACKUP_SENSITIVE_DATA".into()); }
+                    }
+                    MediaLocator::Radio{station_id} | MediaLocator::Upnp{session_id:station_id} => {
+                        if station_id.is_empty() || station_id.len()>512 || crate::plex::contains_plex_token(station_id) || station_id.contains(['?', '#', '\0', '\r', '\n']) { return Err("BACKUP_SENSITIVE_DATA".into()); }
+                    }
+                }
+                if [item.metadata.title.as_str(),item.metadata.artist.as_str(),item.metadata.album.as_str()].iter().any(|v|crate::plex::contains_plex_token(v)) { return Err("BACKUP_SENSITIVE_DATA".into()); }
+            }
+        }
+        serde_json::to_vec(&PlaylistFile{version:PLAYLISTS_SCHEMA_VERSION,playlists}).map_err(|_| "PLAYLISTS_UNAVAILABLE".into())
+    }
+
+    pub(crate) fn validate_portable(bytes:&[u8])->Result<(),String>{
+        let file:PlaylistFile=serde_json::from_slice(bytes).map_err(|_|"BACKUP_COMPONENT_INVALID")?;
+        if file.version!=PLAYLISTS_SCHEMA_VERSION{return Err("BACKUP_COMPONENT_INVALID".into());}
+        validate_loaded_playlists(&file.playlists).map_err(|_|"BACKUP_COMPONENT_INVALID".into())
+    }
+    pub(crate) fn canonical_portable(bytes:&[u8])->Result<Vec<u8>,String>{
+        Self::validate_portable(bytes)?;
+        let file:PlaylistFile=serde_json::from_slice(bytes).map_err(|_|"BACKUP_COMPONENT_INVALID")?;
+        serde_json::to_vec(&file).map_err(|_|"BACKUP_COMPONENT_INVALID".into())
+    }
+    pub(crate) fn restore_portable(bytes:&[u8])->Result<Vec<u8>,String>{
+        let canonical=Self::canonical_portable(bytes)?;
+        let mut file:PlaylistFile=serde_json::from_slice(&canonical).map_err(|_|"BACKUP_COMPONENT_INVALID")?;
+        for playlist in &mut file.playlists {
+            for item in &mut playlist.items {
+                if let MediaLocator::Local{uri}=&mut item.media_locator {
+                    *uri=crate::portable_backup::unresolved_local_reference(uri);
+                }
+            }
+        }
+        serde_json::to_vec(&file).map_err(|_|"BACKUP_COMPONENT_INVALID".into())
+    }
+
     pub fn create(&self, name: &str) -> Result<Playlist, String> {
         self.create_with_items(name, Vec::new())
     }

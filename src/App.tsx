@@ -22,6 +22,7 @@ import { LibraryRecoveryPanel } from "./components/LibraryRecoveryPanel";
 import { LocalWatchNotice } from "./components/LocalWatchNotice";
 import { getRememberedAudioDeviceName } from "./utils/audioDeviceNames";
 import { usePlaybackAttempt } from "./utils/usePlaybackAttempt";
+import { playbackNoticePresentation } from "./utils/playbackNoticePresentation";
 import { PlaybackRequestNotice } from "./components/PlaybackRequestNotice";
 import { usePlayerSourceInfo } from "./utils/usePlayerSourceInfo";
 import { localPlaybackThumbnail } from "./utils/localPlaybackThumbnail";
@@ -868,6 +869,12 @@ export function App() {
   // Source facts depend on the playing origin. Local indexing must not clear
   // Plex labels or invalidate their in-flight read in either player host.
   const playerSourceKind = playbackStatus.current_media?.kind;
+  const applianceBusyNotice = interfaceMode === "appliance" && mpdHealth.state === "available"
+    && playbackStatus.state !== "play" && playbackStatus.playback_error?.code === "output_busy"
+    ? playbackNoticePresentation(playbackStatus.playback_error, configuredSignalRoute(config)?.mode,
+      playerSourceKind, getRememberedAudioDeviceName(config?.alsa_device))
+    : null;
+
   const sourceInfoContext = useMemo(() => ({}), [playerSourceKind,
     playerSourceKind === "local" ? (sqliteMode ? null : config?.local_folders) : null,
     playerSourceKind === "local" ? localCatalogRevision : null,
@@ -2167,7 +2174,7 @@ export function App() {
   const handlePlayQuick = useCallback(async (e: React.MouseEvent, album: PlexAlbum) => {
     e.stopPropagation();
     if (!playbackAvailableRef.current) return;
-    await appPlayback.run(intent => playPlexAlbum(album, plexService.getAlbumTracks, audioService.playTracks, () => playbackAvailableRef.current, intent));
+    await appPlayback.run(intent => playPlexAlbum(album, plexService.getAlbumTracks, async (tracks,index,request) => { await audioService.playTracks(tracks,index,request); }, () => playbackAvailableRef.current, intent));
   }, [appPlayback]);
 
   const handleTogglePlexCardFav = useCallback(async (e: React.MouseEvent, album: PlexAlbum) => {
@@ -2342,7 +2349,7 @@ export function App() {
   const explorePlayback = useMemo(() => createLocalAlbumPlayback(
     audioService.getLocalAlbumTracks,
     album => sqliteMode ? Promise.resolve(localAlbumThumbnails.get(album)) : localArtworkResolver.resolveLocalOnly(album),
-    audioService.playTracks,
+    async (tracks,index,intent) => { await audioService.playTracks(tracks,index,intent); },
   ), [sqliteMode]);
   useLayoutEffect(() => () => explorePlayback.cancel(), [explorePlayback, exploreAlbums, activeExploreSourceId,
     centralSection, playerTarget, exploreDetail, showSettings, showAbout, isPlaybackAvailable, playbackStatus.is_updating,
@@ -2542,7 +2549,9 @@ export function App() {
         <WelcomeWizard
           initialConfig={config}
           devices={devices}
-          onFinish={(newConfig) => {
+          onFinish={(newConfig, selectedMode) => {
+            saveInterfaceMode(selectedMode);
+            setInterfaceMode(selectedMode);
             setConfig(newConfig);
             mainSectionPreference.finishSetup(newConfig);
           }}
@@ -2880,6 +2889,7 @@ export function App() {
             config={config}
             localAlbums={localCatalog.albums}
             localReady={localCatalog.loaded && !localCatalog.loading && !localCatalog.error}
+            localCatalogError={Boolean(localCatalog.error)}
             sqliteBacked={sqliteMode}
             onlineArtworkEnabled={sourceEnabled(config, "local") && config.online_artwork_enabled}
             isLibraryUpdating={playbackStatus.is_updating}
@@ -3012,9 +3022,10 @@ export function App() {
         ) : centralSection === "history" ? (
           <HistoryView config={config} plexIdentity={plexConnectionIdentity} status={playbackStatus} isPlaybackAvailable={isPlaybackAvailable} catalogRefreshRevision={localCatalogRevision}
             localBrowserCatalogContext={localBrowserCatalogContext}
+            appliance={interfaceMode === "appliance"}
             active={!playerTarget && !showSettings && !showAbout && !nowPlayingEmbedded} />
         ) : centralSection === "playlists" ? (
-          <PlaylistsView config={config} isPlaybackAvailable={isPlaybackAvailable} refreshKey={playlistRevision} />
+          <PlaylistsView config={config} isPlaybackAvailable={isPlaybackAvailable} playbackStatus={playbackStatus} refreshKey={playlistRevision} />
         ) : centralSection === "favorites" ? (
           <FavoritesView key={JSON.stringify(config.sources)} config={config}
             onFavoritesChanged={refreshPlexFavorites}
@@ -3074,7 +3085,7 @@ export function App() {
                   catch (cause) { throw isDuplicatePlaylistNameError(cause) ? "playlists.duplicateName" : "playlists.createAndAddError"; }
                   setPlaylistRevision(value => value + 1);
                 }}
-                onPlayAlbum={(album, current) => appPlayback.run(intent => playPlexAlbum(album, plexService.getAlbumTracks, audioService.playTracks, () => current() && playbackAvailableRef.current, intent))}
+                onPlayAlbum={(album, current) => appPlayback.run(intent => playPlexAlbum(album, plexService.getAlbumTracks, async (tracks,index,request) => { await audioService.playTracks(tracks,index,request); }, () => current() && playbackAvailableRef.current, intent))}
                 isPlaybackAvailable={isPlaybackAvailable} onPlayMix={async tracks => {
                   if (!playbackAvailableRef.current || !discoverScope || !plexDiscover.isScope(discoverScope)) throw new Error("PLEX_DISCOVER_CONTEXT");
                   await appPlayback.run(intent => audioService.playTracks(mixPlaybackMetadata(tracks), 0, intent));
@@ -3780,6 +3791,11 @@ export function App() {
         </div>
       </div>
 
+      {!nowPlayingEmbedded && applianceBusyNotice && (
+        <p role="alert" className="px-6 py-2 text-xs text-[color:var(--theme-fg-error,var(--color-red-200))]">
+          {t(applianceBusyNotice.key, applianceBusyNotice.values)}
+        </p>
+      )}
       {startupPlayback !== "ready" && (
         <div className="flex items-center justify-between gap-3 border-t border-[color:var(--theme-border-soft,#383838)] px-4 py-2 text-xs">
           <span role={startupPlayback === "restoring" ? "status" : "alert"}>

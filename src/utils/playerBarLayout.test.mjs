@@ -24,28 +24,38 @@ function compile(name, dependencies) {
   new Function("require", "exports", js)(id => { assert.ok(id in dependencies, id); return dependencies[id]; }, exports);
   return exports[name];
 }
-async function fixture(language = "en", sharedMuteError = null) {
+async function fixture(language = "en", sharedMuteError = null, toggleError = null) {
+  globalThis.window ??= {};
+  globalThis.window.addEventListener ??= () => {};
+  globalThis.window.removeEventListener ??= () => {};
   const i18n = i18next.createInstance();
   await i18n.init({ lng: language, resources: { [language]: { translation: resource(language) } }, interpolation: { escapeValue: false } });
   const t = i18n.t.bind(i18n), calls = [], diagnostics = [];
-  const dependencies = { react: { ...React, default: React, __esModule: true }, "react/jsx-runtime": jsx, "lucide-react": icons, "react-i18next": { useTranslation: () => ({ t }) }, "../utils/signalPath": {...directVolumeHelpers, signalPathInformation, requiresDeviceVolumeControl }, "../utils/playbackNoticePresentation": playbackNoticeHelpers };
+  const dependencies = { react: { ...React, default: React, __esModule: true }, "react/jsx-runtime": jsx, "lucide-react": icons, "react-i18next": { useTranslation: () => ({ t }) }, "../utils/signalPath": {...directVolumeHelpers, signalPathInformation, requiresDeviceVolumeControl }, "../utils/playbackNoticePresentation": playbackNoticeHelpers, "../utils/playbackIntent": { isPlaybackSuperseded: error => error === "PLAYBACK_SUPERSEDED" } };
   const SignalPath = compile("SignalPath", dependencies);
   const SourceAudioBadges = compile("SourceAudioBadges", { ...dependencies, "../utils/sourceAudio": { sourceAudioBadge, albumAudioBadge } });
-  const hooks = { ...React, useState: initial => [initial, () => {}], useRef: initial => ({ current: initial }), useEffect() {} };
+  const stateSlots = [], stateUpdates = [];
+  let hookIndex = 0;
+  const hooks = { ...React,
+    useState(initial) { const index = hookIndex++; if (!(index in stateSlots)) stateSlots[index] = initial; return [stateSlots[index], value => { stateSlots[index] = typeof value === "function" ? value(stateSlots[index]) : value; stateUpdates.push(stateSlots[index]); }]; },
+    useRef(initial) { const index = hookIndex++; if (!(index in stateSlots)) stateSlots[index] = { current: initial }; return stateSlots[index]; },
+    useEffect() { hookIndex++; },
+  };
   const SleepTimerControl = () => React.createElement("button", { type: "button", "data-player-action": "timer", className: "h-9 w-9", "aria-label": "Timer" });
   const controlled = { ...dependencies,
     "./SleepTimerControl": { SleepTimerControl },
     react: { ...hooks, default: hooks, __esModule: true },
     "./SignalPath": { SignalPath }, "./PlexImage": { PlexImage: () => null },
     "./SourceAudioBadges": { SourceAudioBadges }, "../utils/playerNavigation": { currentMediaKey },
-    "../utils/frontendDiagnostics": { logError(...args) { if (!sharedMuteError) assert.fail("Unexpected diagnostic"); diagnostics.push(args); } },
-    "../services/audio": { audioService: Object.fromEntries(["togglePlay", "next", "previous", "seek", "setVolume", "setDirectMute", "setSharedMute", "changePlaybackOption"].map(name => [name, async (...args) => { calls.push([name, ...args]); if (name === "setSharedMute" && sharedMuteError) throw sharedMuteError; }])) },
+    "../utils/frontendDiagnostics": { logError(...args) { if (!sharedMuteError && !toggleError) assert.fail("Unexpected diagnostic"); diagnostics.push(args); } },
+    "../services/audio": { audioService: Object.fromEntries(["togglePlay", "next", "previous", "seek", "setVolume", "setDirectMute", "setSharedMute", "changePlaybackOption"].map(name => [name, async (...args) => { calls.push([name, ...args]); if (name === "setSharedMute" && sharedMuteError) throw sharedMuteError; if (name === "togglePlay" && toggleError) throw toggleError; }])) },
   };
   const PlaybackOptionsControls = compile("PlaybackOptionsControls", controlled);
   const PlayerBar = compile("PlayerBar", { ...controlled, "./PlaybackOptionsControls": { PlaybackOptionsControls }, "./playerBar.css": {} });
   const props = { status, health: { state: "available" }, route: { mode: "direct", endpoint: "hw:Fixture,0" }, isQueueOpen: false,
     onNavigateToAlbum: () => calls.push(["album"]), onNavigateToArtist: () => calls.push(["artist"]), onToggleQueue: () => calls.push(["queue"]), onOpenNowPlaying: () => calls.push(["now-playing"]) };
-  return { t, calls, diagnostics, props, SignalPath, SleepTimerControl, PlaybackOptionsControls, render: changes => PlayerBar({ ...props, ...changes }) };
+  const render = changes => { hookIndex = 0; return PlayerBar({ ...props, ...changes }); };
+  return { t, calls, diagnostics, stateUpdates, props, SignalPath, SleepTimerControl, PlaybackOptionsControls, render };
 }
 
 const playerCss = readFileSync(new URL("../components/playerBar.css", import.meta.url), "utf8");
@@ -122,6 +132,45 @@ test("four explicit player regions center state/volume between transport and act
       assert.equal(nodes(stateVolume).some(node => node.props["data-player-volume-slider"] !== undefined), false);
       assert.equal(nodes(stateVolume).some(node => node.props["data-player-volume-percent"] !== undefined), false);
     }
+  }
+});
+
+test("PlayerBar shows a pending-resume message in English and Portuguese", async () => {
+  for (const language of ["en", "pt-BR"]) {
+    const f = await fixture(language, null, "PLAYBACK_RESUME_UNCONFIRMED");
+    const tree = f.render({ route: { mode: "shared", endpoint: "default" } });
+    const playButton = nodes(tree).find(node => node.type === "button" && typeof node.props.onClick === "function"
+      && node.props.title === f.t("player.pause"));
+    assert.ok(playButton);
+    await playButton.props.onClick();
+    assert.deepEqual(f.stateUpdates.at(-1), {
+      kind: "resume-pending", elapsed: 12,
+      mediaKey: currentMediaKey(status.current_media),
+    });
+
+    let updated = f.render({ route: { mode: "shared", endpoint: "default" } });
+    let alert = nodes(updated).find(node => node.props["data-player-control-error"] !== undefined);
+    assert.ok(alert);
+    assert.equal(alert.props.children, f.t("nowPlaying.resumePending"));
+    assert.equal(alert.props.role, "alert");
+
+  }
+});
+
+test("PlayerBar distinguishes unavailable media, output and unclassified control failures", async () => {
+  for (const [error, key] of [
+    ["PLAYBACK_MEDIA_UNAVAILABLE", "nowPlaying.mediaUnavailable"],
+    ["PLAYBACK_OUTPUT_UNAVAILABLE", "nowPlaying.outputUnavailable"],
+    ["MPD_IO_FAILURE", "nowPlaying.controlFailed"],
+  ]) {
+    const f = await fixture("pt-BR", null, error);
+    const tree = f.render({ route: { mode: "shared", endpoint: "default" } });
+    const playButton = nodes(tree).find(node => node.type === "button" && typeof node.props.onClick === "function"
+      && node.props.title === f.t("player.pause"));
+    await playButton.props.onClick();
+    const updated = f.render({ route: { mode: "shared", endpoint: "default" } });
+    const alert = nodes(updated).find(node => node.props["data-player-control-error"] !== undefined);
+    assert.equal(alert.props.children, f.t(key));
   }
 });
 
@@ -281,7 +330,7 @@ test("simultaneous errors and unavailable status stay concise without dropping t
   const tree = render({ health: { state: "unavailable", reason: "socket_unavailable" }, status: { ...status, playback_error: { code: "output_busy" } } });
   const playback = nodes(tree).find(node => node.props["data-player-area"] === "transport");
   assert.match(playback.props.className, /gap-1$/);
-  for (const title of [t("player.playbackError.output_busy"), t("player.engineUnavailable")]) {
+  for (const title of [t("player.directDeviceBusy"), t("player.engineUnavailable")]) {
     const message = nodes(playback).find(node => node.props.title === title);
     assert.ok(message); assert.match(message.props.className, /truncate.*leading-tight/);
     assert.equal(message.props.children, title);
@@ -366,7 +415,7 @@ test('current generic MPD errors appear while stopped or paused, then clear afte
  const cleared=renderToStaticMarkup(render({status:{...status,state:'stop',playback_error:null}}));
  assert.ok(!cleared.includes(t('player.playbackError.playback_error')));
  for(const code of ['queue_uncertain','persistence_failed','format_unsupported','output_busy','output_unavailable']) {
-  const key=code==='output_unavailable'?'player.directDeviceUnavailable':`player.playbackError.${code}`;
+  const key=code==='output_unavailable'?'player.directDeviceUnavailable':code==='output_busy'?'player.directDeviceBusy':`player.playbackError.${code}`;
   assert.ok(renderToStaticMarkup(render({status:{...status,state:'stop',playback_error:{code}}})).includes(t(key)), code);
  }
 });
@@ -376,9 +425,9 @@ test('DAC output diagnostics stop appearing after confirmed playback but remain 
  const {render,t}=await fixture();
  for(const code of ['output_busy','output_unavailable']) {
   const resumed=renderToStaticMarkup(render({status:{...status,state:'play',playback_error:{code}}}));
-  assert.ok(!resumed.includes(t(code==='output_unavailable'?'player.directDeviceUnavailable':`player.playbackError.${code}`)));
+  assert.ok(!resumed.includes(t(code==='output_unavailable'?'player.directDeviceUnavailable':code==='output_busy'?'player.directDeviceBusy':`player.playbackError.${code}`)));
   const stopped=renderToStaticMarkup(render({status:{...status,state:'stop',playback_error:{code}}}));
-  assert.ok(stopped.includes(t(code==='output_unavailable'?'player.directDeviceUnavailable':`player.playbackError.${code}`)));
+  assert.ok(stopped.includes(t(code==='output_unavailable'?'player.directDeviceUnavailable':code==='output_busy'?'player.directDeviceBusy':`player.playbackError.${code}`)));
  }
 });
 
@@ -391,7 +440,7 @@ test('an unavailable Direct DAC is named and links to audio settings',async()=>{
  const action=nodes(tree).find(node=>node.type==='button'&&node.props.children===t('player.openAudioSettings'));
  assert.ok(action);action.props.onClick();assert.equal(opened,1);
  const busy=renderToStaticMarkup(render({status:{...status,state:'stop',playback_error:{code:'output_busy'}},selectedOutputName:deviceName}));
- assert.ok(!busy.includes(t('player.directDeviceUnavailableNamed',{deviceName})));
+ assert.ok(busy.includes(t('player.directDeviceBusyNamed',{deviceName})));
 });
 
 test('Radio Direct refusals use a cause-neutral station message; Local and Plex keep their format notice',async()=>{

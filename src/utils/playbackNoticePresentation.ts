@@ -16,6 +16,12 @@ export function playbackNoticePresentation(
   selectedDeviceName?: string | null,
 ): PlaybackNoticePresentation | null {
   if (!diagnostic) return null;
+  if (diagnostic.code === "output_busy" && routeMode === "direct") {
+    const deviceName = selectedDeviceName?.trim();
+    return deviceName
+      ? { key: "player.directDeviceBusyNamed", openAudioSettings: false, values: { deviceName } }
+      : { key: "player.directDeviceBusy", openAudioSettings: false };
+  }
   if (diagnostic.code === "output_unavailable" && routeMode === "direct") {
     const deviceName = selectedDeviceName?.trim();
     return deviceName

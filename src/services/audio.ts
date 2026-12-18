@@ -131,10 +131,10 @@ export const audioService = {
     rejectUnresolvedSqliteLocators(uris);
     return requestedPlayback<void>("play_uris", { uris, startIndex },intent);
   },
-  playTracks: async (tracks: TrackMetadata[], startIndex: number, intent: PlaybackIntent = beginPlaybackIntent()): Promise<void> => {
+  playTracks: async (tracks: TrackMetadata[], startIndex: number, intent: PlaybackIntent = beginPlaybackIntent(), explicitSelection = tracks.length === 1 || startIndex > 0): Promise<{ skipped_count: number }> => {
     rejectUnresolvedSqliteLocators(tracks.map(track => track.uri ?? ""));
     const sacd=tracks.some(track=>track.media_locator?.kind==="local"&&track.media_locator.uri.startsWith("sqlite-sacd://"));
-    return requestedPlayback<void>("play_tracks", { tracks, startIndex },intent,sacd);
+    return requestedPlayback<{ skipped_count: number }>("play_tracks", { tracks, startIndex, explicitSelection },intent,sacd);
   },
   setDirectMute: async (request: { muted: boolean; token: string }): Promise<void> => {
     if(!request.muted){const intent=beginPlaybackIntent();await playbackIntentToken(intent);await ensureDirectOutputChoice(intent);if(!intent.current())throw 'PLAYBACK_SUPERSEDED';}

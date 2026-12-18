@@ -5,6 +5,22 @@
     "appliance": "Appliance"
   },
   "appliance": {
+    "homeShelves": {
+      "favorites": {
+        "loading": "Loading favorites…",
+        "error": "Could not load all favorites.",
+        "ready": "Favorite an album to find it here."
+      },
+      "recent": {
+        "loading": "Loading recently added albums…",
+        "error": "Could not load recently added albums.",
+        "ready": "New albums will appear here."
+      },
+      "previousFavorites": "Previous favorite albums",
+      "nextFavorites": "Next favorite albums",
+      "previousRecent": "Previous recently added albums",
+      "nextRecent": "Next recently added albums"
+    },
     "title": "Sonante Appliance",
     "brand": "SONANTE",
     "edition": "APPLIANCE",
@@ -67,7 +83,7 @@
     "recentlyAdded": "Recently added",
     "openRecentAlbum": "Open {{title}}",
     "viewAll": "View all",
-    "viewHistory": "View history"
+    "viewHistory": "View Recent"
   },
   "equalizer": {
     "invalidDraft": "Some values are out of range or empty. Correct them before applying; the current route has not changed.",
@@ -747,8 +763,12 @@
       "persistence": "Playback changed, but saving the queue could not be confirmed.",
       "failed": "Could not complete playback. Please try again.",
       "legacyFavorite": "This saved Local favorite cannot be matched safely to the current library. Re-add the album from Local.",
-      "initialIndexing": "Preparing the local library. Wait for indexing to finish before starting playback."
+      "initialIndexing": "Preparing the local library. Wait for indexing to finish before starting playback.",
+      "unavailable": "The selected track is unavailable in its source. Choose another track or refresh the selection.",
+      "temporarilyUnavailable": "The player could not be reached. Your current queue was preserved; try again shortly."
     },
+    "playbackSkippedCount_one": "{{count}} unavailable track was skipped.",
+    "playbackSkippedCount_other": "{{count}} unavailable tracks were skipped.",
     "playbackError": {
       "output_busy": "Audio output is busy. Playback could not start.",
       "output_unavailable": "Audio output is unavailable. Playback could not start.",
@@ -759,6 +779,8 @@
       "queue_uncertain": "Playback could not be confirmed. Select a track again to restore the queue.",
       "persistence_failed": "Playback changed, but saving the queue could not be confirmed."
     },
+    "directDeviceBusy": "Audio device is busy. Direct mode requires exclusive access to the selected output. Release the device in other apps and try again.",
+    "directDeviceBusyNamed": "Audio device {{deviceName}} is busy. Direct mode requires exclusive access. Release the device in other apps and try again.",
     "directDeviceUnavailable": "The selected Direct playback device is unavailable. Check that it is powered on and connected.",
     "directDeviceUnavailableNamed": "The device {{deviceName}} selected for Direct playback is unavailable. Check that it is powered on and connected.",
     "openAudioSettings": "Open audio settings",
@@ -827,7 +849,10 @@
     "enterFullscreen": "Enter fullscreen",
     "exitFullscreen": "Exit fullscreen",
     "close": "Close window",
-    "controlFailed": "The audio engine did not accept the command.",
+    "controlFailed": "Playback could not be confirmed.",
+    "resumePending": "Playback has not started progressing yet. Check the player status.",
+    "mediaUnavailable": "The selected media is unavailable.",
+    "outputUnavailable": "The audio output is unavailable.",
     "spectrum": "Spectrum",
     "visualizer": {
       "measurements": "RMS · PEAK · 48 BANDS",
@@ -853,9 +878,13 @@
       "modes": {
         "combo": "Level meters + Spectrum",
         "spectrum-neon": "Neon Spectrum",
+        "spectrum-contour": "Contour",
+        "spectrum-orbit": "Orbit",
         "spectrum-segmented": "Segmented Spectrum",
         "vu-amber": "Amber level meters",
         "vu-blue": "Blue level meters",
+        "vu-studio-silver": "Studio Silver",
+        "vu-broadcast-green": "Broadcast Green",
         "vu-radial": "Circular level meters"
       },
       "levelScale": "Needles show RMS in dBFS; the separate mark shows the signal peak. A slower fall is intentional and does not delay new attacks."
@@ -1335,6 +1364,7 @@
     "playAlbum": "Play Album"
   },
   "settings": {
+    "applianceAbout": "About and diagnostics",
     "localWatchNeedsCheck": "Automatic library monitoring was interrupted. Check that folders are available and copies have finished. To update the catalog, use Check for changes.",
     "lyricsOnline": {
       "title": "Online lyrics",
@@ -1384,6 +1414,7 @@
     "dopDesc": "Requests DoP encapsulation from MPD for Direct output. Effective operation requires compatible MPD, ALSA path, and DAC.",
     "ramBuffer": "RAM Buffer",
     "replayGain": "ReplayGain",
+    "replayGainDirect": "ReplayGain is disabled in Direct mode. Your preference will be restored when switching to Shared or Shared EQ.",
     "rgOff": "Disabled",
     "rgAlbum": "By Album (Preserves Dynamics)",
     "rgTrack": "By Track",
@@ -1505,6 +1536,11 @@
   },
   "wizard": {
     "appearanceTitle": "Choose your appearance",
+    "interfaceTitle": "Choose your interface",
+    "interfaceDescription": "Select the layout that best fits how you use Sonante.",
+    "interfaceDesktopDescription": "A complete interface optimized for computers with a mouse and keyboard.",
+    "interfaceApplianceDescription": "An interface optimized for dedicated players, touchscreens, and full-screen use.",
+    "interfaceChangeLater": "You can change this choice later in Settings.",
     "deviceBusy": "The DAC is busy. Choose another device or return to Audio and check again. Your preferences have not been confirmed.",
     "deviceUnavailable": "The selected audio device is unavailable. Check its connection or choose another device.",
     "folderError": "Could not select a folder. Try again.",
@@ -1568,6 +1604,7 @@
     "available": "Version {{version}} is available.",
     "unavailable": "Could not check for updates now."
   },
+
   "about": {
     "title": "About Sonante",
     "close": "Close About / Help",
@@ -1811,6 +1848,17 @@
     "renewSection": "Refresh {{title}}",
     "renewSectionHint": "Changes albums in this shelf while keeping its theme. With few alternatives, some albums may appear again.",
     "localScope": "Albums from your local libraries",
+    "redisc": "Rediscover",
+    "rediscHint": "Albums whose last recorded Local playback was at least 30 days ago, within the available history.",
+    "unrecorded": "No play recorded",
+    "unrecordedHint": "These albums are absent from Sonante’s available Local history; that does not mean they were never heard.",
+    "personal": "From your favorites and listening",
+    "personalHint": "Local favorites and albums sharing artists or genres represented in the available history.",
+    "outsideRoutine": "Outside your recent routine",
+    "outsideRoutineHint": "Local artists or genres not represented in the available history.",
+    "generalSuggestions": "Suggestions are based on this library. Personal listening history is disabled or has no matching Local records yet.",
+    "historyUnavailable": "Listening history is currently unavailable; general library suggestions remain available.",
+    "favoritesUnavailable": "Favorites could not be loaded; history based selections remain available.",
     "collectionStartTitle": "Your next discovery starts with your collection.",
     "collectionStartText": "Add a local music folder in Settings to explore your collection.",
     "configureCollection": "Set up my collection",
@@ -2440,11 +2488,33 @@
   "history": {
     "navidrome": "Subsonic",
     "title": "Recent",
-    "hint": "The last 100 Local and Plex tracks played on this device.",
+    "hint": "Up to 100 distinct Local, Plex and Subsonic tracks, ordered by their latest recorded playback.",
+    "activityTitle": "Listening activity",
+    "activityHint": "Counts distinct track records by their most recent recorded playback. The local history stores at most 100 tracks; these are not play counts or time listened.",
+    "eventActivityHint": "Each newly registered track start is counted once. Polling, pause, seek and reconnect do not add repeated events. Time listened is not measured.",
+    "eventActivityUnavailable": "The event statistics are temporarily unavailable. Playback and the recent tracks list remain available.",
+    "coverageSince": "Event coverage starts {{date}}; earlier records are not reconstructed.",
+    "registeredPlays": "Registered plays",
+    "registeredPlaysCount": "{{count}} registered plays",
+    "distinctTrackCount": "{{count}} distinct tracks",
+    "legacyCoverage": "Previous snapshot: up to 100 distinct tracks",
+    "newUserActivity": "Music activity will appear here as you use Sonante.",
+    "topLocalAlbums": "Most played Local albums",
+    "activityPaused": "History recording is paused. Existing records remain available until you clear them.",
+    "activityPeriod": "Activity period",
+    "period": { "sevenDays": "7 days", "thirtyDays": "30 days", "year": "This year", "all": "All available" },
+    "distinctTracks": "Distinct track records",
+    "sourcesRepresented": "Sources represented",
+    "activeDays": "Days with a record",
+    "lastSevenDays": "Records by day · last seven days",
+    "monthlyRecap": "This month",
+    "yearlyRecap": "This year",
+    "recordsInPeriod": "{{count}} distinct track records",
+    "noActivity": "No records in this period",
     "record": "Record history",
     "clear": "Clear history",
     "confirmClear": "Clear history on this device? Your music, favorites and playlists will be preserved.",
-    "sources": "History source",
+    "sources": "Recent source",
     "all": "All",
     "local": "Local",
     "plex": "Plex",

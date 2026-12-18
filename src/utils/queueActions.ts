@@ -8,6 +8,7 @@ export interface QueueMenuRequest {
   album?: () => Promise<TrackMetadata[]>;
   current?: () => boolean;
   load?: () => Promise<TrackMetadata[]>;
+  editOnly?: boolean;
   scope?: "album" | "selection";
   actions?: { id: string; label: string; disabled?: boolean; run: (intent: import("./playbackIntent").PlaybackIntent) => Promise<void> }[];
 }

@@ -141,7 +141,7 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
   };
 
   const request = usePlaybackAttempt(JSON.stringify([selectedIdentity, activeTab, search, isPlaybackAvailable]));
-  const handlePlayAll = (startIndex = 0) => {
+  const handlePlayAll = (startIndex = 0, explicitSelection = false) => {
     if (!isPlaybackAvailable) return;
     if (loadingTracks || !selectedAlbum || tracks.length === 0) return;
     const meta = tracks.map((track) => ({
@@ -149,7 +149,7 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
       thumb: selectedAlbum.source === "local" ? selectedAlbum.thumb || null : null,
       plex_image: selectedAlbum.source === "plex" ? selectedAlbum.plex_image || null : null,
     }));
-    void request.run(intent => audioService.playTracks(meta, startIndex, intent));
+    void request.run(intent => audioService.playTracks(meta, startIndex, intent, explicitSelection));
   };
 
   const handleQuickPlayCard = async (e: React.MouseEvent, fav: FavoriteAlbum) => {
@@ -350,7 +350,7 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
                 {tracks.map((tItem, idx) => (
                   <div
                     key={tItem.uri || (tItem.media_locator?.kind === "plex" ? tItem.media_locator.part_key : `${tItem.title}-${idx}`)}
-                    onClick={event => { if (!selection.click(event, idx)) handlePlayAll(idx); }}
+                    onClick={event => { if (!selection.click(event, idx)) handlePlayAll(idx, true); }}
                     onContextMenu={event => queueActions.open(event, { track: metadata(tItem, selectedAlbum), album: async () => tracks.map(track => metadata(track, selectedAlbum)) })}
                     aria-disabled={!isPlaybackAvailable}
                     className={`${selection.checked(idx) ? "track-selected " : ""}grid grid-cols-12 px-4 py-3 text-xs items-center transition-colors group ${

@@ -164,6 +164,8 @@ struct LibraryPlay {
     album: String,
     #[serde(default)]
     index: Option<usize>,
+    #[serde(default)]
+    track: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -190,6 +192,7 @@ struct LibraryRadioAction {
 fn valid_library_path(path: &str) -> bool {
     match path {
         "/api/v1/library/sources"
+        | "/api/v1/library/rediscovery?source=local"
         | "/api/v1/library/capabilities"
         | "/api/v1/library/albums"
         | "/api/v1/library/folders"
@@ -197,6 +200,7 @@ fn valid_library_path(path: &str) -> bool {
         | "/api/v1/library/genres"
         | "/api/v1/library/years"
         | "/api/v1/library/search"
+        | "/api/v1/library/personal-collections"
         | "/api/v1/library/playlists"
         | "/api/v1/library/radio/filters"
         | "/api/v1/library/radio/favorites"
@@ -230,6 +234,7 @@ fn valid_library_path(path: &str) -> bool {
                     | "/api/v1/library/current-navigation"
                     | "/api/v1/library/history"
                     | "/api/v1/library/years"
+                    | "/api/v1/library/personal-collections"
                     | "/api/v1/library/playlists" | "/api/v1/library/radio/search"
                     | "/api/v1/library/radio/favorites")
                     && !query.is_empty() && query.len() <= 256
@@ -244,7 +249,8 @@ fn valid_library_path(path: &str) -> bool {
             if let Some(key) = path.strip_prefix("/api/v1/library/albums/") {
                 return key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit());
             }
-            if let Some(key) = path.strip_prefix("/api/v1/library/playlists/") {
+            if let Some(key) = path.strip_prefix("/api/v1/library/playlists/")
+                .or_else(|| path.strip_prefix("/api/v1/library/personal-collections/")) {
                 let (key, query) = key.split_once('?').map_or((key, None), |(key, query)| (key, Some(query)));
                 return key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
                     && query.is_none_or(|query| !query.is_empty() && query.len() <= 256
@@ -448,6 +454,8 @@ fn route(
                 Ok(payload) if lookup() => response(200, payload),
                 Ok(_) if !current() => error(401, "unauthorized"),
                 Ok(_) => error(409, "changed"),
+                Err(_) if (path == "/api/v1/library/rediscovery?source=local"
+                    || path.starts_with("/api/v1/library/personal-collections")) && !current() => error(401, "unauthorized"),
                 Err(e) => error(409, &crate::remote::public_error(&e)),
             }
         }
@@ -458,12 +466,14 @@ fn route(
             if play.album.len() != 64
                 || !play.album.bytes().all(|byte| byte.is_ascii_hexdigit())
                 || play.index.is_some_and(|index| index >= 500)
+                || play.track.as_deref().is_some_and(|track| play.index.is_none() || !crate::remote::opaque(track))
             {
                 return error(400, "invalid");
             }
-            match backend.library_play(&play.album, play.index, current.clone()) {
+            match backend.library_play(&play.album, play.index, play.track.as_deref(), current.clone()) {
                 Ok(media) if current() => response(200, serde_json::json!({"accepted":true,"media":media})),
                 Ok(_) => error(401, "unauthorized"),
+                Err(_) if !current() => error(401, "unauthorized"),
                 Err(e) => error(409, &crate::remote::public_error(&e)),
             }
         }
@@ -483,6 +493,15 @@ fn route(
             if !serde_json::from_slice::<crate::remote_bridge::PlaylistEdit>(&req.body).is_ok_and(|edit| edit.valid()) {
                 return error(400, "invalid");
             }
+            match backend.library_action(&req.path, &req.body, current.clone()) {
+                Ok(payload) if current() => response(200, payload),
+                Ok(_) => error(401, "unauthorized"),
+                Err(e) => error(409, &crate::remote::public_error(&e)),
+            }
+        }
+        #[cfg(not(windows))]
+        ("POST", "/api/v1/library/history/play") => {
+            if !shared.snapshot().available { return error(409, "unavailable"); }
             match backend.library_action(&req.path, &req.body, current.clone()) {
                 Ok(payload) if current() => response(200, payload),
                 Ok(_) => error(401, "unauthorized"),
@@ -540,7 +559,14 @@ fn route(
             if !control.valid() {
                 return error(400, "invalid");
             }
-            if !matches!(&control.command, crate::remote::Command::ScreenLayout { .. }) && !shared.snapshot().available {
+            let snapshot = shared.snapshot();
+            let busy_output_retry = matches!(&control.command, crate::remote::Command::Play { media }
+                if media == &snapshot.media
+                    && matches!(snapshot.state.as_str(), "pause" | "stop")
+                    && snapshot.playback_error == Some(crate::audio::PlaybackDiagnostic::OutputBusy));
+            if !matches!(&control.command, crate::remote::Command::ScreenLayout { .. })
+                && !snapshot.available && !busy_output_retry
+            {
                 return error(409, "unavailable");
             }
             let claimed = match shared.auth.lock() {
@@ -951,6 +977,7 @@ mod tests {
                 total: 0,
                 offset,
                 tracks: Vec::new(),
+                protected_index: None,
             })
         }
         fn control(&self, _command: crate::remote::Command, current: Guard) -> Result<(), String> {
@@ -983,8 +1010,22 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(None)
         }
-        fn library_play(&self, _album: &str, _index: Option<usize>, current: Guard) -> Result<Option<String>, String> {
+        fn library(&self, path: &str, _current: Guard) -> Result<serde_json::Value, String> {
+            if path != "/api/v1/library/rediscovery?source=local" && !path.starts_with("/api/v1/library/personal-collections") {
+                return Err("REMOTE_UNAVAILABLE".into());
+            }
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(shared) = &self.revokes {
+                *shared.auth.lock().unwrap() = crate::remote::Auth::default();
+                return Err("REMOTE_CHANGED".into());
+            }
+            Ok(serde_json::json!({ "items": [{ "id": "a".repeat(64), "title": "Fixture" }] }))
+        }
+        fn library_play(&self, _album: &str, _index: Option<usize>, _track: Option<&str>, current: Guard) -> Result<Option<String>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(shared) = &self.revokes {
+                *shared.auth.lock().unwrap() = crate::remote::Auth::default();
+            }
             if !current() { return Err("REMOTE_CHANGED".into()); }
             self.effects.fetch_add(1, Ordering::SeqCst);
             Ok(Some("f".repeat(64)))
@@ -1048,6 +1089,29 @@ mod tests {
             Arc::new(|| true),
         )
     }
+    #[test]
+    fn busy_output_allows_only_an_authenticated_play_retry_for_the_current_media() {
+        let (shared, backend, token) = scene();
+        {
+            let mut stamped = shared.snapshot.lock().unwrap();
+            let snapshot = &mut stamped.as_mut().unwrap().snapshot;
+            snapshot.available = false;
+            snapshot.state = "pause".into();
+            snapshot.playback_error = Some(crate::audio::PlaybackDiagnostic::OutputBusy);
+        }
+        let send = |token: &str, action: &str, media: &str, id: u32| {
+            let body = serde_json::json!({"request_id": format!("retry-{id:03}"), "command": {"action": action, "media": media}});
+            run(request("POST", "/api/v1/control", token, Some(body)), shared.clone(), backend.clone())
+        };
+        assert_eq!(send("", "play", &"a".repeat(64), 1).status, 401);
+        assert_eq!(send(&token, "next", &"a".repeat(64), 2).status, 409);
+        assert_eq!(send(&token, "play", &"b".repeat(64), 3).status, 409);
+        assert_eq!(send(&token, "play", &"a".repeat(64), 4).status, 200);
+        shared.snapshot.lock().unwrap().as_mut().unwrap().at = Instant::now() - Duration::from_secs(7);
+        assert_eq!(send(&token, "play", &"a".repeat(64), 5).status, 409);
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn screen_control_requires_pairing_and_valid_layout_without_audio_readiness() {
         let (shared, backend, token) = scene();
@@ -1263,6 +1327,64 @@ mod tests {
     }
 
     #[test]
+    fn rediscovery_route_requires_a_current_pairing_and_a_local_query() {
+        const PATH: &str = "/api/v1/library/rediscovery?source=local";
+        let (shared, backend, token) = scene();
+        let fetch = |path, bearer| run(request("GET", path, bearer, None), shared.clone(), backend.clone());
+
+        assert_eq!(fetch(PATH, "").status, 401);
+        assert_eq!(fetch("/api/v1/library/rediscovery?source=navidrome", &token).status, 404);
+        assert_eq!(fetch("/api/v1/library/rediscovery?source=local&limit=100", &token).status, 404);
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+        let response = fetch(PATH, &token);
+        assert_eq!(response.status, 200);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
+            serde_json::json!({ "items": [{ "id": "a".repeat(64), "title": "Fixture" }] }));
+
+        backend.enabled.store(false, Ordering::Release);
+        assert_eq!(fetch(PATH, &token).status, 503);
+
+        let revoking = Arc::new(Fake {
+            revokes: Some(shared.clone()),
+            enabled: AtomicBool::new(true),
+            ..Arc::try_unwrap(backend).ok().unwrap()
+        });
+        let revoked = run(request("GET", PATH, &token, None), shared.clone(), revoking.clone());
+        assert_eq!(revoked.status, 401);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&revoked.body).unwrap(),
+            serde_json::json!({ "error": "unauthorized" }));
+        assert_eq!(run(request("GET", PATH, &token, None), shared, revoking.clone()).status, 401);
+        assert_eq!(revoking.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn personal_collections_require_pairing_and_refuse_revoked_reads_and_play() {
+        let (shared, backend, token) = scene();
+        let key = "a".repeat(64);
+        let root = "/api/v1/library/personal-collections";
+        let detail = format!("{root}/{key}?offset=0&limit=8");
+        for path in [root, &detail] {
+            assert_eq!(run(request("GET", path, "", None), shared.clone(), backend.clone()).status, 401);
+            assert_eq!(run(request("GET", path, &token, None), shared.clone(), backend.clone()).status, 200);
+        }
+        assert_eq!(run(request("GET", &format!("{root}/invalid"), &token, None), shared.clone(), backend.clone()).status, 404);
+        assert_eq!(run(request("POST", &detail, &token, None), shared.clone(), backend.clone()).status, 404);
+        let revoked_reader = Arc::new(Fake { revokes: Some(shared.clone()), ..Arc::try_unwrap(backend).ok().unwrap() });
+        assert_eq!(run(request("GET", &detail, &token, None), shared.clone(), revoked_reader.clone()).status, 401);
+        let token = shared.auth.lock().unwrap().test_token();
+        let play = "/api/v1/library/play";
+        for body in [
+            serde_json::json!({"album":key,"index":0,"track":"../private"}),
+            serde_json::json!({"album":key,"track":key}),
+        ] {
+            assert_eq!(run(request("POST", play, &token, Some(body)), shared.clone(), revoked_reader.clone()).status, 400);
+        }
+        let body = serde_json::json!({"album":key,"index":0,"track":key});
+        assert_eq!(run(request("POST", play, &token, Some(body)), shared, revoked_reader.clone()).status, 401);
+        assert_eq!(revoked_reader.effects.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn library_play_returns_only_the_opaque_media_key_for_confirmation() {
         let (shared, backend, token) = scene();
         let album = "b".repeat(64);
@@ -1417,6 +1539,33 @@ mod tests {
                 shared.clone(), backend.clone()).status, 400);
         }
         assert_eq!(backend.calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn remote_shared_mute_uses_paired_control_and_deduplicates_without_changing_volume() {
+        let (shared, backend, token) = scene();
+        let context = "a".repeat(64);
+        let send = |bearer, id, command| {
+            let body = serde_json::json!({"request_id":id,"command":command});
+            run(request("POST", "/api/v1/control", bearer, Some(body)), shared.clone(), backend.clone())
+        };
+        for (id, muted) in [("mute-request-01", true), ("mute-request-02", false)] {
+            let command = serde_json::json!({"action":"shared_mute","muted":muted,"context":context});
+            assert_eq!(send("", id, command.clone()).status, 401);
+            assert_eq!(send(&token, id, command.clone()).status, 200);
+            assert_eq!(send(&token, id, command).status, 200);
+        }
+        assert_eq!(send(&token, "mute-request-03", serde_json::json!({"action":"shared_mute","muted":false,"context":"52"})).status, 400);
+        assert_eq!(send(&token, "mute-request-04", serde_json::json!({"action":"volume","value":37})).status, 200);
+        assert_eq!(backend.effects.load(Ordering::SeqCst), 3);
+
+        let backend = Arc::new(Fake {
+            revokes: Some(shared.clone()), calls: AtomicUsize::new(0), effects: AtomicUsize::new(0),
+            enabled: AtomicBool::new(true), disable_on_control: false,
+        });
+        let body = serde_json::json!({"request_id":"mute-revoked-01","command":{"action":"shared_mute","muted":false,"context":context}});
+        assert_eq!(run(request("POST", "/api/v1/control", &token, Some(body)), shared, backend.clone()).status, 409);
+        assert_eq!(backend.effects.load(Ordering::SeqCst), 0);
     }
 
     #[test]

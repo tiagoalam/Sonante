@@ -75,6 +75,7 @@ mod opra_catalog;
 mod opra_compat;
 mod opra_online;
 mod persistence;
+mod portable_backup;
 mod player_source_info;
 mod playlists;
 mod plex;
@@ -1368,6 +1369,50 @@ fn report_failed_previous_catalog_refresh(
     }
 }
 
+/// Holds the Analyzer admission closed across stop, rollback and reconciliation.
+struct RescanAnalyzerSuspension<'a> {
+    app: &'a AppHandle,
+    suspended: bool,
+    capture: Option<analyzer::AnalyzerOwner>,
+    confirmed: bool,
+}
+
+impl<'a> RescanAnalyzerSuspension<'a> {
+    fn new(app: &'a AppHandle) -> Self {
+        Self { app, suspended: false, capture: None, confirmed: false }
+    }
+
+    fn suspend(&mut self) -> Result<(), String> {
+        let state = self.app.state::<AnalyzerState>();
+        let mut analyzer = state.0.lock().map_err(|_| "Analyzer indisponível na recuperação.")?;
+        let (capture, result) = analyzer.suspend_for_recovery(self.app);
+        self.suspended = true;
+        self.capture = capture;
+        if let Err(error) = result {
+            // The workers have already been joined. Preserve the existing MPD
+            // recovery path, which stops the owned child even if disable failed.
+            eprintln!("[Analyzer] Recovery suspension: {}", diagnostics::error_summary(&error));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RescanAnalyzerSuspension<'_> {
+    fn drop(&mut self) {
+        if !self.suspended { return; }
+        let transactions = self.app.state::<ConfigTransactionState>();
+        let restart = self.confirmed.then(|| transactions.try_begin_restart()).flatten();
+        let state = self.app.state::<AnalyzerState>();
+        let Ok(mut analyzer) = state.0.lock() else { return; };
+        analyzer.finish_recovery();
+        if let (Some(_restart), Some(capture)) = (restart, self.capture.as_ref()) {
+            if let Err(error) = analyzer.resume_after_output_switch(capture, self.app, || transactions.shutdown_requested()) {
+                eprintln!("[Analyzer] Recovery resume: {}", diagnostics::error_summary(&error));
+            }
+        };
+    }
+}
+
 fn restore_previous_after_manual_rescan(
     transaction_state: &ConfigTransactionState,
     supervisor: &Mutex<MpdSupervisor>,
@@ -1736,11 +1781,13 @@ fn run_managed_mirror_refresh_admitted(
                 .lock().map_err(|_| manual_check_playback::BLOCKED)?.invalidate_playback_intents();
         }
     }
+    let mut analyzer_recovery = RescanAnalyzerSuspension::new(app);
+    let analyzer_recovered = Cell::new(false);
     let completion = library_refresh::finish(result, |refresh_result| {
         complete_published_mirror_refresh(
         || refresh_result.clone(),
         || AudioEngine::capture_mpd_playback_snapshot(&socket_path),
-        || stop_supervisor(&supervisor_state.0),
+        || { analyzer_recovery.suspend()?; stop_supervisor(&supervisor_state.0) },
         || publication.rollback(),
         |snapshot| {
             let outcome = match previous_kind {
@@ -1759,7 +1806,9 @@ fn run_managed_mirror_refresh_admitted(
                         .to_string(),
                 ),
             }?;
-            covered_index_recovery(outcome, coverage_check.as_ref(), &socket_path)
+            let result = covered_index_recovery(outcome, coverage_check.as_ref(), &socket_path);
+            analyzer_recovered.set(matches!(&result, Ok(RestorePreviousOutcome::Restored)));
+            result
         },
         || {
             publication.cleanup_rejected_after_rollback()?;
@@ -1780,6 +1829,7 @@ fn run_managed_mirror_refresh_admitted(
         // while the same transaction still excludes competing source writers.
         if mode == ManagedMirrorRefreshMode::Check { install_committed_local_watcher(app, None); }
     }
+    analyzer_recovery.confirmed = analyzer_recovered.get();
     completion.map(|_| true)
 }
 
@@ -3502,6 +3552,7 @@ fn run_experimental_local_folders_save_inner(
     let original_snapshot = confirmed_removal
         .as_ref()
         .map(|confirmed| confirmed.playback.clone());
+    let mut analyzer_recovery = RescanAnalyzerSuspension::new(app);
     let config_persistence_failed = Cell::new(false);
     let prepared_database = std::cell::RefCell::new(None::<recovery_set::PreparedDatabase>);
     let result = complete_published_mirror_refresh(
@@ -3522,6 +3573,7 @@ fn run_experimental_local_folders_save_inner(
         },
         || {
             let started = Instant::now();
+            analyzer_recovery.suspend()?;
             let result = stop_supervisor(&supervisor_state.0);
             diagnostics.stage("stop", started, if result.is_ok() { "ok" } else { "error" });
             diagnostics.mpd_last_confirmed.set(if result.is_ok() {
@@ -3616,6 +3668,7 @@ fn run_experimental_local_folders_save_inner(
             Ok(())
         },
     );
+    analyzer_recovery.confirmed = recovery_validated.get();
     let (mut result, mut unconfirmed) = intent.conclude_transaction(result, completed.get());
     if !unconfirmed {
         let validate = |bytes: &[u8], cancel: &dyn Fn() -> bool| {
@@ -3955,10 +4008,10 @@ async fn get_playback_status(app: AppHandle, diagnostic_id: Option<u64>,
                 .lock().map_err(|_| "Controle de volume indisponível.")?.volume_context();
             diagnostic.phase("wait.audio");
             let audio = app.state::<AudioState>();
-            let audio = audio.0
+            let mut audio = audio.0
                 .lock().map_err(|_| "Estado de reprodução indisponível.".to_string())?;
             diagnostic.phase("mpd.status");
-            let mut playback = audio.get_telemetry_status()?;
+            let mut playback = audio.get_telemetry_status_with_recovery()?;
             drop(audio);
             diagnostic.phase("wait.supervisor");
             let supervisor = app.state::<SupervisorState>();
@@ -4481,9 +4534,9 @@ fn collect_mpd_status_snapshot_with_diagnostic(
     let before = supervisor.lock().map_err(|_| "Controle de volume indisponível.")?.volume_context();
     diagnostic.phase("wait.audio");
     let playback_result = {
-        let audio = audio.lock().map_err(|e| format!("Falha ao acessar o cliente MPD: {}", e))?;
+        let mut audio = audio.lock().map_err(|e| format!("Falha ao acessar o cliente MPD: {}", e))?;
         diagnostic.phase("mpd.status");
-        audio.get_telemetry_status()
+        audio.get_telemetry_status_with_recovery()
     };
 
     match playback_result {
@@ -4710,7 +4763,10 @@ fn initial_queue_uris(audio: &AudioEngine, context: &initial_plex_playback::Sess
         }) {
         return Err(initial_plex_playback::WAIT.into());
     }
-    let actual = AudioEngine::capture_mpd_queue_structure(&audio.local_album_socket_path()).map_err(|_| "PLAYBACK_QUEUE_UNCERTAIN")?;
+    let actual = AudioEngine::capture_mpd_queue_structure(&audio.local_album_socket_path()).map_err(|error| match error {
+        crate::audio::MpdQueueStructureError::QueryFailed => "MPD_QUEUE_OBSERVATION_UNAVAILABLE",
+        crate::audio::MpdQueueStructureError::Invalid | crate::audio::MpdQueueStructureError::Changed => "PLAYBACK_QUEUE_UNCERTAIN",
+    })?;
     if actual.entries.len() != queue.len() || queue.iter().zip(&actual.entries)
         .any(|(track, entry)| !crate::audio::queue_entry_matches_track(entry, track))
     { return Err("PLAYBACK_QUEUE_UNCERTAIN".into()); }
@@ -4864,6 +4920,81 @@ async fn resolve_playback_uris(
         uris.push(uri);
     }
     Ok(uris)
+}
+
+fn is_individual_media_unavailable(error: &str) -> bool {
+    matches!(error,
+        "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED" | "SQLITE_TRACK_NOT_INDEXED"
+        | "SQLITE_CUE_UNAVAILABLE_OR_CHANGED" | "SQLITE_CUE_AUDIO_UNAVAILABLE_OR_CHANGED"
+        | "SQLITE_CUE_TRACK_NOT_INDEXED" | "SQLITE_CUE_AUDIO_NOT_INDEXED"
+        | "SACD_IMAGE_UNAVAILABLE_OR_CHANGED" | "PLEX_TRACK_UNAVAILABLE" | "NAVIDROME_DATA_NOT_FOUND")
+}
+
+async fn resolve_playback_selection(
+    tracks: Vec<TrackMetadata>,
+    start_index: usize,
+    explicit_selection: bool,
+    plex_client: &PlexClient,
+    sqlite_library: &SqliteLibraryState,
+    configured_roots: &[String],
+) -> Result<PreparedPlaylistPlayback, String> {
+    if tracks.is_empty() || start_index >= tracks.len() {
+        return Err("PLAYBACK_SELECTION_INVALID".into());
+    }
+    let mut prepared_tracks = Vec::with_capacity(tracks.len());
+    let mut playback_uris = Vec::with_capacity(tracks.len());
+    let mut mapped_start = None;
+    let mut skipped_count = 0;
+    for (index, track) in tracks.into_iter().enumerate() {
+        let resolved = async {
+            if matches!(&track.media_locator, Some(MediaLocator::Plex { .. })) {
+                match plex_client.media_availability(track.media_locator.as_ref().unwrap()).await {
+                    PlexMediaAvailability::Available => {}
+                    PlexMediaAvailability::Missing => return Err("PLEX_TRACK_UNAVAILABLE".to_string()),
+                    PlexMediaAvailability::Unavailable(_) => return Err("PLEX_SOURCE_UNAVAILABLE".to_string()),
+                }
+            }
+            if matches!(&track.media_locator, Some(MediaLocator::Navidrome { .. })) {
+                match navidrome::available(track.media_locator.as_ref().unwrap()).await {
+                    Ok(true) => {}
+                    Ok(false) => return Err("NAVIDROME_DATA_NOT_FOUND".to_string()),
+                    Err(error) => return Err(error),
+                }
+            }
+            let mut sacd = false;
+            if let Some(MediaLocator::Local { uri }) = &track.media_locator {
+                if SqliteLibraryState::is_sqlite_sacd_locator(uri) {
+                    sqlite_library.verify_sacd_playback_locator(uri)?;
+                    sacd = true;
+                }
+            }
+            if sacd { return Ok(String::new()); }
+            let uris = resolve_playback_uris(std::slice::from_ref(&track), plex_client,
+                Some(sqlite_library), configured_roots).await?;
+            uris.into_iter().next().ok_or_else(|| "PLAYBACK_SELECTION_INVALID".to_string())
+        }.await;
+        let uri = match resolved {
+            Ok(uri) => uri,
+            Err(error) if is_individual_media_unavailable(&error) => {
+                if explicit_selection && index == start_index {
+                    return Err("PLAYBACK_SELECTED_TRACK_UNAVAILABLE".into());
+                }
+                skipped_count += 1;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if index == start_index { mapped_start = Some(prepared_tracks.len()); }
+        prepared_tracks.push(track);
+        playback_uris.push(uri);
+    }
+    if prepared_tracks.is_empty() { return Err(NO_PLAYABLE_PLAYLIST_ITEMS.into()); }
+    Ok(PreparedPlaylistPlayback {
+        tracks: prepared_tracks,
+        playback_uris,
+        start_index: mapped_start.unwrap_or(0),
+        skipped_count,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5791,6 +5922,7 @@ async fn play_radio(app: AppHandle, id: String, intent: Option<String>) -> Resul
     let token = admit_or_validate_playback(&app.state::<AudioState>().0, &app.state::<ConfigTransactionState>(), intent,
     )?;
     if initial_playback_context(&app.state::<ConfigTransactionState>(), Some(&token))?.is_some() { return Err(initial_plex_playback::WAIT.into()); }
+    wait_for_queue_replacement_admission(app.clone(), &token, None, None).await?;
     let notify = app.clone(); let clicked = id.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let track = { let state = app.state::<radio::State>(); let mut store = state.store.lock().map_err(|_| "RADIO_FAVORITES_UNAVAILABLE")?; store.station(&id)?.track()? };
@@ -5808,21 +5940,38 @@ async fn listening_history(app: AppHandle, enabled: Option<bool>, clear: Option<
 ) -> Result<listening_history::HistoryFile, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<listening_history::HistoryState>();
-        let mut store = state.0.lock().map_err(|_| "HISTORY_UNAVAILABLE")?;
-        if enabled.is_some() || clear.unwrap_or(false) { store.configure(enabled, clear.unwrap_or(false)) } else { store.list() }
+        let clear = clear.unwrap_or(false);
+        let _clearing = clear.then(|| state.activity_clear.lock().map_err(|_| "HISTORY_UNAVAILABLE")).transpose()?;
+        let mut store = state.store.lock().map_err(|_| "HISTORY_UNAVAILABLE")?;
+        let result = if enabled.is_some() || clear { store.configure(enabled, clear) } else { store.list() }?;
+        drop(store);
+        if clear { listening_history::clear_activity(&app)?; }
+        Ok(result)
     }).await.map_err(|_| "HISTORY_UNAVAILABLE".to_string())?
+}
+#[tauri::command]
+async fn listening_activity(app: AppHandle, start: u64, end: u64, source: Option<String>) -> Result<listening_history::ActivitySummary, String> {
+    if source.as_deref().is_some_and(|value| !matches!(value, "local" | "plex" | "navidrome")) { return Err("HISTORY_UNAVAILABLE".into()); }
+    tauri::async_runtime::spawn_blocking(move || listening_history::activity_summary(&app, start, end, source.as_deref()))
+        .await.map_err(|_| "HISTORY_UNAVAILABLE".to_string())?
+}
+#[tauri::command]
+async fn listening_event_recent(app: AppHandle, limit: usize) -> Result<Vec<listening_history::HistoryEntry>, String> {
+    if !(1..=1000).contains(&limit) { return Err("HISTORY_UNAVAILABLE".into()); }
+    tauri::async_runtime::spawn_blocking(move || listening_history::recent_events(&app, limit))
+        .await.map_err(|_| "HISTORY_UNAVAILABLE".to_string())?
 }
 #[tauri::command]
 async fn history_plex_navigation(app: AppHandle, id: String,
 ) -> Result<plex::PlexTrackNavigation, String> {
     let locator = {
-        let state = app.state::<listening_history::HistoryState>(); let mut store = state.0.lock().map_err(|_| "HISTORY_UNAVAILABLE")?;
+        let state = app.state::<listening_history::HistoryState>(); let mut store = state.store.lock().map_err(|_| "HISTORY_UNAVAILABLE")?;
         store.list()?.entries.into_iter().find(|entry| entry.id == id).and_then(|entry| entry.track.media_locator).ok_or("HISTORY_UNAVAILABLE")?
     };
     let client = app.state::<PlexState>().0
         .lock().map_err(|_| "HISTORY_UNAVAILABLE")?.clone();
     let navigation = client.resolve_track_navigation(&locator).await?;
-    { let state = app.state::<listening_history::HistoryState>(); let mut store = state.0.lock().map_err(|_| "HISTORY_UNAVAILABLE")?;
+    { let state = app.state::<listening_history::HistoryState>(); let mut store = state.store.lock().map_err(|_| "HISTORY_UNAVAILABLE")?;
       if !store.list()?.entries.iter().any(|entry| entry.id == id && entry.track.media_locator.as_ref() == Some(&locator)) { return Err("HISTORY_UNAVAILABLE".into()); } }
     let MediaLocator::Plex { server_id, .. } = &locator else { return Err("HISTORY_UNAVAILABLE".into()); };
     if !app.state::<PlexState>().0
@@ -5862,12 +6011,14 @@ async fn play_tracks(
     app: AppHandle,
     tracks: Vec<TrackMetadata>,
     start_index: usize,
+    explicit_selection: Option<bool>,
     intent: Option<String>,
     transactions: State<'_, ConfigTransactionState>,
     audio_state: State<'_, AudioState>,
     plex_state: State<'_, PlexState>,
     diagnostic_id: Option<u64>,
-) -> Result<(), String> {
+) -> Result<PlaylistPlaybackResult, String> {
+    let explicit_selection = explicit_selection.unwrap_or(tracks.len() == 1 || start_index > 0);
     #[cfg(target_os = "linux")]
     let has_sacd = tracks.iter().any(|track|
         matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if uri.starts_with("sqlite-sacd://"))
@@ -5876,7 +6027,7 @@ async fn play_tracks(
     let has_sacd = false;
     let mut diagnostic = has_sacd.then(|| diagnostics::DevSpan::ipc("sacd.play_tracks", diagnostic_id));
     let result = play_tracks_impl(
-        app, tracks, start_index, intent, transactions, audio_state, plex_state, diagnostic.as_ref(), None,
+        app, tracks, start_index, explicit_selection, intent, transactions, audio_state, plex_state, diagnostic.as_ref(), None,
     ).await;
     if let Some(diagnostic) = diagnostic.as_mut() { diagnostic.result(&result); }
     result
@@ -5886,13 +6037,14 @@ async fn play_tracks_impl<'a>(
     app: AppHandle,
     mut tracks: Vec<TrackMetadata>,
     start_index: usize,
+    explicit_selection: bool,
     intent: Option<String>,
     transactions: State<'a, ConfigTransactionState>,
     audio_state: State<'a, AudioState>,
     plex_state: State<'a, PlexState>,
     diagnostic: Option<&diagnostics::DevSpan>,
     remote_guard: Option<remote::Guard>,
-) -> Result<(), String> {
+) -> Result<PlaylistPlaybackResult, String> {
     if remote_guard.as_ref().is_some_and(|current| !current()) { return Err("REMOTE_CHANGED".into()); }
     sacd_diagnostic_phase(diagnostic, "intent.admission");
     let token = admit_or_validate_playback(&audio_state.0, &transactions, intent)?;
@@ -5909,24 +6061,33 @@ async fn play_tracks_impl<'a>(
     let sqlite_library = app.state::<SqliteLibraryState>().clone();
     let configured_roots = app.state::<ConfigState>().0
         .lock().map_err(|_| "LOCAL_PLAYBACK_UNAVAILABLE")?.local_folders.clone();
+    sacd_diagnostic_phase(diagnostic, "media.resolve");
+    let resolved = resolve_playback_selection(tracks, start_index, explicit_selection, &plex_client, &sqlite_library, &configured_roots).await;
+    // Supersession/revocation wins even over a resolver error.
+    { let audio = audio_state.0.lock().map_err(|_| "Playback unavailable")?;
+      if remote_guard.as_ref().is_some_and(|current| !current()) { return Err("REMOTE_CHANGED".into()); }
+      initial_playback_context(&transactions, Some(&token))?; audio.validate_playback_intent(&token)?; }
+    let mut prepared = resolved?;
+    let skipped_count = prepared.skipped_count;
+    tracks = std::mem::take(&mut prepared.tracks);
+    let mut uris = std::mem::take(&mut prepared.playback_uris);
+    let start_index = prepared.start_index;
     #[cfg(target_os = "linux")]
     let sacd_session = prepare_sacd_playback_session(&app, &tracks, &sqlite_library, &token, diagnostic).await?;
     #[cfg(target_os = "linux")]
     sacd_diagnostic_phase(diagnostic, "sacd.transport_install");
     #[cfg(target_os = "linux")]
     install_sacd_transport_uris(&mut tracks, sacd_session.as_ref())?;
+    #[cfg(target_os = "linux")]
+    for (track, uri) in tracks.iter().zip(&mut uris) {
+        if matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if SqliteLibraryState::is_sqlite_sacd_locator(uri)) {
+            *uri = track.uri.clone();
+        }
+    }
     #[cfg(not(target_os = "linux"))]
     if tracks.iter().any(|track| matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if uri.starts_with("sqlite-sacd://"))) {
         return Err("SACD_PLAYBACK_REQUIRES_LINUX".into());
     }
-    sacd_diagnostic_phase(diagnostic, "media.resolve");
-    let resolved = resolve_playback_uris(&tracks, &plex_client, Some(&sqlite_library), &configured_roots,
-    ).await;
-    // Supersession/revocation wins even over a resolver error.
-    { let audio = audio_state.0.lock().map_err(|_| "Playback unavailable")?;
-      if remote_guard.as_ref().is_some_and(|current| !current()) { return Err("REMOTE_CHANGED".into()); }
-      initial_playback_context(&transactions, Some(&token))?; audio.validate_playback_intent(&token)?; }
-    let uris = resolved?;
     sacd_diagnostic_phase(diagnostic, "media.revalidate");
     revalidate_sqlite_playback_bindings(&tracks, &uris, &sqlite_library, &configured_roots)?;
     sacd_diagnostic_phase(diagnostic, "source.generation");
@@ -5942,6 +6103,7 @@ async fn play_tracks_impl<'a>(
     }
     let effect = if initial { InitialPlaybackEffect::VerifiedMedia(uris.clone()) } else { InitialPlaybackEffect::Queue };
     sacd_diagnostic_phase(diagnostic, "mpd.queue_submit");
+    wait_for_queue_replacement_admission(app.clone(), &token, context.clone(), remote_guard.clone()).await?;
     finish_playback_effect(&audio_state.0, &transactions, &token, effect,
         |audio| {
             if remote_guard.as_ref().is_some_and(|current| !current()) { return Err("REMOTE_CHANGED".into()); }
@@ -5950,12 +6112,58 @@ async fn play_tracks_impl<'a>(
                 revalidate_sqlite_playback_bindings(&tracks, &uris, &sqlite_library, &configured_roots,
             )?;
                 navidrome::with_bound_tracks(tracks, |tracks| {
-                audio.play_tracks(tracks, uris, start_index)})
+                    let play = || audio.play_tracks(tracks, uris, start_index);
+                    if let Some(current) = remote_guard.as_ref() {
+                        remote::authorized_effect(current, play)
+                    } else {
+                        play()
+                    }
+                })
             });
             #[cfg(target_os = "linux")]
             publish_sacd_queue_resource(audio, sacd_session.as_ref(), &result);
             result
-        })
+        })?;
+    Ok(PlaylistPlaybackResult { skipped_count })
+}
+
+pub(crate) async fn wait_for_queue_replacement_admission(
+    app: AppHandle,
+    token: &str,
+    context: Option<Arc<initial_plex_playback::Session>>,
+    remote_guard: Option<remote::Guard>,
+) -> Result<(), String> {
+    let token = token.to_owned();
+    let (socket, gate, owner) = {
+        let audio = app.state::<AudioState>();
+        let audio = audio.0.lock().map_err(|_| "Playback unavailable")?;
+        audio.validate_playback_intent(&token)?;
+        audio.queue_replacement_admission_target()?
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let admission_app = app.clone();
+        let admission_context = context;
+        let admission_remote = remote_guard;
+        AudioEngine::wait_for_queue_replacement_admission(
+            &socket, &gate, owner, crate::audio::MPD_QUEUE_ADMISSION_BUDGET, || {
+                if admission_remote.as_ref().is_some_and(|current| !current()) { return Err("REMOTE_CHANGED".into()); }
+                let transactions = admission_app.state::<ConfigTransactionState>();
+                let current_context = initial_playback_context(&transactions, Some(&token))?;
+                if admission_context.as_ref().is_some_and(|session| !session.is_current()) {
+                    return Err("PLAYBACK_SUPERSEDED".into());
+                }
+                let same_context = match (&admission_context, &current_context) {
+                    (None, None) => true,
+                    (Some(expected), Some(current)) => Arc::ptr_eq(expected, &current),
+                    _ => false,
+                };
+                if !same_context { return Err("PLAYBACK_SUPERSEDED".into()); }
+                admission_app.state::<AudioState>().0.lock()
+                    .map_err(|_| "Playback unavailable".to_string())?
+                    .validate_playback_intent(&token)
+            },
+        )
+    }).await.map_err(|_| "MPD_QUEUE_OBSERVATION_UNAVAILABLE".to_string())?
 }
 
 /// Resolve the album through the same SQLite catalog for play, queue and playlist selection.
@@ -5989,6 +6197,7 @@ pub(crate) async fn remote_play_tracks(
     app: AppHandle,
     tracks: Vec<TrackMetadata>,
     index: usize,
+    explicit_selection: bool,
     current: remote::Guard,
 ) -> Result<(), String> {
     if tracks.is_empty() || tracks.len() > 500 || index >= tracks.len() || !current() {
@@ -5997,17 +6206,19 @@ pub(crate) async fn remote_play_tracks(
     let transactions = app.state::<ConfigTransactionState>();
     let audio_state = app.state::<AudioState>();
     let plex_state = app.state::<PlexState>();
+    let explicit_selection = explicit_selection || tracks.len() == 1 || index > 0;
     play_tracks_impl(
         app.clone(),
         tracks,
         index,
+        explicit_selection,
         None,
         transactions,
         audio_state,
         plex_state,
         None,
         Some(current),
-    ).await
+    ).await.map(|_| ())
 }
 
 #[tauri::command]
@@ -6064,21 +6275,64 @@ fn set_shared_mute(muted:bool,token:String,sup_state:State<SupervisorState>,audi
 }
 fn apply_shared_mute(supervisor: &mut MpdSupervisor, audio: &AudioEngine, muted: bool, token: &str,
 ) -> Result<(), String> {
+    apply_shared_mute_checked(supervisor, audio, muted, token, None)
+}
+
+fn apply_shared_mute_checked(
+    supervisor: &mut MpdSupervisor,
+    audio: &AudioEngine,
+    muted: bool,
+    token: &str,
+    remote_current: Option<&(dyn Fn() -> bool + Send + Sync)>,
+) -> Result<(), String> {
+    let check = || {
+        if remote_current.is_some_and(|current| !current()) {
+            Err("REMOTE_CHANGED".to_string())
+        } else {
+            Ok(())
+        }
+    };
+    let validate = |context: &str| -> Result<(), String> {
+        check()?;
+        validate_shared_mute_context(token, context, remote_current.is_some())
+    };
+
+    check()?;
     let base=supervisor.shared_mute_context().ok_or("SHARED_MUTE_CONTEXT_CHANGED")?;
     if supervisor.volume_backend()==VolumeBackend::PipeWire {
         let target=shared_volume::read_target()?;
         let context=format!("{}:{}",base,target.token());
         let actual=shared_volume::read_target_volume(&target)?;
-        let action=supervisor.shared_mute.plan(token,&context,actual.value,actual.muted,true,muted,
-        )?;
-        shared_volume::apply_mute_action(&target,action)
+        validate(&context)?;
+        let action = supervisor.shared_mute.plan(&context, &context, actual.value, actual.muted, true, muted)?;
+        if remote_current.is_some() {
+            shared_volume::apply_mute_action_guarded(&target, action, check)
+        } else {
+            shared_volume::apply_mute_action(&target, action)
+        }
     } else {
         let value=audio.observed_software_volume()?;
-        let action=supervisor.shared_mute.plan(token,&base,value,value==0,false,muted)?;
-        match action {shared_mute::Action::None=>Ok(()),shared_mute::Action::Volume(value)=>audio.set_volume(value),_=>Err("SHARED_MUTE_CONTEXT_CHANGED".into()),
+        validate(&base)?;
+        let action = supervisor.shared_mute.plan(&base, &base, value, value == 0, false, muted)?;
+        match action {
+            shared_mute::Action::None => Ok(()),
+            shared_mute::Action::Volume(value) => {
+                check()?;
+                audio.set_volume(value)
+            }
+            _ => Err("SHARED_MUTE_CONTEXT_CHANGED".into()),
         }
     }
 }
+fn validate_shared_mute_context(token: &str, context: &str, remote: bool) -> Result<(), String> {
+    let valid = if remote {
+        remote_bridge::shared_mute_context(context) == token
+    } else {
+        context == token
+    };
+    if valid { Ok(()) } else { Err("SHARED_MUTE_CONTEXT_CHANGED".into()) }
+}
+
 fn with_initial_volume<T>(audio: &Mutex<AudioEngine>, transactions: &ConfigTransactionState,
     apply: impl FnOnce(&mut AudioEngine) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -7254,26 +7508,45 @@ async fn play_playlist(
     app: AppHandle,
     playlist_id: String,
     intent: Option<String>,
-    transactions: State<'_, ConfigTransactionState>,
     start_item_id: Option<String>,
     shuffle: Option<bool>,
     playlist_state: State<'_, PlaylistState>,
-    audio_state: State<'_, AudioState>,
-    plex_state: State<'_, PlexState>,
-    sqlite_library: State<'_, SqliteLibraryState>,
 ) -> Result<PlaylistPlaybackResult, String> {
+    play_saved_playlist(&app, intent, start_item_id, shuffle == Some(true), None, || {
+        playlist_state.0.lock()
+            .map_err(|_| "O estado das playlists está indisponível.".to_string())?
+            .get(&playlist_id)
+    }).await
+}
+
+async fn play_saved_playlist(
+    app: &AppHandle,
+    intent: Option<String>,
+    start_item_id: Option<String>,
+    shuffle: bool,
+    remote_guard: Option<remote::Guard>,
+    load_playlist: impl FnOnce() -> Result<Playlist, String>,
+) -> Result<PlaylistPlaybackResult, String> {
+    let transactions = app.state::<ConfigTransactionState>();
+    let audio_state = app.state::<AudioState>();
+    let plex_state = app.state::<PlexState>();
+    let sqlite_library = app.state::<SqliteLibraryState>();
+    let check_remote = || {
+        if remote_guard.as_ref().is_some_and(|current| !current()) {
+            Err("REMOTE_CHANGED".to_string())
+        } else {
+            Ok(())
+        }
+    };
+    check_remote()?;
     let configured_roots = app.state::<ConfigState>().0
         .lock()
         .map_err(|_| "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED")?.local_folders.clone();
-    let token = admit_or_validate_playback(&audio_state.0, &transactions, intent)?;
-    if shuffle == Some(true) && start_item_id.is_some() {
+    let token = admit_or_validate_playback_checked(&audio_state.0, &transactions, intent, |_| check_remote())?;
+    if shuffle && start_item_id.is_some() {
         return Err("Não é possível combinar embaralhamento com início em uma faixa.".into());
     }
-    let mut playlist = playlist_state
-        .0
-        .lock()
-        .map_err(|_| "O estado das playlists está indisponível.".to_string())?
-        .get(&playlist_id)?;
+    let mut playlist = load_playlist()?;
     let plex_client = plex_state
         .0
         .lock()
@@ -7287,14 +7560,18 @@ async fn play_playlist(
     ,
         }).collect::<Vec<_>>();
     if context.as_ref().is_some_and(|scope| !scope.accepts_tracks(&reference_tracks, &plex_client)) { return Err(initial_plex_playback::WAIT.into()); }
-    if music_sources::navidrome() && playlist.items.iter().any(|t|matches!(t.media_locator,MediaLocator::Navidrome{..})) { let _ = navidrome::navidrome_status(app.clone()).await; }
+    if music_sources::navidrome() && playlist.items.iter().any(|t|matches!(t.media_locator,MediaLocator::Navidrome{..})) { navidrome::navidrome_status(app.clone()).await?; }
     let mut resolved_uris = Vec::with_capacity(playlist.items.len());
     for item in &mut playlist.items {
-        if music_sources::require_locator(&item.media_locator).is_err() { resolved_uris.push(None); continue; }
+        check_remote()?;
+        music_sources::require_locator(&item.media_locator)?;
         let uri = match &item.media_locator {
             MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } => None,
             MediaLocator::Navidrome { .. } => {
-                match navidrome::resolve_saved(&item.media_locator).await { Ok((uri, locator)) => { item.media_locator=locator; Some((uri,None)) }Err(_) => None ,
+                match navidrome::resolve_saved(&item.media_locator).await {
+                    Ok((uri, locator)) => { item.media_locator=locator; Some((uri,None)) },
+                    Err(error) if is_individual_media_unavailable(&error) => None,
+                    Err(error) => return Err(error),
                 }
             }
             MediaLocator::Local { uri } => {
@@ -7302,20 +7579,24 @@ async fn play_playlist(
                     let stereo = sonante_sqlite_catalog::SacdTrackLocator::parse(uri)
                         .is_ok_and(|locator| {
                             locator.area_slot == sonante_sqlite_catalog::SacdAreaSlot::Stereo});
-                    match stereo && sqlite_library.verify_sacd_playback_locator(uri).is_ok() {
-                        true => Some((String::new(), None)),
-                        false => {
-                            eprintln!("[Playlist] SACD item {} is unavailable or not stereo-playable.", item.id);
-                            None
+                    if !stereo {
+                        eprintln!("[Playlist] SACD item {} is not stereo-playable.", item.id);
+                        None
+                    } else {
+                        match sqlite_library.verify_sacd_playback_locator(uri) {
+                            Ok(_) => Some((String::new(), None)),
+                            Err(error) if is_individual_media_unavailable(&error) => None,
+                            Err(error) => return Err(error),
                         }
                     }
                 } else if SqliteLibraryState::is_sqlite_track_locator(uri) {
                     match sqlite_library.resolve_playback_locator_with_roots(uri, &configured_roots) {
                         Ok(path) => Some((path, None)),
-                        Err(_) => {
+                        Err(error) if is_individual_media_unavailable(&error) => {
                             eprintln!("[Playlist] SQLite item {} is unavailable or no longer current.", item.id);
                             None
                         }
+                        Err(error) => return Err(error),
                     }
                 } else {
                     let exists = audio_state
@@ -7326,9 +7607,9 @@ async fn play_playlist(
                     match exists {
                         Ok(true) => Some((uri.clone(), None)),
                         Ok(false) => None,
-                        Err(_) => {
+                        Err(error) => {
                             eprintln!("[Playlist] Failed to verify local item {} in MPD.", item.id);
-                            None
+                            return Err(error)
                         }
                     }
                 }
@@ -7341,28 +7622,23 @@ async fn play_playlist(
                         match plex_client
                         .resolve_media_locator(&item.media_locator).await {
                         Ok(uri) => Some((uri, artwork)),
-                        Err(_) => {
+                        Err(error) => {
                             eprintln!("[Playlist] Failed to resolve Plex item {}.", item.id);
-                            None
+                            return Err(error)
                         }
                     }}
                     PlexMediaAvailability::Missing => None,
-                    PlexMediaAvailability::Unavailable(_) => {
-                        eprintln!(
-                            "[Playlist] Plex item {} unavailable on this attempt.",
-                            item.id
-                        );
-                        None
-                    }
+                    PlexMediaAvailability::Unavailable(_) => return Err("PLEX_SOURCE_UNAVAILABLE".into()),
                 }
             }
         };
         resolved_uris.push(uri);
     }
     { let audio = audio_state.0.lock().map_err(|_| "Playback unavailable")?;
+      check_remote()?;
       initial_playback_context(&transactions, Some(&token))?; audio.validate_playback_intent(&token)?; }
     let mut prepared = prepare_playlist_playback(&playlist, resolved_uris, start_item_id.as_deref())?;
-    if shuffle == Some(true) && prepared.tracks.len() > 1 {
+    if shuffle && prepared.tracks.len() > 1 {
         let mut source = std::fs::File::open("/dev/urandom")
             .map_err(|error| format!("Falha ao obter aleatoriedade para a playlist: {error}"))?;
         shuffle_prepared_playlist_playback(&mut prepared, |upper| {
@@ -7370,7 +7646,7 @@ async fn play_playlist(
     }
     #[cfg(target_os = "linux")]
     let sacd_session = {
-        let session = prepare_sacd_playback_session(&app, &prepared.tracks, &sqlite_library, &token, None).await?;
+        let session = prepare_sacd_playback_session(app, &prepared.tracks, &sqlite_library, &token, None).await?;
         install_sacd_transport_uris(&mut prepared.tracks, session.as_ref())?;
         for (track, uri) in prepared.tracks.iter().zip(&mut prepared.playback_uris) {
             if matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if SqliteLibraryState::is_sqlite_sacd_locator(uri)) {
@@ -7389,15 +7665,19 @@ async fn play_playlist(
     }
     let effect = if initial { InitialPlaybackEffect::VerifiedMedia(prepared.playback_uris.clone()) } else { InitialPlaybackEffect::Queue };
     let source_generations = sqlite_library.playback_source_generations(&prepared.tracks)?;
+    wait_for_queue_replacement_admission(app.clone(), &token, context.clone(), remote_guard.clone()).await?;
     finish_playback_effect(&audio_state.0, &transactions, &token, effect,
         |audio| {
+            check_remote()?;
             #[cfg(target_os = "linux")]
             if sacd_session.is_some() { audio.ensure_queue_media_capacity(true)?; }
             sqlite_library.with_playback_generation_guard(&source_generations, || {
                 revalidate_sqlite_playback_bindings(&prepared.tracks, &prepared.playback_uris, &sqlite_library, &configured_roots,
             )?;
                 let result = navidrome::with_bound_tracks(prepared.tracks, |tracks| {
-                audio.play_tracks(tracks, prepared.playback_uris, prepared.start_index)});
+                    check_remote()?;
+                    audio.play_tracks(tracks, prepared.playback_uris, prepared.start_index)
+                });
                 #[cfg(target_os = "linux")]
                 publish_sacd_queue_resource(audio, sacd_session.as_ref(), &result);
                 result
@@ -10062,7 +10342,7 @@ pub fn run() {
         Ok(config)
     });
     let resume_initial = matches!(&pending_config, Ok(Some(_)));
-    let (initial_config, config_valid) = match pending_config.and_then(|pending| match pending {
+    let (mut initial_config, config_valid) = match pending_config.and_then(|pending| match pending {
         Some(config) => Ok(config),
         None => managed_save_intent::guard_startup(
         &MpdSupervisor::sonante_config_dir(),
@@ -10083,6 +10363,14 @@ pub fn run() {
             (AppConfig::default(), false)
         }
     };
+
+    if config_valid && !resume_initial {
+        match portable_backup::startup_restore(&MpdSupervisor::sonante_config_dir(), &sqlite_library, &mut initial_config) {
+            Ok(_) => {}
+            Err(error) if error == "BACKUP_RESTORE_RECOVERY_REQUIRED" => panic!("backup restoration recovery must complete before Sonante can open this profile"),
+            Err(error) => eprintln!("[Backup] {}", crate::diagnostics::error_summary(&error)),
+        }
+    }
 
     music_sources::install(&initial_config);
     if config_valid { local_diagnostics::record(local_diagnostics::Stage::StartupConfig, config_clock.elapsed(), None,
@@ -10247,8 +10535,7 @@ pub fn run() {
         .manage(LocalWatcherState::new())
         .manage(index_coverage::State::default())
         .manage(shared_dsp::State::new())
-        .manage(listening_history::HistoryState(std::sync::Mutex::new(listening_history::HistoryStore::default(),
-        )))
+        .manage(listening_history::HistoryState::default())
         .manage(radio::State::default())
         .manage(sleep_timer::State::default())
         .manage(scrobbling::State::default())
@@ -10297,6 +10584,8 @@ pub fn run() {
             enqueue_tracks,
             get_queue_edit_snapshot,
             listening_history,
+            listening_activity,
+            listening_event_recent,
             navidrome::navidrome_status,
             navidrome::navidrome_configuration,
             navidrome::navidrome_search,

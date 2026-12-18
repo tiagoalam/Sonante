@@ -181,15 +181,16 @@ function translationCollector(tree, file, keys, mixSaveKeys) {
       assert.ok(imported, `${file}: muteLabel must bind to its inspected producer`);
       muteLabelKeys(muteLabelProducer).forEach(key => keys.add(key));
     }
-    else if (["components/PlayerBar.tsx", "components/NowPlayingPresentation.tsx"].includes(file)
-      && ts.isPropertyAccessExpression(node) && node.getText(tree) === "playbackNoticeView.key") {
+    else if (["App.tsx", "components/PlayerBar.tsx", "components/NowPlayingPresentation.tsx"].includes(file)
+      && ts.isPropertyAccessExpression(node)
+      && node.getText(tree) === (file === "App.tsx" ? "applianceBusyNotice.key" : "playbackNoticeView.key")) {
       const imported = tree.statements.some(statement => ts.isImportDeclaration(statement)
-        && statement.moduleSpecifier.text === "../utils/playbackNoticePresentation"
+        && statement.moduleSpecifier.text === (file === "App.tsx" ? "./utils/playbackNoticePresentation" : "../utils/playbackNoticePresentation")
         && statement.importClause?.namedBindings && ts.isNamedImports(statement.importClause.namedBindings)
         && statement.importClause.namedBindings.elements.some(item => item.name.text === "playbackNoticePresentation"
           && (item.propertyName?.text ?? item.name.text) === "playbackNoticePresentation"));
       assert.ok(imported, `${file}: playback notice keys must bind to their inspected producer`);
-      ["player.directDeviceUnavailable", "player.directDeviceUnavailableNamed", "navidrome.streamError", "radio.directError",
+      ["player.directDeviceBusy", "player.directDeviceBusyNamed", "player.directDeviceUnavailable", "player.directDeviceUnavailableNamed", "navidrome.streamError", "radio.directError",
         ...Object.keys(catalogs.en).filter(key => key.startsWith("player.playbackError."))].forEach(key => keys.add(key));
     }
     else if (["components/LocalBrowserView.tsx", "components/LocalCatalogReadError.tsx"].includes(file) && ts.isCallExpression(node)

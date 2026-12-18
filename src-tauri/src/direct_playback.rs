@@ -7,7 +7,7 @@ const NOT_ADMITTED:&str="DIRECT_PLAY_NOT_ADMITTED:";
 #[derive(Clone)]
 struct Owned {pid:u32,session:Arc<Session>,context:DirectVolumeChoice}
 #[derive(Default)]
-struct Binding {available:bool,direct:bool,owned:Option<Owned>,committed:Option<DirectVolumeChoice>}
+struct Binding {instance_generation:u64,pid:Option<u32>,available:bool,direct:bool,owned:Option<Owned>,committed:Option<DirectVolumeChoice>}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StartupPlayback { Ready, Restoring, RecoveryRequired }
@@ -54,6 +54,7 @@ impl Gate {
     }
     pub(crate) fn bind(&self,cfg:&AppConfig,pid:u32,session:Option<Arc<Session>>) {
         let mut b=self.binding.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        b.instance_generation=b.instance_generation.wrapping_add(1);b.pid=Some(pid);
         b.available=true;b.direct=cfg.direct_context().is_some();
         b.owned=session.zip(cfg.direct_context()).map(|(session,context)|Owned{pid,session,context});
     }
@@ -62,11 +63,43 @@ impl Gate {
     /// an ALSA Direct route.
     pub(crate) fn bind_null_output_test(&self) {
         let mut b=self.binding.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        b.instance_generation=b.instance_generation.wrapping_add(1);b.pid=None;
         b.available=true;b.direct=false;b.owned=None;
     }
-    pub(crate) fn set_available(&self,value:bool){self.binding.write().unwrap_or_else(std::sync::PoisonError::into_inner).available=value;}
+    pub(crate) fn set_available(&self, value: bool) {
+        let mut binding = self.binding.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        binding.available = value;
+    }
+
+    pub(crate) fn queue_reconciliation_owner(&self) -> Option<(u32, u64)> {
+        let binding = self.binding.read().ok()?;
+        if !binding.available || self.operations.shutdown_requested() {
+            return None;
+        }
+        Some((binding.pid?, binding.instance_generation))
+    }
+
+    /// A previously admitted queue write may finish after a health poll marks
+    /// this same managed MPD unavailable. Keep that result eligible for
+    /// authenticated read-only confirmation while requiring the binding itself
+    /// (which changes on process/route rebind or clear) and its session to live.
+    /// `queue_reconciliation_owner` remains the admission check for new writes.
+    pub(crate) fn queue_reconciliation_owner_is_current(&self, owner: (u32, u64)) -> bool {
+        if self.operations.shutdown_requested() { return false; }
+        let Ok(binding) = self.binding.read() else { return false; };
+        if binding.pid != Some(owner.0) || binding.instance_generation != owner.1 {
+            return false;
+        }
+        if !binding.direct { return true; }
+        binding.owned.as_ref().is_some_and(|owned| {
+            owned.pid == owner.0
+                && binding.committed.as_ref() == Some(&owned.context)
+                && owned.session.check_active().is_ok()
+        })
+    }
     pub(crate) fn clear(&self) {
         let mut b=self.binding.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        b.instance_generation=b.instance_generation.wrapping_add(1);b.pid=None;
         b.available=false;b.owned=None;
     }
     pub(crate) fn commit_choice(&self,cfg:&AppConfig) {
@@ -153,8 +186,10 @@ impl Gate {
     }
 
 }
-pub(crate) fn is_admission_refusal(error:&str)->bool{error.starts_with(NOT_ADMITTED)
-    || matches!(error, "EQ_RESTORE_REQUIRED" | "PLAYBACK_STARTUP_PENDING" | "PLAYBACK_STARTUP_RECOVERY_REQUIRED")
+pub(crate) fn is_admission_refusal(error:&str)->bool{
+    error.starts_with(NOT_ADMITTED)
+        || error.starts_with("MPD_QUEUE_OBSERVATION_")
+        || matches!(error, "EQ_RESTORE_REQUIRED" | "PLAYBACK_STARTUP_PENDING" | "PLAYBACK_STARTUP_RECOVERY_REQUIRED")
 }
 fn may_start(command:&str)->bool {
     command.lines().any(|line|matches!(line.split_whitespace().next(),Some("play"|"playid"|"next"|"previous"|"seek"|"seekid"|"seekcur"))||line=="pause 0"||line=="pause")
@@ -187,7 +222,8 @@ mod tests {
  fn eq_restore_gate_blocks_user_transport_until_explicit_recovery() {
   let (g,_,mut mpd,_)=fixture(true,false);
   g.set_eq_restore_required(true);
-  for command in ["play", "play 0", "next", "previous", "seekcur 2", "pause 0", "pause"] {
+  for command in ["play", "play 0", "next", "previous", "seekcur 2", "pause 0", "pause",
+                  "command_list_begin\nclearerror\npause 0\ncommand_list_end"] {
    assert_eq!(g.send_with(command,|_,cmd|mpd.io(cmd)).unwrap_err(), "EQ_RESTORE_REQUIRED", "{command}");
   }
   for command in ["status", "pause 1", "stop"] {
@@ -302,6 +338,33 @@ mod tests {
  }
  #[test]fn unavailable_health_does_not_allow_gain_until_same_owned_route_is_available(){
   let(g,_,mut m,_)=fixture(true,false);g.set_available(false);assert!(g.send_with("play",|_,c|m.io(c)).is_err());assert!(m.commands.is_empty());g.set_available(true);g.send_with("play",|_,c|m.io(c)).unwrap();assert_eq!(m.volume,100);
+ }
+ #[test]
+ fn queue_confirmation_owner_survives_health_flap_but_not_rebind_revocation_or_shutdown() {
+  let (gate, session, _, config) = fixture(true, false);
+  let owner = gate.queue_reconciliation_owner().unwrap();
+  gate.set_available(false);
+  assert!(gate.queue_reconciliation_owner().is_none(), "unavailable health blocks new queue operations");
+  assert!(gate.queue_reconciliation_owner_is_current(owner), "the admitted owner survives a health-only transition");
+  gate.set_available(true);
+  assert!(gate.queue_reconciliation_owner_is_current(owner));
+
+  let mut next_route = config.clone();
+  next_route.alsa_device = "hw:CARD=Replacement,DEV=0".into();
+  gate.commit_choice(&next_route);
+  gate.bind(&next_route, owner.0, Some(session.clone()));
+  assert!(!gate.queue_reconciliation_owner_is_current(owner), "same PID with a new binding/route is a different owner");
+
+  let rebound = gate.queue_reconciliation_owner().unwrap();
+  session.invalidate();
+  assert!(!gate.queue_reconciliation_owner_is_current(rebound), "revoked Direct session cannot confirm");
+  gate.clear();
+  assert!(!gate.queue_reconciliation_owner_is_current(rebound), "cleared binding cannot confirm");
+
+  let (gate, _, _, _) = fixture(true, false);
+  let owner = gate.queue_reconciliation_owner().unwrap();
+  gate.operations.request_shutdown(|| {});
+  assert!(!gate.queue_reconciliation_owner_is_current(owner), "shutdown revokes confirmation");
  }
  #[test]fn save_shutdown_and_stale_owned_session_fence_gain_and_play(){
   let(g,s,mut m,_)=fixture(true,false);let permit=g.operations.try_begin_background().unwrap();assert!(g.send_with("play",|_,c|m.io(c)).is_err());drop(permit);assert!(m.commands.is_empty());

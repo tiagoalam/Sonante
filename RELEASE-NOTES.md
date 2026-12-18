@@ -1,23 +1,30 @@
-# Sonante 0.8.3
+# Sonante 0.8.5
 
-- **Remote:** Find Sonante players by name, customize Home shortcuts, and change the Appliance display independently of browsing.
-- **Equalizer:** Select presets, edit parametric filters, apply changes during playback, and compare reference and equalized sound from Remote.
-- **DSD:** The Equalizer now converts native DSD input to PCM automatically. Direct and Shared retain their own route policies.
-- **Appliance:** Read synchronized or plain lyrics in a dedicated layout, with larger text on landscape screens.
-- **Startup:** The player waits longer for MPD to become available and reconciles the saved queue without starting playback automatically.
-- **Settings:** Desktop and Appliance remain available. The Simple and Full settings have been retired, and network services retain individual controls.
+Sonante 0.8.5 brings together the public 0.8.3 release line and improvements developed during the internal 0.8.4 cycle.
 
-## Linux downloads
+## Playback and collection
 
-| Target | Installer |
+- More reliable playback and queue handling, including recovery from ambiguous MPD confirmations through read-only queue observations.
+- Better performance with long playlists and clearer handling of unavailable tracks. Multi-track actions continue with available entries; selecting a single unavailable track reports the issue.
+- More consistent Local library browsing and availability-aware collection actions.
+- Improved Explore and Recent experiences, supported by persistent playback events.
+
+## Interfaces and instruments
+
+- Improved VU and spectrum instruments and presentation.
+- More independent Appliance presentation and navigation.
+- Choose Desktop or Appliance in the first-run wizard.
+- Remote improvements for browsing, playlists, queue and playback controls. Sonante Remote for Android remains version 0.1.0 and is distributed separately.
+
+## Linux packages
+
+| Target | Package |
 |---|---|
-| deb-amd64 | `sonante_0.8.3-1_amd64.deb` |
-| deb-arm64 | `sonante_0.8.3-1_arm64.deb` |
-| arch-x86_64 | `sonante-0.8.3-1-x86_64.pkg.tar.zst` |
-| rpm-x86_64 | `sonante-0.8.3-1.x86_64.rpm` |
+| Ubuntu 22.04+ / Linux Mint · x86_64 | `sonante_0.8.5-1_amd64.deb` |
+| Debian 13 · ARM64 | `sonante_0.8.5-1_arm64.deb` |
+| Fedora 44 · x86_64 | `sonante-0.8.5-1.x86_64.rpm` |
+| Arch / Manjaro / CachyOS · x86_64 | `sonante-0.8.5-1-x86_64.pkg.tar.zst` |
 
-Close Sonante before upgrading. Use `sudo apt install ./<package>.deb` on Debian
-or Ubuntu, `sudo pacman -U ./<package>.pkg.tar.zst` on Arch, or
-`sudo dnf install ./<package>.rpm` on Fedora. The Equalizer requires PipeWire
-and an available stereo output. Check your download against `SHA256SUMS.txt`.
-See `BUILD-PROVENANCE.md` for build and installation evidence.
+Verify downloads with `sha256sum -c SHA256SUMS.txt`. Close Sonante before upgrading. See the [Linux guide](../../LINUX_GUIDE.md) for installation details and the [public build and package provenance](BUILD-PROVENANCE.md).
+
+Automated package installation checks passed in independent target images. These checks do not represent physical ARM64 audio qualification or a bit-perfect certification. Output behavior depends on the selected route, runtime, hardware and configuration.

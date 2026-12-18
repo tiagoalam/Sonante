@@ -12,6 +12,7 @@ import * as musicSources from "./musicSources.ts";
 import * as audioExperience from "./audioExperience.ts";
 import * as appBootstrap from "./appBootstrap.ts";
 import * as favoriteArtwork from "./favoriteArtwork.ts";
+import * as albumCarousel from "./applianceAlbumCarousel.ts";
 
 const resource = language => JSON.parse(readFileSync(new URL("../locales/" + language + ".json", import.meta.url), "utf8"));
 const source = readFileSync(new URL("../components/appliance/ApplianceHome.tsx", import.meta.url), "utf8");
@@ -40,6 +41,7 @@ async function fixture(language = "pt-BR", hooks = React, options = {}) {
     "../../utils/usePlaybackAttempt": { usePlaybackAttempt: () => ({ failure: null, run: work => { actions.playback = Promise.resolve(work({})); return actions.playback; } }) },
     "../../utils/applianceHome": applianceHome,
     "../../utils/favoriteArtwork": favoriteArtwork,
+    "../../utils/applianceAlbumCarousel.ts": albumCarousel,
     "../../utils/musicSources": musicSources,
     "../../utils/playerNavigation": { localAlbumForMedia: (_media, albums) => albums.find(album => album.discs.some(disc => disc.folder_path === _media.uri.split("/").slice(0, -1).join("/"))) ?? null },
     "../../utils/queueAlbumLoader": {
@@ -76,7 +78,7 @@ async function fixture(language = "pt-BR", hooks = React, options = {}) {
   });
   const props = {
     config: { first_run: false, audio_output_type: "pipewire", alsa_device: "hw:CARD=USB,DEV=0", sources: { local: true, plex: true, navidrome: true }, local_folders: [], online_artwork_enabled: false },
-    localAlbums: [], localReady: true, sqliteBacked: false, onlineArtworkEnabled: false,
+    localAlbums: [], localReady: true, localCatalogError: false, sqliteBacked: false, onlineArtworkEnabled: false,
     isLibraryUpdating: false, isPlaybackAvailable: true, selectedOutputName: "FIIO K17 — DAC (hw:CARD=USB,DEV=0)",
     playback: { state: "pause", current_media: null, audio_route: null, shared_dsp: null },
     onOpenAlbum() {}, onOpenHeardAlbum() {}, onOpenShortcut(id) { actions.shortcut = id; },
@@ -91,7 +93,7 @@ async function fixture(language = "pt-BR", hooks = React, options = {}) {
 }
 
 async function loadFavoriteAlbums({ favoriteList = [], navidromeFavorites = [], navidromeStatus,
-  favoriteLoad, sources = { local: true, plex: true, navidrome: true }, albums = [], sqliteBacked = true } = {}) {
+  favoriteLoad, includeStatus = false, sources = { local: true, plex: true, navidrome: true }, albums = [], sqliteBacked = true } = {}) {
   const effects = [];
   const state = [];
   let cursor = 0;
@@ -117,7 +119,7 @@ async function loadFavoriteAlbums({ favoriteList = [], navidromeFavorites = [], 
   const stop = effects[2]();
   for (let index = 0; index < 8; index++) await new Promise(resolve => setTimeout(resolve, 0));
   stop?.();
-  return state[2];
+  return includeStatus ? { items: state[2], status: state[6] } : state[2];
 }
 
 test("Home prioritizes the collection and renders the six default appliance shortcuts without claiming an unconfirmed route", async () => {
@@ -278,6 +280,27 @@ test("remote favorites load without selecting Local and retain Plex and Navidrom
   assert.equal(favorites[1].identity, JSON.stringify(["navidrome", "account-1", "nav-7"]));
 });
 
+test("home favorite carousel keeps ten items while View all still opens the complete collection", async () => {
+  const favorites = Array.from({ length: 14 }, (_, index) => ({
+    id: `plex-${index}`, source: "plex", title: `Album ${index}`, artist: "Artist", path_or_key: `plex-${index}`,
+    plex_image: { server_id: "server-1", path: `/thumb/${index}` },
+  }));
+  assert.equal((await loadFavoriteAlbums({ favoriteList: favorites, sources: { local: false, plex: true, navidrome: false } })).length, 10);
+  assert.equal(albumCarousel.APPLIANCE_HOME_ALBUM_LIMIT, 10);
+  assert.deepEqual(albumCarousel.carouselNavigation(0, 400, 400), { overflow: false, start: true, end: true });
+  assert.deepEqual(albumCarousel.carouselNavigation(0, 400, 700), { overflow: true, start: true, end: false });
+  assert.deepEqual(albumCarousel.carouselNavigation(300, 400, 700), { overflow: true, start: false, end: true });
+  assert.equal(albumCarousel.carouselStep(180, 18), 198);
+});
+
+test("recently added home selection keeps the existing order and exposes at most ten albums", () => {
+  const albums = Array.from({ length: 14 }, (_, index) => ({
+    id: String(index), title: `Album ${index}`, added_at: `2026-01-${String(index + 1).padStart(2, "0")}`,
+  }));
+  assert.deepEqual(applianceHome.recentlyAddedLocalAlbums(albums, albumCarousel.APPLIANCE_HOME_ALBUM_LIMIT)
+    .map(album => album.id), ["13", "12", "11", "10", "9", "8", "7", "6", "5", "4"]);
+});
+
 test("Home combines Local, Plex and Navidrome favorites instead of only the selected source", async () => {
   const local = { id: "sqlite:local:1", folder_path: "sqlite-album://local/1", title: "Local", artist: "Artist" };
   const plex = { id: "plex-1", source: "plex", title: "Plex", artist: "Artist", path_or_key: "plex-1",
@@ -410,4 +433,41 @@ test("Navidrome history resolves its portable account/song locator through the a
   assert.equal(resolved.length, 1);
   assert.equal(resolved[0].album.kind, "navidrome");
   assert.equal(resolved[0].album.identity, JSON.stringify(["navidrome", "account-2", "album-7"]));
+});
+
+test("Home compacts sparse shelves and distinguishes empty, loading and failure without reordering albums", async () => {
+  const album = index => ({ id: "fixture-" + index, title: "Album " + index, artist: "Synthetic artist",
+    added_at: `2026-01-${String(index + 1).padStart(2, "0")}`, discs: [] });
+  const shelf = (html, name) => html.match(new RegExp(`<section class="appliance-home-section appliance-home-${name}"[\\s\\S]*?</section>`))?.[0];
+  for (const [favorites, recent, status, localReady, localCatalogError] of [
+    [0, 0, "ready", true, false], [2, 0, "ready", true, false], [0, 2, "ready", true, false],
+    [2, 2, "ready", true, false], [6, 7, "ready", true, false],
+    [0, 0, "loading", false, false], [0, 0, "error", false, true],
+    [2, 2, "error", true, false],
+  ]) {
+    let state = 0;
+    const hooks = { ...React, useState(initial) {
+      const index = state++;
+      const value = index === 2 ? Array.from({length:favorites}, (_, i) => ({
+        kind:"local", album:album(i), identity:"favorite-" + i,
+      })) : index === 6 ? status : typeof initial === "function" ? initial() : initial;
+      return [value, () => {}];
+    }, useEffect() {} };
+    const { render, i18n } = await fixture("en", hooks);
+    const html = render({ localReady, localCatalogError, localAlbums:Array.from({length:recent}, (_, i)=>album(i)) });
+    const fav = shelf(html,"favorites"), latest = shelf(html,"recent");
+    assert.ok(fav && latest);
+    assert.equal(fav.includes('data-home-compact="true"'), favorites === 0);
+    assert.equal(latest.includes('data-home-compact="true"'), recent === 0);
+    assert.equal(fav.includes('data-home-sparse="true"'), favorites > 0 && favorites <= 2);
+    assert.equal(latest.includes('data-home-sparse="true"'), recent > 0 && recent <= 2);
+    if (status !== "ready" || !favorites) assert.ok(fav.includes(i18n.t(`appliance.homeShelves.favorites.${status}`)));
+    if (!recent) assert.ok(latest.includes(i18n.t(`appliance.homeShelves.recent.${status}`)));
+    if (recent) {
+      assert.equal((latest.match(/class="appliance-recent-album"/g) ?? []).length, Math.min(recent,10));
+      assert.ok(latest.indexOf(`Album ${recent - 1}`) < latest.indexOf(`Album ${recent - 2}`));
+    }
+  }
+  const failed = await loadFavoriteAlbums({ includeStatus:true, favoriteLoad:async()=>{throw new Error("fixture");} });
+  assert.deepEqual(failed,{items:[],status:"error"});
 });

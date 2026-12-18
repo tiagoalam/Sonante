@@ -95,6 +95,8 @@ test('initial-index admission refusal performs no MPD playback and retains its a
  }
  assert.deepEqual(calls,Array(6).fill('admit_playback_intent'));
  assert.equal(intents.playbackFailure('FIRST_RUN_CATALOG_INDEXING'),'initialIndexing');
+ assert.equal(intents.playbackFailure('PLAYBACK_SELECTED_TRACK_UNAVAILABLE'),'unavailable');
+ assert.equal(intents.playbackFailure('MPD_QUEUE_OBSERVATION_UNAVAILABLE'),'temporarilyUnavailable');
  assert.equal(intents.playbackFailure('CONFIG_SAVE_BUSY'),'failed');
  assert.equal(intents.playbackFailure('MANAGED_FOLDERS_SAVE_PENDING'),'failed');reset();
 });

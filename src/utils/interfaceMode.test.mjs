@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { INTERFACE_MODE_KEY, isInterfaceMode, readInterfaceMode, saveInterfaceMode } from './interfaceMode.ts';
 
 function storage(initial = null) {
@@ -19,6 +20,15 @@ test('existing users default to Desktop and valid preference persists in the sam
   assert.equal(readInterfaceMode(store), 'appliance');
   saveInterfaceMode('desktop', store);
   assert.equal(readInterfaceMode(store), 'desktop');
+});
+
+test('onboarding applies and persists the selected interface through the existing preference after setup succeeds', () => {
+  const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+  assert.match(app, /onFinish=\{\(newConfig, selectedMode\) => \{\s*saveInterfaceMode\(selectedMode\);\s*setInterfaceMode\(selectedMode\);\s*setConfig\(newConfig\);\s*mainSectionPreference\.finishSetup\(newConfig\);/);
+  assert.match(app, /if \(config && config\.first_run\)[\s\S]*?<WelcomeWizard/);
+  const store = storage();
+  saveInterfaceMode('appliance', store);
+  assert.equal(readInterfaceMode(store), 'appliance', 'the saved choice is available after a fresh app state is created');
 });
 
 test('invalid stored values fail closed to Desktop and invalid writes are ignored', () => {

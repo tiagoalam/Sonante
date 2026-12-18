@@ -157,7 +157,7 @@
 .np-queue-duration { flex: none; margin-left: auto; padding-left: 4px; color: var(--theme-fg-muted,#999); font: 10px ui-monospace,monospace; font-variant-numeric: tabular-nums; }
 
 .np-queue-row .np-queue-track { flex: 1; min-width: 0; }
-.np-queue-row [data-queue-trigger] { margin-right: 5px; }
+.np-queue-row [data-queue-trigger] { flex: none; width: 32px; min-width: 32px; height: 32px; min-height: 32px; margin-right: 5px; padding: 0; display: grid; place-items: center; }
 
 .np-queue-drag { flex-shrink:0; padding:4px 2px; cursor:grab; color:var(--theme-fg-muted,#888); }
 .np-queue-drag:active { cursor:grabbing; }

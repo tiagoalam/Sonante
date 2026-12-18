@@ -63,6 +63,12 @@ export function playbackEnabled(snapshot: RemoteSnapshot | null, connected: bool
   return Boolean(snapshot && connected && snapshot.available && !busy);
 }
 
+export function playCommandEnabled(snapshot: RemoteSnapshot | null, connected: boolean, busy: boolean): boolean {
+  return playbackEnabled(snapshot, connected, busy)
+    || Boolean(connected && !busy && snapshot?.playback_error?.code === "output_busy"
+      && (snapshot.state === "stop" || snapshot.state === "pause") && MEDIA_KEY.test(snapshot.media));
+}
+
 export function volumeEnabled(snapshot: RemoteSnapshot | null, connected: boolean, busy: boolean): boolean {
   return Boolean(playbackEnabled(snapshot, connected, busy) && snapshot?.volume_writable);
 }
@@ -123,6 +129,17 @@ export function makeVolumeCommand(
   return { action: "volume", value };
 }
 
+export function makeSharedMuteCommand(
+  snapshot: RemoteSnapshot | null,
+  connected: boolean,
+  busy: boolean,
+): Extract<RemoteCommand, { action: "shared_mute" }> | null {
+  if (!snapshot || !volumeEnabled(snapshot, connected, busy)) return null;
+  const context = snapshot.shared_mute_context;
+  if (typeof context !== "string" || !/^[a-f0-9]{64}$/.test(context)) return null;
+  return { action: "shared_mute", muted: !(snapshot.muted || snapshot.volume === 0), context };
+}
+
 export function makeQueuePlayCommand(index: number, revision: string): RemoteCommand | null {
   if (
     !Number.isSafeInteger(index) ||
@@ -162,14 +179,19 @@ export function queuePresentation(
   return total === 0 ? "empty" : "ready";
 }
 
+export function queueRemovalProtected(index: number, pageIndex: number | null | undefined,
+  playback: Pick<RemoteSnapshot, "state" | "index"> | null): boolean {
+  return index === pageIndex || (playback?.index === index &&
+    (playback.state === "play" || playback.state === "pause"));
+}
+
 export function appendQueuePage(previous: QueuePage | null, next: QueuePage): QueuePage {
   if (!previous || next.offset === 0) return next;
   if (next.revision !== previous.revision || next.offset !== previous.tracks.length) {
     throw new RemoteApiError("changed");
   }
   return {
-    revision: next.revision,
-    total: next.total,
+    ...next,
     offset: 0,
     tracks: [...previous.tracks, ...next.tracks],
   };

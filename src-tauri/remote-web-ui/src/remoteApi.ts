@@ -52,6 +52,7 @@ export type RemoteSnapshot = {
   index: number | null;
   volume: number;
   muted: boolean;
+  shared_mute_context?: string;
   volume_writable: boolean;
   playback_options?: PlaybackOptions | null;
   output_transport?: OutputTransport | null;
@@ -72,6 +73,7 @@ export type QueuePage = {
   total: number;
   offset: number;
   tracks: QueueTrack[];
+  protected_index?: number | null;
 };
 
 export type LibrarySource = { id: string; name: string; trackCount: number | null; capabilities?: string[] };
@@ -99,19 +101,26 @@ export type LibraryAlbum = {
 export type LibraryTrack = {
   index: number;
   id?: string;
-  favorite?: boolean;
-  favoriteId?: string;
   disc: number;
   title: string;
   artist: string;
   album: string;
   duration: number | null;
 };
+export type PersonalCollection = { id: string; name: string };
+export type PersonalCollectionMember = {
+  id: string;
+  title: string;
+  artist: string;
+  source: "Local" | "Plex" | "Subsonic";
+  status: "available" | "unavailable" | "unresolved";
+  album: LibraryAlbum | null;
+};
+export type PersonalCollectionDetail = PersonalCollection & LibraryPage<PersonalCollectionMember> & { revision: string };
+
 export type LibraryPage<T> = { items: T[]; offset: number; limit: number; total: number };
 export type LibrarySearchTrack = { album: string; index: number; title: string; artist: string; albumTitle: string; duration: number | null };
-export type FavoriteTrack = LibrarySearchTrack & { favoriteId: string; favorite: true };
-export type CurrentTrackFavorite = { supported: true; album: string; track: string; favorite: boolean };
-export type RecentListening = { title: string; artist: string; album: string; source: string; playedAt: number };
+export type RecentListening = { title: string; artist: string; album: string; source: string; playedAt: number; selection: string | null };
 export type LibrarySearch = {
   artists: LibraryArtist[];
   albums: LibraryAlbum[];
@@ -192,6 +201,7 @@ export type RemoteCommand =
   | { action: "play" | "pause" | "next" | "previous"; media: string }
   | { action: "seek"; media: string; seconds: number }
   | { action: "volume"; value: number }
+  | { action: "shared_mute"; muted: boolean; context: string }
   | { action: "queue_play"; index: number; revision: string }
   | { action: "queue_remove" | "queue_next"; occurrence: string; revision: string }
   | { action: "queue_move"; occurrence: string; target: string; revision: string }
@@ -303,7 +313,7 @@ const PUBLIC_ERRORS = new Set<RemoteErrorCode>([
   "artwork_missing",
 ]);
 const ALLOWED_PATH =
-  /^\/api\/v1\/(?:state|pair|control|queue\?offset=\d{1,6}|artwork\/[a-f0-9]{64}|queue-artwork\/[a-f0-9]{64}|library\/(?:sources|capabilities|audio|albums(?:\?[^#]{1,256}|\/[a-f0-9]{64})|folders\?[^#]{1,256}|artists\?[^#]{1,256}|genres\?[^#]{1,256}|years\?[^#]{1,256}|search\?[^#]{1,256}|favorites\?[^#]{1,256}|history\?[^#]{1,32}|explore\?[^#]{1,256}|current-navigation\?[^#]{1,128}|current-track\?[^#]{1,128}|album-artwork\/[a-f0-9]{64}|play|favorites\/(?:toggle|track|tracks\?[^#]{1,256})|playlists(?:\?[^#]{1,256}|\/[a-f0-9]{64}(?:\?[^#]{1,256})?|\/(?:play|edit))|radio\/(?:filters|favorites(?:\?[^#]{1,256})?|search\?[^#]{1,256}|play|favorite)))$/u;
+  /^\/api\/v1\/(?:state|pair|control|queue\?offset=\d{1,6}|artwork\/[a-f0-9]{64}|queue-artwork\/[a-f0-9]{64}|library\/(?:sources|capabilities|audio|albums(?:\?[^#]{1,256}|\/[a-f0-9]{64})|folders\?[^#]{1,256}|artists\?[^#]{1,256}|genres\?[^#]{1,256}|years\?[^#]{1,256}|search\?[^#]{1,256}|favorites\?[^#]{1,256}|history(?:\?[^#]{1,32}|\/play)|explore\?[^#]{1,256}|rediscovery\?source=local|current-navigation\?[^#]{1,128}|album-artwork\/[a-f0-9]{64}|play|favorites\/toggle|personal-collections(?:\?offset=\d{1,6}&limit=36|\/[a-f0-9]{64}\?offset=\d{1,6}&limit=8)|playlists(?:\?[^#]{1,256}|\/[a-f0-9]{64}(?:\?[^#]{1,256})?|\/(?:play|edit))|radio\/(?:filters|favorites(?:\?[^#]{1,256})?|search\?[^#]{1,256}|play|favorite)))$/u;
 
 function artworkDiagnostic(source: string, stage: string, values: Record<string, string | number>): void {
   try {
@@ -468,38 +478,6 @@ export class RemoteApiClient {
     return enabled;
   }
 
-  async getTrackFavorites(offset = 0, signal?: AbortSignal): Promise<LibraryPage<FavoriteTrack>> {
-    const raw = await this.requestJson(`/api/v1/library/favorites/tracks?source=navidrome&offset=${validateOffset(offset)}&limit=8`,
-      undefined, signal) as LibraryPage<FavoriteTrack> | null;
-    if (!raw || raw.offset !== offset || raw.limit !== 8 || !Number.isSafeInteger(raw.total)
-      || !Array.isArray(raw.items) || raw.items.length > 8) throw new RemoteApiError("unavailable");
-    return { ...raw, items: raw.items.map((entry) => {
-      const track = parseLibrarySearchTrack(entry);
-      if (entry.favorite !== true || !MEDIA_KEY.test(entry.favoriteId)) throw new RemoteApiError("unavailable");
-      return { ...track, favorite: true, favoriteId: entry.favoriteId };
-    }) };
-  }
-
-  async toggleTrackFavorite(album: string, track: string, enabled: boolean, signal?: AbortSignal): Promise<void> {
-    const raw = await this.requestJson("/api/v1/library/favorites/track", {
-      album: parseMediaKey(album),
-      track: parseMediaKey(track),
-      enabled,
-    }, signal) as { accepted?: unknown; favorite?: unknown } | null;
-    if (!raw || raw.accepted !== true || (raw.favorite !== undefined && raw.favorite !== enabled)) {
-      throw new RemoteApiError("unavailable");
-    }
-  }
-
-  async getCurrentTrackFavorite(media: string, signal?: AbortSignal): Promise<CurrentTrackFavorite | null> {
-    if (!MEDIA_KEY.test(media)) throw new RemoteApiError("invalid");
-    const raw = await this.requestJson(`/api/v1/library/current-track?media=${media}`, undefined, signal) as Record<string, unknown> | null;
-    if (!raw || typeof raw.supported !== "boolean") throw new RemoteApiError("unavailable");
-    if (!raw.supported) return null;
-    if (!MEDIA_KEY.test(String(raw.album)) || !MEDIA_KEY.test(String(raw.track)) || typeof raw.favorite !== "boolean") throw new RemoteApiError("unavailable");
-    return { supported: true, album: raw.album as string, track: raw.track as string, favorite: raw.favorite };
-  }
-
   async getCurrentNavigation(media: string, signal?: AbortSignal): Promise<{ album: LibraryAlbum | null }> {
     if (!MEDIA_KEY.test(media)) throw new RemoteApiError("invalid");
     const raw = await this.requestJson(`/api/v1/library/current-navigation?media=${media}`, undefined, signal) as { album?: unknown } | null;
@@ -515,8 +493,34 @@ export class RemoteApiClient {
       const item = value as RecentListening | null;
       if (!item || ![item.title, item.artist, item.album, item.source].every((field) => typeof field === "string" && field.length <= 256)
         || !["Local", "Plex", "Subsonic"].includes(item.source) || !Number.isSafeInteger(item.playedAt) || item.playedAt < 0 || item.playedAt > 8_640_000_000_000_000) throw new RemoteApiError("unavailable");
-      return { title: item.title, artist: item.artist, album: item.album, source: item.source, playedAt: item.playedAt };
+      return { title: item.title, artist: item.artist, album: item.album, source: item.source, playedAt: item.playedAt,
+        selection: item.selection == null ? null : parseMediaKey(item.selection) };
     });
+  }
+
+  async playRecentListening(selection: string, signal?: AbortSignal): Promise<void> {
+    const result = await this.requestJson("/api/v1/library/history/play", {
+      selection: parseMediaKey(selection),
+    }, signal) as { accepted?: unknown } | null;
+    if (result?.accepted !== true) throw new RemoteApiError("unavailable");
+  }
+
+  async getPersonalCollections(offset = 0, signal?: AbortSignal): Promise<LibraryPage<PersonalCollection>> {
+    return this.getPage("/api/v1/library/personal-collections", offset, signal, parsePersonalCollection);
+  }
+
+  async getPersonalCollection(id: string, offset = 0, signal?: AbortSignal): Promise<PersonalCollectionDetail> {
+    const key = parseMediaKey(id);
+    const limit = 8;
+    const raw = await this.requestJson(
+      `/api/v1/library/personal-collections/${key}?offset=${validateOffset(offset)}&limit=${limit}`, undefined, signal,
+    ) as PersonalCollectionDetail | null;
+    if (!raw || raw.id !== key || !MEDIA_KEY.test(raw.revision) || raw.offset !== offset || raw.limit !== limit
+      || !Number.isSafeInteger(raw.total) || raw.total < 0 || !Array.isArray(raw.items) || raw.items.length > limit) {
+      throw new RemoteApiError("unavailable");
+    }
+    return { ...parsePersonalCollection(raw), revision: raw.revision, offset, limit, total: raw.total,
+      items: raw.items.map(parsePersonalCollectionMember) };
   }
 
   async getPlaylists(offset = 0, signal?: AbortSignal): Promise<LibraryPage<RemotePlaylist>> {
@@ -614,6 +618,19 @@ export class RemoteApiClient {
     return raw;
   }
 
+  async getRediscovery(signal?: AbortSignal): Promise<{ mode: "rediscovery" | "collection"; items: LibraryAlbum[] }> {
+    const raw = await this.requestJson("/api/v1/library/rediscovery?source=local", undefined, signal) as { mode?: unknown; items?: unknown } | null;
+    if (!raw || !Array.isArray(raw.items) || raw.items.length > 10) throw new RemoteApiError("unavailable");
+    const mode = raw.mode === undefined ? "rediscovery" : raw.mode;
+    if (mode !== "rediscovery" && mode !== "collection") throw new RemoteApiError("unavailable");
+    const items = raw.items.map((item) => {
+      const album = parseLibraryAlbum(item);
+      if (!album.sourceId?.startsWith("sqlite-")) throw new RemoteApiError("unavailable");
+      return album;
+    });
+    return { mode, items };
+  }
+
   async getLibraryExplore(signal?: AbortSignal, source = "navidrome"): Promise<{ suggested: LibraryAlbum[]; added: LibraryAlbum[] }> {
     const raw = await this.requestJson(`/api/v1/library/explore?source=${parseSource(source)}`, undefined, signal);
     const value = raw as { suggested?: unknown; added?: unknown } | null;
@@ -653,10 +670,13 @@ export class RemoteApiClient {
     return this.requestImage(`/api/v1/library/album-artwork/${parseMediaKey(key)}`, signal, source);
   }
 
-  async playLibraryAlbum(album: string, index?: number, signal?: AbortSignal): Promise<string | null> {
+  async playLibraryAlbum(album: string, index?: number, signal?: AbortSignal, track?: string): Promise<string | null> {
     const key = parseMediaKey(album);
     if (index !== undefined && (!Number.isSafeInteger(index) || index < 0 || index >= 500)) throw new RemoteApiError("invalid");
-    const result = await this.requestJson("/api/v1/library/play", { album: key, index }, signal);
+    if (track !== undefined && index === undefined) throw new RemoteApiError("invalid");
+    const result = await this.requestJson("/api/v1/library/play", {
+      album: key, index, track: track === undefined ? undefined : parseMediaKey(track),
+    }, signal);
     if (!result || typeof result !== "object" || (result as { accepted?: unknown }).accepted !== true) throw new RemoteApiError("unavailable");
     const media = (result as { media?: unknown }).media;
     if (media == null) return null;
@@ -932,6 +952,22 @@ function validSignalPath(details: SignalPathDetails | null | undefined): boolean
       && [output.channels, output.rate].every((number) => Number.isSafeInteger(number) && number > 0)));
 }
 
+function parsePersonalCollection(value: unknown): PersonalCollection {
+  const collection = value as PersonalCollection | null;
+  if (!collection || typeof collection.name !== "string" || collection.name.length > 512) throw new RemoteApiError("unavailable");
+  return { id: parseMediaKey(collection.id), name: collection.name };
+}
+
+function parsePersonalCollectionMember(value: unknown): PersonalCollectionMember {
+  const item = value as PersonalCollectionMember | null;
+  if (!item || typeof item.title !== "string" || typeof item.artist !== "string"
+    || !["Local", "Plex", "Subsonic"].includes(item.source)
+    || !["available", "unavailable", "unresolved"].includes(item.status)
+    || (item.status === "available") !== (item.album != null)) throw new RemoteApiError("unavailable");
+  return { id: parseMediaKey(item.id), title: item.title, artist: item.artist, source: item.source, status: item.status,
+    album: item.album == null ? null : parseLibraryAlbum(item.album) };
+}
+
 function parseRemotePlaylist(value: unknown): RemotePlaylist {
   const playlist = value as RemotePlaylist | null;
   if (!playlist || !/^[a-f0-9]{64}$/u.test(playlist.id) || typeof playlist.name !== "string" || playlist.name.length > 128
@@ -1001,8 +1037,6 @@ function parseLibraryTrack(value: unknown): LibraryTrack {
     || !Number.isSafeInteger(track.disc) || track.disc < 1 || track.disc > 999
     || typeof track.title !== "string" || typeof track.artist !== "string" || typeof track.album !== "string"
     || (track.id != null && !MEDIA_KEY.test(track.id))
-    || (track.favoriteId != null && !MEDIA_KEY.test(track.favoriteId))
-    || (track.favorite != null && typeof track.favorite !== "boolean")
     || (track.duration !== null && (typeof track.duration !== "number" || !Number.isFinite(track.duration) || track.duration < 0))) {
     throw new RemoteApiError("unavailable");
   }
@@ -1080,6 +1114,8 @@ export function parseQueuePage(value: unknown): QueuePage {
     !Number.isSafeInteger(page.total) ||
     page.total < 0 ||
     page.total > 100_000 ||
+    (page.protected_index != null && (!Number.isSafeInteger(page.protected_index) ||
+      page.protected_index < 0 || page.protected_index >= page.total)) ||
     !Number.isSafeInteger(page.offset) ||
     page.offset < 0 ||
     page.offset > page.total ||

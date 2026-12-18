@@ -38,13 +38,14 @@ import { wizardPlexConnectionReady, wizardSaveErrorKey, type WizardSaveErrorKey 
 import { isSqliteCatalogEnabled } from "../utils/sqliteExperimentalMode";
 import { sqliteLibrary, type SqliteIndexProgress } from "../services/sqliteLibrary";
 import { rememberAudioDeviceName } from "../utils/audioDeviceNames";
+import { readInterfaceMode, type InterfaceMode } from "../utils/interfaceMode";
 
-const OPENING_PAGES = ["appearance", "audio", "sources"];
+const OPENING_PAGES = ["appearance", "interface", "audio", "sources"];
 
 interface Props {
   initialConfig: AppConfig;
   devices: AudioDevice[];
-  onFinish: (newConfig: AppConfig) => void;
+  onFinish: (newConfig: AppConfig, interfaceMode: InterfaceMode) => void;
   onCancel?: () => void;
   onSaveAccepted?: (operation: ConfigSaveOperation) => void;
 }
@@ -55,6 +56,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [step, setStep] = useState<number>(() => OPENING_PAGES.indexOf(onCancel ? "sources" : "appearance") + 1);
   const [config, setConfig] = useState<AppConfig>({ ...initialConfig, local_folders: [...initialConfig.local_folders] });
+  const [selectedInterfaceMode, setSelectedInterfaceMode] = useState<InterfaceMode>(() => readInterfaceMode());
   const [pendingDirect, setPendingDirect] = useState(false);
 
   const [useLocal, setUseLocal] = useState<boolean>(onCancel ? sourceEnabled(initialConfig, "local") : true);
@@ -332,7 +334,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
       const response = await configService.saveConfig(finalConfig);
       if (response.status === "accepted" && onSaveAccepted) { onSaveAccepted(response.operation); return; }
       if (response.status !== "completed") throw new Error(t("settings.librarySaveUncertain"));
-      onFinish(finalConfig);
+      onFinish(finalConfig, selectedInterfaceMode);
     } catch (err) {
       logError("wizard.save", err);
       const error = wizardSaveErrorKey(err);
@@ -456,6 +458,30 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
                 {t("wizard.appearanceTitle")}
               </h2>
               <AppearanceSetting />
+            </div>
+          )}
+
+          {currentPage === "interface" && (
+            <div className="space-y-4 animate-in fade-in duration-150" data-wizard-interface-mode>
+              <div className="space-y-1.5">
+                <h2 ref={headingRef} tabIndex={-1} className="text-xl font-bold text-[color:var(--theme-fg-primary,#ffffff)]">{t("wizard.interfaceTitle")}</h2>
+                <p className="text-xs text-[color:var(--theme-fg-secondary,#999999)] leading-relaxed">{t("wizard.interfaceDescription")}</p>
+              </div>
+              <fieldset className="space-y-2">
+                <legend className="sr-only">{t("interfaceMode.title")}</legend>
+                {(["desktop", "appliance"] as const).map(mode => <label key={mode}
+                  className={"flex min-h-16 cursor-pointer items-start gap-3 rounded-xl border px-4 py-3 transition-colors focus-within:ring-2 focus-within:ring-[color:var(--theme-border-accent,#E5A00D)] " + (selectedInterfaceMode === mode
+                    ? "border-[color:var(--theme-border-accent,#E5A00D)] bg-[var(--theme-surface-accent,#221B0E)]"
+                    : "border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-base,#121212)] hover:border-[color:var(--theme-border-accent,#E5A00D)]")}>
+                  <input type="radio" name="wizard-interface-mode" value={mode} checked={selectedInterfaceMode === mode}
+                    onChange={() => setSelectedInterfaceMode(mode)} className="mt-1 accent-[var(--theme-fg-accent,#E5A00D)]" />
+                  <span className="min-w-0">
+                    <span className="block text-sm font-semibold text-[color:var(--theme-fg-primary,#ffffff)]">{t(`interfaceMode.${mode}`)}</span>
+                    <span className="mt-0.5 block text-xs leading-relaxed text-[color:var(--theme-fg-secondary,#999999)]">{t(`wizard.interface${mode === "desktop" ? "Desktop" : "Appliance"}Description`)}</span>
+                  </span>
+                </label>)}
+              </fieldset>
+              <p role="note" className="text-xs text-[color:var(--theme-fg-muted,#888888)]">{t("wizard.interfaceChangeLater")}</p>
             </div>
           )}
 

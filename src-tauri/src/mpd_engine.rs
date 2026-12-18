@@ -244,11 +244,15 @@ impl MpdEngine {
     // Cached only after the owned child's executable has been verified.
     // This is build provenance, never a current-stream bit comparison.
     pub(crate) fn evidence(&self, is_shared: bool) -> Option<EngineEvidence> {
+        self.evidence_for_arch(is_shared, cfg!(target_arch = "aarch64"))
+    }
+
+    fn evidence_for_arch(&self, is_shared: bool, arm64: bool) -> Option<EngineEvidence> {
         [PRIVATE_SHA256, INSTALLED_DIRECT_SHA256, DISTRIBUTION_DIRECT_SHA256]
             .iter().any(|sha| self.private_sha256.as_deref() == Some(*sha)).then_some(
             EngineEvidence::Identified {
                 evidence_id: if self.private_sha256.as_deref() != Some(PRIVATE_SHA256) {
-                    if cfg!(target_arch = "aarch64") { "mpd-strict-arm64-dop-tail-20261205" }
+                    if arm64 { "mpd-strict-arm64-dop-tail-20261205" }
                     else { "mpd-strict-ubuntu2204-dop-tail-20261203" }
                 } else { "mpd-strict-route-20261017" },
                 scope: "pcm_dsd_route_strict",
@@ -317,6 +321,30 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn frontend_dsd_contract_matches_serialized_engine_evidence() {
+        // Use a pinned hash for this host and exercise both architecture
+        // branches of the evidence projection without starting a runtime.
+        let engine = MpdEngine::startup_fixture(
+            "/not-executed/contract".into(),
+            Some(DISTRIBUTION_DIRECT_SHA256.into()),
+        );
+        let private = MpdEngine::startup_fixture(
+            "/not-executed/contract".into(),
+            Some(PRIVATE_SHA256.into()),
+        );
+        let serialized = serde_json::json!({
+            "x86_64": engine.evidence_for_arch(false, false).unwrap(),
+            "arm64": engine.evidence_for_arch(false, true).unwrap(),
+            "private": private.evidence(false).unwrap(),
+            "shared": engine.evidence_for_arch(true, false).unwrap(),
+        });
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/dsd-engine-evidence.json"
+        )).unwrap();
+        assert_eq!(serialized, fixture, "update the frontend fixture and verify both UI consumers if the producer contract changes");
+    }
 
     #[test]
     fn sampling_discards_changed_or_missing_context_and_never_reads_when_inactive() {
@@ -622,13 +650,13 @@ mod tests {
     fn distribution_manifests_match_owned_engine_and_capability_pins() {
         #[cfg(target_arch = "x86_64")]
         let manifests = [
-            include_str!("../../packaging/distribution-0.8.3/x86_64.runtime.json"),
-            include_str!("../../packaging/distribution-0.8.3/x86_64-arch.runtime.json"),
-            include_str!("../../packaging/distribution-0.8.3/x86_64-fedora.runtime.json"),
+            include_str!("../../packaging/distribution-0.8.5/x86_64.runtime.json"),
+            include_str!("../../packaging/distribution-0.8.5/x86_64-arch.runtime.json"),
+            include_str!("../../packaging/distribution-0.8.5/x86_64-fedora.runtime.json"),
         ];
         #[cfg(target_arch = "aarch64")]
         let manifests = [
-            include_str!("../../packaging/distribution-0.8.3/aarch64.runtime.json"),
+            include_str!("../../packaging/distribution-0.8.5/aarch64.runtime.json"),
         ];
         for manifest in manifests {
             let value: serde_json::Value = serde_json::from_str(manifest).unwrap();

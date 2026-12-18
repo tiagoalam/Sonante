@@ -18,7 +18,7 @@ A modern, open-source music player for enjoying your own albums, Plex and Navidr
 
 </div>
 
-**Sonante 0.8.3 is available.** The universal Linux installer is the recommended installation method; direct package downloads remain available below.
+**Sonante 0.8.5 is available.** The universal Linux installer is the recommended installation method; direct package downloads remain available below.
 
 ## More music. Less searching.
 
@@ -43,8 +43,8 @@ Browse your favorite artists, rediscover forgotten albums and spend more time li
 - **Customize your player:** Six themes, library layouts and immersive Now Playing screens.
 - **Look after your music:** local album diagnostics and reviewed FLAC metadata editing.
 - **Choose how to listen:** Shared and Direct audio-output options, EQ, audio-device selection and playback controls.
-- **Choose how to use Sonante:** switch between Desktop and Appliance interfaces.
-- **Control playback remotely:** opt in to Sonante Remote on a trusted local network. In 0.8.3, customize Home, control the Appliance display independently, and adjust Equalizer presets during playback.
+- **Choose how to use Sonante:** select Desktop or Appliance during first run and switch interfaces later.
+- **Control playback remotely:** opt in to Sonante Remote on a trusted local network. Browse and control playback, playlists, queue, Appliance display and supported Equalizer controls.
 - **Go further when you want:** online radio, Last.fm and ListenBrainz, plus listening sessions and version comparison.
 
 Some features are specific to certain music sources or interface modes. [See all the details](docs/LINUX_GUIDE.md).
@@ -52,7 +52,7 @@ Some features are specific to certain music sources or interface modes. [See all
 ## Sonante Remote for Android
 
 Install [Sonante Remote on Google Play](https://play.google.com/store/apps/details?id=org.sonante.remote).
-It requires Sonante Linux 0.8.3 with Remote control enabled. See the [Android
+It requires Sonante Linux 0.8.5 with Remote control enabled. See the [Android
 source and build instructions](android-remote/README.md).
 
 ## Install Sonante on Linux
@@ -72,7 +72,7 @@ Use `bash install.sh --dry-run` to check compatibility, release selection and pa
 
 ## Manual package downloads
 
-The 0.8.3 distribution targets are listed below. The download link serves published stable installers.
+The 0.8.5 distribution targets are listed below. The download link serves published stable installers.
 
 [**Browse all release assets and checksums**](https://github.com/tiagoalam/Sonante/releases/latest)
 
@@ -93,7 +93,7 @@ After completing initial setup, open **Local** and use **Import saved folders** 
 
 Existing favorites are preserved, but a Local favorite without an exact safe match may need to be added again from the Local screen. The old queue is not automatically migrated or rebound to SQLite locators. Experimental development profiles are not imported.
 
-[New to Sonante? Start here.](docs/GETTING_STARTED.md) · [Installation requirements](docs/LINUX_GUIDE.md#system-requirements) · [Sonante 0.8.3 release notes](docs/releases/0.8.3/README.md)
+[New to Sonante? Start here.](docs/GETTING_STARTED.md) · [Installation requirements](docs/LINUX_GUIDE.md#system-requirements) · [Sonante 0.8.5 release notes](docs/releases/0.8.5/README.md)
 
 ## Help shape Sonante
 

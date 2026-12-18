@@ -3,7 +3,7 @@
 //! No mutex is retained across Plex HTTP. A synchronous effect holds only its
 //! session read lease; revocation drains it before the owned child is stopped.
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::{cell::RefCell, sync::{Arc, Mutex, RwLock, RwLockReadGuard, atomic::{AtomicBool, Ordering}}};
+use std::{cell::RefCell, sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak, atomic::{AtomicBool, Ordering}}};
 pub(crate) const WAIT: &str = "FIRST_RUN_CATALOG_INDEXING";
 const STALE: &str = "PLAYBACK_SUPERSEDED";
 thread_local! { static EFFECT: RefCell<Option<Arc<Session>>> = const { RefCell::new(None) }; }
@@ -21,6 +21,13 @@ pub(crate) struct Session {
     addition: Option<Addition>,
 }
 pub(crate) struct Effect<'a> { _lease: RwLockReadGuard<'a, ()> }
+#[derive(Clone)]
+pub(crate) struct RecoveryToken(Option<Weak<Session>>);
+impl RecoveryToken {
+    pub(crate) fn is_current(&self) -> bool {
+        self.0.as_ref().is_none_or(|session| session.upgrade().is_some_and(|session| session.available()))
+    }
+}
 impl Drop for Effect<'_> { fn drop(&mut self) { EFFECT.with(|value| *value.borrow_mut() = None); } }
 /// A strict extension of a managed generation, restricted to the prior catalog.
 /// No authenticated URI, physical path or identity snapshot crosses IPC.
@@ -79,6 +86,7 @@ impl Addition {
 }
 impl Session {
     pub(crate) fn is_addition(&self) -> bool { self.addition.is_some() }
+    pub(crate) fn is_current(&self) -> bool { self.available() }
     pub(crate) fn accepts_local(&self, uri: &str) -> bool { self.addition.as_ref().is_some_and(|scope| scope.local(uri)) }
     pub(crate) fn accepts_tracks(&self, tracks: &[crate::audio::TrackMetadata], plex: &crate::plex::PlexClient) -> bool {
         if !self.is_addition() { return plex.initial_stream_references(tracks); }
@@ -129,6 +137,12 @@ impl Session {
 /// A command cannot reconnect to another socket/PID after revocation.
 pub(crate) fn check_effect() -> Result<(), String> {
     EFFECT.with(|value| if value.borrow().as_ref().is_none_or(|session| session.available()) { Ok(()) } else { Err(STALE.into()) })
+}
+/// Retains only a weak identity for a read-only queue reconciliation that may
+/// continue after the synchronous effect lease has ended. A revoked session or
+/// retired process invalidates the token without extending its authorization.
+pub(crate) fn recovery_token() -> RecoveryToken {
+    RecoveryToken(EFFECT.with(|value| value.borrow().as_ref().map(Arc::downgrade)))
 }
 pub(crate) fn command_peer(socket: &str) -> Result<Option<u32>, String> {
     EFFECT.with(|value| match value.borrow().as_ref() {
@@ -296,6 +310,21 @@ mod tests {
         worker.join().unwrap();
         assert!(session.enter().is_err());
         assert!(check_effect().is_ok());
+    }
+    #[test]
+    fn deferred_queue_recovery_token_is_revoked_with_its_initial_effect() {
+        let (gate, session) = fixture();
+        gate.bind("pending", session.clone()).unwrap();
+        let token = {
+            let effect = session.enter().unwrap();
+            let token = recovery_token();
+            assert!(token.is_current());
+            drop(effect);
+            token
+        };
+        assert!(token.is_current(), "ending the synchronous effect lease does not revoke its intent");
+        gate.invalidate();
+        assert!(!token.is_current(), "explicit revocation invalidates a deferred read-only confirmation");
     }
     #[test]
     fn failure_invalidates_before_owned_stop_and_preserves_both_errors() {

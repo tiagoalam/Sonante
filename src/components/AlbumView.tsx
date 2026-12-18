@@ -123,7 +123,7 @@ export const AlbumView: React.FC<Props> = ({
   const queueActions = useQueueInsertion(queueContext, active && !loading && isPlaybackAvailable);
   const queueRequest = (track: PlexTrack) => ({ track: plexQueueTrack(track, album), album: async () => tracks.map(item => plexQueueTrack(item, album)) });
   const selection = useTrackSelection(queueContext, tracks.map(track => plexQueueTrack(track, album)), active && !loading && isPlaybackAvailable);
-  const handlePlayTracks = (startIndex: number = 0) => {
+  const handlePlayTracks = (startIndex: number = 0, explicitSelection = false) => {
     if (!active || !isPlaybackAvailable) return;
     const metaTracks = tracks.map((t) => ({
       title: t.title,
@@ -135,7 +135,7 @@ export const AlbumView: React.FC<Props> = ({
     }));
 
     if (metaTracks.length > 0) {
-      void request.run(intent => audioService.playTracks(metaTracks, startIndex, intent));
+      void request.run(intent => audioService.playTracks(metaTracks, startIndex, intent, explicitSelection));
     }
   };
 
@@ -298,7 +298,7 @@ export const AlbumView: React.FC<Props> = ({
                 key={track.rating_key}
                 aria-current={isTrackActive(track) ? "true" : undefined}
                 data-current-track={isTrackActive(track) ? "true" : undefined}
-                onClick={event => { if (!selection.click(event, idx)) handlePlayTracks(idx); }}
+                onClick={event => { if (!selection.click(event, idx)) handlePlayTracks(idx, true); }}
                 onContextMenu={event => queueActions.open(event, queueRequest(track))}
                 aria-disabled={!isPlaybackAvailable}
                 data-appliance-track-row="true"

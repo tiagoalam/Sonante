@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+
+case "${1:-}" in
+    install|upgrade) ;;
+    *) exit 0 ;;
+esac
+
+# Match the installed runtime resolver's directory trust checks before unpacking.
+# dpkg can keep existing directories instead of applying the archive's modes.
+check_directory() {
+    path="${DPKG_ROOT:-}$1"
+    if [ -L "$path" ]; then
+        reason="symbolic link"
+    elif [ ! -e "$path" ]; then
+        return 0
+    elif [ ! -d "$path" ]; then
+        reason="not a directory"
+    else
+        metadata=$(stat -c '%u %a' -- "$path") || exit 1
+        owner=${metadata%% *}
+        mode=${metadata#* }
+        if [ "$owner" = 0 ] && [ "$((0$mode & 06022))" -eq 0 ]; then
+            return 0
+        fi
+        reason="uid=$owner mode=$mode"
+    fi
+    printf 'sonante: unsafe runtime ancestor %s (%s). Ask the system administrator to review its ownership and permissions before retrying.\n' "$path" "$reason" >&2
+    exit 1
+}
+
+for directory in / /usr /usr/lib /usr/lib/sonante /usr/lib/sonante/runtimes /usr/lib/sonante/runtimes/v1; do
+    check_directory "$directory"
+done

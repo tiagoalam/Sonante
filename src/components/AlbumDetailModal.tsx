@@ -42,7 +42,7 @@ export const AlbumDetailModal: React.FC<Props> = ({ album, onClose }) => {
   };
 
   const request = usePlaybackAttempt(infoAlbumKey, "plex.album-play");
-  const playAll = (startIndex = 0) => {
+  const playAll = (startIndex = 0, explicitSelection = false) => {
     const metaTracks = tracks.map((track) => ({
       title: track.title,
       artist: album.artist,
@@ -52,7 +52,7 @@ export const AlbumDetailModal: React.FC<Props> = ({ album, onClose }) => {
       duration: track.duration_ms ? track.duration_ms / 1000 : undefined,
     }));
     if (metaTracks.length > 0) {
-      void request.run(intent => audioService.playTracks(metaTracks, startIndex, intent));
+      void request.run(intent => audioService.playTracks(metaTracks, startIndex, intent, explicitSelection));
     }
   };
 
@@ -108,7 +108,7 @@ export const AlbumDetailModal: React.FC<Props> = ({ album, onClose }) => {
             tracks.map((track, idx) => (
               <div
                 key={track.rating_key}
-                onClick={() => playAll(idx)}
+                onClick={() => playAll(idx, true)}
                 className="group flex items-center justify-between px-3 py-2.5 rounded-lg hover:bg-[var(--theme-surface-raised,#222222)] transition-colors cursor-pointer"
               >
                 <div className="flex items-center space-x-4">

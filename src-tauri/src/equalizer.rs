@@ -1299,6 +1299,36 @@ impl EqualizerStore {
         crate::persistence::atomic_write_private(&self.path, &bytes, FILE_NAME)
             .map_err(EqError::WriteFailed)
     }
+
+    pub(crate) fn portable_user_presets(&self) -> Result<Vec<u8>, EqError> {
+        let config = self.load()?;
+        serde_json::to_vec(&config.user_presets)
+            .map_err(|_| EqError::WriteFailed("encode portable presets".into()))
+    }
+
+    pub(crate) fn restore_portable_user_presets(&self, bytes: &[u8]) -> Result<(), EqError> {
+        let mut presets=Self::validate_portable_user_presets(bytes)?;
+        let mut config = self.load()?;
+        let ids: std::collections::HashSet<_> = presets.iter().map(|p| p.id.as_str()).collect();
+        config.equipment_profiles.iter_mut().for_each(|equipment| {
+            equipment.presets.retain(|reference| match reference { PresetRef::User { id } => ids.contains(id.as_str()), PresetRef::BuiltIn { .. } => true });
+            if equipment.preferred_preset.as_ref().is_some_and(|reference| matches!(reference, PresetRef::User { id } if !ids.contains(id.as_str()))) {
+                equipment.preferred_preset = None;
+            }
+        });
+        if matches!(config.active_preset, PresetRef::User { ref id } if !ids.contains(id.as_str())) {
+            config.active_preset = PresetRef::flat();
+        }
+        config.user_presets = std::mem::take(&mut presets);
+        self.save(&config)
+    }
+
+    pub(crate) fn validate_portable_user_presets(bytes:&[u8])->Result<Vec<EqPreset>,EqError>{
+        let presets:Vec<EqPreset>=serde_json::from_slice(bytes).map_err(|_|EqError::InvalidJson)?;
+        if presets.len()>MAX_USER_PRESETS{return Err(EqError::TooManyPresets);}
+        for preset in &presets { validate_v1(preset)?; }
+        Ok(presets)
+    }
 }
 
 /// Upgrade only the in-memory representation while loading. The next normal

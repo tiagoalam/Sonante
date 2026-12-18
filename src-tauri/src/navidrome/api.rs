@@ -216,6 +216,7 @@ pub fn envelope(value: Value) -> Result<Value, String> {
             Some(41 | 42) => super::AUTH_METHOD_UNSUPPORTED,
             Some(43) => PROTOCOL,
             Some(50) => super::PERMISSION,
+            Some(70) => super::DATA_NOT_FOUND,
             _ => PROTOCOL,
         }
         .into());
@@ -885,7 +886,8 @@ mod tests {
     fn errors_are_safe_and_missing_envelopes_never_become_empty_success() {
         assert!(envelope(serde_json::json!({})).is_err());
         assert_eq!(envelope(serde_json::json!({"subsonic-response":{"status":"failed","error":{"code":40,"message":"PRIVATE"}}})).unwrap_err(),AUTH);
-        assert!(!envelope(serde_json::json!({"subsonic-response":{"status":"failed","error":{"code":70,"message":"PRIVATE"}}})).unwrap_err().contains("PRIVATE"));
+        assert_eq!(envelope(serde_json::json!({"subsonic-response":{"status":"failed","error":{"code":70,"message":"PRIVATE"}}})).unwrap_err(), super::super::DATA_NOT_FOUND);
+        assert_eq!(envelope(serde_json::json!({"subsonic-response":{"status":"failed","error":{"code":0,"message":"PRIVATE"}}})).unwrap_err(), PROTOCOL);
         assert_eq!(envelope(serde_json::json!({"subsonic-response":{"status":"failed","error":{"code":50,"message":"PRIVATE"}}})).unwrap_err(), super::super::PERMISSION);
         assert_eq!(envelope(serde_json::json!({"subsonic-response":{"status":"failed","error":{"code":41,"message":"PRIVATE"}}})).unwrap_err(), super::super::AUTH_METHOD_UNSUPPORTED);
     }

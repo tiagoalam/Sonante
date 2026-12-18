@@ -2,13 +2,14 @@ use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 use serde::Serialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const LEVEL_EVENT: &str = "now-playing://audio-level";
@@ -191,9 +192,51 @@ struct AnalyzerEnvelope<T: Serialize + Clone> {
 
 pub struct AnalyzerState(pub std::sync::Mutex<AudioAnalyzer>);
 
+/// One supervisor-owned process, independent of UI ownership and route generation.
+pub(crate) struct MpdIdentity {
+    pid: u32,
+    process: OwnedFd,
+    retired: AtomicBool,
+    fifo: Option<(u64, u64)>,
+}
+
+impl MpdIdentity {
+    pub(crate) fn new(pid: u32, fifo: Option<&Path>) -> Result<Arc<Self>, String> {
+        let fifo = fifo.map(fs::symlink_metadata).transpose()
+            .map_err(|_| "Analyzer: FIFO admitido indisponível.")?
+            .map(|metadata| (metadata.dev(), metadata.ino()));
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return Err("Analyzer: identidade MPD indisponível.".into());
+        }
+        Ok(Arc::new(Self {
+            pid,
+            process: unsafe { OwnedFd::from_raw_fd(fd as i32) },
+            retired: AtomicBool::new(false),
+            fifo,
+        }))
+    }
+
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    fn permits(&self, cleanup: bool) -> bool {
+        let mut fd = libc::pollfd { fd: self.process.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        (cleanup || !self.retired.load(Ordering::Acquire))
+            && unsafe { libc::poll(&mut fd, 1, 0) == 0 }
+    }
+
+    fn validate(&self, cleanup: bool) -> Result<(), String> {
+        self.permits(cleanup).then_some(()).ok_or_else(|| "Analyzer: instância MPD retirada.".into())
+    }
+}
+
 pub struct AudioAnalyzer {
     socket_path: String,
     fifo_path: PathBuf,
+    instance: Option<Arc<MpdIdentity>>,
+    recovery_suspended: bool,
     ownership: AnalyzerOwnership,
     active_lease: Option<String>,
     controller_stop: Option<Arc<AtomicBool>>,
@@ -216,6 +259,8 @@ impl AudioAnalyzer {
         Self {
             socket_path,
             fifo_path,
+            instance: None,
+            recovery_suspended: false,
             ownership: AnalyzerOwnership::default(),
             active_lease: None,
             controller_stop: None,
@@ -262,6 +307,9 @@ impl AudioAnalyzer {
         {
             self.observe_phase("start_stale_rejected");
             return Err("Sessão do analyzer obsoleta ou não autorizada.".into());
+        }
+        if self.recovery_suspended {
+            return Err("Analyzer: recuperação MPD em andamento.".into());
         }
         self.observe_phase("start_requested");
         if self.active_lease.as_deref() != Some(&lease_id) {
@@ -352,12 +400,29 @@ impl AudioAnalyzer {
         self.owner_host().is_some_and(exists)
     }
 
+    pub(crate) fn suspend_for_recovery(&mut self, app: &AppHandle) -> (Option<AnalyzerOwner>, Result<(), String>) {
+        self.recovery_suspended = true;
+        self.suspend_for_output_switch(app)
+    }
+
+    pub(crate) fn finish_recovery(&mut self) {
+        self.recovery_suspended = false;
+    }
+
     pub fn start(&mut self, app: AppHandle) -> Result<(), String> {
-        if self.controller_stop.is_some() {
+        if self.recovery_suspended { return Err("Analyzer: recuperação MPD em andamento.".into()); }
+        if self.controller_stop.is_some() && self.instance.as_ref().is_some_and(|i| i.permits(false)) {
             println!("[Analyzer] Start requested while analyzer is already active.");
             return Ok(());
         }
 
+        if self.controller_stop.is_some() {
+            // Retired workers can be joined without acquiring SupervisorState.
+            let _ = self.stop(Some(&app));
+        }
+        let instance = app.state::<crate::SupervisorState>().0.try_lock()
+            .map_err(|_| "Analyzer: transição MPD em andamento.")?
+            .analyzer_identity().ok_or("Analyzer: MPD não admitido.")?;
         let owner = self
             .event_owner()
             .ok_or("Analyzer sem proprietário autorizado.")?;
@@ -365,6 +430,11 @@ impl AudioAnalyzer {
             analyzer_failed(&app, &owner, "fifo_open_failed", &error);
             error
         })?;
+        let metadata = fifo.metadata().map_err(|_| "Analyzer: identidade do FIFO indisponível.")?;
+        if instance.fifo != Some((metadata.dev(), metadata.ino())) {
+            return Err("Analyzer: FIFO pertence a outra instância.".into());
+        }
+        instance.validate(false)?;
         self.observe_phase("reader_opened");
         println!("[Analyzer] Existing supervisor-owned FIFO opened for reading; inode preserved.");
         let controller_stop = Arc::new(AtomicBool::new(false));
@@ -374,6 +444,7 @@ impl AudioAnalyzer {
         let reader_app = app.clone();
         let reader_socket_path = self.socket_path.clone();
         let reader_owner = owner.clone();
+        let reader_instance = instance.clone();
         self.reader = Some(thread::spawn(move || {
             read_pcm(
                 fifo,
@@ -382,13 +453,14 @@ impl AudioAnalyzer {
                 reader_app,
                 reader_socket_path,
                 reader_owner,
+                reader_instance,
             );
         }));
         println!("[Analyzer] FIFO reader thread started.");
 
         let socket_path = self.socket_path.clone();
         self.observe_phase("initial_reconcile");
-        if let Err(error) = reconcile_output(&socket_path, &app, &controller_stop, &owner) {
+        if let Err(error) = reconcile_output(&socket_path, &app, &controller_stop, &owner, &instance) {
             analyzer_failed(&app, &owner, "initial_reconcile_failed", &error);
             controller_stop.store(true, Ordering::Release);
             reader_stop.store(true, Ordering::Release);
@@ -400,8 +472,9 @@ impl AudioAnalyzer {
 
         let controller_thread_stop = Arc::clone(&controller_stop);
         let controller_app = app.clone();
+        self.instance = Some(instance.clone());
         self.controller = Some(thread::spawn(move || {
-            monitor_player(socket_path, controller_thread_stop, controller_app, owner);
+            monitor_player(socket_path, controller_thread_stop, controller_app, owner, instance);
         }));
         println!("[Analyzer] Player controller thread started.");
         self.controller_stop = Some(controller_stop);
@@ -498,11 +571,9 @@ impl AudioAnalyzer {
         // Invalida apenas o controller: o reader continua drenando o FIFO até o
         // MPD confirmar o disable.
         controller_stop.store(true, Ordering::Release);
-        let disable_result = set_output_enabled(
-            &self.socket_path,
-            crate::supervisor::MpdSupervisor::ANALYZER_OUTPUT_NAME,
-            false,
-        );
+        let disable_result = self.instance.take().map_or(Ok(()), |instance| {
+            set_output_disabled(&self.socket_path, &instance)
+        });
         if let Some(app) = app {
             if let Some(owner) = self.event_owner() {
                 emit_status(app, &owner, false, Some("stopped"));
@@ -582,6 +653,7 @@ fn read_pcm(
     app: AppHandle,
     socket_path: String,
     owner: AnalyzerOwner,
+    instance: Arc<MpdIdentity>,
 ) {
     let mut pending = Vec::with_capacity(FRAMES_PER_EVENT * CHANNELS * BYTES_PER_SAMPLE * 2);
     let mut chunk = [0_u8; 8192];
@@ -591,7 +663,7 @@ fn read_pcm(
     let mut logged_first_frame = false;
     let mut spectrum_analyzer = SpectrumAnalyzer::new();
 
-    while !reader_stop.load(Ordering::Acquire) {
+    while !reader_stop.load(Ordering::Acquire) && instance.permits(false) {
         match fifo.read(&mut chunk) {
             Ok(0) => {
                 // Um FIFO O_NONBLOCK retorna 0 enquanto ainda não há writer. Isso
@@ -615,6 +687,7 @@ fn read_pcm(
                     frame.spectrum = spectrum_analyzer.analyze_pcm(&pending[..window_bytes]);
                     frame.pcm_read_at_ms = pcm_read_at_ms;
                     pending.drain(..window_bytes);
+                    if !instance.permits(false) { continue; }
                     if let Some(window) = app.get_webview_window(&owner.host) {
                         match window.emit(
                             LEVEL_EVENT,
@@ -655,11 +728,7 @@ fn read_pcm(
                 );
                 reader_stop.store(true, Ordering::Release);
                 controller_stop.store(true, Ordering::Release);
-                if let Err(disable_error) = set_output_enabled(
-                    &socket_path,
-                    crate::supervisor::MpdSupervisor::ANALYZER_OUTPUT_NAME,
-                    false,
-                ) {
+                if let Err(disable_error) = set_output_disabled(&socket_path, &instance) {
                     eprintln!(
                         "[Analyzer] Failed to disable output after read error: {}",
                         crate::diagnostics::error_summary(&disable_error)
@@ -708,11 +777,12 @@ fn monitor_player(
     stop: Arc<AtomicBool>,
     app: AppHandle,
     owner: AnalyzerOwner,
+    instance: Arc<MpdIdentity>,
 ) {
     let mut needs_reconcile = false;
-    while !stop.load(Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) && instance.permits(false) {
         if needs_reconcile {
-            match reconcile_output(&socket_path, &app, &stop, &owner) {
+            match reconcile_output(&socket_path, &app, &stop, &owner, &instance) {
                 Ok(()) => needs_reconcile = false,
                 Err(_) => {
                     emit_status(&app, &owner, false, Some("mpd_unavailable"));
@@ -721,13 +791,13 @@ fn monitor_player(
                 }
             }
         }
-        match wait_for_analyzer_change(&socket_path) {
+        match wait_for_analyzer_change(&socket_path, &instance) {
             Ok(Some(change)) => {
                 if change == AnalyzerChange::Player {
                     crate::diagnostics::now_playing_seek_controller(&owner.host, owner.generation);
                 }
                 if !stop.load(Ordering::Acquire) {
-                    if let Err(error) = reconcile_output(&socket_path, &app, &stop, &owner) {
+                    if let Err(error) = reconcile_output(&socket_path, &app, &stop, &owner, &instance) {
                         eprintln!(
                             "[Analyzer] Failed to reevaluate current track: {}",
                             crate::diagnostics::error_summary(&error)
@@ -744,6 +814,9 @@ fn monitor_player(
             }
         }
     }
+    if !stop.load(Ordering::Acquire) {
+        emit_status(&app, &owner, false, Some("mpd_unavailable"));
+    }
 }
 
 fn reconcile_output(
@@ -751,8 +824,29 @@ fn reconcile_output(
     app: &AppHandle,
     stop: &AtomicBool,
     owner: &AnalyzerOwner,
+    instance: &MpdIdentity,
 ) -> Result<(), String> {
-    let reason = reconcile_output_with_io(stop, &mut |command| send_command(socket_path, command))?;
+    let mut connection = AnalyzerConnection::open(socket_path, instance, false)?;
+    let mut disable_attempted = false;
+    let reason = match reconcile_output_with_io(stop, &mut |command| {
+        if !connection.poisoned && command.starts_with("disableoutput ") {
+            disable_attempted = true;
+        }
+        connection.send(command)
+    }) {
+        Ok(reason) => reason,
+        Err(error) if connection.poisoned && !disable_attempted => {
+            // The prior stream may still contain an incomplete response. Never
+            // interpret that response as acknowledgment of a cleanup command.
+            drop(connection);
+            return Err(match set_output_disabled(socket_path, instance) {
+                Ok(()) => error,
+                Err(cleanup) => format!("{error}; cleanup do analyzer: {cleanup}"),
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    instance.validate(false)?;
     emit_status(app, owner, reason.is_none(), reason);
     Ok(())
 }
@@ -1108,12 +1202,8 @@ fn analyzer_change(lines: &[String]) -> Option<AnalyzerChange> {
     }
 }
 
-fn wait_for_analyzer_change(socket_path: &str) -> Result<Option<AnalyzerChange>, String> {
-    let response = send_command_with_timeout(
-        socket_path,
-        "idle player output",
-        Duration::from_millis(500),
-    );
+fn wait_for_analyzer_change(socket_path: &str, instance: &MpdIdentity) -> Result<Option<AnalyzerChange>, String> {
+    let response = AnalyzerConnection::open(socket_path, instance, false)?.send("idle player output");
     match response {
         Ok(lines) => Ok(analyzer_change(&lines)),
         Err(error) if error.contains("temporariamente indisponível") => Ok(None),
@@ -1121,52 +1211,13 @@ fn wait_for_analyzer_change(socket_path: &str) -> Result<Option<AnalyzerChange>,
     }
 }
 
-pub fn set_output_enabled(socket_path: &str, name: &str, enabled: bool) -> Result<(), String> {
-    let observed = name == crate::supervisor::MpdSupervisor::ANALYZER_OUTPUT_NAME;
-    if observed {
-        crate::diagnostics::now_playing_auxiliary(if enabled {
-            "enable_begin"
-        } else {
-            "disable_begin"
-        });
-    }
-    let result = set_output_enabled_with_protocol(socket_path, name, enabled);
-    if observed {
-        crate::diagnostics::now_playing_auxiliary(match (enabled, result.is_ok()) {
-            (true, true) => "enable_accepted",
-            (true, false) => "enable_failed",
-            (false, true) => "disable_accepted",
-            (false, false) => "disable_failed",
-        });
-    }
-    result
+pub(crate) fn set_output_disabled(socket_path: &str, instance: &MpdIdentity) -> Result<(), String> {
+    if !instance.permits(true) { return Ok(()); }
+    let mut connection = AnalyzerConnection::open(socket_path, instance, true)?;
+    ensure_auxiliary_output(false, &AtomicBool::new(true), &mut |command| connection.send(command))
 }
 
-fn set_output_enabled_with_protocol(
-    socket_path: &str,
-    name: &str,
-    enabled: bool,
-) -> Result<(), String> {
-    let outputs = send_command(socket_path, "outputs")?;
-    let output_id = find_output_id(&outputs, name)
-        .ok_or_else(|| format!("Output MPD '{}' não encontrado.", name))?;
-    println!(
-        "[Analyzer] MPD output '{}' found with id {}.",
-        name, output_id
-    );
-    let command = if enabled {
-        "enableoutput"
-    } else {
-        "disableoutput"
-    };
-    send_command(socket_path, &format!("{} {}", command, output_id))?;
-    println!(
-        "[Analyzer] MPD accepted {} for output '{}' (id {}).",
-        command, name, output_id
-    );
-    Ok(())
-}
-
+#[cfg(test)]
 fn find_output_id(lines: &[String], target_name: &str) -> Option<u32> {
     let mut id = None;
     for line in lines {
@@ -1179,68 +1230,208 @@ fn find_output_id(lines: &[String], target_name: &str) -> Option<u32> {
     None
 }
 
-fn send_command(socket_path: &str, command: &str) -> Result<Vec<String>, String> {
-    send_command_with_timeout(socket_path, command, Duration::from_millis(500))
+struct AnalyzerConnection<'a> {
+    reader: BufReader<UnixStream>,
+    instance: &'a MpdIdentity,
+    cleanup: bool,
+    poisoned: bool,
 }
 
-fn send_command_with_timeout(
-    socket_path: &str,
-    command: &str,
-    timeout: Duration,
-) -> Result<Vec<String>, String> {
-    let mut stream = UnixStream::connect(socket_path)
-        .map_err(|error| format!("Socket MPD do analyzer indisponível: {}", error))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|error| format!("Falha ao configurar timeout do analyzer: {}", error))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|error| format!("Falha ao configurar timeout do analyzer: {}", error))?;
-    let mut reader = BufReader::new(
+impl<'a> AnalyzerConnection<'a> {
+    fn open(socket_path: &str, instance: &'a MpdIdentity, cleanup: bool) -> Result<Self, String> {
+        instance.validate(cleanup)?;
+        let timeout = Duration::from_millis(500);
+        let stream = crate::signal_processing::connect(Path::new(socket_path), instance.pid, Instant::now() + timeout)
+            .map_err(|_| "Analyzer: peer MPD incompatível ou indisponível.")?;
+        instance.validate(cleanup)?;
         stream
-            .try_clone()
-            .map_err(|error| format!("Falha ao preparar conexão do analyzer: {}", error))?,
-    );
-    let mut greeting = String::new();
-    reader
-        .read_line(&mut greeting)
-        .map_err(|error| format!("Falha no handshake MPD do analyzer: {}", error))?;
-    if !greeting.starts_with("OK MPD ") {
-        return Err("Handshake MPD inválido no analyzer.".to_string());
+            .set_read_timeout(Some(timeout))
+            .map_err(|error| format!("Falha ao configurar timeout do analyzer: {}", error))?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|error| format!("Falha ao configurar timeout do analyzer: {}", error))?;
+        let mut reader = BufReader::new(stream);
+        let mut greeting = String::new();
+        reader
+            .read_line(&mut greeting)
+            .map_err(|error| format!("Falha no handshake MPD do analyzer: {}", error))?;
+        if !greeting.starts_with("OK MPD ") {
+            return Err("Handshake MPD inválido no analyzer.".to_string());
+        }
+        Ok(Self { reader, instance, cleanup, poisoned: false })
     }
-    stream
-        .write_all(format!("{}\n", command).as_bytes())
-        .map_err(|error| format!("Falha ao enviar comando do analyzer: {}", error))?;
-    stream
-        .flush()
-        .map_err(|error| format!("Falha ao concluir comando do analyzer: {}", error))?;
 
-    let mut lines = Vec::new();
-    loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => return Err("EOF antes da confirmação MPD do analyzer.".to_string()),
-            Ok(_) => {}
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                return Err("Resposta MPD do analyzer temporariamente indisponível.".to_string())
-            }
-            Err(error) => return Err(format!("Falha ao ler resposta MPD do analyzer: {}", error)),
+    fn send(&mut self, command: &str) -> Result<Vec<String>, String> {
+        if self.poisoned { return Err("Analyzer: conexão MPD indeterminada.".into()); }
+        let result = self.exchange(command);
+        if result.as_ref().is_err_and(|error| !error.starts_with("MPD recusou comando")) {
+            self.poisoned = true;
         }
-        let line = line.trim_end_matches(['\r', '\n']).to_string();
-        if line == "OK" {
-            return Ok(lines);
-        }
-        if line.starts_with("ACK") {
-            return Err(format!("MPD recusou comando do analyzer: {}", line));
-        }
-        lines.push(line);
+        result
     }
+
+    fn exchange(&mut self, command: &str) -> Result<Vec<String>, String> {
+        self.instance.validate(self.cleanup)?;
+        if self.cleanup && command != "outputs" && !command.strip_prefix("disableoutput ")
+            .is_some_and(|id| id.parse::<u32>().is_ok()) {
+            return Err("Analyzer: comando proibido durante cleanup.".into());
+        }
+        let stream = self.reader.get_mut();
+        stream
+            .write_all(format!("{}\n", command).as_bytes())
+            .map_err(|error| format!("Falha ao enviar comando do analyzer: {}", error))?;
+        stream
+            .flush()
+            .map_err(|error| format!("Falha ao concluir comando do analyzer: {}", error))?;
+
+        let mut lines = Vec::new();
+        loop {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line) {
+                Ok(0) => return Err("EOF antes da confirmação MPD do analyzer.".to_string()),
+                Ok(_) => {}
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return Err("Resposta MPD do analyzer temporariamente indisponível.".to_string())
+                }
+                Err(error) => return Err(format!("Falha ao ler resposta MPD do analyzer: {}", error)),
+            }
+            let line = line.trim_end_matches(['\r', '\n']).to_string();
+            if line == "OK" {
+                self.instance.validate(self.cleanup)?;
+                return Ok(lines);
+            }
+            if line.starts_with("ACK") {
+                return Err(format!("MPD recusou comando do analyzer: {}", line));
+            }
+            lines.push(line);
+        }
+    }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn bound_output_transaction_ignores_socket_replacement() {
+        use std::os::unix::net::UnixListener;
+
+        for replace_after in [0, 1] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("mpd.sock");
+            let original = UnixListener::bind(&path).unwrap();
+            let replacement_path = path.clone();
+            let server = thread::spawn(move || {
+                let (stream, _) = original.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut stream = BufReader::new(stream);
+                stream.get_mut().write_all(b"OK MPD 0.24.0\n").unwrap();
+                let mut replacement = None;
+                for (index, (command, response)) in [
+                    ("outputs", "outputid: 12\noutputname: Sonante Analyzer\noutputenabled: 1\nOK\n"),
+                    ("disableoutput 12", "OK\n"),
+                    ("outputs", "outputid: 12\noutputname: Sonante Analyzer\noutputenabled: 0\nOK\n"),
+                ].into_iter().enumerate() {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    assert_eq!(line.trim_end(), command);
+                    if index == replace_after {
+                        fs::remove_file(&replacement_path).unwrap();
+                        replacement = Some(UnixListener::bind(&replacement_path).unwrap());
+                    }
+                    stream.get_mut().write_all(response.as_bytes()).unwrap();
+                }
+                let replacement = replacement.unwrap();
+                replacement.set_nonblocking(true).unwrap();
+                assert_eq!(replacement.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+            });
+            let identity = MpdIdentity::new(std::process::id(), None).unwrap();
+            if replace_after == 1 { identity.retire(); }
+            set_output_disabled(path.to_str().unwrap(), &identity).unwrap();
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn retired_capture_cannot_write_and_retains_limited_cleanup_identity() {
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mpd.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut stream = BufReader::new(stream);
+            stream.get_mut().write_all(b"OK MPD 0.24.0\n").unwrap();
+            let mut command = String::new();
+            stream.read_line(&mut command).unwrap();
+            assert!(command.is_empty(), "Retired capture wrote {command}");
+        });
+        let identity = MpdIdentity::new(std::process::id(), None).unwrap();
+        let mut connection = AnalyzerConnection::open(path.to_str().unwrap(), &identity, false).unwrap();
+        identity.retire();
+        assert!(connection.send("enableoutput 12").is_err());
+        assert!(identity.permits(true));
+        drop(connection);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn invalidation_during_ack_does_not_confirm_retired_work() {
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mpd.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let identity = MpdIdentity::new(std::process::id(), None).unwrap();
+        let server_identity = identity.clone();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut stream = BufReader::new(stream);
+            stream.get_mut().write_all(b"OK MPD 0.24.0\n").unwrap();
+            let mut command = String::new();
+            stream.read_line(&mut command).unwrap();
+            assert_eq!(command, "enableoutput 12\n");
+            server_identity.retire();
+            stream.get_mut().write_all(b"OK\n").unwrap();
+            command.clear();
+            stream.read_line(&mut command).unwrap();
+            assert!(command.is_empty());
+        });
+        let mut connection = AnalyzerConnection::open(path.to_str().unwrap(), &identity, false).unwrap();
+        assert!(connection.send("enableoutput 12").unwrap_err().contains("retirada"));
+        drop(connection);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn retired_cleanup_does_not_write_to_different_peer() {
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mpd.sock");
+        let replacement = UnixListener::bind(&path).unwrap();
+        // A is alive, but B (the test process) owns the listening socket.
+        let mut original = Command::new("sleep").arg("10").spawn().unwrap();
+        let result = (|| {
+            let identity = MpdIdentity::new(original.id(), None)?;
+            identity.retire();
+            set_output_disabled(path.to_str().unwrap(), &identity)
+        })();
+        let _ = original.kill();
+        original.wait().unwrap();
+        assert!(result.unwrap_err().contains("peer MPD incompatível"));
+        replacement.set_nonblocking(true).unwrap();
+        let (mut stream, _) = replacement.accept().unwrap();
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    }
 
     static NEXT_FIFO_TEST_ID: AtomicU64 = AtomicU64::new(0);
 

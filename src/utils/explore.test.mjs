@@ -71,6 +71,8 @@ const plexImageUrl = dataModule('export const PlexImage = () => null;');
 const genreSliceUrl = dataModule('export const ExploreGenreSlice = () => null;');
 const placeholderUrl = dataModule('export const AlbumArtworkPlaceholder = () => null;');
 const applianceToolbarUrl = dataModule('export const ApplianceExploreToolbar = () => null;');
+const historyServiceUrl = dataModule('export const historyService = { list: async () => globalThis.__exploreHistoryFixture?.history ?? null, recentEvents: async () => globalThis.__exploreHistoryFixture?.events ?? [], subscribe: async callback => { const fixture = globalThis.__exploreHistoryFixture; fixture?.listeners?.push(callback); return () => {}; } };');
+const favoritesServiceUrl = dataModule('export const favoritesService = { getFavorites: async () => globalThis.__exploreHistoryFixture?.favorites ?? [] };');
 const componentUrl = dataModule(compile(source("../components/ExploreView.tsx"))
   .replace('from "./QueueInsertionMenu"', `from ${JSON.stringify(dataModule('export const useQueueInsertion = () => ({open(){},trigger:()=>null,menu:null,notice:null});'))}`)
   .replace('from "../utils/queueAlbumLoader"', `from ${JSON.stringify(dataModule('export const loadLocalAlbumQueue = async () => { throw new Error("unexpected album read in Explore fixture"); };'))}`)
@@ -83,6 +85,9 @@ const componentUrl = dataModule(compile(source("../components/ExploreView.tsx"))
   .replace('from "../utils/exploreAlbumShelf"', `from ${JSON.stringify(new URL("./exploreAlbumShelf.ts", import.meta.url).href)}`)
   .replace('from "../utils/explore"', `from ${JSON.stringify(new URL("./explore.ts", import.meta.url).href)}`)
   .replace('from "../utils/localArtworkSession"', `from ${JSON.stringify(artworkUrl)}`)
+  .replace('from "../services/history"', `from ${JSON.stringify(historyServiceUrl)}`)
+  .replace('from "../services/favorites"', `from ${JSON.stringify(favoritesServiceUrl)}`)
+  .replace('from "../utils/musicInsights"', `from ${JSON.stringify(new URL("./musicInsights.ts", import.meta.url).href)}`)
   .replace('from "./PlexImage"', `from ${JSON.stringify(plexImageUrl)}`)
   .replace('from "./ExploreGenreSlice"', `from ${JSON.stringify(genreSliceUrl)}`)
   .replace('from "./AlbumArtworkPlaceholder"', `from ${JSON.stringify(placeholderUrl)}`)
@@ -129,6 +134,67 @@ function shallowMarkup(tree) {
   if(tree.type===ExploreAlbumCard)return React.createElement("article",{key:tree.key},tree.props.entry.album.title);
   return React.cloneElement(tree,{},shallowMarkup(tree.props.children));
 }
+
+test('Explore exposes stable, source-identity-based dynamic Local selections in Desktop and Appliance', async()=>{
+ globalThis.__exploreTranslation=translations.en;
+ const albums=Array.from({length:60},(_,i)=>({...local(`L${i}`,`Artist ${i}`),folder_path:`Root/Album${i}`,genres:[`Genre ${i%4}`]}));
+ const dynamicHistory={version:1,enabled:true,entries:Array.from({length:24},(_,i)=>({id:`old-local-${i}`,played_at:Date.now()-(40+i)*86_400_000,track:{title:'Same title',artist:`Artist ${i}`,album:'Same album',media_locator:{kind:'local',uri:`Root/Album${i}/01.flac`}}}))};
+ globalThis.__exploreHistoryFixture={history:dynamicHistory,favorites:[{id:'L41',source:'local',title:'Same album',artist:'Artist 41',path_or_key:'Root/Album41'}],listeners:[]};
+ for(const appliance of [false,true]){
+  const c={local:{albums,state:'ready'}};const props={context:c,active:true,ensureLocal(){},isCurrent:()=>true,onOpen(){},sqliteBacked:false,
+   ...(appliance?{applianceNavigation:{}}:{})};const h=host(ExploreView,props);h.render();h.effects();await flush();const tree=h.render();
+  const sections=nodes(tree,n=>typeof n.props?.['aria-label']==='string'&&n.props?.['aria-label'].length>0);
+  assert.ok(sections.some(node=>node.props['aria-label']===translations.en.t('explore.redisc')),
+    `dynamic sections missing; rendered labels=${sections.map(node=>node.props['aria-label']).join(',')}; history=${JSON.stringify(globalThis.__exploreHistoryFixture.history)}`);
+  const titles=nodes(tree,n=>n.type===ExploreAlbumCard).map(node=>node.props.entry.album.id);
+  assert.ok(titles.length>10,'dynamic cards are rendered in addition to the general library suggestions');
+  assert.ok(new Set(titles).size>0);
+  const dynamicShelves=nodes(tree,n=>typeof n.props?.id==='string'&&n.props.id.startsWith('explore-music-'));
+  assert.ok(dynamicShelves.length>0);
+  for(const shelf of dynamicShelves){
+   const cards=nodes(shelf,n=>n.type===ExploreAlbumCard);
+   assert.ok(cards.length<=EXPLORE_SUGGESTION_COUNT);
+   assert.ok(cards.every(card=>Boolean(card.props.appliance)===appliance),'dynamic cards keep the host touch/hover behavior');
+   assert.ok(nodes(tree,n=>n.type==='button'&&n.props['aria-controls']===shelf.props.id).length>=2,'shared horizontal controls target the shelf');
+  }
+  h.close();
+ }
+ delete globalThis.__exploreHistoryFixture;
+});
+
+test('dynamic and established Explore shelves share measured card widths at representative viewports and short/long inventories',()=>{
+ globalThis.__exploreTranslation=translations.en;
+ const previous={window:globalThis.window,ResizeObserver:globalThis.ResizeObserver};
+ globalThis.window={matchMedia:()=>({matches:true})};globalThis.ResizeObserver=class{constructor(fn){this.fn=fn;}observe(){}disconnect(){}};
+ const viewports=[{width:800,height:480},{width:1024,height:600},{width:1280,height:720},{width:1920,height:1080}];
+ const makeCards=count=>Array.from({length:count},(_,i)=>React.createElement('article',{key:`card-${i}`}));
+ const makeNode=(width,count)=>({clientWidth:width,scrollLeft:0,cardWidth:190,count,addEventListener(){},removeEventListener(){},scrollTo(options){this.scrollLeft=options.left;},get scrollWidth(){return this.count*this.cardWidth+(this.count-1)*24;}});
+ const layout=(id,width,count)=>{
+  const props={id,title:id,cards:makeCards(count),active:true,waiting:false,resetRevision:0,positions:{}};
+  const h=host(ExploreAlbumShelf,props);let tree=h.render(),viewport=nodes(tree,n=>n.props?.id===id)[0],node=makeNode(width,count);viewport.props.ref.current=node;
+  h.effects();tree=h.render();viewport=nodes(tree,n=>n.props?.id===id)[0];node.cardWidth=parseFloat(viewport.props.style.gridAutoColumns);h.effects();tree=h.render();viewport=nodes(tree,n=>n.props?.id===id)[0];
+  const measured=parseFloat(viewport.props.style.gridAutoColumns);
+  assert.equal(viewport.props.children.length,count,'short inventories do not gain synthetic cards');
+  assert.equal(viewport.props.className.includes('grid-flow-col'),true);
+  assert.ok(measured<=220,'shelf uses the established maximum card width');
+  const next=nodes(tree,n=>n.type==='button'&&n.props['aria-controls']===id&&n.props['aria-label']===translations.en.t('explore.nextSuggestions'))[0];
+  assert.equal(next.props.disabled,node.scrollWidth<=node.clientWidth+1,'arrows only enable when cards extend beyond the viewport');
+  h.close();return measured;
+ };
+ try{for(const viewport of viewports)for(const count of [1,2,6,8,10]){
+  const established=layout('explore-decade-shelf',viewport.width,count);
+  const dynamic=layout('explore-music-redisc-shelf',viewport.width,count);
+  assert.equal(dynamic,established,`${viewport.width}×${viewport.height} viewport with ${count} cards`);
+ }
+ for(const viewport of viewports){
+  const established=layout('explore-decade-shelf',viewport.width,10);
+  const dynamic=layout('explore-music-redisc-shelf',viewport.width,EXPLORE_SUGGESTION_COUNT);
+  assert.equal(dynamic,established,`${viewport.width}×${viewport.height} full shelf follows the established result limit`);
+ }
+ const six=layout('explore-music-redisc-shelf',1920,6),ten=layout('explore-music-redisc-shelf',1920,10);
+ assert.notEqual(six,ten,'the shared shelf intentionally responds to inventory count; dynamic shelves must request the same ten-card limit as established shelves');
+ }finally{Object.assign(globalThis,previous);}
+});
 
 test('retained Explore resumes without catalog queries or rebuilding picks; synthetic cold mount is characterized',async()=>{
  globalThis.__exploreTranslation=translations.en;
@@ -537,8 +603,15 @@ test("first_run alone retains the onboarding wizard and its completion route",()
   assert.ok(!wizards[0].attributes.properties.some(p=>["onCancel","onSaveAccepted"].includes(p.name?.getText(appAst))),"first setup cannot be cancelled into the configured app");
   const finish=wizards[0].attributes.properties.find(p=>p.name?.getText(appAst)==="onFinish").initializer.expression.getText(appAst);
   const events=[];const next={first_run:false,local_folders:["/fixture"]};
-  const handler=new Function("setConfig","mainSectionPreference",`${compile("const extracted = " + finish)}; return extracted;`)(v=>events.push(["config",v]),{finishSetup:v=>events.push(["setup",v])});
-  handler(next);assert.deepEqual(events,[["config",next],["setup",next]]);
+  const handler=new Function("setConfig","setInterfaceMode","mainSectionPreference","saveInterfaceMode",`${compile("const extracted = " + finish)}; return extracted;`)(
+    v=>events.push(["config",v]),
+    mode=>events.push(["interface",mode]),
+    {finishSetup:v=>events.push(["setup",v])},
+    mode=>events.push(["interface-mode",mode]),
+  );
+  handler(next,"appliance");assert.deepEqual(events,[
+    ["interface-mode","appliance"],["interface","appliance"],["config",next],["setup",next],
+  ]);
 });
 
 test("three native shelves retain independent positions, reset only the renewed shelf and survive artist detail return",()=>{
@@ -795,7 +868,7 @@ test("all real suggested-album uses including themes, artist slices and virtual 
   const ast=ts.createSourceFile("ExploreView.tsx",source("../components/ExploreView.tsx"),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);let real=0,portrait=0;
   const visit=n=>{if(ts.isJsxSelfClosingElement(n)&&n.tagName.getText(ast)==="ExploreAlbumCard"){
     const attrs=n.attributes.properties.map(p=>p.name?.getText(ast));if(attrs.includes("artworkOnly")){portrait++;assert.ok(!attrs.includes("onPlay"));}else{real++;assert.ok(attrs.includes("onPlay"));}
-  }ts.forEachChild(n,visit);};visit(ast);assert.equal(real,3);assert.equal(portrait,1);
+  }ts.forEachChild(n,visit);};visit(ast);assert.equal(real,4,'the dynamic Local shelves use the same safe album card');assert.equal(portrait,1);
 });
 
 test("actual App playback callback revalidates live catalog, source scope, visibility, saves and MPD before submission",async()=>{

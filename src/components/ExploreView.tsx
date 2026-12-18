@@ -10,6 +10,10 @@ import { albumShelfEdges, albumShelfLayout, albumShelfTarget } from "../utils/ex
 import type { ExploreArtistGroup, ExploreContext, ExploreEntry, ExploreShelfId } from "../utils/explore";
 import { artistPortraitInitials } from "../utils/artistInitials";
 import { localArtworkResolver, localAlbumThumbnails } from "../utils/localArtworkSession";
+import { historyService, type HistoryEntry, type HistoryFile } from "../services/history";
+import { favoritesService } from "../services/favorites";
+import { localExploreCollections } from "../utils/musicInsights";
+import type { FavoriteAlbum } from "../types/favorite";
 import { ExploreGenreSlice } from "./ExploreGenreSlice";
 import { AlbumArtworkPlaceholder } from "./AlbumArtworkPlaceholder";
 import { ApplianceExploreToolbar, type ApplianceExploreNavigation } from "./appliance/ApplianceExploreToolbar";
@@ -128,8 +132,8 @@ export const ExploreArtistArtwork: React.FC<{ group: ExploreArtistGroup; active:
   return <div className="mx-auto h-32 w-32 shrink-0">{fallback}</div>;
 };
 
-export const ExploreAlbumShelf: React.FC<{ id: string; title: string; cards: React.ReactElement[]; active: boolean;
-  waiting: boolean; resetRevision: number; positions: Record<string, number>; onRenew: () => void }> = ({ id, title, cards, active, waiting, resetRevision, positions, onRenew }) => {
+export const ExploreAlbumShelf: React.FC<{ id: string; title: string; description?: string; cards: React.ReactElement[]; active: boolean;
+  waiting: boolean; resetRevision: number; positions: Record<string, number>; onRenew?: () => void }> = ({ id, title, description, cards, active, waiting, resetRevision, positions, onRenew }) => {
   const { t } = useTranslation();
   const shelfNode = useRef<HTMLDivElement | null>(null);
   const shelfPosition = useRef(positions[id] ?? 0);
@@ -180,7 +184,7 @@ export const ExploreAlbumShelf: React.FC<{ id: string; title: string; cards: Rea
           <div className="flex items-center justify-between gap-4">
             <h2 className="text-lg font-bold text-[color:var(--theme-fg-primary,#ffffff)]">{title}</h2>
             <div className="flex shrink-0 gap-2">
-              <button type="button" disabled={!active || waiting || !cards.length} onClick={onRenew} aria-label={t("explore.renewSection", { title })} title={t("explore.renewSectionHint")} className="rounded-full p-2 text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:bg-[var(--theme-surface-raised,#222222)] hover:text-[color:var(--theme-fg-primary,#ffffff)] focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:opacity-30"><RefreshCw size={16} /></button>
+              {onRenew && <button type="button" disabled={!active || waiting || !cards.length} onClick={onRenew} aria-label={t("explore.renewSection", { title })} title={t("explore.renewSectionHint")} className="rounded-full p-2 text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:bg-[var(--theme-surface-raised,#222222)] hover:text-[color:var(--theme-fg-primary,#ffffff)] focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:opacity-30"><RefreshCw size={16} /></button>}
               <button type="button" aria-controls={id} aria-label={t("explore.previousSuggestions")} title={t("explore.previousSuggestions")}
                 disabled={!active || waiting || !shelfEdges.previous} onClick={() => scrollShelf(-1)}
                 className="rounded-full p-2 text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:bg-[var(--theme-surface-raised,#222222)] hover:text-[color:var(--theme-fg-primary,#ffffff)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:opacity-30"><ChevronLeft size={18} /></button>
@@ -189,6 +193,7 @@ export const ExploreAlbumShelf: React.FC<{ id: string; title: string; cards: Rea
                 className="rounded-full p-2 text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:bg-[var(--theme-surface-raised,#222222)] hover:text-[color:var(--theme-fg-primary,#ffffff)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:opacity-30"><ChevronRight size={18} /></button>
             </div>
           </div>
+          {description && <p className="mt-1 text-xs text-[color:var(--theme-fg-muted,#888888)]">{description}</p>}
           <div className="relative mt-3">
             <div ref={shelfNode} id={id} role="region" aria-label={title} aria-busy={waiting} tabIndex={0}
               onKeyDown={event => {
@@ -234,6 +239,7 @@ export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isC
   const session = useMemo(() => createExploreSession(), []);
   session.syncContext(configurationReady ? context : { ...context, local: { ...context.local, state: "loading" } }, active, false);
   const state = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
+  const [musicSignals, setMusicSignals] = useState<{ history: HistoryFile | null; eventEntries: HistoryEntry[]; favorites: FavoriteAlbum[]; historyError: boolean; favoritesError: boolean }>({ history: null, eventEntries: [], favorites: [], historyError: false, favoritesError: false });
   const ensure = useRef(ensureLocal); ensure.current = ensureLocal;
   useEffect(() => { session.activate(); return () => session.close(); }, [session]);
   useEffect(() => { if (active && configurationReady && context.local.state !== "not_configured") ensure.current(); }, [active, configurationReady, context.local.state]);
@@ -250,6 +256,23 @@ export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isC
   const viewScope = useRef(context.local.sourceId ?? null);
   const scrollNode = useRef<HTMLDivElement | null>(null);
   const mainPosition = useRef(0);
+  useEffect(() => {
+    if (!active) return;
+    let live = true, version = 0, unlisten: (() => void) | undefined;
+    const reload = () => {
+      const own = ++version;
+      void Promise.allSettled([historyService.list(), historyService.recentEvents(1000), favoritesService.getFavorites()]).then(([history, events, favorites]) => {
+        if (!live || own !== version) return;
+        const eventEntries = events.status === "fulfilled" ? events.value : [];
+        setMusicSignals({ history: history.status === "fulfilled" ? history.value : null,
+          eventEntries: eventEntries.length ? eventEntries : history.status === "fulfilled" ? history.value?.entries ?? [] : [],
+          favorites: favorites.status === "fulfilled" ? favorites.value : [], historyError: history.status === "rejected" && events.status === "rejected", favoritesError: favorites.status === "rejected" });
+      });
+    };
+    void historyService.subscribe(reload).then(stop => { if (live) unlisten = stop; else stop(); }).catch(() => {});
+    reload();
+    return () => { live = false; version++; unlisten?.(); };
+  }, [active, context.local.albums, context.local.sourceId]);
   if (viewScope.current !== (context.local.sourceId ?? null)) {
     viewScope.current = context.local.sourceId ?? null;
     shelfPositions.current = {}; genrePositions.current = {}; sliceIdentity.current = null; mainPosition.current = 0;
@@ -275,6 +298,18 @@ export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isC
   const albumCards = selected.map(entry => <ExploreAlbumCard key={entry.key} appliance={Boolean(applianceNavigation)} entry={entry}
     revision={state.revision} active={active} onPlay={onPlay} isPlaybackAvailable={isPlaybackAvailable} onlineArtworkEnabled={!slice && onlineArtworkEnabled} artworkBlocked={artworkBlocked} sqliteBacked={sqliteBacked} current={() => (slice ? session.canUseSlice(entry, state.revision) : session.canUse(entry, state.revision)) && isCurrent(entry)}
     onOpen={() => { if ((slice ? session.canUseSlice(entry, state.revision) : session.canUse(entry, state.revision)) && isCurrent(entry)) onOpen(entry); }} />);
+  const dynamicSelections = useMemo(() => {
+    if (context.local.state !== "ready" || (!musicSignals.history && !musicSignals.historyError)) return null;
+    const alreadySuggested = new Set([...state.selected, ...state.themes.flatMap(theme => theme.selected)].map(entry => entry.album.id));
+    return localExploreCollections(context.local.albums, musicSignals.eventEntries, musicSignals.history?.enabled ?? false,
+      musicSignals.favorites, sqliteBacked, Date.now(), alreadySuggested, EXPLORE_SUGGESTION_COUNT);
+  }, [context.local.albums, context.local.state, musicSignals, sqliteBacked, state.selected, state.themes]);
+  const dynamicCard = (album: typeof context.local.albums[number]) => {
+    const entry: ExploreEntry = { key: JSON.stringify(["local", album.id]), source: "local", album, version: context.local.albums };
+    return <ExploreAlbumCard key={entry.key} appliance={Boolean(applianceNavigation)} entry={entry} revision={state.revision} active={active} onPlay={onPlay}
+      isPlaybackAvailable={isPlaybackAvailable} onlineArtworkEnabled={false} artworkBlocked={artworkBlocked} sqliteBacked={sqliteBacked}
+      current={() => isCurrent(entry)} onOpen={() => { if (active && isCurrent(entry)) onOpen(entry); }} />;
+  };
   const albumGrid = <div className="mt-3 grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-6">{albumCards}</div>;
   const configured = context.local.state !== "not_configured";
   const scope = t("explore.localScope");
@@ -386,6 +421,17 @@ export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isC
             })}</div>
           {!waiting && !genres.length && <p className="mt-3 text-xs text-[color:var(--theme-fg-muted,#888888)]">{t("explore.noGenres")}</p>}
         </section>].flat().sort((a, b) => state.sectionOrder.indexOf(String(a.key) as ExploreShelfId) - state.sectionOrder.indexOf(String(b.key) as ExploreShelfId))}
+        {musicSignals.historyError && <p role="status" className="text-xs text-[color:var(--theme-fg-muted,#999)]">{t("explore.historyUnavailable")}</p>}
+        {musicSignals.favoritesError && <p role="status" className="text-xs text-[color:var(--theme-fg-muted,#999)]">{t("explore.favoritesUnavailable")}</p>}
+        {dynamicSelections && (!dynamicSelections.historyUsable || dynamicSelections.matchedRecords === 0) && <p role="note" className="text-xs text-[color:var(--theme-fg-muted,#999)]">{t("explore.generalSuggestions")}</p>}
+        {dynamicSelections && ([
+          ["redisc", t("explore.redisc"), t("explore.rediscHint"), dynamicSelections.redisc],
+          ["unrecorded", t("explore.unrecorded"), t("explore.unrecordedHint"), dynamicSelections.unrecorded],
+          ["personal", t("explore.personal"), t("explore.personalHint"), dynamicSelections.personal],
+          ["outside", t("explore.outsideRoutine"), t("explore.outsideRoutineHint"), dynamicSelections.outsideRoutine],
+        ] as const).filter(([, , , albums]) => albums.length > 0).map(([id, title, hint, albums]) => <ExploreAlbumShelf key={`music-${id}`}
+          id={`explore-music-${id}-shelf`} title={title} description={hint} cards={albums.map(dynamicCard)}
+          active={active && !slice} waiting={waiting} resetRevision={0} positions={shelfPositions.current} />)}
       </div>}
     </div>
   </main>;

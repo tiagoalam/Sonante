@@ -64,12 +64,13 @@ export function parseReportedMpdFormat(value: string): ReportedMpdFormat {
 
 export function signalPathInformation(status: PlaybackStatus, health: MpdHealth) {
   const available = health.state === "available";
+  const mediaKind = status.current_media?.kind;
   const state = !available ? "unavailable" : status.state === "play" ? "playing"
     : status.state === "pause" ? "paused" : "stopped";
   return {
     state,
-    source: available && (status.current_media?.kind === "local" || status.current_media?.kind === "plex" || status.current_media?.kind === "upnp" || status.current_media?.kind === "radio")
-      ? status.current_media.kind : null,
+    source: available && (mediaKind === "local" || mediaKind === "plex" || mediaKind === "navidrome"
+      || mediaKind === "upnp" || mediaKind === "radio") ? mediaKind : null,
     format: available && state !== "stopped" ? parseReportedMpdFormat(status.audio_format) : { kind: "absent" } as ReportedMpdFormat,
     volumeBackend: available ? status.volume.backend : "unavailable",
   };
@@ -97,8 +98,12 @@ export function observedDsdTransport(status: PlaybackStatus, output: NonNullable
   const engine = status.engine_evidence;
   const identified = engine?.state === "identified" && engine.pcm_eof_flush === true && (
     (engine.evidence_id === "mpd-route-20261017" && engine.scope === "pcm_dsd_route")
-    || (["mpd-strict-route-20261017", "mpd-strict-ubuntu2204-remap-20261018"].includes(engine.evidence_id)
-      && engine.scope === "pcm_dsd_route_strict"));
+    || (engine.scope === "pcm_dsd_route_strict" && (
+      engine.evidence_id === "mpd-strict-route-20261017"
+      || engine.evidence_id === "mpd-strict-ubuntu2204-remap-20261018"
+      || engine.evidence_id === "mpd-strict-ubuntu2204-dop-tail-20261203"
+      || engine.evidence_id === "mpd-strict-arm64-dop-tail-20261205"
+    )));
   if (input.kind !== "dsd" || !identified || !transport
     || (transport.kind !== "native_dsd" && transport.kind !== "dop")
     || !Number.isSafeInteger(transport.source_rate) || transport.source_rate * 8 !== Math.round(input.rateMhz * 1_000_000)

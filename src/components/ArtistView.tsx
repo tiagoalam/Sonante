@@ -127,7 +127,7 @@ export const ArtistView: React.FC<Props> = ({
       duration: plexTrackDurationSeconds(t),
     }));
 
-    await request.run(intent => audioService.playTracks(metaTracks, index, intent));
+    await request.run(intent => audioService.playTracks(metaTracks, index, intent, true));
   };
 
   const toPlaylistItem = (track: PlexTrack): NewPlaylistItem => ({

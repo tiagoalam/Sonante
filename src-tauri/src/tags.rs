@@ -1004,7 +1004,7 @@ pub(crate) fn update_sqlite_track_tags(
             validate_effective_numbers(tagged_file.primary_tag(), patch)
                 .map_err(|error| error.message)?;
             if patch.is_unchanged() {
-                return Ok(tagged_file);
+                return Ok(std::ops::ControlFlow::Break(tagged_file));
             }
             let preserved_tags = preserved_tag_state(&tagged_file, &touched_keys);
             let original_properties = AudioPropertiesSnapshot::from_properties(tagged_file.properties());
@@ -1040,7 +1040,7 @@ pub(crate) fn update_sqlite_track_tags(
             {
                 return Err("audio properties changed during tag writing".into());
             }
-            Ok(validated_file)
+            Ok(std::ops::ControlFlow::Continue(validated_file))
         },
     );
     match replacement {
@@ -1048,7 +1048,7 @@ pub(crate) fn update_sqlite_track_tags(
             let revision = revision_for_metadata(&success.metadata);
             Ok(LocalTrackTagWriteResult {
                 tags: local_track_tags_from_file(&success.value, revision),
-                committed: true,
+                committed: success.committed,
             })
         }
         Err(failure) => {
@@ -4390,6 +4390,67 @@ mod tests {
             .error
             .as_ref()
             .is_some_and(|error| error.committed));
+    }
+
+    #[test]
+    fn sqlite_flac_noop_and_edit_preserve_verified_media() {
+        use sha2::{Digest, Sha256};
+
+        let fixture = Fixture::new("Music");
+        let relative = Path::new("synthetic.flac");
+        let path = fixture.root.join(relative);
+        fs::write(&path, include_bytes!("../../experiments/sqlite-catalog/src/fixtures/synthetic.flac")).unwrap();
+        let (items, pictures) = add_preserved_metadata(&path);
+        let before = fs::metadata(&path).unwrap();
+        let revision = revision_for_metadata(&before);
+        let original = fs::read(&path).unwrap();
+        let payload = flac_audio_payload(&path);
+        assert!(!payload.is_empty());
+        let properties = AudioPropertiesSnapshot::from_properties(
+            read_tagged_file(&mut File::open(&path).unwrap(), true).unwrap().properties(),
+        );
+
+        let mut catalog = sonante_sqlite_catalog::Catalog::open(fixture.base.join("catalog.db")).unwrap();
+        let source = catalog.add_source(&fixture.root, "Synthetic").unwrap().source_id;
+        let generation = catalog.sources().unwrap()[0].generation;
+        catalog.begin_source_tag_edit(source, generation).unwrap();
+
+        let noop = LocalTrackTagUpdate::default();
+        let conflict = update_sqlite_track_tags(&mut catalog, source, generation, relative, "stale", &noop)
+            .err().expect("no-op must check revision");
+        assert_eq!(conflict.code, LocalTrackTagsErrorCode::RevisionConflict);
+        let unchanged = update_sqlite_track_tags(&mut catalog, source, generation, relative, &revision, &noop).unwrap();
+        assert!(!unchanged.committed);
+        assert_eq!(unchanged.tags.revision, revision);
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!((after.dev(), after.ino(), after.len()), (before.dev(), before.ino(), before.len()));
+        assert_eq!(Sha256::digest(fs::read(&path).unwrap()), Sha256::digest(&original));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
+
+        let update = LocalTrackTagUpdate {
+            album: TagFieldUpdate::Set("Synthetic album".into()),
+            album_artist: TagFieldUpdate::Set("Synthetic artist".into()),
+            genre: TagFieldUpdate::Set("Test".into()),
+            date: TagFieldUpdate::Set("2026".into()),
+            ..Default::default()
+        };
+        let updated = update_sqlite_track_tags(&mut catalog, source, generation, relative, &revision, &update).unwrap();
+        assert!(updated.committed);
+        assert_eq!(updated.tags.album.as_deref(), Some("Synthetic album"));
+        assert_eq!(updated.tags.album_artist.as_deref(), Some("Synthetic artist"));
+        assert_eq!(updated.tags.genre.as_deref(), Some("Test"));
+        assert_eq!(updated.tags.date.as_deref(), Some("2026"));
+        assert_eq!(flac_audio_payload(&path), payload);
+        let verified = read_tagged_file(&mut File::open(&path).unwrap(), true).unwrap();
+        assert_eq!(AudioPropertiesSnapshot::from_properties(verified.properties()), properties);
+        let tag = verified.primary_tag().unwrap();
+        for item in items.iter().filter(|item| !update.touched_keys().contains(&item.key())) {
+            assert!(tag.items().any(|actual| actual == item), "missing {item:?}");
+        }
+        assert_eq!(tag.pictures(), pictures.as_slice());
+        catalog.reconcile_tag_edit_with_progress(source, |_| {}).unwrap();
+        assert!(!catalog.source_tag_edit_pending(source).unwrap());
     }
 
     #[test]

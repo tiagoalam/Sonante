@@ -1,4 +1,5 @@
 import type { AppConfig } from "../types/config";
+import type { PlaybackStatus } from "../types/audio";
 import { sourceLocatorEnabled } from "../utils/musicSources";
 import { deferredView } from "./deferredViews";
 const SmartPlaylists = deferredView<React.ComponentProps<typeof import("./SmartPlaylists").SmartPlaylists>>(() => import("./SmartPlaylists").then(module => ({ default: module.SmartPlaylists })));
@@ -32,7 +33,7 @@ import type { Playlist, PlaylistItemAvailability } from "../types/playlist";
 
 type AvailabilityStatus = PlaylistItemAvailability["status"];
 
-export const PlaylistsView: React.FC<{ config: AppConfig; isPlaybackAvailable: boolean; refreshKey?: number }> = ({ config, isPlaybackAvailable, refreshKey = 0 }) => {
+export const PlaylistsView: React.FC<{ config: AppConfig; isPlaybackAvailable: boolean; playbackStatus: PlaybackStatus; refreshKey?: number }> = ({ config, isPlaybackAvailable, playbackStatus, refreshKey = 0 }) => {
   const { t, i18n } = useTranslation();
   const [storedPlaylists, setPlaylists] = useState<Playlist[]>([]);
   const playlists=useMemo(()=>storedPlaylists.map(playlist=>({...playlist,items:playlist.items.filter(item=>sourceLocatorEnabled(config,item.media_locator))})),[storedPlaylists,config.sources]);
@@ -337,7 +338,7 @@ export const PlaylistsView: React.FC<{ config: AppConfig; isPlaybackAvailable: b
       )}
 
       <div className="min-h-0 flex-1 overflow-y-auto p-8">
-        {!selected && <SmartPlaylists config={config} isPlaybackAvailable={isPlaybackAvailable} onCount={setSmartCount} onSelectionSaved={playlist => { setPlaylists(current => [...current, playlist]); setSelectedId(playlist.id); }} />}
+        {!selected && <SmartPlaylists config={config} isPlaybackAvailable={isPlaybackAvailable} playbackStatus={playbackStatus} onCount={setSmartCount} onSelectionSaved={playlist => { setPlaylists(current => [...current, playlist]); setSelectedId(playlist.id); }} />}
         {loading ? (
           <div className="flex h-full items-center justify-center text-[color:var(--theme-fg-muted,#777777)]">
             <LoaderCircle size={24} className="animate-spin" />

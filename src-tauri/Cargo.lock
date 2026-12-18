@@ -3990,15 +3990,17 @@ dependencies = [
 
 [[package]]
 name = "sonante"
-version = "0.8.3"
+version = "0.8.5"
 dependencies = [
  "alsa",
  "audioadapter-buffers",
  "base64 0.22.1",
+ "chrono",
  "dirs 5.0.1",
  "gdk-pixbuf",
  "getrandom 0.3.4",
  "gio",
+ "icu_normalizer",
  "libc",
  "lofty",
  "md5",
@@ -4038,6 +4040,7 @@ dependencies = [
  "lofty",
  "rusqlite",
  "scarletbook",
+ "serde",
 ]
 
 [[package]]

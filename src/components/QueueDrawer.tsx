@@ -23,7 +23,7 @@ export const QueueDrawer: React.FC<{ isOpen: boolean; onClose: () => void; statu
     data-appliance-queue-integrated={integrated ? "true" : undefined}
     className={`np-queue-drawer${integrated ? " np-queue-drawer-integrated" : ""}`} role="region" aria-label={t("queue.title")}>
     <button ref={closeRef} type="button" className="np-drawer-close" onClick={onClose} aria-label={t("nowPlaying.hideQueue")}><X size={18} /></button>
-    <NowPlayingQueue open available={isPlaybackAvailable} status={status} artworkContext={artworkContext} />
+    <NowPlayingQueue open appliance={appliance} available={isPlaybackAvailable} status={status} artworkContext={artworkContext} />
   </div>;
 };
 export default QueueDrawer;

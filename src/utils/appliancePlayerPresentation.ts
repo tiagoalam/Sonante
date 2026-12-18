@@ -1,3 +1,4 @@
+import { SPECTRUM_MODELS, VU_MODELS } from "./instrumentModels.ts";
 import type { OutputObservation } from "../types/audio";
 import type { SourceAudioFacts } from "../types/sourceAudio";
 import { parseReportedMpdFormat } from "./signalPath.ts";
@@ -23,6 +24,33 @@ export function readAppliancePlayerView(storage: ViewStorage | null = browserVie
 export function saveAppliancePlayerView(view: AppliancePlayerView, storage: ViewStorage | null = browserViewStorage()): void {
   try { storage?.setItem(APPLIANCE_PLAYER_VIEW_KEY, view); }
   catch { /* The current session selection remains usable without storage. */ }
+}
+
+export const APPLIANCE_INSTRUMENT_MODELS = {
+  vu: VU_MODELS,
+  spectrum: SPECTRUM_MODELS,
+} as const;
+type InstrumentView = keyof typeof APPLIANCE_INSTRUMENT_MODELS;
+export type ApplianceInstrumentModel<V extends InstrumentView> = keyof typeof APPLIANCE_INSTRUMENT_MODELS[V] & string;
+
+const instrumentDefaults = { vu: "vu-amber", spectrum: "spectrum-neon" } as const;
+export const applianceInstrumentKey = (view: InstrumentView) => `sonante.appliance.instrument.${view}.v1`;
+
+export function applianceInstrumentModel<V extends InstrumentView>(view: V, value: unknown): ApplianceInstrumentModel<V> {
+  return (typeof value === "string" && Object.prototype.hasOwnProperty.call(APPLIANCE_INSTRUMENT_MODELS[view], value)
+    ? value : instrumentDefaults[view]) as ApplianceInstrumentModel<V>;
+}
+
+export function readApplianceInstrument<V extends InstrumentView>(view: V, storage: ViewStorage | null = browserViewStorage()) {
+  try { return applianceInstrumentModel(view, storage?.getItem(applianceInstrumentKey(view))); }
+  catch { return applianceInstrumentModel(view, null); }
+}
+
+export function saveApplianceInstrument<V extends InstrumentView>(view: V, value: unknown, storage: ViewStorage | null = browserViewStorage()) {
+  const model = applianceInstrumentModel(view, value);
+  try { storage?.setItem(applianceInstrumentKey(view), model); }
+  catch { /* The active selection remains available for this session. */ }
+  return model;
 }
 
 export function applianceAnalyzerDemand(view: AppliancePlayerView, hasTrack: boolean, playbackState: string): boolean {

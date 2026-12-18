@@ -78,8 +78,14 @@ test("float32 MPD format is shown as decoded PCM, never as the source file codec
 });
 
 test("source comes from current_media, while paused, stopped and unavailable states are explicit", () => {
-  for (const kind of ["local", "plex"]) assert.equal(signalPathInformation({ ...status, current_media: { kind } }, health).source, kind);
-  assert.equal(signalPathInformation({ ...status, current_media: null }, health).source, null);
+  for (const kind of ["local", "plex", "navidrome", "upnp", "radio"]) {
+    const playback = { ...status, current_media: { kind } };
+    assert.equal(signalPathInformation(playback, health).source, kind);
+    assert.equal(signalPathInformation(playback, { state: "unavailable" }).source, null);
+  }
+  for (const current_media of [null, undefined, {}, { kind: "unknown" }]) {
+    assert.equal(signalPathInformation({ ...status, current_media }, health).source, null);
+  }
   const paused = signalPathInformation({ ...status, state: "pause" }, health);
   assert.equal(paused.state, "paused"); assert.equal(paused.format.kind, "pcm");
   const stopped = signalPathInformation({ ...status, state: "stop" }, health);
@@ -87,6 +93,21 @@ test("source comes from current_media, while paused, stopped and unavailable sta
   for (const state of ["starting", "unavailable", "stopping"]) {
     const unavailable = signalPathInformation(status, { state });
     assert.deepEqual(unavailable, { state: "unavailable", source: null, format: { kind: "absent" }, volumeBackend: "unavailable" });
+  }
+});
+
+test("detailed Desktop Signal Path shows Subsonic in English and Portuguese", async () => {
+  const playback = { ...status, current_media: { kind: "navidrome", connection_id: "fixture", song_id: "track", queue_index: 0 } };
+  for (const language of ["en", "pt-BR"]) {
+    const i18n = i18next.createInstance();
+    await i18n.init({ lng: language, resources: { [language]: { translation: resource(language) } } });
+    const component = signalComponent(i18n.t.bind(i18n));
+    const render = (options = {}) => renderToStaticMarkup(React.createElement(component, {
+      route: configuredSignalRoute(config), status: playback, health, horizontal: true, ...options,
+    }));
+    assert.match(render(), /<span>Subsonic<\/span>/);
+    assert.doesNotMatch(render({ compact: true }), /Subsonic/);
+    assert.doesNotMatch(render({ health: { state: "unavailable" } }), /Subsonic/);
   }
 });
 
@@ -340,6 +361,61 @@ test("hyphenated ALSA card identity still requires an exact bounded live observa
   for (const invalidEndpoint of ["hw:CARD=USB-DAC-LONG-LONG-LONG-LONG-LONG-LONG,DEV=1", "hw:1024,1", "hw:Card,256"]) {
     const staleRoute = { mode: "direct", endpoint: invalidEndpoint };
     assert.equal(observedAlsaOutput(staleRoute, { ...status, output_observation: { ...output, configured_endpoint: invalidEndpoint } }, health), null);
+  }
+});
+
+// Checked against MpdEngine's real serde output by the Rust contract test.
+const dsdEngineEvidence = JSON.parse(readFileSync(new URL("../../tests/fixtures/dsd-engine-evidence.json", import.meta.url)));
+
+test("Rust DSD evidence renders in Desktop and rejects incompatible snapshots", async () => {
+  const i18n = i18next.createInstance();
+  await i18n.init({ lng: "en", resources: { en: { translation: resource("en") } } });
+  const component = signalComponent(i18n.t.bind(i18n));
+  const route = { mode: "direct", endpoint: "hw:Fixture,0" };
+  const render = (playback, selectedRoute = route, liveHealth = health) =>
+    renderToStaticMarkup(React.createElement(component, { route: selectedRoute, status: playback, health: liveHealth }));
+
+  for (const [kind, format, rate] of [["native_dsd", "DSD_U32_LE", 88200], ["dop", "S32_LE", 176400]]) {
+    const output = { state: "observed", configured_endpoint: route.endpoint, card: 0, device: 0, subdevice: 0, format, rate, channels: 2 };
+    const transport = { kind, source_rate: 352800, output_rate: rate, channels: 2, epoch: 1 };
+    for (const engine_evidence of [
+      dsdEngineEvidence.x86_64, dsdEngineEvidence.arm64, dsdEngineEvidence.private,
+      { ...dsdEngineEvidence.private, evidence_id: "mpd-route-20261017", scope: "pcm_dsd_route" },
+      { ...dsdEngineEvidence.private, evidence_id: "mpd-strict-ubuntu2204-remap-20261018" },
+    ]) {
+      const playback = { ...status, snapshot_consistent: true, audio_format: "352800:dsd:2", output_observation: output, engine_evidence, processing: { transport } };
+      const html = render(playback);
+      assert.match(html, new RegExp(`data-signal-transport="${kind}"`));
+      assert.doesNotMatch(html, /bit-perfect/);
+    }
+
+    const engine_evidence = dsdEngineEvidence.arm64;
+    const playback = { ...status, snapshot_consistent: true, audio_format: "352800:dsd:2", output_observation: output, engine_evidence, processing: { transport } };
+    const rejected = [
+      ["unknown runtime", { engine_evidence: { ...engine_evidence, evidence_id: "mpd-strict-arm64-dop-tail-20991231" } }],
+      ["wrong scope", { engine_evidence: { ...engine_evidence, scope: "pcm_dsd_route" } }],
+      ["flush disabled", { engine_evidence: dsdEngineEvidence.shared }],
+      ["missing engine evidence", { engine_evidence: undefined }],
+      ["missing transport evidence", { processing: null }],
+      ["paused", { state: "pause" }],
+      ["stopped", { state: "stop" }],
+      ["inconsistent snapshot", { snapshot_consistent: false }],
+      ["missing ALSA observation", { output_observation: undefined }],
+      ["wrong endpoint", { output_observation: { ...output, configured_endpoint: "hw:Other,0" } }],
+      ["wrong format", { output_observation: { ...output, format: kind === "dop" ? "DSD_U32_LE" : "S32_LE" } }],
+      ["not DSD in MPD", { audio_format: "96000:24:2" }],
+      ["wrong DSD rate", { audio_format: "705600:dsd:2" }],
+      ["wrong output rate", { output_observation: { ...output, rate: rate * 2 } }],
+      ["wrong channels", { output_observation: { ...output, channels: 1 } }],
+    ];
+    for (const epoch of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      rejected.push([`invalid epoch ${epoch}`, { processing: { transport: { ...transport, epoch } } }]);
+    }
+    for (const [why, patch] of rejected) {
+      assert.doesNotMatch(render({ ...playback, ...patch }), /data-signal-transport=/, why);
+    }
+    assert.doesNotMatch(render(playback, { mode: "shared", endpoint: "default" }), /data-signal-transport=/);
+    assert.doesNotMatch(render(playback, route, { state: "unavailable" }), /data-signal-transport=/);
   }
 });
 

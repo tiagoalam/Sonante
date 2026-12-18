@@ -382,6 +382,7 @@ pub struct TrackFileReplaceFailure {
 
 #[derive(Debug)]
 pub struct TrackFileReplaceSuccess<T> {
+    pub committed: bool,
     pub value: T,
     pub metadata: std::fs::Metadata,
 }
@@ -3439,6 +3440,47 @@ impl SourceLibraryView {
         &self.albums
     }
 
+    /// Project only album groups with at least one currently available
+    /// physical track. The catalog's raw `albums()` view remains unchanged so
+    /// unavailable references stay addressable by their original identity.
+    pub fn available_albums(&self) -> Vec<Album> {
+        self.albums.iter().filter_map(|album| {
+            let indexes = self.tracks_by_album.get(&album.id)?;
+            let available = indexes.iter().map(|index| &self.tracks[*index])
+                .filter(|track| self.file_available(&track.track.relative_path))
+                .collect::<Vec<_>>();
+            if available.is_empty() { return None; }
+            let mut projected = album.clone();
+            projected.track_count = available.len();
+            projected.stale_track_count = available.iter().filter(|track| track.metadata_stale).count();
+            Some(projected)
+        }).collect()
+    }
+
+    /// Derive artists and their counts from available physical tracks while
+    /// retaining the stable album identities of the raw catalog snapshot.
+    pub fn available_artists(&self) -> Vec<Artist> {
+        let mut tracks = Vec::new();
+        let mut group_indexes = HashMap::<AlbumId, Vec<usize>>::new();
+        for album in &self.albums {
+            let Some(indexes) = self.tracks_by_album.get(&album.id) else { continue; };
+            for index in indexes.iter().copied().filter(|index| {
+                self.file_available(&self.tracks[*index].track.relative_path)
+            }) {
+                let projected_index = tracks.len();
+                tracks.push(self.tracks[index].clone());
+                group_indexes.entry(album.id.clone()).or_default().push(projected_index);
+            }
+        }
+        let groups = self.albums.iter().filter_map(|album| {
+            let indexes = group_indexes.get(&album.id)?.clone();
+            let mut projected = album.clone();
+            projected.track_count = indexes.len();
+            Some(GroupedAlbum { album: projected, track_indexes: indexes })
+        }).collect::<Vec<_>>();
+        grouped_artists(self.source_id, &tracks, &groups)
+    }
+
     /// Resolve an indexed relative track to the exact grouped album snapshot
     /// that owns it. This is identity-based; callers must not infer an album
     /// from title/artist text or a path prefix.
@@ -3836,6 +3878,7 @@ impl SourceLibraryView {
         let mut matches = self
             .tracks
             .iter()
+            .filter(|track| self.file_available(&track.track.relative_path))
             .filter_map(|track| {
                 let values = track
                     .metadata
@@ -4294,6 +4337,8 @@ impl Catalog {
     /// Atomically replace one exact catalog member after an edit intent has
     /// been committed. SQLite generation and file membership are rechecked
     /// before the scanner performs its descriptor-anchored rename.
+    /// A transform returns `Break` for a verified no-op or `Continue` to
+    /// commit non-empty staged media. Both outcomes revalidate the original.
     pub fn replace_source_track_file<T, F>(
         &mut self,
         source_id: i64,
@@ -4302,7 +4347,7 @@ impl Catalog {
         transform: F,
     ) -> std::result::Result<TrackFileReplaceSuccess<T>, TrackFileReplaceFailure>
     where
-        F: FnOnce(&mut File, &mut File, &std::fs::Metadata) -> std::result::Result<T, String>,
+        F: FnOnce(&mut File, &mut File, &std::fs::Metadata) -> std::result::Result<std::ops::ControlFlow<T, T>, String>,
     {
         let source = source_row(&self.db.connection, source_id)
             .map_err(|message| TrackFileReplaceFailure { message, committed: false })?;
@@ -4327,7 +4372,7 @@ impl Catalog {
             transform,
         )?;
         if let Err(message) = validate_observed_generation(&self.db.connection, source_id, generation) {
-            return Err(TrackFileReplaceFailure { message, committed: true });
+            return Err(TrackFileReplaceFailure { message, committed: result.committed });
         }
         Ok(result)
     }
@@ -6357,6 +6402,87 @@ mod tests {
         assert_eq!(check.generation, generation, "unchanged CUE sheets must not force a generation write");
         assert_eq!(reopened.cue_tracks_for_source(source_id).unwrap(), cue_tracks);
         assert_database_integrity(&database);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_verification_refreshes_stale_cue_device_identity_without_changing_locator() {
+        use std::os::unix::fs::MetadataExt;
+
+        let fixture = Fixture::new();
+        let root = fixture.dir("cue-stale-device");
+        Fixture::file(&root.join("image.wav"), &pcm_wav(Some("Synthetic image")));
+        Fixture::file(
+            &root.join("album.cue"),
+            b"FILE image.wav WAVE\nTRACK 01 AUDIO\nTITLE \"One\"\nINDEX 01 00:00:00\n",
+        );
+        let mut catalog = Catalog::open(fixture.db()).unwrap();
+        let source_id = catalog.add_source(&root, "CUE device fixture").unwrap().source_id;
+        let initial_generation = catalog.sources().unwrap()[0].generation;
+        let before = catalog.cue_tracks_for_source(source_id).unwrap().remove(0);
+        assert!(catalog.source_library_view(source_id).unwrap()
+            .verified_cue_track(Path::new("album.cue"), 1).unwrap().is_some());
+
+        let current_device = fs::metadata(&root).unwrap().dev();
+        let stale_device = current_device ^ 1;
+        catalog.db.connection.execute(
+            "UPDATE cue_sheets SET device=?1 WHERE source_id=?2",
+            rusqlite::params![stale_device.to_be_bytes().as_slice(), source_id],
+        ).unwrap();
+        catalog.db.connection.execute(
+            "UPDATE cue_tracks SET audio_device=?1 WHERE source_id=?2",
+            rusqlite::params![stale_device.to_be_bytes().as_slice(), source_id],
+        ).unwrap();
+        let stale_view = catalog.source_library_view(source_id).unwrap();
+        assert!(stale_view.verified_cue_track(Path::new("album.cue"), 1).is_err(),
+            "a persisted device mismatch must fail closed before explicit verification");
+
+        let refreshed = catalog.verify_source(source_id).unwrap();
+        assert!(refreshed.generation > initial_generation);
+        let after = catalog.cue_tracks_for_source(source_id).unwrap().remove(0);
+        assert_eq!(after.cue_path, before.cue_path);
+        assert_eq!(after.track_number, before.track_number);
+        assert_eq!(after.audio_path, before.audio_path);
+        assert_eq!(after.title, before.title);
+        assert_eq!(after.cue_device, current_device);
+        assert_eq!(after.audio_device, Some(fs::metadata(root.join("image.wav")).unwrap().dev()));
+        assert!(catalog.source_library_view(source_id).unwrap()
+            .verified_cue_track(Path::new("album.cue"), 1).unwrap().is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn physical_track_contract_does_not_persist_mount_or_file_identity() {
+        use std::os::unix::fs::MetadataExt;
+
+        let fixture = Fixture::new();
+        let root = fixture.dir("physical-identity-contract");
+        let track_path = root.join("track.wav");
+        Fixture::file(&track_path, &pcm_wav(Some("Same title")));
+        let mut catalog = Catalog::open(fixture.db()).unwrap();
+        let source_id = catalog.add_source(&root, "Physical identity fixture").unwrap().source_id;
+        let view = catalog.source_library_view(source_id).unwrap();
+        let before = fs::metadata(&track_path).unwrap();
+        let before_mtime = before.modified().unwrap();
+        let before_inode = before.ino();
+
+        // Replace bytes under the same relative name and retain the indexed
+        // size/mtime. The physical-track contract stores no device, inode,
+        // ctime, or content digest, so this demonstrates its current limit.
+        let replacement = pcm_wav(Some("Diff title"));
+        assert_eq!(replacement.len() as u64, before.len());
+        let replacement_path = root.join("replacement.wav");
+        fs::write(&replacement_path, replacement).unwrap();
+        fs::File::options().write(true).open(&replacement_path).unwrap()
+            .set_times(fs::FileTimes::new().set_modified(before_mtime)).unwrap();
+        fs::rename(&replacement_path, &track_path).unwrap();
+        let after = fs::metadata(&track_path).unwrap();
+        assert_ne!(after.ino(), before_inode);
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before_mtime);
+
+        assert!(view.verified_track_path(Path::new("track.wav")).unwrap().is_some(),
+            "size/mtime validation currently accepts same-size, same-mtime replacement bytes");
     }
 
     #[cfg(target_os = "linux")]
@@ -9847,6 +9973,118 @@ mod tests {
         assert_eq!(tracks[0].relative_path, Path::new("after.flac"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn moved_and_renamed_album_remains_as_unavailable_duplicate_after_verify() {
+        let fixture = Fixture::new();
+        let root = fixture.dir("library");
+        let old_album = root.join("Brasilidades/Esú - Baco Exu do Blues");
+        for (name, number) in [("01.flac", "1"), ("02.flac", "2")] {
+            Fixture::file(
+                &old_album.join(name),
+                &metadata::synthetic_flac(&[
+                    ("TITLE", name),
+                    ("TRACKNUMBER", number),
+                    ("ALBUM", "Esú"),
+                    ("ALBUMARTIST", "Baco Exu do Blues"),
+                ]),
+            );
+        }
+        let mut catalog = Catalog::open(fixture.db()).unwrap();
+        let source_id = catalog.add_source(&root, "library").unwrap().source_id;
+        let before = catalog.source_library_view(source_id).unwrap();
+        let old_id = before.albums().iter().find(|album| album.title == "Esú").unwrap().id.clone();
+        drop(before);
+
+        let artist_dir = root.join("Brasilidades/Baco Exu do Blues");
+        fs::create_dir_all(&artist_dir).unwrap();
+        fs::rename(&old_album, artist_dir.join("Esú")).unwrap();
+        let bluesman = artist_dir.join("Bluesman");
+        for (name, number) in [("01.flac", "1"), ("02.flac", "2")] {
+            Fixture::file(
+                &bluesman.join(name),
+                &metadata::synthetic_flac(&[
+                    ("TITLE", name),
+                    ("TRACKNUMBER", number),
+                    ("ALBUM", "Bluesman"),
+                    ("ALBUMARTIST", "Baco Exu do Blues"),
+                ]),
+            );
+        }
+        catalog.verify_source(source_id).unwrap();
+
+        let view = catalog.source_library_view(source_id).unwrap();
+        let esu = view.albums().iter().filter(|album| album.title == "Esú").collect::<Vec<_>>();
+        assert_eq!(esu.len(), 2, "old and moved directory identities are both projected");
+        let old = esu.iter().find(|album| album.id == old_id).unwrap();
+        let moved = esu.iter().find(|album| album.id != old_id).unwrap();
+        assert_eq!(old.track_count, 2, "the stale album retains catalog row count");
+        assert_eq!(moved.track_count, 2);
+        assert!(view.tracks_for_album(&old_id).unwrap()
+            .all(|track| !view.file_available(&track.track.relative_path)));
+        assert!(view.tracks_for_album(&moved.id).unwrap()
+            .all(|track| view.file_available(&track.track.relative_path)));
+        assert_eq!(catalog.unavailable_file_count(source_id).unwrap(), 2);
+        assert_eq!(view.albums().len(), 3, "the new Bluesman album is indexed alongside both Esú groups");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn directory_rename_and_move_without_rename_keep_old_groups_unavailable() {
+        let fixture = Fixture::new();
+        let root = fixture.dir("library");
+        let write_album = |directory: &Path, title: &str| {
+            for (name, number) in [("01.flac", "1"), ("02.flac", "2")] {
+                Fixture::file(
+                    &directory.join(name),
+                    &metadata::synthetic_flac(&[
+                        ("TITLE", name),
+                        ("TRACKNUMBER", number),
+                        ("ALBUM", title),
+                        ("ALBUMARTIST", "Synthetic Artist"),
+                    ]),
+                );
+            }
+        };
+        let rename_from = root.join("Brasilidades/Album antes");
+        write_album(&rename_from, "Álbum Renomeado");
+        let move_from = root.join("Reggae/Álbum Movido");
+        write_album(&move_from, "Álbum Movido");
+
+        let mut catalog = Catalog::open(fixture.db()).unwrap();
+        let source_id = catalog.add_source(&root, "library").unwrap().source_id;
+        let before = catalog.source_library_view(source_id).unwrap();
+        let renamed_old_id = before.albums().iter()
+            .find(|album| album.title == "Álbum Renomeado").unwrap().id.clone();
+        let moved_old_id = before.albums().iter()
+            .find(|album| album.title == "Álbum Movido").unwrap().id.clone();
+        drop(before);
+
+        let renamed_to = root.join("Brasilidades/Álbum depois");
+        fs::rename(&rename_from, &renamed_to).unwrap();
+        let moved_to = root.join("Reggae/Synthetic Artist/Álbum Movido");
+        fs::create_dir_all(moved_to.parent().unwrap()).unwrap();
+        fs::rename(&move_from, &moved_to).unwrap();
+        catalog.verify_source(source_id).unwrap();
+
+        let view = catalog.source_library_view(source_id).unwrap();
+        for (title, old_id) in [
+            ("Álbum Renomeado", renamed_old_id),
+            ("Álbum Movido", moved_old_id),
+        ] {
+            let groups = view.albums().iter().filter(|album| album.title == title).collect::<Vec<_>>();
+            assert_eq!(groups.len(), 2, "{title}: new directory is a distinct derived group");
+            let old = groups.iter().find(|album| album.id == old_id).unwrap();
+            let new = groups.iter().find(|album| album.id != old_id).unwrap();
+            assert_eq!(old.track_count, 2);
+            assert!(view.tracks_for_album(&old_id).unwrap()
+                .all(|track| !view.file_available(&track.track.relative_path)));
+            assert!(view.tracks_for_album(&new.id).unwrap()
+                .all(|track| view.file_available(&track.track.relative_path)));
+        }
+        assert_eq!(catalog.unavailable_file_count(source_id).unwrap(), 4);
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn scanner_refuses_platforms_without_a_secure_scanner() {
@@ -11137,10 +11375,22 @@ mod tests {
         let tracks = partial.tracks_for_album(&album_id).unwrap().collect::<Vec<_>>();
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks.iter().filter(|track| partial.file_available(&track.track.relative_path)).count(), 1);
+        let available_albums = partial.available_albums();
+        assert_eq!(available_albums.len(), 1);
+        assert_eq!(available_albums[0].id, album_id);
+        assert_eq!(available_albums[0].track_count, 1);
+        let available_artist = partial.available_artists().remove(0);
+        assert_eq!(available_artist.album_count, 1);
+        assert!(available_artist.appears_as_album_artist);
+        assert_eq!(partial.search_tracks("one", 10).len(), 0);
+        assert_eq!(partial.search_tracks("two", 10).len(), 1);
         fs::remove_file(root.join("two.flac")).unwrap();
         catalog.verify_source(source_id).unwrap();
         let view = catalog.source_library_view(source_id).unwrap();
         assert_eq!(view.albums()[0].id, album_id);
+        assert!(view.available_albums().is_empty());
+        assert!(view.available_artists().is_empty());
+        assert!(view.search_tracks("removed", 10).is_empty());
         assert_eq!(catalog.unavailable_file_count(source_id).unwrap(), 2);
         assert!(view.tracks_for_album(&album_id).unwrap()
             .all(|track| !view.file_available(&track.track.relative_path)));

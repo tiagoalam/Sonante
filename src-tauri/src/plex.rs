@@ -4266,6 +4266,12 @@ impl PlexClient {
         tests::media_client_for_test(config)
     }
 
+    pub(crate) fn remote_collection_session(&self, server: &str) -> Option<u64> {
+        let session = self.connection_manager.snapshot().ok()?;
+        (crate::music_sources::plex()
+            && session.identity.as_ref()?.machine_identifier == server).then_some(session.generation)
+    }
+
     pub fn navigation_server_is_selected(&self, server_id: &str) -> bool {
         self.connection_manager
             .snapshot()

@@ -134,6 +134,44 @@ impl FavoriteAlbum {
         Self::load_all_from_path(&Self::favorites_file_path(), config)
     }
 
+    pub(crate) fn portable_snapshot(path: &Path) -> Result<Vec<u8>, String> {
+        let mut values = Self::load_all_from_path(path, None)?;
+        for value in &mut values {
+            value.thumb = None; // Artwork URLs/caches are reconstructible and may contain legacy tokens.
+            if crate::plex::contains_plex_token(&value.id) || crate::plex::contains_plex_token(&value.path_or_key)
+                || value.path_or_key.contains(['?', '#', '\0', '\r', '\n']) {
+                return Err("BACKUP_SENSITIVE_DATA".into());
+            }
+        }
+        serde_json::to_vec(&values).map_err(|_| "FAVORITES_UNAVAILABLE".into())
+    }
+
+    pub(crate) fn validate_portable(bytes:&[u8])->Result<(),String>{
+        let values:Vec<FavoriteAlbum>=serde_json::from_slice(bytes).map_err(|_|"BACKUP_COMPONENT_INVALID")?;
+        if values.len()>100_000 || values.iter().any(|v|v.id.trim().is_empty()||v.id.len()>4096||v.source.trim().is_empty()||v.source.len()>64||crate::plex::contains_plex_token(&v.id)||crate::plex::contains_plex_token(&v.path_or_key)||v.path_or_key.contains(['?','#','\0','\r','\n'])) {return Err("BACKUP_COMPONENT_INVALID".into());}
+        Ok(())
+    }
+
+    pub(crate) fn canonical_portable(bytes:&[u8])->Result<Vec<u8>,String>{
+        Self::validate_portable(bytes)?;
+        let mut values:Vec<FavoriteAlbum>=serde_json::from_slice(bytes).map_err(|_|"BACKUP_COMPONENT_INVALID")?;
+        for value in &mut values { value.thumb=None; }
+        serde_json::to_vec(&values).map_err(|_|"BACKUP_COMPONENT_INVALID".into())
+    }
+
+    pub(crate) fn restore_portable(bytes:&[u8])->Result<Vec<u8>,String>{
+        let canonical=Self::canonical_portable(bytes)?;
+        let mut values:Vec<FavoriteAlbum>=serde_json::from_slice(&canonical).map_err(|_|"BACKUP_COMPONENT_INVALID")?;
+        for value in &mut values {
+            if value.source=="local" {
+                value.path_or_key=crate::portable_backup::unresolved_local_reference(&value.path_or_key);
+                value.id=crate::portable_backup::unresolved_local_reference(&value.id);
+                value.exists=false;
+            }
+        }
+        serde_json::to_vec(&values).map_err(|_|"BACKUP_COMPONENT_INVALID".into())
+    }
+
     fn load_all_from_path(path: &Path, config: Option<&AppConfig>) -> Result<Vec<FavoriteAlbum>, String> {
         crate::persistence::prepare_private_file_for_load(path, "favorites.json")?;
         let content = match fs::read(path) {

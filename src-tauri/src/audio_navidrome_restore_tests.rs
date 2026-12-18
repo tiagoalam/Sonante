@@ -58,6 +58,7 @@ fn engine(queue: Vec<TrackMetadata>) -> AudioEngine {
         startup_restore: StartupQueueRestore::Pending,
         queue_structure_reserved: Arc::new(AtomicU8::new(0)),
         queue_coherent: true,
+        pending_queue_recovery: None,
         cache_persistence_pending: false,
         playback_intent: 0,
         eq_intervention: Arc::new(AtomicU64::new(0)),

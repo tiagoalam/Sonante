@@ -56,19 +56,18 @@ pub(crate) fn read_pipewire_volume() -> Result<PipeWireVolume, String> {
 }
 
 pub(crate) fn set_pipewire_volume(value: u32) -> Result<(), String> {
-    let value = normalize_volume(value);
-    let argument = format!("{}%", value);
-    run_wpctl(&["set-volume", DEFAULT_SINK, &argument])
-        .map_err(|_| "Não foi possível alterar o volume compartilhado.".to_string())?;
-
-    if value > 0 {
-        run_wpctl(&["set-mute", DEFAULT_SINK, "0"])
-            .map_err(|_| "Não foi possível remover o mute do volume compartilhado.".to_string())?;
-    }
-
-    Ok(())
+    set_pipewire_volume_with(value, run_wpctl)
 }
 
+fn set_pipewire_volume_with(
+    value: u32,
+    run: impl FnOnce(&[&str]) -> Result<Vec<u8>, WpctlError>,
+) -> Result<(), String> {
+    let argument = format!("{}%", normalize_volume(value));
+    run(&["set-volume", DEFAULT_SINK, &argument])
+        .map(|_| ())
+        .map_err(|_| "Não foi possível alterar o volume compartilhado.".to_string())
+}
 
 // Address the inspected node, not a possibly changed default, for a mute gesture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +91,30 @@ pub(crate) fn read_target_volume(target:&Target)->Result<PipeWireVolume,String> 
 }
 pub(crate) fn apply_mute_action(target:&Target,action:crate::shared_mute::Action)->Result<(),String> {
     apply_mute_action_with(target,action,run_wpctl)
+}
+pub(crate) fn apply_mute_action_guarded(
+    target: &Target,
+    action: crate::shared_mute::Action,
+    check: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    apply_mute_action_guarded_with(target, action, check, run_wpctl)
+}
+
+fn apply_mute_action_guarded_with(
+    target: &Target,
+    action: crate::shared_mute::Action,
+    check: impl Fn() -> Result<(), String>,
+    mut run: impl FnMut(&[&str]) -> Result<Vec<u8>, WpctlError>,
+) -> Result<(), String> {
+    let mut revoked = None;
+    let result = apply_mute_action_with(target, action, |args| {
+        if let Err(error) = check() {
+            revoked = Some(error);
+            return Err(WpctlError::Failed);
+        }
+        run(args)
+    });
+    revoked.map_or(result, Err)
 }
 fn apply_mute_action_with(target:&Target,action:crate::shared_mute::Action,mut run:impl FnMut(&[&str])->Result<Vec<u8>,WpctlError>)->Result<(),String> {
     let confirmed=parse_target(&run(&["inspect",&target.id]).map_err(|_|"SHARED_MUTE_CONTEXT_CHANGED")?)?;
@@ -221,6 +244,55 @@ fn parse_volume(output: &[u8]) -> Result<PipeWireVolume, WpctlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_adjustments_only_set_the_level_on_the_default_sink() {
+        for (value, argument) in [(45, "45%"), (0, "0%"), (72, "72%"), (101, "100%")] {
+            let mut called = false;
+            set_pipewire_volume_with(value, |args| {
+                called = true;
+                assert_eq!(args, ["set-volume", DEFAULT_SINK, argument]);
+                Ok(Vec::new())
+            })
+            .unwrap();
+            assert!(called);
+        }
+    }
+
+    #[test]
+    fn volume_command_failure_is_reported_without_retry_or_fallback() {
+        for failure in [WpctlError::Failed, WpctlError::Unavailable, WpctlError::Timeout] {
+            let result = set_pipewire_volume_with(37, |args| {
+                assert_eq!(args, ["set-volume", DEFAULT_SINK, "37%"]);
+                Err(failure)
+            });
+            assert_eq!(result.as_ref().map_err(String::as_str), Err("Não foi possível alterar o volume compartilhado."));
+        }
+    }
+
+    #[test]
+    fn remote_mute_guard_is_checked_after_node_inspection_and_between_restore_commands() {
+        use crate::shared_mute::Action;
+        for (action, admitted_writes) in [(Action::Mute(false), 0), (Action::Volume(37), 1)] {
+            let target = Target { id: "52".into(), serial: "829".into() };
+            let completed = std::cell::Cell::new(0);
+            let result = apply_mute_action_guarded_with(
+                &target,
+                action,
+                || if completed.get() > admitted_writes { Err("REMOTE_CHANGED".into()) } else { Ok(()) },
+                |args| {
+                    completed.set(completed.get() + 1);
+                    match args {
+                        ["inspect", "52"] => Ok(b"id 52, type Node\nobject.serial = \"829\"\n".to_vec()),
+                        ["set-volume", "52", "37%"] => Ok(Vec::new()),
+                        _ => panic!("unexpected mutation: {args:?}"),
+                    }
+                },
+            );
+            assert_eq!(result, Err("REMOTE_CHANGED".into()));
+            assert_eq!(completed.get(), admitted_writes + 1);
+        }
+    }
 
     #[test]
     fn native_mute_addresses_the_confirmed_node_without_changing_volume_or_using_default() {

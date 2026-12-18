@@ -52,6 +52,14 @@ fn load(path: &Path) -> Result<Store, String> {
     }
     Ok(store)
 }
+pub(super) fn portable_snapshot(path:&Path)->Result<Vec<u8>,String>{
+    serde_json::to_vec(&load(path)?).map_err(|_|STORAGE.into())
+}
+pub(super) fn validate_portable(bytes:&[u8])->Result<(),String>{
+    let temp=tempfile::NamedTempFile::new().map_err(|_|STORAGE)?;
+    std::fs::write(temp.path(),bytes).map_err(|_|STORAGE)?;
+    load(temp.path()).map(|_|())
+}
 pub(super) fn read(path: &Path, scope: &str) -> Result<Vec<Album>, String> {
     Ok(load(path)?.accounts.remove(scope).unwrap_or_default())
 }

@@ -1,6 +1,7 @@
 //! Personal collection references. References are opaque and are not resolved here.
 use super::{Catalog, Connection};
 use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 pub(crate) const SCHEMA: &str = "CREATE TABLE personal_collections(\
  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL CHECK(length(trim(name)) BETWEEN 1 AND 256),\
@@ -116,6 +117,80 @@ pub struct LocalEvidenceSegment {
     pub cue_path: Vec<u8>, pub audio_path: Vec<u8>, pub track: u32,
     pub start_frame: u64, pub end_frame: Option<u64>, pub cue_size: i64,
     pub cue_mtime_ns: i64, pub cue_device: u64, pub cue_inode: u64, pub cue_ctime_ns: i64,
+}
+
+/// Logical snapshot of the five personal-collection tables only. Catalog rows,
+/// paths outside collection evidence and all reconstructed indexes are excluded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PortableCollections {
+    pub version: u32,
+    pub collections: Vec<PortableCollection>,
+    pub members: Vec<PortableMember>,
+    pub snapshots: Vec<PortableSnapshot>,
+    pub files: Vec<PortableFileEvidence>,
+    pub segments: Vec<PortableCueSegment>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PortableCollection { pub id:i64, pub name:String, pub created_ns:i64, pub updated_ns:i64 }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PortableMember { pub id:i64, pub collection_id:i64, pub source:String, pub scope:String, pub reference:String, pub title:String, pub artist:Option<String>, pub position:i64 }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PortableSnapshot { pub member_id:i64, pub version:i64, pub album_locator:String }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PortableFileEvidence { pub member_id:i64, pub position:i64, pub path:Vec<u8>, pub size:i64, pub mtime_ns:i64, pub sample_sha256:Vec<u8> }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PortableCueSegment { pub member_id:i64, pub position:i64, pub cue_path:Vec<u8>, pub audio_path:Vec<u8>, pub track:i64, pub start_frame:Vec<u8>, pub end_frame:Option<Vec<u8>>, pub cue_size:i64, pub cue_mtime_ns:i64, pub cue_device:Vec<u8>, pub cue_inode:Vec<u8>, pub cue_ctime_ns:i64 }
+
+impl PortableCollections {
+    pub fn empty() -> Self { Self { version:1,collections:vec![],members:vec![],snapshots:vec![],files:vec![],segments:vec![] } }
+    pub fn validate(&self) -> Result<(),String> {
+        if self.version!=1 || self.collections.len()>100_000 || self.members.len()>500_000 || self.snapshots.len()>500_000 || self.files.len()>500_000 || self.segments.len()>500_000 { return Err("COLLECTION_PORTABLE_INVALID".into()); }
+        let ids:std::collections::HashSet<_>=self.collections.iter().map(|c|c.id).collect();
+        if ids.len()!=self.collections.len() || self.collections.iter().any(|c|c.id<0||c.name.trim().is_empty()||c.name.len()>256||c.created_ns<0||c.updated_ns<0) { return Err("COLLECTION_PORTABLE_INVALID".into()); }
+        let member_ids:std::collections::HashSet<_>=self.members.iter().map(|m|m.id).collect();
+        if member_ids.len()!=self.members.len() || self.members.iter().any(|m|m.id<0||!ids.contains(&m.collection_id)||!matches!(m.source.as_str(),"local"|"plex"|"subsonic")||m.scope.is_empty()||m.scope.len()>1024||m.reference.is_empty()||m.reference.len()>4096||m.title.trim().is_empty()||m.title.len()>1024||m.position<0||m.artist.as_ref().is_some_and(|v|v.len()>1024)) { return Err("COLLECTION_PORTABLE_INVALID".into()); }
+        if self.snapshots.iter().any(|r|!member_ids.contains(&r.member_id)||r.version!=2||r.album_locator.is_empty()||r.album_locator.len()>16384)
+            || self.files.iter().any(|r|!member_ids.contains(&r.member_id)||r.position<0||r.path.is_empty()||r.path.len()>16384||r.size<0||r.sample_sha256.len()!=32)
+            || self.segments.iter().any(|r|!member_ids.contains(&r.member_id)||r.position<0||r.cue_path.is_empty()||r.cue_path.len()>16384||r.audio_path.is_empty()||r.audio_path.len()>16384||r.track<=0||r.start_frame.len()!=8||r.end_frame.as_ref().is_some_and(|v|v.len()!=8)||r.cue_size<0||r.cue_device.len()!=8||r.cue_inode.len()!=8) { return Err("COLLECTION_PORTABLE_INVALID".into()); }
+        Ok(())
+    }
+}
+
+impl Catalog {
+    pub fn export_personal_collections(&self) -> Result<PortableCollections,String> {
+        let tx=self.db.connection.unchecked_transaction().map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?;
+        let mut data=PortableCollections::empty();
+        { let mut q=tx.prepare("SELECT id,name,created_ns,updated_ns FROM personal_collections ORDER BY id").map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?;
+          data.collections=q.query_map([],|r|Ok(PortableCollection{id:r.get(0)?,name:r.get(1)?,created_ns:r.get(2)?,updated_ns:r.get(3)?})).map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?.collect::<rusqlite::Result<_>>().map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?; }
+        { let mut q=tx.prepare("SELECT id,collection_id,source,scope,reference,title,artist,position FROM personal_collection_members ORDER BY collection_id,position,id").map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?;
+          data.members=q.query_map([],|r|Ok(PortableMember{id:r.get(0)?,collection_id:r.get(1)?,source:r.get(2)?,scope:r.get(3)?,reference:r.get(4)?,title:r.get(5)?,artist:r.get(6)?,position:r.get(7)?})).map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?.collect::<rusqlite::Result<_>>().map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?; }
+        { let mut q=tx.prepare("SELECT member_id,version,album_locator FROM collection_local_snapshots ORDER BY member_id").map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?;
+          data.snapshots=q.query_map([],|r|Ok(PortableSnapshot{member_id:r.get(0)?,version:r.get(1)?,album_locator:r.get(2)?})).map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?.collect::<rusqlite::Result<_>>().map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?; }
+        { let mut q=tx.prepare("SELECT member_id,position,path,size,mtime_ns,sample_sha256 FROM collection_local_files ORDER BY member_id,position").map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?;
+          data.files=q.query_map([],|r|Ok(PortableFileEvidence{member_id:r.get(0)?,position:r.get(1)?,path:r.get(2)?,size:r.get(3)?,mtime_ns:r.get(4)?,sample_sha256:r.get(5)?})).map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?.collect::<rusqlite::Result<_>>().map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?; }
+        { let mut q=tx.prepare("SELECT member_id,position,cue_path,audio_path,track,start_frame,end_frame,cue_size,cue_mtime_ns,cue_device,cue_inode,cue_ctime_ns FROM collection_cue_segments ORDER BY member_id,position").map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?;
+          data.segments=q.query_map([],|r|Ok(PortableCueSegment{member_id:r.get(0)?,position:r.get(1)?,cue_path:r.get(2)?,audio_path:r.get(3)?,track:r.get(4)?,start_frame:r.get(5)?,end_frame:r.get(6)?,cue_size:r.get(7)?,cue_mtime_ns:r.get(8)?,cue_device:r.get(9)?,cue_inode:r.get(10)?,cue_ctime_ns:r.get(11)?})).map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?.collect::<rusqlite::Result<_>>().map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?; }
+        data.validate()?; tx.commit().map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?; Ok(data)
+    }
+    pub fn replace_personal_collections(&mut self,data:&PortableCollections)->Result<(),String> {
+        data.validate()?;
+        let tx=self.db.connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?;
+        tx.execute_batch("DELETE FROM personal_collections;").map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE")?;
+        for c in &data.collections {tx.execute("INSERT INTO personal_collections(id,name,created_ns,updated_ns) VALUES(?,?,?,?)",params![c.id,c.name,c.created_ns,c.updated_ns]).map_err(|_|"COLLECTION_PORTABLE_INVALID")?;}
+        for m in &data.members {tx.execute("INSERT INTO personal_collection_members(id,collection_id,source,scope,reference,title,artist,position) VALUES(?,?,?,?,?,?,?,?)",params![m.id,m.collection_id,m.source,m.scope,m.reference,m.title,m.artist,m.position]).map_err(|_|"COLLECTION_PORTABLE_INVALID")?;}
+        for s in &data.snapshots {tx.execute("INSERT INTO collection_local_snapshots(member_id,version,album_locator) VALUES(?,?,?)",params![s.member_id,s.version,s.album_locator]).map_err(|_|"COLLECTION_PORTABLE_INVALID")?;}
+        for f in &data.files {tx.execute("INSERT INTO collection_local_files(member_id,position,path,size,mtime_ns,sample_sha256) VALUES(?,?,?,?,?,?)",params![f.member_id,f.position,f.path,f.size,f.mtime_ns,f.sample_sha256]).map_err(|_|"COLLECTION_PORTABLE_INVALID")?;}
+        for s in &data.segments {tx.execute("INSERT INTO collection_cue_segments(member_id,position,cue_path,audio_path,track,start_frame,end_frame,cue_size,cue_mtime_ns,cue_device,cue_inode,cue_ctime_ns) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",params![s.member_id,s.position,s.cue_path,s.audio_path,s.track,s.start_frame,s.end_frame,s.cue_size,s.cue_mtime_ns,s.cue_device,s.cue_inode,s.cue_ctime_ns]).map_err(|_|"COLLECTION_PORTABLE_INVALID")?;}
+        let fk:i64=tx.query_row("SELECT count(*) FROM pragma_foreign_key_check",[],|r|r.get(0)).map_err(|_|"COLLECTION_PORTABLE_INVALID")?;
+        if fk!=0 {return Err("COLLECTION_PORTABLE_INVALID".into());}
+        tx.commit().map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE".into())
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalEvidence {

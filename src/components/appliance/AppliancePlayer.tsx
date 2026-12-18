@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Activity, BarChart3, Disc3, Info, ListMusic, Pause, Play, Repeat, Shuffle, SkipBack, SkipForward } from "lucide-react";
+import { Activity, BarChart3, ChevronLeft, ChevronRight, Disc3, Info, ListMusic, Pause, Play, Repeat, Shuffle, SkipBack, SkipForward } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { audioService } from "../../services/audio";
 import type { ConfiguredSignalRoute, MpdHealth, PlaybackOptionAction, PlaybackStatus } from "../../types/audio";
@@ -8,7 +8,7 @@ import { audioModeForRoute, equalizerIsActive } from "../../utils/audioExperienc
 import { logError } from "../../utils/frontendDiagnostics";
 import { currentMediaKey } from "../../utils/playerNavigation";
 import { observedAlsaOutput, observedDsdTransport } from "../../utils/signalPath";
-import { applianceAnalyzerDemand as getAnalyzerDemand, formatApplianceMpdAudio, formatApplianceObservedOutput, formatApplianceSourceAudio, type AppliancePlayerView } from "../../utils/appliancePlayerPresentation";
+import { APPLIANCE_INSTRUMENT_MODELS, readApplianceInstrument, saveApplianceInstrument, applianceAnalyzerDemand as getAnalyzerDemand, formatApplianceMpdAudio, formatApplianceObservedOutput, formatApplianceSourceAudio, type AppliancePlayerView } from "../../utils/appliancePlayerPresentation";
 import { repeatMode } from "../PlaybackOptionsControls";
 import { TrackArtwork } from "../TrackArtwork";
 import { TrackLyrics } from "../TrackLyrics";
@@ -39,6 +39,18 @@ export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, 
   const [seekPreview, setSeekPreview] = useState(status.elapsed);
   const [optionBusy, setOptionBusy] = useState(false);
   const [optionFailed, setOptionFailed] = useState(false);
+  const [vuModel, setVuModel] = useState(() => readApplianceInstrument("vu"));
+  const [spectrumModel, setSpectrumModel] = useState(() => readApplianceInstrument("spectrum"));
+  const instrumentNavigation = immersiveView === "vu" || immersiveView === "spectrum"
+    ? { view: immersiveView, model: immersiveView === "vu" ? vuModel : spectrumModel } : null;
+  const moveInstrument = (direction: -1 | 1) => {
+    if (!instrumentNavigation) return;
+    const { view, model } = instrumentNavigation;
+    const choices = Object.keys(APPLIANCE_INSTRUMENT_MODELS[view]);
+    const next = choices[(choices.indexOf(model) + direction + choices.length) % choices.length];
+    if (view === "vu") setVuModel(saveApplianceInstrument(view, next));
+    else setSpectrumModel(saveApplianceInstrument(view, next));
+  };
   const seeking = useRef(false);
   const optionPending = useRef(false);
 
@@ -142,15 +154,11 @@ export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, 
   const canChangeOptions = canControl && Boolean(status.options) && !optionBusy;
   const titleIsLong = (status.title?.trim().length ?? 0) > 48;
 
-  return <main className={`appliance-player appliance-player-immersive${hasTrack ? "" : " appliance-player-idle"}`} data-appliance-immersive data-appliance-view={immersiveView} aria-label={t("appliance.nowPlaying")}>
-    <div className="appliance-immersive-toolbar">
-      {viewSelector}
-    </div>
-    <div className={hasTrack || analyzerView || immersiveView === "lyrics" ? "appliance-player-art" : "appliance-idle-art"} aria-label={immersiveView === "cover" ? status.album || status.title || t("appliance.nowPlaying") : t(`appliance.views.${immersiveView}`)} aria-hidden={!hasTrack && !analyzerView && immersiveView !== "lyrics" ? true : undefined}>
+  const artwork = <div className={hasTrack || analyzerView || immersiveView === "lyrics" ? "appliance-player-art" : "appliance-idle-art"} aria-label={immersiveView === "cover" ? status.album || status.title || t("appliance.nowPlaying") : t(`appliance.views.${immersiveView}`)} aria-hidden={!hasTrack && !analyzerView && immersiveView !== "lyrics" ? true : undefined}>
       {immersiveView === "cover" && (hasTrack
         ? <TrackArtwork track={status} alt={status.album || status.title || t("appliance.nowPlaying")} />
         : <Disc3 aria-hidden="true" />)}
-      {(immersiveView === "vu" || immersiveView === "spectrum") && <ApplianceAnalyzerVisual view={immersiveView} active={analyzerDemand} status={status} health={health} route={route} />}
+      {(immersiveView === "vu" || immersiveView === "spectrum") && <ApplianceAnalyzerVisual view={immersiveView} active={analyzerDemand} vuModel={vuModel} spectrumModel={spectrumModel} status={status} health={health} route={route} />}
       {immersiveView === "lyrics" && <div className="appliance-lyrics-panel"><TrackLyrics track={hasTrack ? status : null} presentation="appliance" /></div>}
       {immersiveView === "technical" && <div className="appliance-technical-hero" data-appliance-technical-hero={hasTrack || undefined}>
         <span>{t("appliance.format")}</span>
@@ -158,7 +166,26 @@ export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, 
         {hasTrack && engineFacts?.secondary && <small>{engineFacts.secondary}</small>}
         {hasTrack && mode && <em>{mode}</em>}
       </div>}
+    </div>;
+
+  return <main className={`appliance-player appliance-player-immersive${hasTrack ? "" : " appliance-player-idle"}`} data-appliance-immersive data-appliance-view={immersiveView} aria-label={t("appliance.nowPlaying")}>
+    <div className="appliance-immersive-toolbar">
+      {viewSelector}
     </div>
+    {instrumentNavigation ? <div className="appliance-instrument-model" aria-label={t(`appliance.views.${immersiveView}`)} role="group">
+        <button type="button" onClick={() => moveInstrument(-1)}
+          aria-label={t("nowPlaying.visualizer.previousMode")} title={t("nowPlaying.visualizer.previousMode")}>
+          <ChevronLeft size={20} aria-hidden="true" />
+        </button>
+        {artwork}
+        <span className="sr-only" aria-live="polite" data-instrument-model={instrumentNavigation.model}>
+          {t(`nowPlaying.visualizer.modes.${instrumentNavigation.model}`)}
+        </span>
+        <button type="button" onClick={() => moveInstrument(1)}
+          aria-label={t("nowPlaying.visualizer.nextMode")} title={t("nowPlaying.visualizer.nextMode")}>
+          <ChevronRight size={20} aria-hidden="true" />
+        </button>
+      </div> : artwork}
     {!hasTrack ? <section className="appliance-player-info appliance-idle-info">
       <p className="appliance-eyebrow">{t("appliance.brand")}</p>
       <h1 className="appliance-idle-title">{t("appliance.idleTitle")}</h1>

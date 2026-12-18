@@ -1229,7 +1229,24 @@ mod platform {
         super::super::TrackFileReplaceFailure,
     >
     where
-        F: FnOnce(&mut File, &mut File, &fs::Metadata) -> std::result::Result<T, String>,
+        F: FnOnce(&mut File, &mut File, &fs::Metadata) -> std::result::Result<std::ops::ControlFlow<T, T>, String>,
+    {
+        replace_verified_file_with_sync(root, relative, expected_size, expected_mtime_ns, transform, File::sync_all)
+    }
+
+    pub(super) fn replace_verified_file_with_sync<T, F>(
+        root: &Path,
+        relative: &Path,
+        expected_size: i64,
+        expected_mtime_ns: i64,
+        transform: F,
+        sync_parent: impl FnOnce(&File) -> std::io::Result<()>,
+    ) -> std::result::Result<
+        super::super::TrackFileReplaceSuccess<T>,
+        super::super::TrackFileReplaceFailure,
+    >
+    where
+        F: FnOnce(&mut File, &mut File, &fs::Metadata) -> std::result::Result<std::ops::ControlFlow<T, T>, String>,
     {
         let fail = |message: String, committed| super::super::TrackFileReplaceFailure {
             message,
@@ -1288,28 +1305,33 @@ mod platform {
             .ok_or_else(|| fail("staged tag file is unavailable".into(), false))?;
         let transformed =
             transform(&mut original, temp_file, &before).map_err(|error| fail(error, false))?;
-        let temp_file = temp
-            .file
-            .as_mut()
-            .ok_or_else(|| fail("staged tag file is unavailable".into(), false))?;
-        temp_file
-            .flush()
-            .map_err(|error| fail(format!("cannot flush staged file: {error}"), false))?;
-        temp_file
-            .sync_all()
-            .map_err(|error| fail(format!("cannot sync staged file: {error}"), false))?;
-        let staged_file = temp
-            .file
-            .as_ref()
-            .ok_or_else(|| fail("staged tag file is unavailable".into(), false))?;
-        let staged = staged_file
-            .metadata()
-            .map_err(|error| fail(format!("cannot inspect staged file: {error}"), false))?;
-        if !staged.is_file() {
-            return Err(fail(
-                "staged replacement is not a regular file".into(),
-                false,
-            ));
+        if transformed.is_continue() {
+            let temp_file = temp
+                .file
+                .as_mut()
+                .ok_or_else(|| fail("staged tag file is unavailable".into(), false))?;
+            temp_file
+                .flush()
+                .map_err(|error| fail(format!("cannot flush staged file: {error}"), false))?;
+            temp_file
+                .sync_all()
+                .map_err(|error| fail(format!("cannot sync staged file: {error}"), false))?;
+            let staged_file = temp
+                .file
+                .as_ref()
+                .ok_or_else(|| fail("staged tag file is unavailable".into(), false))?;
+            let staged = staged_file
+                .metadata()
+                .map_err(|error| fail(format!("cannot inspect staged file: {error}"), false))?;
+            if !staged.is_file() {
+                return Err(fail(
+                    "staged replacement is not a regular file".into(),
+                    false,
+                ));
+            }
+            if staged.len() == 0 {
+                return Err(fail("staged media replacement is empty".into(), false));
+            }
         }
 
         let current = path_handle
@@ -1354,6 +1376,17 @@ mod platform {
             ));
         }
 
+        let transformed = match transformed {
+            std::ops::ControlFlow::Break(value) => {
+                return Ok(super::super::TrackFileReplaceSuccess {
+                    value,
+                    metadata: current_named,
+                    committed: false,
+                });
+            }
+            std::ops::ControlFlow::Continue(value) => value,
+        };
+
         // Prepare a syncable directory descriptor before rename. The existing
         // traversal descriptor is O_PATH and cannot be fsynced on Linux.
         let sync_directory = open_syncable_directory(&temp.directory).map_err(|error| {
@@ -1381,7 +1414,7 @@ mod platform {
             ));
         }
         temp.committed = true;
-        if let Err(error) = sync_directory.sync_all() {
+        if let Err(error) = sync_parent(&sync_directory) {
             return Err(fail(
                 format!("tag file replaced but directory durability is unconfirmed: {error}"),
                 true,
@@ -1406,6 +1439,7 @@ mod platform {
         Ok(super::super::TrackFileReplaceSuccess {
             value: transformed,
             metadata,
+            committed: true,
         })
     }
 
@@ -1774,7 +1808,7 @@ mod platform {
         super::super::TrackFileReplaceFailure,
     >
     where
-        F: FnOnce(&mut File, &mut File, &std::fs::Metadata) -> std::result::Result<T, String>,
+        F: FnOnce(&mut File, &mut File, &std::fs::Metadata) -> std::result::Result<std::ops::ControlFlow<T, T>, String>,
     {
         Err(super::super::TrackFileReplaceFailure {
             message:
@@ -1856,6 +1890,74 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn replacement_refuses_empty_media_and_distinguishes_commit_failures() {
+        use std::{io::Write, ops::ControlFlow, os::unix::fs::MetadataExt};
+
+        let temp = TempDir::new();
+        let relative = Path::new("track.flac");
+        let path = temp.0.join(relative);
+        let original = include_bytes!("fixtures/synthetic.flac");
+        fs::write(&path, original).unwrap();
+        let before = fs::metadata(&path).unwrap();
+        let (_, _, size, mtime, ..) = stamp(&before).unwrap();
+
+        for empty in [true, false] {
+            let error = replace_verified_file(&temp.0, relative, size, mtime, |_, staged, _| {
+                if empty {
+                    Ok(ControlFlow::Continue(()))
+                } else {
+                    staged.write_all(&original[..8]).unwrap();
+                    Err("injected failure after partial staging".into())
+                }
+            }).err().unwrap();
+            assert!(!error.committed);
+            assert!(error.message.contains(if empty { "empty" } else { "partial staging" }));
+            assert_eq!(fs::read(&path).unwrap(), original.as_slice());
+            assert_eq!(fs::metadata(&path).unwrap().ino(), before.ino());
+            assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
+        }
+
+        let error = super::platform::replace_verified_file_with_sync(
+            &temp.0, relative, size, mtime,
+            |_, staged, _| {
+                staged.write_all(original).unwrap();
+                Ok(ControlFlow::Continue(()))
+            },
+            |_| Err(std::io::Error::other("injected directory sync failure")),
+        ).err().unwrap();
+        assert!(error.committed);
+        assert!(error.message.contains("durability is unconfirmed"));
+        assert_eq!(fs::read(&path).unwrap(), original.as_slice());
+        assert_ne!(fs::metadata(&path).unwrap().ino(), before.ino());
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn unchanged_replacement_revalidates_identity_after_transform() {
+        use std::{ops::ControlFlow, os::unix::fs::MetadataExt};
+
+        let temp = TempDir::new();
+        let relative = Path::new("track.flac");
+        let path = temp.0.join(relative);
+        let original = include_bytes!("fixtures/synthetic.flac");
+        fs::write(&path, original).unwrap();
+        let before = fs::metadata(&path).unwrap();
+        let (_, _, size, mtime, ..) = stamp(&before).unwrap();
+        let moved = temp.path("moved.flac");
+        let error = replace_verified_file(&temp.0, relative, size, mtime, |_, _, _| {
+            fs::rename(&path, &moved).unwrap();
+            fs::write(&path, original).unwrap();
+            Ok(ControlFlow::Break(()))
+        }).err().unwrap();
+        assert!(!error.committed);
+        assert!(error.message.contains("changed during tag edit"));
+        assert_eq!(fs::metadata(&moved).unwrap().ino(), before.ino());
+        assert_eq!(fs::read(&moved).unwrap(), original.as_slice());
+        assert_eq!(fs::read(&path).unwrap(), original.as_slice());
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 2);
     }
 
     #[test]

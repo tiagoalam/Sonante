@@ -54,7 +54,7 @@ Add tracks to your queue or create a playlist when you want to save a selection.
 
 ## 5. Make it yours
 
-In 0.8.3, choose Desktop for a conventional window or Appliance for a larger player that you can operate at a distance. Appliance also offers a Lyrics view. Enable Sonante Remote explicitly to pair from a trusted local network. The browser controls the player while audio stays on the Sonante device.
+In 0.8.5, choose Desktop for a conventional window or Appliance for a larger player that you can operate at a distance. Appliance also offers a Lyrics view. Enable Sonante Remote explicitly to pair from a trusted local network. The browser controls the player while audio stays on the Sonante device.
 
 ## Need help?
 

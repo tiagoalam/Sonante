@@ -10,9 +10,10 @@ type AboutTab = "about" | "shortcuts";
 interface Props {
   onClose: () => void;
   initialTab?: AboutTab;
+  appliance?: boolean;
 }
 
-export const AboutModal: React.FC<Props> = ({ onClose, initialTab = "about" }) => {
+export const AboutModal: React.FC<Props> = ({ onClose, initialTab = "about", appliance = false }) => {
   const { t } = useTranslation();
   const [sponsorError, setSponsorError] = useState(false);
   const [activeTab, setActiveTab] = useState<AboutTab>(initialTab);
@@ -138,7 +139,7 @@ export const AboutModal: React.FC<Props> = ({ onClose, initialTab = "about" }) =
             type="button"
             onClick={onClose}
             aria-label={t("about.close")}
-            className="p-1.5 text-[color:var(--theme-fg-muted,#888888)] hover:text-[color:var(--theme-fg-primary,#ffffff)] rounded-lg hover:bg-[var(--theme-surface-raised,#252525)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--theme-fg-accent,#E5A00D)]"
+            className={`p-1.5 text-[color:var(--theme-fg-muted,#888888)] hover:text-[color:var(--theme-fg-primary,#ffffff)] rounded-lg hover:bg-[var(--theme-surface-raised,#252525)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--theme-fg-accent,#E5A00D)] ${appliance ? "grid min-h-12 min-w-12 place-items-center" : ""}`}
           >
             <X size={18} />
           </button>

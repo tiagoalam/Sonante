@@ -190,8 +190,24 @@ test("production frontend console calls are centralized and every operation is a
         if (ts.isElementAccessExpression(node) && node.expression.getText(tree) === "console") assert.fail(`Direct console access in ${entry.name}`);
         if (ts.isCallExpression(node) && ["logError", "logWarning"].includes(node.expression.getText(tree))) {
           const context = node.arguments[0];
-          assert.ok(context && ts.isStringLiteral(context), `Dynamic diagnostic context in ${entry.name}`);
-          assert.ok(allowed.has(context.text), `Unknown operation ${context.text}`);
+          if (context && ts.isStringLiteral(context)) {
+            assert.ok(allowed.has(context.text), `Unknown operation ${context.text}`);
+          } else {
+            assert.equal(file.pathname.endsWith("/components/PlayerBar.tsx"), true, `Dynamic diagnostic context in ${entry.name}`);
+            assert.ok(context && ts.isIdentifier(context) && context.text === "operation", `Dynamic diagnostic context in ${entry.name}`);
+            const calls = [];
+            function findControlFailureCalls(candidate) {
+              if (ts.isCallExpression(candidate) && candidate.expression.getText(tree) === "reportControlFailure") {
+                const operation = candidate.arguments[0];
+                assert.ok(operation && ts.isStringLiteral(operation), "PlayerBar failure contexts must be literal at their call sites");
+                assert.ok(allowed.has(operation.text), `Unknown operation ${operation.text}`);
+                calls.push(operation.text);
+              }
+              ts.forEachChild(candidate, findControlFailureCalls);
+            }
+            findControlFailureCalls(tree);
+            assert.deepEqual(calls.sort(), ["player.next", "player.previous", "player.seek", "player.toggle"]);
+          }
           checked++;
         }
         ts.forEachChild(node, visit);

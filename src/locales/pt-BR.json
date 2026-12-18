@@ -5,6 +5,22 @@
     "appliance": "Appliance"
   },
   "appliance": {
+    "homeShelves": {
+      "favorites": {
+        "loading": "Carregando favoritos…",
+        "error": "Não foi possível carregar todos os favoritos.",
+        "ready": "Favorite um álbum para encontrá-lo aqui."
+      },
+      "recent": {
+        "loading": "Carregando os últimos adicionados…",
+        "error": "Não foi possível carregar os últimos adicionados.",
+        "ready": "Novos álbuns aparecerão aqui."
+      },
+      "previousFavorites": "Álbuns favoritos anteriores",
+      "nextFavorites": "Próximos álbuns favoritos",
+      "previousRecent": "Adicionados recentemente anteriores",
+      "nextRecent": "Próximos adicionados recentemente"
+    },
     "title": "Sonante Appliance",
     "brand": "SONANTE",
     "edition": "APPLIANCE",
@@ -67,7 +83,7 @@
     "recentlyAdded": "Adicionados recentemente",
     "openRecentAlbum": "Abrir {{title}}",
     "viewAll": "Ver todos",
-    "viewHistory": "Ver histórico"
+    "viewHistory": "Ver Recentes"
   },
   "equalizer": {
     "invalidDraft": "Há valores fora da faixa ou campos vazios. Corrija-os antes de aplicar; a rota atual não mudou.",
@@ -747,8 +763,12 @@
       "persistence": "A reprodução mudou, mas não foi possível confirmar o salvamento da fila.",
       "failed": "Não foi possível concluir a reprodução. Tente novamente.",
       "legacyFavorite": "Este favorito Local não pôde ser associado com segurança à biblioteca atual. Adicione o álbum novamente pela tela Local.",
-      "initialIndexing": "Preparando a biblioteca local. Aguarde a conclusão para iniciar a reprodução."
+      "initialIndexing": "Preparando a biblioteca local. Aguarde a conclusão para iniciar a reprodução.",
+      "unavailable": "A faixa selecionada está indisponível na fonte. Escolha outra faixa ou atualize a seleção.",
+      "temporarilyUnavailable": "Não foi possível acessar o reprodutor. A fila atual foi preservada; tente novamente em instantes."
     },
+    "playbackSkippedCount_one": "{{count}} faixa indisponível foi ignorada.",
+    "playbackSkippedCount_other": "{{count}} faixas indisponíveis foram ignoradas.",
     "playbackError": {
       "output_busy": "Saída de áudio ocupada. Não foi possível iniciar a reprodução.",
       "output_unavailable": "Saída de áudio indisponível. Não foi possível iniciar a reprodução.",
@@ -759,6 +779,8 @@
       "queue_uncertain": "Não foi possível confirmar a reprodução. Selecione uma faixa novamente para restabelecer a fila.",
       "persistence_failed": "A reprodução mudou, mas não foi possível confirmar o salvamento da fila."
     },
+    "directDeviceBusy": "Dispositivo de áudio ocupado. O modo Direct requer acesso exclusivo à saída selecionada. Libere o dispositivo em outros aplicativos e tente novamente.",
+    "directDeviceBusyNamed": "O dispositivo de áudio {{deviceName}} está ocupado. O modo Direct requer acesso exclusivo. Libere o dispositivo em outros aplicativos e tente novamente.",
     "directDeviceUnavailable": "O dispositivo selecionado para reprodução em Direct está indisponível. Verifique se está ligado e conectado.",
     "directDeviceUnavailableNamed": "O dispositivo {{deviceName}}, selecionado para reprodução em Direct, está indisponível. Verifique se está ligado e conectado.",
     "openAudioSettings": "Abrir configurações de áudio",
@@ -827,7 +849,10 @@
     "enterFullscreen": "Entrar em tela cheia",
     "exitFullscreen": "Sair da tela cheia",
     "close": "Fechar janela",
-    "controlFailed": "O comando não foi aceito pelo motor de áudio.",
+    "controlFailed": "Não foi possível confirmar o comando de reprodução.",
+    "resumePending": "A reprodução ainda não avançou. Confira o estado do player.",
+    "mediaUnavailable": "A mídia selecionada está indisponível.",
+    "outputUnavailable": "A saída de áudio está indisponível.",
     "spectrum": "Espectro",
     "visualizer": {
       "measurements": "RMS · PICO · 48 BANDAS",
@@ -853,9 +878,13 @@
       "modes": {
         "combo": "Medidores + espectro",
         "spectrum-neon": "Espectro neon",
+        "spectrum-contour": "Contour",
+        "spectrum-orbit": "Orbit",
         "spectrum-segmented": "Espectro segmentado",
         "vu-amber": "Medidores âmbar",
         "vu-blue": "Medidores azuis",
+        "vu-studio-silver": "Studio Silver",
+        "vu-broadcast-green": "Broadcast Green",
         "vu-radial": "Medidores circulares"
       },
       "levelScale": "Os ponteiros mostram RMS em dBFS; a marca separada indica o pico do sinal. A descida é mais lenta, sem atrasar novos ataques."
@@ -1335,6 +1364,7 @@
     "playAlbum": "Tocar Álbum"
   },
   "settings": {
+    "applianceAbout": "Sobre e diagnósticos",
     "localWatchNeedsCheck": "O monitoramento automático da biblioteca foi interrompido. Confirme que as pastas estão disponíveis e as cópias terminaram. Para atualizar o catálogo, use Verificar alterações.",
     "lyricsOnline": {
       "title": "Letras online",
@@ -1384,6 +1414,7 @@
     "dopDesc": "Solicita ao MPD o encapsulamento DoP na saída Direct. O funcionamento efetivo exige compatibilidade entre MPD, caminho ALSA e DAC.",
     "ramBuffer": "Buffer RAM",
     "replayGain": "ReplayGain",
+    "replayGainDirect": "O ReplayGain está desativado no modo Direct. Sua preferência será restaurada ao retornar ao Shared ou Shared EQ.",
     "rgOff": "Desativado",
     "rgAlbum": "Por Álbum (Preserva Dinâmica)",
     "rgTrack": "Por Faixa",
@@ -1505,6 +1536,11 @@
   },
   "wizard": {
     "appearanceTitle": "Escolha a aparência",
+    "interfaceTitle": "Escolha a interface",
+    "interfaceDescription": "Selecione a interface mais adequada à forma como você usa o Sonante.",
+    "interfaceDesktopDescription": "Interface completa, otimizada para computadores com mouse e teclado.",
+    "interfaceApplianceDescription": "Interface otimizada para players dedicados, telas sensíveis ao toque e uso em tela cheia.",
+    "interfaceChangeLater": "Você poderá alterar esta escolha posteriormente em Configurações.",
     "deviceBusy": "O DAC está ocupado. Escolha outro dispositivo ou volte à etapa Áudio e verifique novamente. Suas preferências ainda não foram confirmadas.",
     "deviceUnavailable": "O dispositivo de áudio selecionado está indisponível. Confira a conexão ou escolha outro dispositivo.",
     "folderError": "Não foi possível selecionar uma pasta. Tente novamente.",
@@ -1568,6 +1604,7 @@
     "available": "A versão {{version}} está disponível.",
     "unavailable": "Não foi possível verificar atualizações agora."
   },
+
   "about": {
     "title": "Sobre o Sonante",
     "close": "Fechar Sobre / Ajuda",
@@ -1811,6 +1848,17 @@
     "renewSection": "Renovar {{title}}",
     "renewSectionHint": "Troca os álbuns desta prateleira; o tema permanece. Com poucas alternativas, alguns álbuns podem aparecer novamente.",
     "localScope": "Álbuns das suas bibliotecas locais",
+    "redisc": "Redescobrir",
+    "rediscHint": "Álbuns cuja última reprodução Local registrada ocorreu há pelo menos 30 dias, dentro do histórico disponível.",
+    "unrecorded": "Sem reprodução registrada",
+    "unrecordedHint": "Estes álbuns não aparecem no histórico Local disponível do Sonante; isso não significa que nunca foram ouvidos.",
+    "personal": "Dos seus favoritos e audições",
+    "personalHint": "Favoritos Locais e álbuns dos artistas ou gêneros presentes no histórico disponível.",
+    "outsideRoutine": "Fora da rotina recente",
+    "outsideRoutineHint": "Artistas ou gêneros Locais que não aparecem no histórico disponível.",
+    "generalSuggestions": "As sugestões usam esta biblioteca. O histórico pessoal está desativado ou ainda não tem registros Locais correspondentes.",
+    "historyUnavailable": "O histórico está indisponível no momento; as sugestões gerais da biblioteca continuam disponíveis.",
+    "favoritesUnavailable": "Não foi possível carregar os favoritos; seleções baseadas no histórico continuam disponíveis.",
     "collectionStartTitle": "Sua próxima descoberta começa na sua coleção.",
     "collectionStartText": "Adicione uma pasta de música local nas Configurações para explorar sua coleção.",
     "configureCollection": "Configurar minha coleção",
@@ -2440,11 +2488,33 @@
   "history": {
     "navidrome": "Subsonic",
     "title": "Recentes",
-    "hint": "As últimas 100 faixas Local e Plex reproduzidas neste dispositivo.",
+    "hint": "Até 100 faixas distintas de Local, Plex e Subsonic, ordenadas pela reprodução mais recente registrada.",
+    "activityTitle": "Atividade musical",
+    "activityHint": "Contagens de registros de faixas distintas pela reprodução mais recente. O histórico local guarda até 100 faixas; não são contagens de execuções nem tempo ouvido.",
+    "eventActivityHint": "Cada início de faixa registrado a partir desta versão conta uma vez. Polling, pausa, busca e reconexão não criam eventos repetidos. O tempo ouvido não é medido.",
+    "eventActivityUnavailable": "As estatísticas de eventos estão temporariamente indisponíveis. A reprodução e a lista de faixas recentes continuam disponíveis.",
+    "coverageSince": "A cobertura de eventos começa em {{date}}; registros anteriores não foram reconstruídos.",
+    "registeredPlays": "Reproduções registradas",
+    "registeredPlaysCount": "{{count}} reproduções registradas",
+    "distinctTrackCount": "{{count}} faixas distintas",
+    "legacyCoverage": "Registro anterior: até 100 faixas distintas",
+    "newUserActivity": "A atividade musical aparecerá aqui conforme você usar o Sonante.",
+    "topLocalAlbums": "Álbuns locais mais reproduzidos",
+    "activityPaused": "O registro do histórico está pausado. Os registros existentes ficam disponíveis até serem apagados.",
+    "activityPeriod": "Período da atividade",
+    "period": { "sevenDays": "7 dias", "thirtyDays": "30 dias", "year": "Este ano", "all": "Todo o disponível" },
+    "distinctTracks": "Registros de faixas distintas",
+    "sourcesRepresented": "Origens representadas",
+    "activeDays": "Dias com registro",
+    "lastSevenDays": "Registros por dia · últimos sete dias",
+    "monthlyRecap": "Este mês",
+    "yearlyRecap": "Este ano",
+    "recordsInPeriod": "{{count}} registros de faixas distintas",
+    "noActivity": "Nenhum registro neste período",
     "record": "Guardar histórico",
     "clear": "Limpar histórico",
     "confirmClear": "Limpar o histórico deste dispositivo? Suas músicas, favoritos e playlists serão preservados.",
-    "sources": "Origem do histórico",
+    "sources": "Origem das faixas recentes",
     "all": "Todas",
     "local": "Local",
     "plex": "Plex",

@@ -21,14 +21,14 @@ const compile = (file, dependencies) => {
   return exports;
 };
 
-async function fixture(language = "en") {
+async function fixture(language = "en", storage, hooks = {}) {
   const i18n = i18next.createInstance();
   await i18n.init({ lng: language, resources: { [language]: { translation: resource(language) } }, interpolation: { escapeValue: false } });
   const diagnostics = [];
   const calls = [];
   const audioService = Object.fromEntries(["previous", "togglePlay", "next", "seek", "changePlaybackOption"].map(name => [name, async (...args) => { calls.push([name, ...args]); return {}; }]));
   const common = {
-    react: { ...React, default: React, __esModule: true },
+    react: { ...React, ...hooks, default: React, __esModule: true },
     "react/jsx-runtime": jsx,
     "lucide-react": icons,
     "react-i18next": { useTranslation: () => ({ t: i18n.t.bind(i18n), i18n }) },
@@ -37,7 +37,11 @@ async function fixture(language = "en") {
     "../../utils/frontendDiagnostics": { logError: (...args) => diagnostics.push(args) },
     "../../utils/playerNavigation": playerNavigation,
     "../../utils/signalPath": signalPath,
-    "../../utils/appliancePlayerPresentation": presentation,
+    "../../utils/appliancePlayerPresentation": {
+      ...presentation,
+      readApplianceInstrument: view => presentation.readApplianceInstrument(view, storage),
+      saveApplianceInstrument: (view, value) => presentation.saveApplianceInstrument(view, value, storage),
+    },
   };
   const playbackOptions = compile("PlaybackOptionsControls", {
     ...common,
@@ -48,12 +52,12 @@ async function fixture(language = "en") {
     react: common.react, "react/jsx-runtime": jsx, "lucide-react": icons,
     "./PlexImage": { PlexImage: () => null },
   });
-  const instrument = ({ active }) => React.createElement("canvas", { "data-active": String(active) });
+  const instrument = ({ active, variant, style }) => React.createElement("canvas", { "data-active": String(active), "data-model": variant ?? style });
   const { ApplianceAnalyzerVisual } = compile("appliance/ApplianceAnalyzerVisual", {
     ...common,
     "../../utils/applianceAnalyzer": { useApplianceAnalyzer: () => ({ levels: { spectrum: [0.4] }, status: { available: true, reason: null } }) },
     "../visualizer/AnalogVu": { AnalogVu: instrument },
-    "../visualizer/SpectrumNeon": { SpectrumNeon: instrument },
+    "../visualizer/SpectrumCanvas": { SpectrumCanvas: instrument },
     "../visualizer/AnalyzerUnavailableNotice": { AnalyzerUnavailableNotice: ({ label }) => React.createElement("p", { role: "status", "data-analysis-failure": true }, label) },
   });
   const playerModule = compile("appliance/AppliancePlayer", {
@@ -102,6 +106,82 @@ test("Appliance keeps VU and spectrum visible through Pause, Stop, and an empty 
     const failure = renderWithView(view, { health: { state: "unavailable" } });
     assert.match(failure, /data-analysis-failure/);
   }
+});
+
+test("Appliance selects existing instruments without changing Desktop preferences or Analyzer demand", async () => {
+  const desktopKey = "sonante.nowPlaying.visualizerMode";
+  const data = new Map([[desktopKey, "combo"]]);
+  const storage = { getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value) };
+  const slots = [];
+  let index = 0, effectIndex = 0;
+  const effects = [];
+  const demand = [];
+  const hooks = {
+    useState(initial) {
+      const at = index++;
+      if (!(at in slots)) slots[at] = typeof initial === "function" ? initial() : initial;
+      return [slots[at], value => { slots[at] = value; }];
+    },
+    useRef: value => ({ current: value }),
+    useEffect(effect, deps) {
+      const at = effectIndex++;
+      const old = effects[at];
+      if (!old || deps.some((dependency, n) => dependency !== old.deps[n])) {
+        old?.cleanup?.();
+        effects[at] = { deps, cleanup: effect() };
+      }
+    },
+  };
+  const { player, props } = await fixture("en", storage, hooks);
+  const search = (node, type) => {
+    if (node?.props?.className === type) return node;
+    return React.Children.toArray(node?.props?.children).map(child => search(child, type)).find(Boolean);
+  };
+  const onAnalyzerDemandChange = value => demand.push(value);
+  const control = view => {
+    index = effectIndex = 0;
+    return search(player({ ...props, immersiveView: view, onAnalyzerDemandChange }), "appliance-instrument-model");
+  };
+  const current = view => control(view).props.children[2].props["data-instrument-model"];
+  const move = (view, direction) => control(view).props.children[direction === 0 ? 0 : 3].props.onClick();
+  assert.equal(current("vu"), "vu-amber");
+  move("vu", 2);
+  assert.equal(current("vu"), "vu-blue");
+  move("vu", 2);
+  assert.equal(current("vu"), "vu-radial");
+  move("vu", 2);
+  assert.equal(current("vu"), "vu-studio-silver");
+  move("vu", 2);
+  assert.equal(current("vu"), "vu-broadcast-green");
+  move("vu", 2);
+  assert.equal(current("vu"), "vu-amber");
+  move("vu", 0);
+  assert.equal(current("vu"), "vu-broadcast-green");
+  assert.equal(current("spectrum"), "spectrum-neon");
+  move("spectrum", 2);
+  assert.equal(current("spectrum"), "spectrum-segmented");
+  move("spectrum", 2);
+  assert.equal(current("spectrum"), "spectrum-contour");
+  move("spectrum", 2);
+  assert.equal(current("spectrum"), "spectrum-orbit");
+  move("spectrum", 2);
+  assert.equal(current("spectrum"), "spectrum-neon");
+  move("spectrum", 0);
+  assert.equal(current("spectrum"), "spectrum-orbit");
+  assert.deepEqual(demand, [true]);
+  assert.equal(data.get(desktopKey), "combo");
+  const reloaded = await fixture("pt-BR", storage);
+  const navigation = reloaded.renderWithView("vu", { status: { ...props.status, current_media: null } });
+  assert.match(navigation, /appliance-instrument-model[\s\S]*?Visualização anterior[\s\S]*?<canvas[\s\S]*?class="sr-only"[\s\S]*?Próxima visualização/);
+  assert.match(reloaded.renderWithView("vu"), /data-model="broadcast-green"/);
+  assert.match(reloaded.renderWithView("spectrum"), /data-model="orbit"/);
+  assert.match(reloaded.renderWithView("vu"), /aria-label="Visualização anterior"/);
+  data.set(presentation.applianceInstrumentKey("vu"), "spectrum-neon");
+  data.set(presentation.applianceInstrumentKey("spectrum"), "constructor");
+  assert.match(reloaded.renderWithView("vu"), /data-model="amber"/);
+  assert.match(reloaded.renderWithView("spectrum"), /data-model="neon"/);
+  assert.equal(control("cover"), undefined);
+  assert.deepEqual(demand, [true, false, false]);
 });
 
 test("Appliance mini-player shows real playback state, elapsed/total time, progress and transport actions", async () => {
@@ -245,6 +325,39 @@ test("the player labels DSD source and observed DoP transport only with matching
   assert.ok(html.includes("DSD64 · 2.8224 MHz"));
   assert.ok(html.includes("DoP (DSD over PCM) · S32_LE"));
   assert.ok(!html.includes("PCM · stereo"), "DoP output is not described as ordinary PCM audio");
+});
+
+test("Appliance Technical keeps its format facts without a Subsonic provider badge", async () => {
+  const { renderWithView, props } = await fixture();
+  const html = renderWithView("technical", {
+    status: {
+      ...props.status,
+      audio_format: "96000:24:2",
+      current_media: { kind: "navidrome", connection_id: "fixture", song_id: "track", queue_index: 0 },
+    },
+  });
+  assert.match(html, /data-audio-format="engine"/);
+  assert.doesNotMatch(html, /Subsonic|Navidrome/);
+});
+
+test("Appliance Technical consumes serialized Rust evidence for both installed runtimes", async () => {
+  const evidence = JSON.parse(readFileSync(new URL("../../tests/fixtures/dsd-engine-evidence.json", import.meta.url)));
+  const { renderWithView, props } = await fixture();
+  for (const engine_evidence of [evidence.x86_64, evidence.arm64]) {
+    for (const [kind, format, rate] of [["native_dsd", "DSD_U32_LE", 88200], ["dop", "S32_LE", 176400]]) {
+      const output_observation = { state: "observed", configured_endpoint: "hw:CARD=Fixture,DEV=0", card: 1, device: 0, subdevice: 0, format, rate, channels: 2 };
+      const status = {
+        ...props.status, snapshot_consistent: true, audio_format: "352800:dsd:2",
+        output_observation, engine_evidence,
+        processing: { transport: { kind, source_rate: 352800, output_rate: rate, channels: 2, epoch: 1 }, mpd_volume: null },
+      };
+      const label = resource("en").signalPath.transport[kind] + " · " + format;
+      const html = renderWithView("technical", { status });
+      assert.ok(html.includes(label), label);
+      assert.ok(!renderWithView("technical", { status: { ...status, engine_evidence: evidence.shared } }).includes(label));
+      assert.ok(!renderWithView("technical", { status: { ...status, output_observation: undefined } }).includes(label));
+    }
+  }
 });
 
 test("Appliance player CSS keeps the wide composition responsive and the controls touch sized", () => {

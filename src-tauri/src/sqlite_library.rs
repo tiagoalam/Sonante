@@ -115,6 +115,17 @@ impl SqliteLibraryState {
         })
     }
 
+    pub(crate) fn export_personal_collections(&self) -> Result<Vec<u8>, String> {
+        let data=self.catalog()?.export_personal_collections()?;
+        serde_json::to_vec(&data).map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE".into())
+    }
+
+    pub(crate) fn replace_personal_collections(&self, bytes:&[u8]) -> Result<(),String> {
+        let data:sonante_sqlite_catalog::collections::PortableCollections=serde_json::from_slice(bytes).map_err(|_|"COLLECTION_PORTABLE_INVALID")?;
+        let mut catalog=self.catalog()?;
+        catalog.replace_personal_collections(&data)
+    }
+
     fn catalog(&self) -> Result<MutexGuard<'_, Catalog>, String> {
         self.inner
             .catalog
@@ -727,25 +738,70 @@ impl SqliteLibraryState {
     }
 
     pub(crate) fn local_browser_albums(&self) -> Result<Vec<LocalBrowserAlbumDto>, String> {
+        self.collect_local_browser_albums(None, false)
+    }
+
+    /// Catalog projection for personal references such as saved favorites.
+    /// Unlike normal navigation, this retains unavailable rows so callers can
+    /// keep presenting the reference in its existing unavailable state.
+    pub(crate) fn local_browser_reference_albums(&self) -> Result<Vec<LocalBrowserAlbumDto>, String> {
+        self.collect_local_browser_albums(None, true)
+    }
+
+    pub(crate) fn local_browser_history_albums(
+        &self,
+        history: &mut LocalBrowserHistoryIndex,
+    ) -> Result<Vec<LocalBrowserAlbumDto>, String> {
+        self.collect_local_browser_albums(Some(history), true)
+    }
+
+    fn collect_local_browser_albums(
+        &self,
+        mut history: Option<&mut LocalBrowserHistoryIndex>,
+        include_unavailable: bool,
+    ) -> Result<Vec<LocalBrowserAlbumDto>, String> {
         let sources = self.catalog()?.sources()?;
+        let history_generations = history.as_ref().map(|_| {
+            sources.iter().map(|source| (source.id, source.generation)).collect::<BTreeSet<_>>()
+        });
         let mut albums = Vec::new();
         for source in sources {
             let view = self.ensure_source_view(source.id)?;
+            if history.is_some() && view.generation() != source.generation {
+                return Err("REMOTE_CHANGED".into());
+            }
             for album in view.albums() {
                 let tracks = view
                     .tracks_for_album(&album.id)
                     .map(|tracks| tracks.collect::<Vec<_>>())
                     .unwrap_or_default();
-                let mut dto = local_browser_album_dto(&source, album, &tracks);
-                dto.playback_available = tracks.iter().any(|track| view.file_available(&track.track.relative_path));
+                let available_tracks = tracks.iter().copied()
+                    .filter(|track| view.file_available(&track.track.relative_path))
+                    .collect::<Vec<_>>();
+                let projected_tracks = if include_unavailable { &tracks } else { &available_tracks };
+                if projected_tracks.is_empty() { continue; }
+                let mut dto = local_browser_album_dto(&source, album, projected_tracks);
+                dto.playback_available = !available_tracks.is_empty();
+                if let Some(history) = history.as_deref_mut() {
+                    for track in &tracks {
+                        history.physical_track(source.id, &track.track.relative_path, albums.len());
+                    }
+                }
                 albums.push(dto);
             }
             for cue_group in cue_album_groups(view.cue_tracks()) {
-                let mut cue_dto = cue_album_dto(&source, &cue_group);
-                cue_dto.playback_available = cue_group.tracks.iter().any(|track| view.cue_available(track));
+                let available_group = CueAlbumGroup {
+                    tracks: cue_group.tracks.iter().filter(|track| view.cue_available(track)).cloned().collect(),
+                    ..cue_group.clone()
+                };
+                let projected_group = if include_unavailable { &cue_group } else { &available_group };
+                if projected_group.tracks.is_empty() { continue; }
+                let mut cue_dto = cue_album_dto(&source, projected_group);
+                cue_dto.playback_available = !available_group.tracks.is_empty();
                 let cue_audio_paths = cue_group
                     .tracks
                     .iter()
+                    .filter(|track| include_unavailable || view.cue_available(track))
                     .map(|track| track.audio_path.clone())
                     .collect::<std::collections::BTreeSet<_>>();
                 let physical_candidates = view
@@ -769,11 +825,13 @@ impl SqliteLibraryState {
                                 .unwrap_or(false)
                         })
                     });
-                let Some(physical) = physical else {
-                    albums.push(cue_dto);
-                    continue;
-                };
-                let Some(index) = albums.iter().position(|album| album.id == album_id_for_view(physical)) else {
+                let physical_index = physical.and_then(|physical| {
+                    albums.iter().position(|album| album.id == album_id_for_view(physical))
+                });
+                let (Some(physical), Some(index)) = (physical, physical_index) else {
+                    if let Some(history) = history.as_deref_mut() {
+                        history.cue_group(source.id, &cue_group, albums.len());
+                    }
                     albums.push(cue_dto);
                     continue;
                 };
@@ -800,6 +858,7 @@ impl SqliteLibraryState {
                     .tracks_for_album(&physical.id)
                     .map(|tracks| {
                         tracks
+                            .filter(|track| include_unavailable || view.file_available(&track.track.relative_path))
                             .map(|track| track.track.relative_path.clone())
                             .collect::<std::collections::BTreeSet<_>>()
                     })
@@ -815,6 +874,9 @@ impl SqliteLibraryState {
                     && cue_group.tracks.len() >= 2
                     && cue_matches_complete_physical_set;
                 if cue_replaces_single_physical || cue_replaces_complete_multifile_album {
+                    if let Some(history) = history.as_deref_mut() {
+                        history.cue_group(source.id, &cue_group, index);
+                    }
                     albums[index] = cue_dto;
                 } else {
                     // Keep the physical catalog entry canonical when the CUE
@@ -835,12 +897,17 @@ impl SqliteLibraryState {
             // also suppresses multichannel-only images instead of projecting
             // an empty or unavailable album.
             let sacd_albums = self.catalog()?.sacd_albums_for_source(source.id)?;
-            albums.extend(
-                sacd_albums
-                    .iter()
-                    .filter(|album| album.area_slot == SacdAreaSlot::Stereo)
-                    .map(|album| sacd_browser_album_dto(&source, album)),
-            );
+            for album in sacd_albums.iter().filter(|album| album.area_slot == SacdAreaSlot::Stereo) {
+                if !include_unavailable && !view.file_available(&album.relative_path) { continue; }
+                albums.push(sacd_browser_album_dto(&source, album));
+            }
+        }
+        if let Some(generations) = history_generations {
+            let current = self.catalog()?.sources()?.into_iter()
+                .map(|source| (source.id, source.generation)).collect::<BTreeSet<_>>();
+            if current != generations {
+                return Err("REMOTE_CHANGED".into());
+            }
         }
         Ok(albums)
     }
@@ -1408,6 +1475,7 @@ impl SqliteLibraryState {
                     continue;
                 }
                 for track in &group.tracks {
+                    if !view.cue_available(track) { continue; }
                     let title = track.title.as_deref().unwrap_or(&group.title);
                     let artist = track.performers.first().or(track.album_performers.first()).map(String::as_str).unwrap_or("");
                     let album = track.album.as_deref().unwrap_or(&group.title);
@@ -1859,12 +1927,34 @@ impl SqliteLibraryState {
     }
 
     pub(crate) fn list_sources(&self) -> Result<Vec<SourceDto>, String> {
+        let visible_counts = self.visible_track_counts_by_source()?;
         let catalog = self.catalog()?;
         catalog
             .sources()?
             .iter()
-            .map(|source| source_dto(&catalog, source))
+            .map(|source| source_dto(&catalog, source, visible_counts.get(&source.id).copied().unwrap_or_default()))
             .collect()
+    }
+
+    fn visible_track_counts_by_source(&self) -> Result<HashMap<i64, usize>, String> {
+        let mut counts = HashMap::new();
+        for album in self.local_browser_albums()? {
+            let Some(source_id) = album.source_id.as_deref()
+                .and_then(|key| key.strip_prefix("sqlite-"))
+                .and_then(|id| id.parse::<i64>().ok()) else { continue; };
+            let total = counts.entry(source_id).or_insert(0usize);
+            *total = total.checked_add(album.track_count)
+                .ok_or_else(|| "visible source track count overflow".to_owned())?;
+        }
+        Ok(counts)
+    }
+
+    fn visible_track_count_for_source(&self, source_id: i64) -> Result<usize, String> {
+        // Index and verification responses must not wait for the catalog
+        // connection used by navigation. Build this projection from an
+        // independent connection after the catalog transaction has committed.
+        let projection = Self::open(&self.inner.database_path)?;
+        Ok(projection.visible_track_counts_by_source()?.get(&source_id).copied().unwrap_or_default())
     }
 
     #[cfg(test)]
@@ -1901,7 +1991,7 @@ impl SqliteLibraryState {
         {
             let view = Arc::new(catalog.source_library_view(source.id)?);
             let response = IndexResultDto {
-                source: source_dto(&catalog, &source)?,
+                source: source_dto(&catalog, &source, self.visible_track_count_for_source(source.id)?)?,
                 metrics: metrics_dto(&Metrics::default()),
                 view: view_dto(&view),
             };
@@ -1917,7 +2007,7 @@ impl SqliteLibraryState {
             .ok_or_else(|| "new source was not found after indexing".to_owned())?;
         let view = Arc::new(catalog.source_library_view(source.id)?);
         let response = IndexResultDto {
-            source: source_dto(&catalog, &source)?,
+            source: source_dto(&catalog, &source, self.visible_track_count_for_source(source.id)?)?,
             metrics: metrics_dto(&report.scan.metrics),
             view: view_dto(&view),
         };
@@ -1960,7 +2050,7 @@ impl SqliteLibraryState {
             .ok_or_else(|| "source was removed during verification".to_owned())?;
         let view = Arc::new(catalog.source_library_view(source_id)?);
         let response = IndexResultDto {
-            source: source_dto(&catalog, &source)?,
+            source: source_dto(&catalog, &source, self.visible_track_count_for_source(source.id)?)?,
             metrics: metrics_dto(&report.metrics),
             view: view_dto(&view),
         };
@@ -1988,7 +2078,7 @@ impl SqliteLibraryState {
             .ok_or_else(|| "source was removed during reindex".to_owned())?;
         let view = Arc::new(catalog.source_library_view(source_id)?);
         let response = IndexResultDto {
-            source: source_dto(&catalog, &source)?,
+            source: source_dto(&catalog, &source, self.visible_track_count_for_source(source.id)?)?,
             metrics: metrics_dto(&report.metrics),
             view: view_dto(&view),
         };
@@ -2099,6 +2189,84 @@ pub struct LocalBrowserAlbumDto {
     pub(crate) area_slot: Option<String>,
     pub(crate) channel_count: Option<u8>,
     pub(crate) playback_available: bool,
+}
+
+/// Bounded lookup driven by the history query. Album positions identify the
+/// final visible album, including a complete CUE that replaces its physical album.
+/// A source-less legacy URI cannot establish provenance across catalog roots.
+#[derive(Default)]
+pub(crate) struct LocalBrowserHistoryIndex {
+    tracks: HashMap<i64, HashMap<PathBuf, HistoryAlbumMatch>>,
+    cues: HashMap<i64, HashMap<PathBuf, HashMap<u32, HistoryAlbumMatch>>>,
+}
+
+#[derive(Default)]
+enum HistoryAlbumMatch {
+    #[default]
+    Unmatched,
+    Unique(usize),
+    Ambiguous,
+}
+
+impl HistoryAlbumMatch {
+    fn record(&mut self, album: usize) {
+        match self {
+            Self::Unmatched => *self = Self::Unique(album),
+            Self::Unique(previous) if *previous != album => *self = Self::Ambiguous,
+            _ => {}
+        }
+    }
+
+    fn unique(&self) -> Option<usize> {
+        match self {
+            Self::Unique(index) => Some(*index),
+            _ => None,
+        }
+    }
+}
+
+impl LocalBrowserHistoryIndex {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tracks.is_empty() && self.cues.is_empty()
+    }
+
+    pub(crate) fn expect(&mut self, uri: &str) {
+        if let Ok((source, path)) = parse_sqlite_track_locator(uri) {
+            self.tracks.entry(source).or_default().entry(path).or_default();
+        } else if let Ok((source, path, track)) = parse_sqlite_cue_locator(uri) {
+            self.cues.entry(source).or_default().entry(path).or_default().entry(track).or_default();
+        }
+    }
+
+    pub(crate) fn album(&self, uri: &str) -> Option<usize> {
+        if let Ok((source, path)) = parse_sqlite_track_locator(uri) {
+            self.tracks.get(&source)?.get(&path)?.unique()
+        } else if let Ok((source, path, track)) = parse_sqlite_cue_locator(uri) {
+            self.cues.get(&source)?.get(&path)?.get(&track)?.unique()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn physical_track(&mut self, source: i64, path: &Path, album: usize) {
+        if let Some(found) = self.tracks.get_mut(&source).and_then(|paths| paths.get_mut(path)) {
+            found.record(album);
+        }
+    }
+
+    fn cue_group(&mut self, source: i64, group: &CueAlbumGroup, album: usize) {
+        for track in &group.tracks {
+            self.cue_track(source, &track.cue_path, track.track_number, album);
+        }
+    }
+
+    pub(super) fn cue_track(&mut self, source: i64, path: &Path, number: u32, album: usize) {
+        if let Some(found) = self.cues.get_mut(&source).and_then(|paths| paths.get_mut(path))
+            .and_then(|tracks| tracks.get_mut(&number))
+        {
+            found.record(album);
+        }
+    }
 }
 
 fn remote_folder_segments(path: &Path) -> Vec<String> {
@@ -2524,9 +2692,9 @@ fn local_browser_album_dto(
     tracks: &[&AlbumTrack],
 ) -> LocalBrowserAlbumDto {
     let mut artist_names = Vec::<String>::new();
-    let mut album_artists = album.album_artists.clone();
+    let mut album_artists = Vec::new();
     let mut genres = Vec::new();
-    let mut dates = album.date_values.clone();
+    let mut dates = Vec::new();
     let mut discs = std::collections::BTreeMap::<u32, usize>::new();
     for item in tracks {
         let values = item
@@ -2583,7 +2751,7 @@ fn local_browser_album_dto(
         folder_segments: remote_folder_segments(&album.directory_hint),
         source_id: Some(source_key(source.id)),
         source_label: Some(source.display_name.clone()),
-        track_count: album.track_count,
+        track_count: tracks.len(),
         discs: discs
             .into_iter()
             .map(|(number, track_count)| audio::LocalAlbumDisc {
@@ -2861,28 +3029,12 @@ fn lock_error<T>(result: std::sync::LockResult<T>, name: &str) -> Result<T, Stri
     result.map_err(|_| format!("{name} is unavailable"))
 }
 
-fn source_dto(catalog: &Catalog, source: &Source) -> Result<SourceDto, String> {
-    // The visible logical track count follows the stereo-only library
-    // projection. Multichannel areas remain in the catalog but are not shown
-    // or counted as selectable music.
-    let sacd_track_count = catalog
-        .sacd_albums_for_source(source.id)?
-        .iter()
-        .filter(|area| area.area_slot == SacdAreaSlot::Stereo)
-        .try_fold(0usize, |total, area| {
-            total
-                .checked_add(area.tracks.len())
-                .ok_or_else(|| "SACD source track count overflow".to_owned())
-        })?;
-    let track_count = catalog
-        .track_count_for(source.id)?
-        .checked_add(sacd_track_count)
-        .ok_or_else(|| "source track count overflow".to_owned())?;
+fn source_dto(catalog: &Catalog, source: &Source, visible_track_count: usize) -> Result<SourceDto, String> {
     Ok(SourceDto {
         id: source.id,
         display_name: source.display_name.clone(),
         generation: source.generation,
-        track_count,
+        track_count: visible_track_count,
         unavailable_file_count: catalog.unavailable_file_count(source.id)?,
     })
 }
@@ -2910,8 +3062,8 @@ fn view_dto(view: &SourceLibraryView) -> LibraryViewDto {
     LibraryViewDto {
         source_id: view.source_id(),
         generation: view.generation(),
-        albums: view.albums().iter().map(album_dto).collect(),
-        artists: view.artists().iter().map(artist_dto).collect(),
+        albums: view.available_albums().iter().map(album_dto).collect(),
+        artists: view.available_artists().iter().map(artist_dto).collect(),
     }
 }
 
@@ -3446,12 +3598,7 @@ pub async fn sqlite_library_albums(
         inner: state.inner.clone(),
     };
     blocking(move || {
-        Ok(state
-            .current_view(source_id)?
-            .albums()
-            .iter()
-            .map(album_dto)
-            .collect())
+        Ok(state.current_view(source_id)?.available_albums().iter().map(album_dto).collect())
     })
     .await
 }
@@ -3465,12 +3612,7 @@ pub async fn sqlite_library_artists(
         inner: state.inner.clone(),
     };
     blocking(move || {
-        Ok(state
-            .current_view(source_id)?
-            .artists()
-            .iter()
-            .map(artist_dto)
-            .collect())
+        Ok(state.current_view(source_id)?.available_artists().iter().map(artist_dto).collect())
     })
     .await
 }
@@ -3485,11 +3627,14 @@ pub async fn sqlite_library_albums_for_artist(
         inner: state.inner.clone(),
     };
     blocking(move || {
-        Ok(state
-            .current_view(source_id)?
-            .albums_for_artist(&artist_name)
-            .map(album_dto)
-            .collect())
+        let view = state.current_view(source_id)?;
+        let visible = view.available_albums();
+        let visible_ids = visible.iter().map(|album| album.id.clone()).collect::<std::collections::HashSet<_>>();
+        let matching_ids = view.albums_for_artist(&artist_name)
+            .filter(|album| visible_ids.contains(&album.id))
+            .map(|album| album.id.clone())
+            .collect::<std::collections::HashSet<_>>();
+        Ok(visible.iter().filter(|album| matching_ids.contains(&album.id)).map(album_dto).collect())
     })
     .await
 }
@@ -3511,7 +3656,7 @@ pub async fn sqlite_library_tracks_for_album(
             identity,
         };
         view.tracks_for_album(&album_id)
-            .map(|tracks| tracks.map(track_dto).collect())
+            .map(|tracks| tracks.filter(|track| view.file_available(&track.track.relative_path)).map(track_dto).collect())
             .ok_or_else(|| "ALBUM_NOT_FOUND: reopen the library view".into())
     })
     .await
@@ -3576,6 +3721,43 @@ mod tests {
             assert_eq!(collection_local_resolve_member(&mut catalog, collection, member, &saved.scope, &saved.reference, &saved.title, saved.artist.as_deref()), Err("unavailable"));
             assert_eq!(catalog.collection_member(collection, member).unwrap(), saved);
         }
+    }
+
+    #[test]
+    fn remote_local_collection_requires_current_catalog_evidence_and_quarantines_snb_scope() {
+        let temp = tempdir().unwrap();
+        let root = fixture_root(&temp.path().join("first"));
+        let other = fixture_root(&temp.path().join("homonym"));
+        let state = SqliteLibraryState::open(temp.path().join("db/catalog.sqlite3")).unwrap();
+        let source = state.add_and_index(&root).unwrap().source.id;
+        let homonym = state.add_and_index(&other).unwrap().source.id;
+        assert!(state.remote_collections().unwrap().is_empty());
+        let (collection, id, album) = {
+            let mut catalog = state.catalog().unwrap();
+            let view = catalog.source_library_view(source).unwrap();
+            let album = album_id_for_view(&view.albums()[0]);
+            let collection = catalog.collection_create("Fixture").unwrap();
+            assert!(catalog.collection_members(collection).unwrap().is_empty());
+            let id = collection_local_add(&mut catalog, collection, &album).unwrap();
+            (collection, id, album)
+        };
+        let mut saved = state.remote_collection_members(collection).unwrap().remove(0);
+        let (target, resolved_source, generation) = state.remote_local_collection_target(&saved).unwrap();
+        assert_eq!(target, album);
+        assert_eq!(resolved_source, source);
+        assert!(state.remote_collection_source_current(source, generation));
+        assert!(state.remote_collection_member_matches(&saved));
+
+        saved.scope = format!("local1:{homonym}");
+        assert_eq!(state.remote_local_collection_target(&saved), Err("unresolved"));
+        assert!(!state.remote_collection_member_matches(&saved));
+        saved.scope = "backup-unresolved-v1".into();
+        assert_eq!(state.remote_local_collection_target(&saved), Err("unresolved"));
+
+        let original = state.remote_collection_members(collection).unwrap().remove(0);
+        state.catalog().unwrap().collection_remove(collection, id).unwrap();
+        assert!(!state.remote_collection_member_matches(&original));
+        assert!(state.remote_collection_members(collection).unwrap().is_empty());
     }
 
     #[test]
@@ -3949,10 +4131,18 @@ mod tests {
         let indexed = state.add_and_index(&root).unwrap();
         let locator = sqlite_cue_locator(indexed.source.id, Path::new("album.cue"), 1).unwrap();
         assert!(state.resolve_playback_locator_with_roots(&locator, &[]).is_ok());
+        let cue_track = audio::TrackMetadata { title: "Part".into(), artist: "Artist".into(), album: "Album".into(),
+            thumb: None, plex_image: None, media_locator: Some(MediaLocator::Local { uri: locator.clone() }), uri: String::new(), duration: None };
+        let plex = crate::plex::PlexClient::from_config(&AppConfig::default());
+        let prepared = tauri::async_runtime::block_on(crate::resolve_playback_selection(vec![cue_track.clone()],0,false,&plex,&state,&[])).unwrap();
+        assert_eq!(prepared.tracks.len(),1,"valid CUE occurrences remain playable in smart selections");
+        assert!(prepared.playback_uris[0].starts_with("sonante-cue-range://"));
         let edited_sheet = String::from_utf8(sheet.to_vec()).unwrap().replace("Part", "Edit");
         fs::write(root.join("album.cue"), edited_sheet).unwrap();
         assert!(state.resolve_playback_locator_with_roots(&locator, &[]).is_err(),
             "a saved CUE locator must not authorize a sheet changed after indexing");
+        assert_eq!(tauri::async_runtime::block_on(crate::resolve_playback_selection(vec![cue_track],0,false,&plex,&state,&[])).err().unwrap(),
+            crate::NO_PLAYABLE_PLAYLIST_ITEMS,"a changed CUE sheet is omitted as an unavailable individual occurrence");
 
         let root = temp.path().join("replaced-audio");
         fs::create_dir_all(&root).unwrap();
@@ -4009,6 +4199,14 @@ mod tests {
         assert!(root.join("image.wav").is_file(), "catalog browsing must not modify the audio object");
         let current_view = state.current_view(indexed.source.id).unwrap();
         assert!(state.catalog().unwrap().is_source_library_view_current(&current_view).unwrap());
+
+        let album_id = album.id.clone();
+        fs::remove_file(root.join("image.wav")).unwrap();
+        state.verify(indexed.source.id).unwrap();
+        assert!(state.local_browser_albums().unwrap().is_empty(), "unavailable CUE albums stay out of normal navigation");
+        let references = state.local_browser_reference_albums().unwrap();
+        assert!(references.iter().any(|reference| reference.id == album_id && !reference.playback_available),
+            "personal references can still resolve the unavailable CUE album");
     }
 
     #[test]
@@ -4081,6 +4279,7 @@ mod tests {
             state.album_cover(&stereo.id).unwrap(),
             "track artwork uses the same source-validated original cover as album browsing"
         );
+        let removed_stereo_id = stereo.id.clone();
         let stereo_locator = SacdTrackLocator::parse(&stereo_tracks[0].tracks[0].path).unwrap();
         assert!(catalog.resolve_sacd_locator(&stereo_locator).is_ok());
         let mut foreign_locator = stereo_locator.clone();
@@ -4121,6 +4320,12 @@ mod tests {
         assert!(state.local_browser_album_tracks(&format!("{}:extra", stereo.id)).is_err());
         fs::remove_file(root.join("hybrid/hybrid.iso")).unwrap();
         assert!(state.local_browser_album_tracks(&stereo.id).is_err());
+        state.verify(indexed.source.id).unwrap();
+        assert!(state.local_browser_albums().unwrap().iter().all(|album| album.id != removed_stereo_id),
+            "a missing SACD image is excluded from normal navigation");
+        assert!(state.local_browser_reference_albums().unwrap().iter()
+            .any(|album| album.id == removed_stereo_id && !album.playback_available),
+            "an unavailable SACD reference remains addressable");
         assert_eq!(state.catalog().unwrap().sources().unwrap()[0].id, indexed.source.id);
     }
 
@@ -4143,6 +4348,12 @@ mod tests {
         let tracks = state.local_browser_album_tracks(&album.id).unwrap();
         let locator = tracks.into_iter().flat_map(|disc| disc.tracks)
             .next().expect("SQLite catalog projects a SACD track locator").path;
+        let sacd_track = audio::TrackMetadata { title: "SACD track".into(), artist: "Artist".into(), album: "Disc".into(),
+            thumb: None, plex_image: None, media_locator: Some(MediaLocator::Local { uri: locator.clone() }), uri: String::new(), duration: None };
+        let plex = crate::plex::PlexClient::from_config(&AppConfig::default());
+        let prepared = tauri::async_runtime::block_on(crate::resolve_playback_selection(vec![sacd_track.clone()],0,false,&plex,&state,&[])).unwrap();
+        assert_eq!(prepared.tracks.len(),1,"a catalog-verified SACD occurrence remains playable");
+        assert_eq!(prepared.playback_uris,[String::new()],"the session installer still supplies the transport URI later");
         let parsed = SacdTrackLocator::parse(&locator).unwrap();
         assert_eq!(parsed.source_id, indexed.source.id);
         assert_eq!(state.catalog().unwrap().sources().unwrap()[0].canonical_path, root.canonicalize().unwrap());
@@ -4177,10 +4388,35 @@ mod tests {
         fs::remove_file(&image).unwrap();
         fs::remove_dir(&root).unwrap();
         assert!(state.verify_sacd_playback_locator(&locator).is_err(), "an unavailable registered source root must fail closed");
+        assert_eq!(tauri::async_runtime::block_on(crate::resolve_playback_selection(vec![sacd_track],0,false,&plex,&state,&[])).err().unwrap(),
+            crate::NO_PLAYABLE_PLAYLIST_ITEMS,"an unavailable SACD image is omitted without rewriting the locator");
 
         state.remove_source(indexed.source.id).unwrap();
         assert!(state.verify_sacd_playback_locator(&locator).is_err(), "a removed SQLite source must no longer authorize its locator");
         assert!(state.album_cover_for_track_locator(&locator).is_err(), "removed sources cannot authorize retained playback locators for artwork");
+    }
+
+    #[test]
+    fn remote_rediscovery_history_index_is_bounded_by_history_not_catalog_size() {
+        const TRACKS: usize = 20_000;
+        const EVENTS: usize = 1_000;
+        let paths = (0..TRACKS).map(|i| PathBuf::from(format!("Release/{i}/track.flac")))
+            .collect::<Vec<_>>();
+        let locators = paths.iter().take(EVENTS).map(|path| sqlite_track_locator(1, path).unwrap())
+            .collect::<Vec<_>>();
+        let started = std::time::Instant::now();
+        let mut history = LocalBrowserHistoryIndex::default();
+        for locator in &locators {
+            history.expect(locator);
+        }
+        for (album, path) in paths.iter().enumerate() {
+            history.physical_track(1, path, album);
+        }
+        for (album, locator) in locators.iter().enumerate() {
+            assert_eq!(history.album(locator), Some(album));
+        }
+        assert_eq!(history.tracks[&1].len(), EVENTS);
+        eprintln!("Remote Rediscovery index: {TRACKS} catalog tracks, {EVENTS} lookups, {:?}", started.elapsed());
     }
 
     #[test]
@@ -4211,6 +4447,21 @@ mod tests {
         assert_eq!(tracks[0].title.as_deref(), Some("Part One"));
         assert_eq!(tracks[1].title.as_deref(), Some("Part Two"));
         assert!(tracks.iter().all(|track| track.path.starts_with("sqlite-cue://")));
+
+        let cue_locator = &tracks[1].path;
+        let physical_locator = sqlite_track_locator(indexed.source.id, Path::new("disc 二.wv")).unwrap();
+        let other_source = sqlite_track_locator(indexed.source.id + 1, Path::new("disc 二.wv")).unwrap();
+        let missing_track = sqlite_cue_locator(indexed.source.id, Path::new("album.cue"), 3).unwrap();
+        let mut history = LocalBrowserHistoryIndex::default();
+        for locator in [cue_locator, &physical_locator, &other_source, &missing_track] {
+            history.expect(locator);
+        }
+        let history_albums = state.local_browser_history_albums(&mut history).unwrap();
+        for locator in [cue_locator, &physical_locator] {
+            assert_eq!(history_albums[history.album(locator).unwrap()].id, album.id);
+        }
+        assert_eq!(history.album(&other_source), None);
+        assert_eq!(history.album(&missing_track), None);
 
         let resolved = state.resolve_playback_locator_with_roots(&tracks[1].path, &[]).unwrap();
         let cue = SqliteLibraryState::parse_sqlite_cue_range_uri(&resolved).unwrap();
@@ -4908,6 +5159,14 @@ mod tests {
             .unwrap()
             .track_artists
             .push("Guest Voice".into());
+        tracks[0]
+            .metadata
+            .as_mut()
+            .unwrap()
+            .last_success
+            .as_mut()
+            .unwrap()
+            .date_text = Some("2024-04-03".into());
         let refs = tracks.iter().collect::<Vec<_>>();
         let album = Album {
             id: AlbumId {
@@ -5461,6 +5720,88 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn baseline_mixed_selection_fails_fast_while_saved_playlist_prepares_99_valid_items() {
+        let temp = tempdir().unwrap();
+        let root = fixture_root(temp.path());
+        fs::write(root.join("03-third.wav"), synthetic_wav("Third", "Fixture Album", "Fixture Artist")).unwrap();
+        let state = SqliteLibraryState::open(temp.path().join("db/catalog.sqlite3")).unwrap();
+        state.add_and_index(&root).unwrap();
+        let items = state.search_local_tracks("fixture artist").unwrap().tracks;
+        let good = items.iter().find(|item| item.name.contains("01-first")).unwrap();
+        let missing = items.iter().find(|item| item.name.contains("02-second")).unwrap();
+        let third = items.iter().find(|item| item.name.contains("03-third")).unwrap();
+        fs::remove_file(root.join("02-second.wav")).unwrap();
+        let tracks = (0..99).map(|_| audio::TrackMetadata {
+            title: good.title.clone().unwrap_or_else(|| good.name.clone()), artist: "Fixture Artist".into(), album: "Fixture Album".into(),
+            thumb: None, plex_image: None, media_locator: Some(audio::MediaLocator::Local { uri: good.path.clone() }), uri: String::new(), duration: None,
+        }).chain(std::iter::once(audio::TrackMetadata {
+            title: missing.title.clone().unwrap_or_else(|| missing.name.clone()), artist: "Fixture Artist".into(), album: "Fixture Album".into(),
+            thumb: None, plex_image: None, media_locator: Some(audio::MediaLocator::Local { uri: missing.path.clone() }), uri: String::new(), duration: None,
+        })).collect::<Vec<_>>();
+        let plex = crate::plex::PlexClient::from_config(&crate::config::AppConfig::default());
+        for systemic in ["SQLITE_CATALOG_CORRUPT", "SQLITE_SOURCE_REMOVED", "SACD_CATALOG_STALE",
+            "PLEX_SOURCE_UNAVAILABLE", "NAVIDROME_AUTH", "NAVIDROME_PROTOCOL", "MPD_OUTPUT_UNAVAILABLE"] {
+            assert!(!crate::is_individual_media_unavailable(systemic),"systemic failure {systemic} must never be silently skipped");
+        }
+        assert!(crate::is_individual_media_unavailable("PLEX_TRACK_UNAVAILABLE"));
+        assert!(crate::is_individual_media_unavailable(crate::navidrome::DATA_NOT_FOUND));
+        assert_eq!(tauri::async_runtime::block_on(crate::resolve_playback_uris(&tracks,&plex,Some(&state),&[])).unwrap_err(),
+            "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED");
+        let selection=tauri::async_runtime::block_on(crate::resolve_playback_selection(tracks.clone(),0,false,&plex,&state,&[])).unwrap();
+        assert_eq!(selection.tracks.len(),99);
+        assert_eq!(selection.skipped_count,1);
+        assert_eq!(selection.start_index,0);
+        assert!(selection.tracks.iter().all(|track| track.media_locator.as_ref()==Some(&audio::MediaLocator::Local{uri:good.path.clone()})));
+        let selected_missing=tauri::async_runtime::block_on(crate::resolve_playback_selection(tracks.clone(),99,true,&plex,&state,&[])).err().unwrap();
+        assert_eq!(selected_missing,"PLAYBACK_SELECTED_TRACK_UNAVAILABLE");
+
+        for missing_position in [0usize, 49, 99] {
+            let mut ordered = tracks[..99].to_vec();
+            ordered.insert(missing_position, tracks[99].clone());
+            ordered.truncate(100);
+            let start = if missing_position == 0 { 5 } else { missing_position - 1 };
+            let prepared = tauri::async_runtime::block_on(crate::resolve_playback_selection(ordered.clone(),start,false,&plex,&state,&[])).unwrap();
+            assert_eq!(prepared.tracks.len(),99);
+            assert_eq!(prepared.skipped_count,1);
+            let expected_start = if start > missing_position { start - 1 } else { start };
+            assert_eq!(prepared.start_index,expected_start);
+            assert!(prepared.tracks.iter().all(|track| track.media_locator.as_ref()==Some(&audio::MediaLocator::Local{uri:good.path.clone()})));
+            assert_eq!(ordered.len(),100,"preparation must preserve its input occurrences");
+        }
+        let all_unavailable = vec![tracks[99].clone(); 3];
+        assert_eq!(tauri::async_runtime::block_on(crate::resolve_playback_selection(all_unavailable,0,false,&plex,&state,&[])).err().unwrap(),
+            crate::NO_PLAYABLE_PLAYLIST_ITEMS);
+        let mut explicit_first = vec![tracks[99].clone(), tracks[0].clone()];
+        let selected_error=tauri::async_runtime::block_on(crate::resolve_playback_selection(explicit_first.clone(),0,true,&plex,&state,&[])).err().unwrap();
+        assert_eq!(selected_error,"PLAYBACK_SELECTED_TRACK_UNAVAILABLE");
+        explicit_first.swap(0,1);
+        let available_start=tauri::async_runtime::block_on(crate::resolve_playback_selection(explicit_first,0,true,&plex,&state,&[])).unwrap();
+        assert_eq!(available_start.start_index,0);
+
+        let playlist = crate::playlists::Playlist { id: "p".into(), name: "synthetic".into(), created_at: 0, updated_at: 0,
+            items: tracks.iter().enumerate().map(|(index,track)| crate::playlists::PlaylistItem {
+                id: format!("occurrence-{index}"), media_locator: track.media_locator.clone().unwrap(),
+                metadata: crate::playlists::PlaylistItemMetadata { title: track.title.clone(), artist: track.artist.clone(), album: track.album.clone(), duration: track.duration },
+            }).collect() };
+        let mut resolved=vec![Some(("/synthetic/first.wav".into(),None));99]; resolved.push(None);
+        let prepared=crate::prepare_playlist_playback(&playlist,resolved,None).unwrap();
+        assert_eq!(prepared.tracks.len(),99);
+        assert_eq!(prepared.skipped_count,1);
+        assert_eq!(playlist.items.len(),100,"preparation must not mutate persistent playlist occurrences");
+
+        let to_track = |item: &audio::LocalItem| audio::TrackMetadata {
+            title:item.title.clone().unwrap_or_else(||item.name.clone()),artist:item.artist.clone().unwrap_or_default(),album:item.album.clone().unwrap_or_default(),
+            thumb:None,plex_image:None,media_locator:Some(audio::MediaLocator::Local{uri:item.path.clone()}),uri:String::new(),duration:item.duration,
+        };
+        let ordered=vec![to_track(third),to_track(missing),to_track(good),to_track(good)];
+        let ordered_prepared=tauri::async_runtime::block_on(crate::resolve_playback_selection(ordered,3,false,&plex,&state,&[])).unwrap();
+        assert_eq!(ordered_prepared.tracks.iter().map(|track|track.title.as_str()).collect::<Vec<_>>(),vec!["Third","First","First"]);
+        assert_eq!(ordered_prepared.start_index,2,"the selected occurrence index follows the omitted item");
+        assert_eq!(ordered_prepared.skipped_count,1);
+    }
+
     #[test]
     fn sqlite_playback_locator_validator_accepts_only_canonical_opaque_references() {
         let valid = format!("sqlite-track://7/{}", URL_SAFE_NO_PAD.encode(b"Album/track.wav"));
@@ -5573,6 +5914,7 @@ mod tests {
         let indexed = state.add_and_index(&root).unwrap();
         let source_id = indexed.source.id;
         let generation = indexed.source.generation;
+        let album_id = state.local_browser_albums().unwrap()[0].id.clone();
         drop(state);
 
         // The files are removed before reopening. A startup/open-view scan would
@@ -5583,7 +5925,7 @@ mod tests {
         let sources = reopened.list_sources().unwrap();
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].generation, generation);
-        assert_eq!(sources[0].track_count, 2);
+        assert_eq!(sources[0].track_count, 2, "without a new verification the committed availability snapshot remains in force");
         let view = reopened.open_view(source_id).unwrap();
         assert_eq!(view.generation, generation);
         assert_eq!(view.albums.len(), 1);
@@ -5593,11 +5935,74 @@ mod tests {
         let report = reopened.verify(source_id).unwrap();
         assert_eq!(report.metrics.files_removed, 0);
         assert_eq!(report.source.unavailable_file_count, 2);
-        assert_eq!(report.view.albums.len(), 1);
-        let album = reopened.local_browser_albums().unwrap().remove(0);
-        assert!(!album.playback_available);
-        assert!(reopened.local_browser_album_tracks(&album.id).unwrap().is_empty());
+        assert!(report.view.albums.is_empty());
+        assert_eq!(report.source.track_count, 0);
+        assert!(reopened.local_browser_albums().unwrap().is_empty());
+        assert!(reopened.local_browser_album_tracks(&album_id).unwrap().is_empty());
+        let preserved_reference = reopened.local_browser_reference_albums().unwrap();
+        assert_eq!(preserved_reference.len(), 1);
+        assert!(!preserved_reference[0].playback_available);
+        assert_eq!(preserved_reference[0].track_count, 2);
+        assert!(reopened.smart_playlist_albums().unwrap().is_empty(),
+            "fully unavailable album rows stay in SQLite and personal-reference projections but not in musical browsing");
+        assert_eq!(reopened.catalog().unwrap().track_count_for(source_id).unwrap(), 2,
+            "normal projection filtering must not delete unavailable catalog rows");
         assert!(report.source.generation > generation);
+    }
+
+    #[test]
+    fn local_projection_hides_moved_groups_counts_available_tracks_and_restores_them() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("Brasilidades");
+        let old_album = root.join("Esú - Baco Exu do Blues");
+        fs::create_dir_all(&old_album).unwrap();
+        for (name, title) in [("01.wav", "Primeira"), ("02.wav", "Segunda")] {
+            fs::write(old_album.join(name), synthetic_wav(title, "Esú", "Baco Exu do Blues")).unwrap();
+        }
+        let state = SqliteLibraryState::open(temp.path().join("db/catalog.sqlite3")).unwrap();
+        let indexed = state.add_and_index(&root).unwrap();
+        let old_id = state.local_browser_albums().unwrap().into_iter()
+            .find(|album| album.title == "Esú").unwrap().id;
+        let original_available_track = fs::read(old_album.join("02.wav")).unwrap();
+
+        let moved_album = root.join("Baco Exu do Blues/Esú");
+        fs::create_dir_all(moved_album.parent().unwrap()).unwrap();
+        fs::rename(&old_album, &moved_album).unwrap();
+        let bluesman = root.join("Baco Exu do Blues/Bluesman");
+        fs::create_dir_all(&bluesman).unwrap();
+        fs::write(bluesman.join("01.wav"), synthetic_wav("Bluesman", "Bluesman", "Baco Exu do Blues")).unwrap();
+        state.verify(indexed.source.id).unwrap();
+
+        let visible = state.local_browser_albums().unwrap();
+        assert_eq!(visible.len(), 2, "the stale Esú group is absent; moved Esú and Bluesman remain visible");
+        let moved = visible.iter().find(|album| album.title == "Esú").unwrap();
+        assert_ne!(moved.id, old_id);
+        assert_eq!(moved.track_count, 2);
+        assert_eq!(state.list_sources().unwrap()[0].track_count, 3);
+        let references = state.local_browser_reference_albums().unwrap();
+        assert_eq!(references.iter().filter(|album| album.title == "Esú").count(), 2,
+            "personal references retain both the unavailable old identity and the available moved album");
+        assert!(references.iter().any(|album| album.id == old_id && !album.playback_available));
+        assert!(references.iter().any(|album| album.id == moved.id && album.playback_available));
+
+        fs::remove_file(moved_album.join("02.wav")).unwrap();
+        let partial = state.verify(indexed.source.id).unwrap();
+        let visible = state.local_browser_albums().unwrap();
+        let moved_partial = visible.iter().find(|album| album.id == moved.id).unwrap();
+        assert_eq!(moved_partial.track_count, 1);
+        assert_eq!(moved_partial.discs.iter().map(|disc| disc.track_count).sum::<usize>(), 1);
+        assert_eq!(state.list_sources().unwrap()[0].track_count, 2);
+        let esu_artist = partial.view.artists.iter().find(|artist| artist.name == "Baco Exu do Blues").unwrap();
+        assert_eq!(esu_artist.track_count, 2, "available artist counts include the partial Esú and Bluesman tracks only");
+        assert!(state.search_local_tracks("Segunda").unwrap().tracks.is_empty());
+
+        fs::write(moved_album.join("02.wav"), original_available_track).unwrap();
+        state.verify(indexed.source.id).unwrap();
+        let restored = state.local_browser_albums().unwrap();
+        let moved_restored = restored.iter().find(|album| album.id == moved.id).unwrap();
+        assert_eq!(moved_restored.track_count, 2);
+        assert_eq!(state.list_sources().unwrap()[0].track_count, 3);
+        assert!(state.smart_playlist_albums().unwrap().iter().any(|album| album.id == moved.id));
     }
 
     #[test]
@@ -5862,6 +6267,46 @@ pub async fn sqlite_library_artwork_cache_namespace(
 ) -> Result<String, String> {
     let path = state.inner.database_path.clone();
     blocking(move || Ok(sqlite_artwork_cache_namespace(&path))).await
+}
+
+impl SqliteLibraryState {
+    pub(crate) fn remote_collections(&self) -> Result<Vec<sonante_sqlite_catalog::collections::Collection>, String> {
+        self.catalog()?.collections()
+    }
+
+    pub(crate) fn remote_collection_members(&self, id: i64) -> Result<Vec<sonante_sqlite_catalog::collections::Member>, String> {
+        self.catalog()?.collection_members(id)
+    }
+
+    pub(crate) fn remote_collection_member_matches(&self, member: &sonante_sqlite_catalog::collections::Member) -> bool {
+        self.inner.catalog.try_lock().is_ok_and(|catalog| {
+            catalog.collection_member(member.collection_id, member.id).is_ok_and(|saved| saved == *member)
+        })
+    }
+
+    pub(crate) fn remote_collection_source_current(&self, id: i64, generation: i64) -> bool {
+        self.inner.catalog.try_lock().is_ok_and(|catalog| {
+            catalog.sources().is_ok_and(|sources| {
+                sources.iter().any(|source| source.id == id && source.generation == generation)
+            })
+        })
+    }
+
+    pub(crate) fn remote_local_collection_target(
+        &self,
+        member: &sonante_sqlite_catalog::collections::Member,
+    ) -> Result<(String, i64, i64), &'static str> {
+        let source_id = member.scope.strip_prefix("local1:")
+            .and_then(|id| id.parse::<i64>().ok()).filter(|id| *id > 0).ok_or("unresolved")?;
+        let mut catalog = self.catalog().map_err(|_| "unavailable")?;
+        let generation = catalog.sources().map_err(|_| "unavailable")?.into_iter()
+            .find(|source| source.id == source_id).ok_or("unresolved")?.generation;
+        let id = collection_local_resolve_member(
+            &mut catalog, member.collection_id, member.id, &member.scope,
+            &member.reference, &member.title, member.artist.as_deref(),
+        )?;
+        Ok((id, source_id, generation))
+    }
 }
 
 #[tauri::command]

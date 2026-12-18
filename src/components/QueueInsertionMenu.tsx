@@ -24,7 +24,8 @@ function QueueMenu({ target, close, choose }: { target: Target; close: () => voi
     return () => { window.removeEventListener("resize", close); window.removeEventListener("scroll", scroll, true); if (target.origin.isConnected) target.origin.focus({ preventScroll: true }); };
   }, [target]);
   const choices: { action: string; label: string; Icon: typeof ListStart; disabled?: boolean }[] = [{ action: "next" as const, label: t("queueActions.next"), Icon: ListStart }, { action: "end" as const, label: t("queueActions.end"), Icon: ListEnd }, { action: "album" as const, label: t("queueActions.album"), Icon: Disc3 }];
-  if (target.request.scope) choices.pop();
+  if (target.request.editOnly) choices.length = 0;
+  else if (target.request.scope) choices.pop();
   for (const action of target.request.actions ?? []) choices.push({ action: action.id, label: action.label, Icon: ListStart, disabled: action.disabled });
   return createPortal(<div data-queue-actions-menu className="fixed inset-0 z-[80]" onMouseDown={event => { event.stopPropagation(); if (event.target === event.currentTarget) { event.preventDefault(); close(); } }} onClick={event => event.stopPropagation()} onContextMenu={event => { event.preventDefault(); event.stopPropagation(); close(); }}>
     <div ref={menu} role="menu" aria-label={t("queueActions.title")} style={{ position: "fixed", left: position.x, top: position.y }}
@@ -42,7 +43,7 @@ function QueueMenu({ target, close, choose }: { target: Target; close: () => voi
       {choices.map(({ action, label, Icon, disabled }) => <button key={action} role="menuitem" type="button" disabled={disabled || (action === "album" && !target.request.album)}
         title={action === "album" && !target.request.album ? t("queueActions.albumUnavailable") : undefined}
         onClick={event => { event.stopPropagation(); choose(action); }}
-        className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm hover:bg-[var(--theme-surface-raised,#282828)] focus:bg-[var(--theme-surface-accent,#332b15)] focus:outline focus:outline-[color:var(--theme-border-accent,#e5a00d)] disabled:opacity-40"><Icon size={16} aria-hidden="true" />{label}</button>)}
+        className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm hover:bg-[var(--theme-surface-raised,#282828)] focus:bg-[var(--theme-surface-accent,#332b15)] focus:outline focus:outline-[color:var(--theme-border-accent,#e5a00d)] disabled:opacity-40 ${target.request.editOnly ? "min-h-12" : ""}`}><Icon size={16} aria-hidden="true" />{label}</button>)}
     </div>
   </div>, document.body);
 }
@@ -72,6 +73,7 @@ export function useQueueInsertion(context: unknown, available: boolean) {
   const perform = async (action: Action) => {
     if (!currentTarget || busy === visit || owner.current?.visit === visit) return;
     const request = currentTarget.request;
+    if (request.editOnly && !request.actions?.some(item => item.id === action)) return;
     if (action === "album" && !request.album) return;
     close(); setResult(null); setBusy(visit);
     const intent = beginPlaybackIntent(); owner.current = { visit, intent };

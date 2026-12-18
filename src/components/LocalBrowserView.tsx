@@ -959,7 +959,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     album: album && tracksReady ? async () => albumTracks.map(item => localQueueTrack(item, album, albumCover)) : () => loadQueuedAlbum(localQueueTrack(track, album)),
   });
 
-  const handlePlayEntireAlbum = (album: LocalAlbum, trackItems?: LocalItem[], startIdx = 0) => runLocalPlayback(async intent => {
+  const handlePlayEntireAlbum = (album: LocalAlbum, trackItems?: LocalItem[], startIdx = 0, explicitSelection = false) => runLocalPlayback(async intent => {
     if (!canPlayLocalAlbum(album, isPlaybackAvailable) || !catalogConfirmed || (trackItems && !tracksReady)) return;
     const files = trackItems ?? flattenAlbumDiscs(await loadAlbumDiscTracks(album)).tracks;
     const cov = (selectedAlbum?.id === album.id ? albumCover : null)
@@ -995,7 +995,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
           });
         }
       }
-      try { await audioService.playTracks(meta, startIdx, intent); }
+      try { await audioService.playTracks(meta, startIdx, intent, explicitSelection); }
       finally {
         if (progressIntent && sacdProgressIntent.current === progressIntent) {
           sacdProgressIntent.current = null;
@@ -1843,7 +1843,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                       key={track.path}
                       aria-current={appliance && isCurrentAlbumTrack(track) ? "true" : undefined}
                       data-current-track={appliance && isCurrentAlbumTrack(track) ? "true" : undefined}
-                      onClick={event => { if (!selectedAlbumCanPlay) return; if (!selection.click(event, section.startIndex + idx)) void handlePlayEntireAlbum(selectedAlbum, albumTracks, section.startIndex + idx); }}
+                      onClick={event => { if (!selectedAlbumCanPlay) return; if (!selection.click(event, section.startIndex + idx)) void handlePlayEntireAlbum(selectedAlbum, albumTracks, section.startIndex + idx, true); }}
                       onContextMenu={event => { if (selectedAlbumCanPlay && !selectedAlbumIsSacd) queueActions.open(event, queueRequest(track, selectedAlbum)); }}
                   aria-disabled={!selectedAlbumCanPlay || !catalogConfirmed}
                       data-appliance-track-row={appliance ? "true" : undefined}

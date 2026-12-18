@@ -8,18 +8,20 @@ import { playlistsService, isDuplicatePlaylistNameError } from '../services/play
 import type { Playlist } from '../types/playlist';
 import { plexService } from '../services/plex';
 import { audioService } from '../services/audio';
-import { beginPlaybackIntent, isPlaybackSuperseded, playbackFailure } from '../utils/playbackIntent';
+import { beginPlaybackIntent, isPlaybackSuperseded, playbackFailure, type PlaybackIntent } from '../utils/playbackIntent';
 import { defaultSmartRules, smartOptions, smartRulesValid, smartTemplate } from '../utils/smartPlaylists';
 import { smartLocalGenreOptions } from '../utils/localGenreFamilies';
 import type { LocalGenreFamily } from '../utils/localGenreFamilies';
 import type { SmartPlaylist, SmartRules, SmartSources, SmartAlbum, SmartPreview, SmartSort } from '../types/smartPlaylist';
 import type { PlexLibrary } from '../types/plex';
+import type { PlaybackStatus } from '../types/audio';
 const button = 'inline-flex items-center justify-center gap-2 rounded-lg border border-[color:var(--theme-border-soft,#333)] px-3 py-2 text-xs font-semibold cursor-pointer hover:bg-[var(--theme-surface-hover,#292929)] disabled:opacity-40 disabled:cursor-not-allowed focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]';
 const primary = button + ' bg-[var(--theme-control-accent,#E5A00D)] text-[color:var(--theme-control-on-accent,#000)]';
 const input = 'w-full min-w-0 rounded-lg border border-[color:var(--theme-border-soft,#333)] bg-[var(--theme-surface-base,#121212)] p-2.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]';
-export function SmartPlaylists({ config, isPlaybackAvailable, onCount, onSelectionSaved }: {
+export function SmartPlaylists({ config, isPlaybackAvailable, playbackStatus, onCount, onSelectionSaved }: {
     config?: Pick<AppConfig,'sources'>;
     isPlaybackAvailable: boolean;
+    playbackStatus: PlaybackStatus;
     onCount: (count: number) => void;
     onSelectionSaved?: (playlist: Playlist) => void;
 }) {
@@ -51,14 +53,15 @@ export function SmartPlaylists({ config, isPlaybackAvailable, onCount, onSelecti
   <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">{visibleItems.map(item => <button key={item.id} type="button" onClick={() => setDialog({ item })} className="group rounded-xl border border-[color:var(--theme-border-soft,#333)] bg-[var(--theme-surface-panel,#181818)] p-5 text-left transition-colors hover:border-[color:var(--theme-border-accent,#E5A00D)]">
    <div className="flex items-center justify-between gap-2"><Sparkles size={23} className="text-[color:var(--theme-fg-accent,#E5A00D)]"/><span className="rounded-full bg-[var(--theme-surface-raised,#252525)] px-2.5 py-1 text-[10px] font-bold uppercase">{t(`smart.sources.${item.rules.source.kind}`)}</span></div>
    <h4 className="mt-3 truncate font-bold">{item.name}</h4><p className="mt-2 text-xs text-[color:var(--theme-fg-muted,#888)]">{t('smart.upTo', { count: item.rules.limit })} · {t(`smart.sort.${item.rules.sort}`)}</p></button>)}</div>
-  {dialog && sources && (!dialog.item || !config || sourceEnabled(config, dialog.item.rules.source.kind)) && <SmartPlaylistDialog key={dialog.item?.id ?? 'new'} item={dialog.item} sources={sources} isPlaybackAvailable={isPlaybackAvailable} onSelectionSaved={playlist => { onSelectionSaved?.(playlist); setDialog(null); }} onClose={() => setDialog(null)} onSaved={list => { setItems(list); onCount(list.length); setDialog(null); }}/>}
+  {dialog && sources && (!dialog.item || !config || sourceEnabled(config, dialog.item.rules.source.kind)) && <SmartPlaylistDialog key={dialog.item?.id ?? 'new'} item={dialog.item} sources={sources} isPlaybackAvailable={isPlaybackAvailable} playbackStatus={playbackStatus} onSelectionSaved={playlist => { onSelectionSaved?.(playlist); setDialog(null); }} onClose={() => setDialog(null)} onSaved={list => { setItems(list); onCount(list.length); setDialog(null); }}/>}
   <h3 className="mt-8 border-t border-[color:var(--theme-border-soft,#292929)] pt-6 text-sm font-bold">{t('smart.manual')}</h3>
  </section>;
 }
-export function SmartPlaylistDialog({ item, sources, isPlaybackAvailable, onClose, onSaved, onSelectionSaved }: {
+export function SmartPlaylistDialog({ item, sources, isPlaybackAvailable, playbackStatus, onClose, onSaved, onSelectionSaved }: {
     item: SmartPlaylist | null;
     sources: SmartSources;
     isPlaybackAvailable: boolean;
+    playbackStatus: PlaybackStatus;
     onClose: () => void;
     onSaved: (items: SmartPlaylist[]) => void;
     onSelectionSaved?: (playlist: Playlist) => void;
@@ -83,6 +86,10 @@ export function SmartPlaylistDialog({ item, sources, isPlaybackAvailable, onClos
     const [selectionName, setSelectionName] = useState<string | null>(null);
     const [playing, setPlaying] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [playbackFeedback, setPlaybackFeedback] = useState<number>(0);
+    const pendingQueueRecovery = useRef<{ intent: PlaybackIntent; statusAtIntentStart: PlaybackStatus } | null>(null);
+    const playbackStatusRef = useRef(playbackStatus);
+    playbackStatusRef.current = playbackStatus;
     const mounted = useRef(true);
     const liveKey = useRef('');
     const pending = useRef(false);
@@ -94,6 +101,21 @@ export function SmartPlaylistDialog({ item, sources, isPlaybackAvailable, onClos
     closeRef.current = onClose;
     const key = JSON.stringify(rules);
     liveKey.current = key;
+    useEffect(() => {
+        const pending = pendingQueueRecovery.current;
+        if (!pending)
+            return;
+        if (!pending.intent.current()) {
+            pendingQueueRecovery.current = null;
+            return;
+        }
+        if (playbackStatus === pending.statusAtIntentStart || !isPlaybackAvailable
+            || playbackStatus.snapshot_consistent === false
+            || playbackStatus.playback_error?.code === 'queue_uncertain')
+            return;
+        pendingQueueRecovery.current = null;
+        setError(value => value === 'play_uncertain' ? null : value);
+    }, [playbackStatus, isPlaybackAvailable]);
     const currentPreview = preview?.key === key ? preview.value : null;
     const sourceKey = JSON.stringify(rules.source);
     const genres = useMemo(() => smartOptions(albums, 'genres'), [albums]);
@@ -198,19 +220,32 @@ export function SmartPlaylistDialog({ item, sources, isPlaybackAvailable, onClos
         if (mounted.current)
             setSaving(false);
     } };
-    const play = async (index = 0, shuffle = false) => { if (!currentPreview?.tracks.length || playPending.current || !isPlaybackAvailable)
-        return; playPending.current = true; let tracks = [...currentPreview.tracks]; if (shuffle) {
+    const play = async (index = 0, shuffle = false, explicitSelection = false) => { if (!currentPreview?.tracks.length || playPending.current || !isPlaybackAvailable)
+        return; playPending.current = true; const statusAtIntentStart = playbackStatusRef.current; let tracks = [...currentPreview.tracks]; if (shuffle) {
         for (let i = tracks.length - 1; i > 0; i--) {
             const j = Math.floor(Math.random() * (i + 1));
             [tracks[i], tracks[j]] = [tracks[j], tracks[i]];
         }
         index = 0;
-    } const intent = beginPlaybackIntent(); playIntent.current = intent; setPlaying(true); setError(null); try {
-        await audioService.playTracks(tracks, index, intent);
+    } const intent = beginPlaybackIntent(); playIntent.current = intent; pendingQueueRecovery.current = null; setPlaying(true); setError(null); setPlaybackFeedback(0); try {
+        const result = await audioService.playTracks(tracks, index, intent, explicitSelection);
+        if (mounted.current && intent.current() && (result?.skipped_count ?? 0) > 0) setPlaybackFeedback(result.skipped_count);
     }
     catch (e) {
-        if (!isPlaybackSuperseded(e) && await intent.confirmCurrent() && mounted.current)
-            setError('play_' + playbackFailure(e));
+        if (!isPlaybackSuperseded(e) && await intent.confirmCurrent() && mounted.current) {
+            const failure = playbackFailure(e);
+            if (failure === 'uncertain') {
+                const currentStatus = playbackStatusRef.current;
+                const alreadyRecovered = currentStatus !== statusAtIntentStart && isPlaybackAvailable
+                    && currentStatus.snapshot_consistent !== false
+                    && currentStatus.playback_error?.code !== 'queue_uncertain';
+                pendingQueueRecovery.current = alreadyRecovered ? null : { intent, statusAtIntentStart };
+                setError(alreadyRecovered ? null : 'play_uncertain');
+            } else {
+                pendingQueueRecovery.current = null;
+                setError('play_' + failure);
+            }
+        }
     }
     finally {
         playPending.current = false;
@@ -252,12 +287,13 @@ export function SmartPlaylistDialog({ item, sources, isPlaybackAvailable, onClos
    {catalogError && editing && <p role="alert" className="mb-3 text-xs text-[color:var(--theme-fg-error,#ff9999)]">{t(`smart.errors.${catalogError}`)} <button type="button" className={button} onClick={() => setCatalogRetry(v => v + 1)}>{t('smart.retry')}</button></p>}
    {!smartRulesValid(rules) && <p role="status" className="mb-3 text-xs text-[color:var(--theme-fg-error,#ff9999)]">{t('smart.errors.invalid')}</p>}
    {error && <p role="alert" className="mb-3 text-sm text-[color:var(--theme-fg-error,#ff9999)]">{error.startsWith('play_') ? t(error === 'play_failed' ? 'playlists.playError' : `player.requestError.${error.slice(5)}`) : t(`smart.errors.${error}`)}</p>}
+   {playbackFeedback > 0 && <p role="status" className="mb-3 text-xs text-[color:var(--theme-fg-muted,#888)]">{t('player.playbackSkippedCount', { count: playbackFeedback })}</p>}
    {selectionName !== null && currentPreview && <form onSubmit={e => { e.preventDefault(); void saveSelection(); }} className="mb-4 rounded-xl border border-[color:var(--theme-border-soft,#333)] p-4"><p className="mb-3 text-xs text-[color:var(--theme-fg-muted,#999)]">{t('smart.selectionHint')}</p><div className="flex flex-wrap items-end gap-2"><label className="min-w-0 flex-1 space-y-1 text-xs"><span>{t('smart.selectionName')}</span><input autoFocus className={input} value={selectionName} maxLength={100} disabled={saving} onChange={e => setSelectionName(e.target.value)}/></label><button type="submit" className={primary} disabled={saving || !selectionName.trim()}>{t('smart.confirmSaveSelection')}</button><button type="button" className={button} disabled={saving} onClick={() => setSelectionName(null)}>{t('playlists.cancel')}</button></div></form>}
    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[color:var(--theme-border-soft,#333)] py-4"><button type="button" className={button} disabled={previewBusy || saving || !smartRulesValid(rules)} onClick={() => void loadPreview()}>{previewBusy ? <LoaderCircle size={15} className="animate-spin"/> : <RefreshCw size={15}/>} {t(previewBusy ? 'smart.previewLoading' : currentPreview ? 'smart.generateAnotherSelection' : editing ? 'smart.preview' : 'smart.refresh')}</button>
    {currentPreview && <strong className="text-sm" role="status">{t('smart.previewCount', { count: currentPreview.tracks.length, albums: currentPreview.matched_albums })}{currentPreview.limit_reached && <span className="ml-2 text-xs font-normal text-[color:var(--theme-fg-muted,#888)]">{t('smart.limitReached')}</span>}</strong>}</div>
    {currentPreview && rules.added_days !== null && (currentPreview.unknown_added_date_albums ?? 0) > 0 && <p className="mb-3 text-xs text-[color:var(--theme-fg-muted,#888)]" role="note">{t('smart.unknownAddedDates', { count: currentPreview.unknown_added_date_albums })}</p>}
    {!currentPreview && !previewBusy && <p className="py-6 text-center text-sm text-[color:var(--theme-fg-muted,#888)]">{t('smart.previewFirst')}</p>}
-   {currentPreview && <div className="rounded-xl border border-[color:var(--theme-border-soft,#333)]">{currentPreview.tracks.length === 0 ? <p className="p-6 text-center text-sm">{t('smart.noMatches')}</p> : currentPreview.tracks.map((track, index) => <div key={index} className="flex items-center gap-3 border-b border-[color:var(--theme-border-soft,#292929)] px-4 py-2.5 last:border-0"><span className="w-6 text-right text-xs text-[color:var(--theme-fg-muted,#888)]">{index + 1}</span><div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold">{track.title}</p><p className="truncate text-xs text-[color:var(--theme-fg-muted,#888)]">{track.artist} · {track.album}</p></div><button type="button" className={button} aria-label={t('playlists.playFromTrack')} disabled={!isPlaybackAvailable || playing || saving} onClick={() => void play(index)}><Play size={14}/></button></div>)}</div>}
+   {currentPreview && <div className="rounded-xl border border-[color:var(--theme-border-soft,#333)]">{currentPreview.tracks.length === 0 ? <p className="p-6 text-center text-sm">{t('smart.noMatches')}</p> : currentPreview.tracks.map((track, index) => <div key={index} className="flex items-center gap-3 border-b border-[color:var(--theme-border-soft,#292929)] px-4 py-2.5 last:border-0"><span className="w-6 text-right text-xs text-[color:var(--theme-fg-muted,#888)]">{index + 1}</span><div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold">{track.title}</p><p className="truncate text-xs text-[color:var(--theme-fg-muted,#888)]">{track.artist} · {track.album}</p></div><button type="button" className={button} aria-label={t('playlists.playFromTrack')} disabled={!isPlaybackAvailable || playing || saving} onClick={() => void play(index, false, true)}><Play size={14}/></button></div>)}</div>}
   </div>
   <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-[color:var(--theme-border-soft,#333)] px-6 py-4"><div className="flex gap-2">{item && <><button type="button" className={button} disabled={saving || playing} onClick={() => { if (editing) {
         setExactGenre(!!item.rules.genre);

@@ -5,6 +5,7 @@
 //! WebKit interprets that value according to its own semantics.
 
 const COMPOSITING_ENV: &str = "WEBKIT_DISABLE_COMPOSITING_MODE";
+const TEST_OVERRIDE_ENV: &str = "SONANTE_WEBKIT_COMPOSITING_TEST";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WebKitVersion {
@@ -16,6 +17,7 @@ struct WebKitVersion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PolicyDecision {
     PreserveExternal,
+    ExperimentalTest,
     DisableFor254,
     KeepDefault,
     VersionUnavailable,
@@ -37,9 +39,13 @@ fn runtime_version() -> Option<WebKitVersion> {
 fn decide(
     version: Option<WebKitVersion>,
     external_value: Option<&std::ffi::OsStr>,
+    experimental_test: bool,
 ) -> PolicyDecision {
     if external_value.is_some() {
         return PolicyDecision::PreserveExternal;
+    }
+    if experimental_test {
+        return PolicyDecision::ExperimentalTest;
     }
     match version {
         Some(WebKitVersion {
@@ -58,15 +64,20 @@ fn decide(
 pub(crate) fn apply_before_webkit_startup() {
     let version = runtime_version();
     let external_value = std::env::var_os(COMPOSITING_ENV);
-    match decide(version, external_value.as_deref()) {
+    let experimental_test = std::env::var_os(TEST_OVERRIDE_ENV).as_deref()
+        == Some(std::ffi::OsStr::new("1"));
+    match decide(version, external_value.as_deref(), experimental_test) {
         PolicyDecision::PreserveExternal => {
-            eprintln!("[WebKit] Preserving externally supplied {COMPOSITING_ENV} value.");
+            eprintln!("[WebKit] Runtime {}; preserving externally supplied {COMPOSITING_ENV}; experimental override {}.", version_label(version), if experimental_test { "active" } else { "inactive" });
+        }
+        PolicyDecision::ExperimentalTest => {
+            eprintln!("[WebKit] Runtime {}; workaround not applied; experimental override active.", version_label(version));
         }
         PolicyDecision::DisableFor254 => {
             std::env::set_var(COMPOSITING_ENV, "1");
             if let Some(version) = version {
                 eprintln!(
-                    "[WebKit] Runtime {}.{}.{} detected; accelerated composition disabled for this 2.54.x session.",
+                    "[WebKit] Runtime {}.{}.{} detected; workaround applied; experimental override inactive.",
                     version.major, version.minor, version.micro
                 );
             }
@@ -74,15 +85,20 @@ pub(crate) fn apply_before_webkit_startup() {
         PolicyDecision::KeepDefault => {
             if let Some(version) = version {
                 eprintln!(
-                    "[WebKit] Runtime {}.{}.{} detected; default composition policy retained.",
+                    "[WebKit] Runtime {}.{}.{} detected; workaround not applied; experimental override inactive.",
                     version.major, version.minor, version.micro
                 );
             }
         }
         PolicyDecision::VersionUnavailable => {
-            eprintln!("[WebKit] Runtime version unavailable; no composition override applied.");
+            eprintln!("[WebKit] Runtime unavailable; workaround not applied; experimental override {}.", if experimental_test { "active" } else { "inactive" });
         }
     }
+}
+
+fn version_label(version: Option<WebKitVersion>) -> String {
+    version.map(|v| format!("{}.{}.{}", v.major, v.minor, v.micro))
+        .unwrap_or_else(|| "unavailable".into())
 }
 
 #[cfg(test)]
@@ -105,7 +121,7 @@ mod tests {
             version(2, 55, 0),
             version(3, 54, 2),
         ] {
-            assert_eq!(decide(version, None), PolicyDecision::KeepDefault);
+            assert_eq!(decide(version, None, false), PolicyDecision::KeepDefault);
         }
         for version in [
             version(2, 54, 0),
@@ -113,7 +129,7 @@ mod tests {
             version(2, 54, 3),
             version(2, 54, 99),
         ] {
-            assert_eq!(decide(version, None), PolicyDecision::DisableFor254);
+            assert_eq!(decide(version, None, false), PolicyDecision::DisableFor254);
         }
     }
 
@@ -122,11 +138,11 @@ mod tests {
         for value in ["", "0", "false", "1", "anything"] {
             let external = std::ffi::OsStr::new(value);
             assert_eq!(
-                decide(version(2, 54, 3), Some(external)),
+                decide(version(2, 54, 3), Some(external), false),
                 PolicyDecision::PreserveExternal
             );
             assert_eq!(
-                decide(version(2, 50, 4), Some(external)),
+                decide(version(2, 50, 4), Some(external), false),
                 PolicyDecision::PreserveExternal
             );
         }
@@ -134,10 +150,18 @@ mod tests {
 
     #[test]
     fn unavailable_runtime_version_never_triggers_a_global_fallback() {
-        assert_eq!(decide(None, None), PolicyDecision::VersionUnavailable);
+        assert_eq!(decide(None, None, false), PolicyDecision::VersionUnavailable);
         assert_eq!(
-            decide(None, Some(std::ffi::OsStr::new("0"))),
+            decide(None, Some(std::ffi::OsStr::new("0")), false),
             PolicyDecision::PreserveExternal
         );
+    }
+
+    #[test]
+    fn experimental_override_skips_only_automatic_composition_policy() {
+        assert_eq!(decide(version(2, 54, 5), None, true), PolicyDecision::ExperimentalTest);
+        assert_eq!(decide(version(2, 50, 4), None, true), PolicyDecision::ExperimentalTest);
+        assert_eq!(decide(version(2, 54, 5), Some(std::ffi::OsStr::new("1")), true), PolicyDecision::PreserveExternal);
+        assert_eq!(decide(version(2, 54, 5), None, false), PolicyDecision::DisableFor254);
     }
 }

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.8.5 — stable release
+
+This release consolidates the publicly released 0.8.3 line and improvements developed in the internal 0.8.4 cycle.
+
+- **Playback and queues:** improve playback reliability, queue preparation and recovery. When an MPD confirmation is ambiguous, Sonante reconciles using read-only queue observations rather than resending the uncertain write.
+- **Playlists and unavailable tracks:** improve performance with long playlists, continue multi-track actions when individual entries are unavailable, and report a directly selected unavailable track clearly.
+- **VU and spectrum:** improve the instruments and their presentation across Desktop and Appliance views.
+- **Appliance:** improve its independent presentation, navigation and player experience.
+- **Explore and Recent:** improve collection discovery and retain playback events for recent listening and recommendations.
+- **Remote:** improve browsing, playback controls, queue and playlist handling, and the Remote experience across supported clients.
+- **Local library:** improve catalog consistency, availability-aware browsing and actions for Local music.
+- **First run:** choose Desktop or Appliance in the setup wizard.
+- **Compatibility:** include general stability, distribution and integration corrections. See the [release notes](docs/releases/0.8.5/README.md) and [Linux guide](docs/LINUX_GUIDE.md).
+
+### Earlier releases
+
+See the [0.8.3 release notes](docs/releases/0.8.3/README.md) and earlier entries below for the public history.
+
 ## 0.8.3 — distribution preparation
 
 ### User changes

@@ -13,7 +13,7 @@ import { playConfirmedQueuePosition, queueItemArtwork, QueuePreviewReader, queue
 import { confirmedQueueIndex, formatQueueTime, queuePresentation, type QueueTime } from "../utils/queuePresentation";
 import { TrackArtwork } from "./TrackArtwork";
 
-export const NowPlayingQueue: React.FC<{ open: boolean; available: boolean; status?: PlaybackStatus; artworkContext?: QueueArtworkContext; detached?: boolean }> = ({ open, available, status, artworkContext, detached = false }) => {
+export const NowPlayingQueue: React.FC<{ open: boolean; available: boolean; status?: PlaybackStatus; artworkContext?: QueueArtworkContext; detached?: boolean; appliance?: boolean }> = ({ open, available, status, artworkContext, detached = false }) => {
   const { t } = useTranslation();
   const queueCoherent = status?.playback_error?.code !== "queue_uncertain";
   const queueAvailable = available && queueCoherent;
@@ -34,6 +34,7 @@ export const NowPlayingQueue: React.FC<{ open: boolean; available: boolean; stat
   const queueActions = useQueueInsertion(queueContext, open && ready);
   const selection = useTrackSelection(queueContext, state.items, open && ready, false);
   const queueRequest = (track: TrackMetadata, index: number) => ({ track: track.media_locator ? track : { ...track, media_locator: { kind: "local" as const, uri: track.uri || "" } },
+    editOnly: track.media_locator?.kind === "navidrome",
     album: () => loadQueuedAlbum(track, index),
     actions: [
       { id: "move-next", label: t("queueEdit.next"), run: (intent: import("../utils/playbackIntent").PlaybackIntent) => edit({ kind: "next", index }, intent) },
@@ -159,6 +160,9 @@ export const NowPlayingQueue: React.FC<{ open: boolean; available: boolean; stat
       <ol style={{ height: entries.length * 64, position: "relative" }}>
         {visibleEntries.map(({ item, index }, offset) => {
           const displayIndex = start + offset;
+          const kind = item.media_locator?.kind;
+          const showMenu = kind !== "upnp" && kind !== "radio"
+            && (kind !== "navidrome" || (ready && !actionBusy));
           const current = available && queueItemIsCurrent(item, index, status?.current_media ?? null);
           return <li key={index} data-queue-index={index} onContextMenu={item.media_locator?.kind === "upnp" || item.media_locator?.kind === "radio" || item.media_locator?.kind === "navidrome" ? undefined : event => queueActions.open(event, queueRequest(item, index))} aria-current={current ? "true" : undefined} aria-posinset={displayIndex + 1} aria-setsize={entries.length}
             onDragOver={event => { if (drag.current?.context === queueContext) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }}
@@ -174,7 +178,7 @@ export const NowPlayingQueue: React.FC<{ open: boolean; available: boolean; stat
             <div className="np-queue-art"><TrackArtwork track={navidromeArtwork(artwork(queueItemArtwork(item, index, status)))} /></div>
             <div className="np-queue-label"><p title={item.title}>{item.title || t("player.noTrack")}</p><span title={[item.artist, item.album].filter(Boolean).join(" · ")}>{[item.artist, item.album].filter(Boolean).join(" · ") || "—"}</span></div>
             <span className="np-queue-duration">{Number.isFinite(item.duration) && item.duration! > 0 ? formatQueueTime(item.duration!) : "—"}</span>
-            </button>{item.media_locator?.kind !== "upnp" && item.media_locator?.kind !== "radio" && item.media_locator?.kind !== "navidrome" && queueActions.trigger(queueRequest(item, index))}
+            </button>{showMenu && queueActions.trigger(queueRequest(item, index))}
           </li>;
         })}
       </ol>

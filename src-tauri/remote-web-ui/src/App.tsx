@@ -50,6 +50,7 @@ import {
   SkipBack,
   SkipForward,
   Volume2,
+  VolumeX,
 } from "lucide-react";
 import { VirtuosoGrid } from "react-virtuoso";
 import sonanteIcon from "../../icons/icon.png?inline";
@@ -62,8 +63,6 @@ import {
   type LibraryAlbum,
   type LibraryArtistReference,
   type LibraryFolder,
-  type FavoriteTrack,
-  type CurrentTrackFavorite,
   type RecentListening,
   type PlaylistEdit,
   type TrackSelection,
@@ -77,6 +76,8 @@ import {
   type RemoteCapabilities,
   type RemotePlaylist,
   type RemotePlaylistDetail,
+  type PersonalCollection,
+  type PersonalCollectionDetail,
   screenLayouts,
   type ScreenLayout,
   type RemoteCommand,
@@ -108,9 +109,12 @@ import {
   formatTime,
   makePlaybackCommand,
   makeQueuePlayCommand,
+  queueRemovalProtected,
   makeSeekCommand,
   makeVolumeCommand,
+  makeSharedMuteCommand,
   playbackEnabled,
+  playCommandEnabled,
   queuePresentation,
   remoteConnectionFailureState,
   requestId,
@@ -166,6 +170,8 @@ const copy = {
     browseAlbums: "Albums",
     favorites: "Favorites",
     explore: "Explore",
+    rediscover: "Rediscover",
+    collectionSuggestions: "Suggestions from your collection",
     playlists: "Playlists",
     radio: "Radio",
     audio: "Audio",
@@ -287,6 +293,12 @@ const copy = {
     removeFavorite: "Remove favorite",
     addFavorite: "Add favorite",
     noPlaylists: "No playlists are available.",
+    personalCollections: "Personal collections",
+    noPersonalCollections: "No personal collections are available.",
+    loadMorePersonalCollections: "Load more collections",
+    emptyPersonalCollection: "This collection has no albums.",
+    collectionMemberUnavailable: "Unavailable",
+    collectionMemberUnresolved: "Unresolved reference",
     playlistCount: "playable tracks",
     playPlaylist: "Play playlist",
     unavailableTracks: "Some tracks are unavailable from their source.",
@@ -372,6 +384,7 @@ const copy = {
     suggested: "Suggested for you",
     recentlyAdded: "Recently added",
     recentlyListened: "Recently played",
+    recentTrackUnavailable: "Track unavailable",
     noFavorites: "No Subsonic favorites are saved.",
     artistFilter: "Artist",
     genreFilter: "Genre",
@@ -394,6 +407,7 @@ const copy = {
     preparingSacd: "Preparing SACD…",
     sacdPreparationFailed: "Could not prepare SACD playback.",
     sacdPreparationCancelled: "SACD preparation was cancelled.",
+    outputBusy: "Audio output is busy. Direct mode requires exclusive access. Release the device in other apps and try again.",
     dsdConversionRejected: "The Equalizer engine rejected DSD-to-PCM conversion.",
     dsdConversion: "DSD converted to PCM for Equalizer",
     emptyArtist: "Choose a track in the queue or on your Sonante.",
@@ -408,6 +422,8 @@ const copy = {
     next: "Next track",
     volume: "Volume",
     muted: "Muted",
+    mute: "Mute",
+    unmute: "Unmute",
     volumeUnavailable: "Volume is controlled by the selected output.",
     queueTitle: "Playback queue",
     refresh: "Refresh queue",
@@ -459,7 +475,6 @@ const copy = {
     playNext: "Play next",
     addToQueue: "Add to queue",
     addToPlaylist: "Add to playlist",
-    noFavoriteTracks: "No favorite tracks in Subsonic.",
     createPlaylist: "New playlist",
     renamePlaylist: "Rename playlist",
     deletePlaylist: "Delete playlist",
@@ -518,6 +533,8 @@ const copy = {
     browseAlbums: "Álbuns",
     favorites: "Favoritos",
     explore: "Explorar",
+    rediscover: "Redescobrir",
+    collectionSuggestions: "Sugestões da coleção",
     playlists: "Playlists",
     radio: "Rádio",
     audio: "Áudio",
@@ -639,6 +656,12 @@ const copy = {
     removeFavorite: "Remover favorito",
     addFavorite: "Adicionar favorito",
     noPlaylists: "Nenhuma playlist disponível.",
+    personalCollections: "Coleções pessoais",
+    noPersonalCollections: "Nenhuma coleção pessoal disponível.",
+    loadMorePersonalCollections: "Carregar mais coleções",
+    emptyPersonalCollection: "Esta coleção não tem álbuns.",
+    collectionMemberUnavailable: "Indisponível",
+    collectionMemberUnresolved: "Referência não resolvida",
     playlistCount: "faixas reproduzíveis",
     playPlaylist: "Tocar playlist",
     unavailableTracks: "Algumas faixas estão indisponíveis na fonte de origem.",
@@ -724,6 +747,7 @@ const copy = {
     suggested: "Sugestões para você",
     recentlyAdded: "Adicionados recentemente",
     recentlyListened: "Ouvidos recentemente",
+    recentTrackUnavailable: "Faixa indisponível",
     noFavorites: "Nenhum favorito do Subsonic foi salvo.",
     artistFilter: "Artista",
     genreFilter: "Gênero",
@@ -746,6 +770,7 @@ const copy = {
     preparingSacd: "Preparando SACD…",
     sacdPreparationFailed: "Não foi possível preparar a reprodução do SACD.",
     sacdPreparationCancelled: "A preparação do SACD foi cancelada.",
+    outputBusy: "Saída de áudio ocupada. O modo Direct requer acesso exclusivo. Libere o dispositivo em outros aplicativos e tente novamente.",
     dsdConversionRejected: "O motor do Equalizador rejeitou a conversão de DSD para PCM.",
     dsdConversion: "DSD convertido para PCM pelo Equalizador",
     emptyArtist: "Escolha uma faixa na fila ou no seu Sonante.",
@@ -760,6 +785,8 @@ const copy = {
     next: "Próxima faixa",
     volume: "Volume",
     muted: "Mudo",
+    mute: "Silenciar",
+    unmute: "Reativar som",
     volumeUnavailable: "O volume é controlado pela saída selecionada.",
     queueTitle: "Fila de reprodução",
     refresh: "Atualizar fila",
@@ -811,7 +838,6 @@ const copy = {
     playNext: "Reproduzir a seguir",
     addToQueue: "Adicionar à fila",
     addToPlaylist: "Adicionar à playlist",
-    noFavoriteTracks: "Nenhuma faixa favorita no Subsonic.",
     createPlaylist: "Nova playlist",
     renamePlaylist: "Renomear playlist",
     deletePlaylist: "Excluir playlist",
@@ -1057,12 +1083,14 @@ function VolumeSlider({
   locale,
   label,
   onCommit,
+  onControl,
 }: {
   snapshot: RemoteSnapshot | null;
   disabled: boolean;
   locale: Locale;
   label: string;
   onCommit: (value: number) => void;
+  onControl: (command: RemoteCommand) => void;
 }) {
   const [preview, setPreview] = useState<number | null>(null);
   const active = useRef(false);
@@ -1076,9 +1104,16 @@ function VolumeSlider({
     [onCommit],
   );
 
+  const muteCommand = makeSharedMuteCommand(snapshot, true, false);
+  const muteLabel = copy[locale][muteCommand?.muted ? "mute" : "unmute"];
   return (
     <div className="volume-control">
-      <Volume2 size={18} aria-hidden="true" />
+      {muteCommand ? (
+        <button className="icon-button" type="button" disabled={disabled} aria-label={muteLabel} title={muteLabel}
+          onClick={() => onControl(muteCommand)}>
+          {muteCommand.muted ? <Volume2 size={18} aria-hidden="true" /> : <VolumeX size={18} aria-hidden="true" />}
+        </button>
+      ) : <Volume2 size={18} aria-hidden="true" />}
       <label className="sr-only" htmlFor="remote-volume">
         {label}
       </label>
@@ -1176,7 +1211,7 @@ function LibrarySelector({ items, value, onChange, label, allLabel, includeAll =
 }
 
 function captureRemoteGridLayout(): void {
-  const selectors = [".app-shell", ".topbar", ".main-content", ".controller", ".now-view", ".track-title-row", ".track-title-row h2", ".track-favorite", ".remote-dock", ".bottom-nav"];
+  const selectors = [".app-shell", ".topbar", ".main-content", ".controller", ".now-view", ".track-title-row", ".track-title-row h2", ".remote-dock", ".bottom-nav"];
   const elements = selectors.flatMap((selector) => {
     const element = document.querySelector<HTMLElement>(selector);
     if (!element) return [];
@@ -1189,7 +1224,6 @@ function captureRemoteGridLayout(): void {
 }
 
 function NowPlaying({
-  client,
   snapshot,
   connected,
   busy,
@@ -1202,10 +1236,8 @@ function NowPlaying({
   onVolume,
   onOpenQueue,
   onOpenCurrentNavigation,
-  onUnauthorized,
   optionsSupported,
 }: {
-  client: RemoteApiClient;
   snapshot: RemoteSnapshot | null;
   connected: boolean;
   busy: boolean;
@@ -1218,14 +1250,10 @@ function NowPlaying({
   onVolume: (value: number) => void;
   onOpenQueue: () => void;
   onOpenCurrentNavigation: (media: string, destination: "artist" | "album") => void;
-  onUnauthorized: () => void;
   optionsSupported: boolean;
 }) {
   const root = useRef<HTMLElement>(null);
   const [fullscreen, setFullscreen] = useState(false);
-  const [trackFavorite, setTrackFavorite] = useState<CurrentTrackFavorite | null>(null);
-  const [trackFavoriteBusy, setTrackFavoriteBusy] = useState(false);
-  const [trackFavoriteError, setTrackFavoriteError] = useState<RemoteErrorCode | null>(null);
   const t = copy[locale];
   const artist = formatNowPlayingArtist(snapshot?.artist || "", snapshot?.title || "", t.emptyArtist);
   const enabled = playbackEnabled(snapshot, connected, busy);
@@ -1247,37 +1275,6 @@ function NowPlaying({
       if (debugWindow.sonanteRemoteLayoutDiagnostics === measure) delete debugWindow.sonanteRemoteLayoutDiagnostics;
     };
   }, [layout, snapshot?.media]);
-
-  useEffect(() => {
-    setTrackFavorite(null);
-    setTrackFavoriteError(null);
-    if (snapshot?.source !== "Subsonic" || !snapshot.media) return;
-    const controller = new AbortController();
-    void client.getCurrentTrackFavorite(snapshot.media, controller.signal).then((value) => {
-      if (!controller.signal.aborted) setTrackFavorite(value);
-    }).catch((reason: unknown) => {
-      if (controller.signal.aborted) return;
-      const code = errorCode(reason);
-      if (code === "unauthorized") onUnauthorized();
-      else if (code !== "cancelled") setTrackFavoriteError(code);
-    });
-    return () => controller.abort();
-  }, [client, onUnauthorized, snapshot?.media, snapshot?.source]);
-
-  const toggleTrackFavorite = async () => {
-    if (!trackFavorite || trackFavoriteBusy || !connected) return;
-    const next = !trackFavorite.favorite;
-    setTrackFavoriteBusy(true);
-    setTrackFavoriteError(null);
-    try {
-      await client.toggleTrackFavorite(trackFavorite.album, trackFavorite.track, next);
-      if (snapshot?.media) setTrackFavorite({ ...trackFavorite, favorite: next });
-    } catch (reason) {
-      const code = errorCode(reason);
-      setTrackFavoriteError(code);
-      if (code === "unauthorized") onUnauthorized();
-    } finally { setTrackFavoriteBusy(false); }
-  };
 
   useEffect(() => {
     const update = () => setFullscreen(document.fullscreenElement === root.current);
@@ -1319,9 +1316,6 @@ function NowPlaying({
 
       <div className="track-info">
         <div className="track-title-row"><h2>{snapshot?.title || t.emptyTitle}</h2>
-          {trackFavorite ? <button className="icon-button track-favorite" type="button" disabled={!enabled || trackFavoriteBusy}
-            aria-label={trackFavorite.favorite ? t.removeFavorite : t.addFavorite} aria-pressed={trackFavorite.favorite}
-            onClick={() => void toggleTrackFavorite()}><Heart size={20} fill={trackFavorite.favorite ? "currentColor" : "none"} aria-hidden="true" /></button> : null}
         </div>
         {artist ? <p className="artist-name">{snapshot?.media && ["Local", "Plex", "Subsonic"].includes(snapshot.source)
           ? <button type="button" className="artist-inline" onClick={() => onOpenCurrentNavigation(snapshot.media, "artist")}>{artist}</button> : artist}</p> : null}
@@ -1329,7 +1323,6 @@ function NowPlaying({
           ? <button type="button" className="artist-inline" onClick={() => onOpenCurrentNavigation(snapshot.media, "album")}>{snapshot.album}</button> : snapshot.album}
           {snapshot.audio_format ? ` · ${formatAudioFormat(snapshot.audio_format, locale) || snapshot.audio_format}` : ""}</p> : null}
         {snapshot?.playback_error?.code === "dsd_conversion_requires_authorization" ? <p className="remote-dsd-consent-notice" role="status">{t.dsdConversionRejected}</p> : null}
-        {trackFavoriteError ? <p className="track-favorite-error" role="status">{errorText(locale, trackFavoriteError) || t.actionUnavailable}</p> : null}
       </div>
 
       <div className="transport">
@@ -1356,7 +1349,7 @@ function NowPlaying({
           <button
             className="play-button"
             type="button"
-            disabled={!enabled}
+            disabled={playing ? !enabled : !playCommandEnabled(snapshot, connected, busy)}
             onClick={() => {
               const command = makePlaybackCommand(playing ? "pause" : "play", snapshot);
               if (command) onControl(command);
@@ -1397,6 +1390,7 @@ function NowPlaying({
           locale={locale}
           label={t.volume}
           onCommit={onVolume}
+          onControl={onControl}
         />
         {!snapshot?.volume_writable ? (
           <p className="volume-note">{t.volumeUnavailable}</p>
@@ -1421,7 +1415,7 @@ function QueuePanel({
   loader,
   locale,
   enabled,
-  currentIndex,
+  playback,
   onLoadMore,
   onSelect,
   onEdit,
@@ -1431,13 +1425,14 @@ function QueuePanel({
   loader: QueueArtworkLoader;
   locale: Locale;
   enabled: boolean;
-  currentIndex: number | null;
+  playback: Pick<RemoteSnapshot, "state" | "index"> | null;
   onLoadMore: () => void;
   onSelect: (track: QueueTrack, revision: string) => void;
   onEdit?: (command: RemoteCommand) => void;
 }) {
   const t = copy[locale];
   const page = state.page;
+  const currentIndex = playback?.index ?? null;
   const phase = state.loading ? (page ? "ready" : "loading") : page ? "ready" : "idle";
   const presentation = queuePresentation(phase, state.error, page?.total || 0);
   const count = page?.total || 0;
@@ -1506,7 +1501,8 @@ function QueuePanel({
                   { label: t.playNext, run: () => onEdit({ action: "queue_next", occurrence, revision: page.revision }), disabled: selected || currentIndex === null },
                   { label: t.moveUp, run: () => { if (above) move(above); }, disabled: !above },
                   { label: t.moveDown, run: () => { if (below) move(below); }, disabled: !below },
-                  { label: t.removeTrack, run: () => onEdit({ action: "queue_remove", occurrence, revision: page.revision }) },
+                  { label: t.removeTrack, run: () => onEdit({ action: "queue_remove", occurrence, revision: page.revision }),
+                    disabled: queueRemovalProtected(track.index, page.protected_index, playback) },
                 ]} />
               </> : null}
             </li>;
@@ -1655,7 +1651,7 @@ function CollectionPanel({
   enabled: boolean;
   query: string;
   onQueryChange: (query: string) => void;
-  onPlay: (album: string, index?: number, preparation?: LibraryAlbum["preparation"]) => void;
+  onPlay: (album: string, index?: number, preparation?: LibraryAlbum["preparation"], track?: string) => void;
   onUnauthorized: () => void;
   selected: string | null;
   onAlbumSelect: (id: string) => void;
@@ -1897,32 +1893,23 @@ function CollectionPanel({
     return () => controller.abort();
   }, [attempt, client, reportError, selected]);
 
-  const changeFavorite = async (albumId: string, value: boolean, trackId?: string) => {
+  const changeFavorite = async (albumId: string, value: boolean) => {
     if (favoriteRequest.current) return;
     const controller = new AbortController();
     favoriteRequest.current = controller;
-    setFavoriteBusy(trackId ?? albumId);
+    setFavoriteBusy(albumId);
     setError(null);
     const update = (album: LibraryAlbum) => album.id === albumId ? { ...album, favorite: value } : album;
     try {
-      if (trackId) {
-        await client.toggleTrackFavorite(albumId, trackId, value, controller.signal);
-        if (controller.signal.aborted) return;
-        setDetail((current) => current?.album.id === albumId ? {
-          ...current,
-          tracks: current.tracks.map((track) => track.favoriteId === trackId ? { ...track, favorite: value } : track),
-        } : current);
-      } else {
-        await client.toggleFavorite(albumId, value, controller.signal);
-        if (controller.signal.aborted) return;
-        setDetail((current) => current ? { ...current, album: update(current.album) } : current);
-        setCatalog((current) => current ? { ...current, items: current.items.map(
-          (item) => "album" in item ? { album: update(item.album) } : item,
-        ) } : current);
-        setGroups((current) => current ? { ...current, results: current.results.map(
-          (entry) => ({ ...entry, data: { ...entry.data, albums: entry.data.albums.map(update) } }),
-        ) } : current);
-      }
+      await client.toggleFavorite(albumId, value, controller.signal);
+      if (controller.signal.aborted) return;
+      setDetail((current) => current ? { ...current, album: update(current.album) } : current);
+      setCatalog((current) => current ? { ...current, items: current.items.map(
+        (item) => "album" in item ? { album: update(item.album) } : item,
+      ) } : current);
+      setGroups((current) => current ? { ...current, results: current.results.map(
+        (entry) => ({ ...entry, data: { ...entry.data, albums: entry.data.albums.map(update) } }),
+      ) } : current);
     } catch (reason) {
       if (!controller.signal.aborted) reportError(reason);
     } finally {
@@ -1994,7 +1981,7 @@ function CollectionPanel({
             <button type="button" disabled={!enabled || !album.playable}
               aria-busy={sacdPreparation?.albumId === album.id && sacdPreparation.trackIndex === track.index
                 && (sacdPreparation.phase === "preparing" || sacdPreparation.phase === "confirming") || undefined}
-              onClick={() => onPlay(album.id, track.index, album.preparation)}>
+              onClick={() => onPlay(album.id, track.index, album.preparation, track.id)}>
               <span className="album-track-number">{track.index + 1}</span>
               <span className="album-track-copy"><strong>{track.title}</strong><small>{[track.artist || album.artist, track.disc > 1 && `${t.disc} ${track.disc}`].filter(Boolean).join(" · ")}</small></span>
               {sacdPreparation?.albumId === album.id && sacdPreparation.trackIndex === track.index
@@ -2002,12 +1989,6 @@ function CollectionPanel({
                 ? <LoaderCircle className="track-preparing play-preparing" size={17} aria-hidden="true" /> : null}
               <span className="album-track-duration">{track.duration ? formatTime(track.duration) : ""}</span>
             </button>
-            {track.favoriteId && typeof track.favorite === "boolean" ? <button type="button" className="icon-button favorite-toggle"
-              disabled={!enabled || favoriteBusy !== null} aria-pressed={track.favorite}
-              aria-label={track.favorite ? t.removeFavorite : t.addFavorite}
-              onClick={() => void changeFavorite(album.id, !track.favorite, track.favoriteId)}>
-              <Heart size={19} fill={track.favorite ? "currentColor" : "none"} aria-hidden="true" />
-            </button> : null}
             {track.id ? <ActionMenu label={`${t.moreActions} · ${track.title}`} disabled={!enabled}
               actions={albumActions({ index: track.index, track: track.id })} /> : null}
           </li>
@@ -2261,7 +2242,7 @@ function AlbumCard({
   t: (typeof copy)[Locale];
   sourceName?: string;
   onOpen: () => void;
-  onPlay: (album: string, index?: number, preparation?: LibraryAlbum["preparation"]) => void;
+  onPlay?: (album: string, index?: number, preparation?: LibraryAlbum["preparation"]) => void;
   onFavorite?: (album: string, enabled: boolean) => void;
   enabled: boolean;
   favoriteBusy?: boolean;
@@ -2277,7 +2258,7 @@ function AlbumCard({
     && sacdPreparation.trackIndex === null
     && (sacdPreparation.phase === "preparing" || sacdPreparation.phase === "confirming");
   const actions = [
-    ...(album.playable ? [{ label: preparing ? t.preparingSacd : t.playAlbum, run: () => onPlay(album.id, undefined, album.preparation) }] : []),
+    ...(album.playable && onPlay ? [{ label: preparing ? t.preparingSacd : t.playAlbum, run: () => onPlay(album.id, undefined, album.preparation) }] : []),
     { label: t.openAlbum, run: onOpen },
     ...(primaryArtist ? [{ label: t.goToArtist, run: () => requestArtistNavigation(primaryArtist, album.sourceId, sourceName || album.sourceName || undefined) }] : []),
     ...(onFavorite ? [{ label: album.favorite ? t.removeFavorite : t.addFavorite, run: () => onFavorite(album.id, !album.favorite) }] : []),
@@ -2300,7 +2281,7 @@ function AlbumCard({
           aria-label={album.favorite ? t.removeFavorite : t.addFavorite} title={album.favorite ? t.removeFavorite : t.addFavorite}>
           <Heart size={19} fill={album.favorite ? "currentColor" : "none"} aria-hidden="true" />
         </button> : null}
-        {album.playable ? <button type="button" className={"cover-action cover-play" + (preparing ? " is-preparing" : "")} disabled={!enabled} onClick={() => onPlay(album.id, undefined, album.preparation)}
+        {album.playable && onPlay ? <button type="button" className={"cover-action cover-play" + (preparing ? " is-preparing" : "")} disabled={!enabled} onClick={() => onPlay(album.id, undefined, album.preparation)}
           aria-busy={preparing || undefined} aria-label={preparing ? t.preparingSacd : `${t.playAlbum}: ${album.title}`} title={preparing ? t.preparingSacd : t.playAlbum}>
           {preparing ? <LoaderCircle className="play-preparing" size={19} aria-hidden="true" /> : <Play size={19} fill="currentColor" aria-hidden="true" />}
         </button> : null}
@@ -2334,6 +2315,7 @@ function HomeDashboard({
   shortcuts,
   onShortcutsChange,
   onOpenScreen,
+  onPlayRecent,
 }: {
   client: RemoteApiClient;
   capabilities: RemoteCapabilities | null;
@@ -2352,6 +2334,7 @@ function HomeDashboard({
   shortcuts: RemoteHomeShortcut[];
   onShortcutsChange: (shortcuts: RemoteHomeShortcut[]) => void;
   onOpenScreen: () => void;
+  onPlayRecent: (selection: string) => void;
 }) {
   const t = copy[locale];
   const hasSource = (capability: string) => capabilities?.sources.some((source) => source.capabilities?.includes(capability)) ?? false;
@@ -2371,9 +2354,11 @@ function HomeDashboard({
   ];
   const recentSource = capabilities?.sources.find((source) => source.capabilities?.includes("explore"))?.id;
   const favoritesAvailable = feature("favorites");
+  const rediscoveryAvailable = hasSource("rediscovery");
   const [recent, setRecent] = useState<LibraryAlbum[]>([]);
   const [favorites, setFavorites] = useState<LibraryAlbum[]>([]);
   const [suggested, setSuggested] = useState<LibraryAlbum[]>([]);
+  const [rediscovery, setRediscovery] = useState<Awaited<ReturnType<RemoteApiClient["getRediscovery"]>> | null>(null);
   const [listening, setListening] = useState<RecentListening[]>([]);
   const [favoriteBusy, setFavoriteBusy] = useState<string | null>(null);
   const [customizing, setCustomizing] = useState(false);
@@ -2382,8 +2367,9 @@ function HomeDashboard({
     setFavoriteBusy(id);
     try {
       await client.toggleFavorite(id, favorite);
-      const album = [...recent, ...favorites].find((item) => item.id === id);
+      const album = [...recent, ...favorites, ...(rediscovery?.items ?? [])].find((item) => item.id === id);
       setRecent((items) => items.map((item) => item.id === id ? { ...item, favorite } : item));
+      setRediscovery((shelf) => shelf && { ...shelf, items: shelf.items.map((item) => item.id === id ? { ...item, favorite } : item) });
       setFavorites((items) => favorite
         ? album ? [{ ...album, favorite: true }, ...items.filter((item) => item.id !== id)] : items
         : items.filter((item) => item.id !== id));
@@ -2415,6 +2401,17 @@ function HomeDashboard({
     });
     return () => controller.abort();
   }, [client, currentMedia, onUnauthorized]);
+  useEffect(() => {
+    setRediscovery(null);
+    if (!rediscoveryAvailable) return;
+    const controller = new AbortController();
+    void client.getRediscovery(controller.signal).then((shelf) => {
+      if (!controller.signal.aborted) setRediscovery(shelf);
+    }).catch((reason: unknown) => {
+      if (!controller.signal.aborted && errorCode(reason) === "unauthorized") onUnauthorized();
+    });
+    return () => controller.abort();
+  }, [client, onUnauthorized, rediscoveryAvailable]);
   const visibleSuggestions = homeSuggestions(listening.length > 0, recent, suggested);
   return (
     <section className="home-view" aria-label={t.openHome}>
@@ -2445,10 +2442,14 @@ function HomeDashboard({
       </section> : null}
       {listening.length ? <section className="remote-subsection">
         <h2>{t.recentlyListened}</h2>
-        <ol className="recent-listening">{listening.map((item, index) => <li key={`${item.playedAt}:${index}`}>
-          <span className="recent-listening-copy"><strong>{item.title}</strong>
-            <small>{[item.artist, item.album, item.source].filter(Boolean).join(" · ")}</small></span>
-          <time dateTime={new Date(item.playedAt).toISOString()}>{new Date(item.playedAt).toLocaleDateString(locale, { month: "short", day: "numeric" })}</time>
+        <ol className="album-track-list">{listening.map((item, index) => <li key={item.selection ?? `${item.playedAt}:${index}`}>
+          <button type="button" disabled={!enabled || !item.selection}
+            onClick={() => { if (item.selection) onPlayRecent(item.selection); }}>
+            <Play size={17} aria-hidden="true" />
+            <span className="album-track-copy"><strong>{item.title}</strong>
+              <small>{[item.artist, item.album, item.source, !item.selection && t.recentTrackUnavailable].filter(Boolean).join(" · ")}</small></span>
+            <time className="album-track-duration" dateTime={new Date(item.playedAt).toISOString()}>{new Date(item.playedAt).toLocaleDateString(locale, { month: "short", day: "numeric" })}</time>
+          </button>
         </li>)}</ol>
       </section> : null}
       {visibleSuggestions.length ? <section className="remote-subsection">
@@ -2464,6 +2465,15 @@ function HomeDashboard({
           client={client} album={album} t={t} onOpen={albumCardOpenHandler(album.id, onOpenAlbum)} onPlay={onPlay}
           onFavorite={toggleHomeFavorite} favoriteBusy={favoriteBusy === album.id} enabled={enabled} locale={locale}
           onUnauthorized={onUnauthorized} onAddToQueue={onAddToQueue} playlistEdit={playlistEdit} />)}</div>
+      </section> : null}
+      {rediscoveryAvailable && rediscovery?.items.length ? <section className="remote-subsection" aria-labelledby="remote-rediscovery-title">
+        <h2 id="remote-rediscovery-title">{rediscovery.mode === "collection" ? t.collectionSuggestions : t.rediscover}</h2>
+        <div className="recent-grid recent-grid-scroll" role="group" aria-labelledby="remote-rediscovery-title" tabIndex={0}>
+          {rediscovery.items.map((album) => <AlbumCard key={album.id}
+            client={client} album={album} t={t} onOpen={albumCardOpenHandler(album.id, onOpenAlbum)} onPlay={onPlay}
+            onFavorite={toggleHomeFavorite} favoriteBusy={favoriteBusy === album.id} enabled={enabled} locale={locale}
+            onUnauthorized={onUnauthorized} onAddToQueue={onAddToQueue} playlistEdit={playlistEdit} />)}
+        </div>
       </section> : null}
       {customizing ? <RemoteDialog title={t.customizeHome} onClose={() => setCustomizing(false)}>
         <p className="shortcut-help">{t.addShortcutHint}</p>
@@ -2496,78 +2506,12 @@ function HomeDashboard({
   );
 }
 
-function TrackFavorites({ client, locale, enabled, onPlay, onOpenAlbum, onUnauthorized }: {
-  client: RemoteApiClient;
-  locale: Locale;
-  enabled: boolean;
-  onPlay: (id: string, index?: number, preparation?: LibraryAlbum["preparation"]) => void;
-  onOpenAlbum: (id: string) => void;
-  onUnauthorized: () => void;
-}) {
-  const t = copy[locale];
-  const [page, setPage] = useState<LibraryPage<FavoriteTrack> | null>(null);
-  const [error, setError] = useState<RemoteErrorCode | null>(null);
-  const [busy, setBusy] = useState(true);
-  const request = useRef<AbortController | null>(null);
-  const load = useCallback(async (offset: number, favorite?: FavoriteTrack) => {
-    if (request.current) return;
-    const controller = new AbortController();
-    request.current = controller;
-    setBusy(true);
-    setError(null);
-    try {
-      if (favorite) {
-        await client.toggleTrackFavorite(favorite.album, favorite.favoriteId, false, controller.signal);
-        if (controller.signal.aborted) return;
-        setPage((current) => current ? { ...current, items: current.items.filter(({ favoriteId }) => favoriteId !== favorite.favoriteId) } : null);
-      }
-      const next = await client.getTrackFavorites(offset, controller.signal);
-      if (controller.signal.aborted) return;
-      setPage((current) => offset && current ? { ...next, items: [...current.items, ...next.items] } : next);
-    } catch (reason) {
-      if (controller.signal.aborted) return;
-      const code = errorCode(reason);
-      if (code === "unauthorized") onUnauthorized();
-      else if (code !== "cancelled") setError(code);
-    } finally {
-      if (request.current === controller) request.current = null;
-      if (!controller.signal.aborted) setBusy(false);
-    }
-  }, [client, onUnauthorized]);
-  useEffect(() => {
-    void load(0);
-    return () => { request.current?.abort(); request.current = null; };
-  }, [load]);
-  return <>
-    <h2>Subsonic</h2>
-    {error ? <p className="collection-message error-message" role="alert">{errorText(locale, error) || t.actionUnavailable}
-      <button className="secondary-button" type="button" onClick={() => void load(0)}>{t.retry}</button></p> : null}
-    {busy ? <p className="collection-message" role="status">{t.loading}</p> : null}
-    {!busy && !error && !page?.items.length ? <p className="collection-message">{t.noFavoriteTracks}</p> : null}
-    <ol className="album-track-list">{page?.items.map((track) => <li key={track.favoriteId} className="track-action-row">
-      <button type="button" disabled={!enabled} onClick={() => onPlay(track.album, track.index)}>
-        <Play size={17} aria-hidden="true" />
-        <span className="album-track-copy"><strong>{track.title}</strong><small>{[track.artist, track.albumTitle].filter(Boolean).join(" · ")}</small></span>
-        <span className="album-track-duration">{track.duration ? formatTime(track.duration) : ""}</span>
-      </button>
-      <ActionMenu label={`${t.moreActions} · ${track.title}`} actions={[
-        { label: t.openAlbum, run: () => onOpenAlbum(track.album) },
-        { label: t.removeFavorite, disabled: busy || !enabled, run: () => void load(0, track) },
-      ]} />
-    </li>)}</ol>
-    {page && page.items.length < page.total && !error ? <button className="load-more" type="button"
-      disabled={busy} onClick={() => void load(page.items.length)}>{busy ? t.loading : t.loadMore}</button> : null}
-  </>;
-}
-
-function FavoritesPanel({ client, capabilities, locale, enabled, onPlay, onOpenAlbum, onUnauthorized, onAddToQueue, playlistEdit }: {
-  client: RemoteApiClient; capabilities: RemoteCapabilities | null; locale: Locale; enabled: boolean;
+function FavoritesPanel({ client, locale, enabled, onPlay, onOpenAlbum, onUnauthorized, onAddToQueue, playlistEdit }: {
+  client: RemoteApiClient; locale: Locale; enabled: boolean;
   onPlay: (id: string, index?: number, preparation?: LibraryAlbum["preparation"]) => void; onOpenAlbum: (id: string) => void; onUnauthorized: () => void;
   onAddToQueue?: (album: string, selection: TrackSelection, placement: "end" | "next") => void; playlistEdit: boolean;
 }) {
   const t = copy[locale];
-  const trackFavorites = capabilities?.sources.some(({ capabilities: flags }) => flags?.includes("trackFavorites"));
-  const [showTracks, setShowTracks] = useState(false);
   const [albums, setAlbums] = useState<LibraryAlbum[]>([]);
   const [offset, setOffset] = useState(0);
   const [total, setTotal] = useState(0);
@@ -2608,12 +2552,6 @@ function FavoritesPanel({ client, capabilities, locale, enabled, onPlay, onOpenA
     finally { if (!controller.signal.aborted) setLoading(false); }
   };
   return <section className="remote-section">
-    {trackFavorites ? <div className="collection-mode-switch" role="group" aria-label={t.favorites}>
-      <button type="button" aria-pressed={!showTracks} onClick={() => setShowTracks(false)}>{t.albums}</button>
-      <button type="button" aria-pressed={showTracks} onClick={() => setShowTracks(true)}>{t.matches}</button>
-    </div> : null}
-    {showTracks && trackFavorites ? <TrackFavorites client={client} locale={locale} enabled={enabled}
-      onPlay={onPlay} onOpenAlbum={onOpenAlbum} onUnauthorized={onUnauthorized} /> : <>
     {error && error !== "cancelled" ? <p className="collection-message error-message" role="alert">{errorText(locale, error) || t.actionUnavailable}
       <button className="secondary-button" type="button" onClick={() => setAttempt((value) => value + 1)}>{t.retry}</button></p> : null}
     {loading && albums.length === 0 ? <p className="collection-message" role="status">{t.loading}</p> : null}
@@ -2625,7 +2563,6 @@ function FavoritesPanel({ client, capabilities, locale, enabled, onPlay, onOpenA
       onAddToQueue={onAddToQueue} playlistEdit={playlistEdit} />)}</div>
     {offset < total ? <button className="load-more" type="button" disabled={loading || busy !== null} onClick={() => void loadMore()}>
       {loading ? t.loading : t.loadMoreAlbums}</button> : null}
-    </>}
   </section>;
 }
 
@@ -2817,6 +2754,104 @@ function PlaylistPicker({ client, locale, selection, onClose, onUnauthorized }: 
       <button className="secondary-button" type="button" disabled={busy} onClick={onClose}>{t.cancel}</button>
     </div>
   </RemoteDialog>;
+}
+
+function PersonalCollectionsPanel({ client, locale, enabled, selected, onSelect, onOpenAlbum, onUnauthorized }: {
+  client: RemoteApiClient;
+  locale: Locale;
+  enabled: boolean;
+  selected: string | null;
+  onSelect: (id: string) => void;
+  onOpenAlbum: (id: string) => void;
+  onUnauthorized: () => void;
+}) {
+  const t = copy[locale];
+  const [list, setList] = useState<LibraryPage<PersonalCollection> | null>(null);
+  const [detail, setDetail] = useState<PersonalCollectionDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<RemoteErrorCode | null>(null);
+  const pending = useRef<AbortController | null>(null);
+
+  const load = useCallback(async (id: string | null, offset = 0, revision?: string) => {
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    setLoading(true);
+    setError(null);
+    try {
+      if (id) {
+        let page = await client.getPersonalCollection(id, offset, controller.signal);
+        if (offset && page.revision !== revision && !controller.signal.aborted) {
+          page = await client.getPersonalCollection(id, 0, controller.signal);
+        }
+        if (!controller.signal.aborted) setDetail(previous =>
+          page.offset && previous?.revision === page.revision ? { ...page, items: [...previous.items, ...page.items] } : page);
+      } else {
+        const page = await client.getPersonalCollections(offset, controller.signal);
+        if (!controller.signal.aborted) setList(previous =>
+          offset && previous ? { ...page, items: [...previous.items, ...page.items] } : page);
+      }
+    } catch (reason) {
+      if (!controller.signal.aborted) {
+        const code = errorCode(reason);
+        if (code === "unauthorized") onUnauthorized();
+        else if (code !== "cancelled") setError(code);
+      }
+    } finally {
+      if (pending.current === controller) {
+        pending.current = null;
+        setLoading(false);
+      }
+    }
+  }, [client, onUnauthorized]);
+
+  useEffect(() => {
+    setDetail(null);
+    void load(selected);
+    return () => { pending.current?.abort(); pending.current = null; };
+  }, [load, selected]);
+
+  const active = detail?.id === selected ? detail : null;
+  return <section className="remote-section" aria-label={t.personalCollections}>
+    <div className="section-heading">
+      <div><h2>{active?.name || t.personalCollections}</h2>
+        {active ? <p className="muted">{t.personalCollections}</p> : null}</div>
+      <button className="icon-button" type="button" disabled={loading} aria-label={t.refreshInfo}
+        onClick={() => void load(selected)}><RefreshCw size={18} aria-hidden="true" /></button>
+    </div>
+    {selected ? active && <>
+      {!active.total ? <p className="collection-message">{t.emptyPersonalCollection}</p> : null}
+      <div className="library-grid">{active.items.map((member) => {
+        const album = member.album;
+        if (album) return <AlbumCard key={member.id} client={client} album={album} t={t} locale={locale}
+          sourceName={member.source} enabled={enabled} onOpen={() => onOpenAlbum(album.id)}
+          onUnauthorized={onUnauthorized} playlistEdit={false} />;
+        const status = member.status === "unresolved" ? t.collectionMemberUnresolved : t.collectionMemberUnavailable;
+        return <article className="library-card" key={member.id}>
+          <div className="library-cover"><AlbumArtwork client={client} artwork="" alt="" className="card-art" /></div>
+          <div className="library-card-title">
+            <strong>{member.title || status}</strong>
+            <small>{[member.title && status, member.source, member.artist].filter(Boolean).join(" · ")}</small>
+          </div>
+        </article>;
+      })}</div>
+      {active.items.length < active.total ? <button className="load-more" type="button" disabled={loading}
+        onClick={() => void load(active.id, active.items.length, active.revision)}>{t.loadMoreAlbums}</button> : null}
+    </> : <>
+      {!loading && !error && !list?.items.length ? <p className="collection-message">{t.noPersonalCollections}</p> : null}
+      <div className="playlist-grid">{list?.items.map((collection) =>
+        <button className="playlist-card" key={collection.id} type="button" onClick={() => onSelect(collection.id)}>
+          <span className="home-card-icon"><Library size={23} aria-hidden="true" /></span>
+          <span className="playlist-card-copy"><strong>{collection.name || t.personalCollections}</strong></span>
+          <ChevronRight size={18} aria-hidden="true" />
+        </button>)}</div>
+      {list && list.items.length < list.total ? <button className="load-more" type="button" disabled={loading}
+        onClick={() => void load(null, list.items.length)}>{t.loadMorePersonalCollections}</button> : null}
+    </>}
+    {loading ? <p className="collection-message" role="status">{t.loading}</p> : null}
+    {error ? <p className="collection-message error-message" role="alert">{errorText(locale, error) || t.actionUnavailable}
+      <button className="secondary-button" type="button" disabled={loading} onClick={() => void load(selected)}>{t.retry}</button></p> : null}
+  </section>;
 }
 
 function PlaylistsPanel({ client, locale, enabled, editable, selected, onSelect, onPlay, onUnauthorized }: {
@@ -3982,6 +4017,7 @@ function MiniPlayer({
   artwork,
   locale,
   enabled,
+  playEnabled,
   onToggle,
   onNext,
   onOpenNow,
@@ -3991,6 +4027,7 @@ function MiniPlayer({
   artwork: string | null;
   locale: Locale;
   enabled: boolean;
+  playEnabled: boolean;
   onToggle: () => void;
   onNext: () => void;
   onOpenNow: () => void;
@@ -4020,7 +4057,7 @@ function MiniPlayer({
       <button
         type="button"
         className="mini-play"
-        disabled={!enabled || !snapshot?.media}
+        disabled={!(playing ? enabled : playEnabled) || !snapshot?.media}
         onClick={onToggle}
         aria-label={playing ? t.pause : t.play}
         title={playing ? t.pause : t.play}
@@ -4057,6 +4094,7 @@ export default function App() {
   const [selectedAlbum, setSelectedAlbum] = useState<string | null>(null);
   const [selectedArtist, setSelectedArtist] = useState<ArtistSelection | null>(null);
   const [selectedPlaylist, setSelectedPlaylist] = useState<string | null>(null);
+  const [selectedPersonalCollection, setSelectedPersonalCollection] = useState<string | null>(null);
   const [librarySource, setLibrarySource] = useState<string | null>(null);
   const [exploreSource, setExploreSource] = useState<string | null>(null);
   const [scrollParent, setScrollParent] = useState<HTMLElement | null>(null);
@@ -4179,6 +4217,7 @@ export default function App() {
       setSelectedArtist(null);
       artistReturn.current = [];
       setSelectedPlaylist(null);
+      setSelectedPersonalCollection(null);
       setLibrarySource(null);
       setExploreSource(null);
       setSearchTerm("");
@@ -4207,6 +4246,7 @@ export default function App() {
     if (next !== viewRef.current) backStack.current.push(viewRef.current);
     setSelectedAlbum(null);
     setSelectedPlaylist(null);
+    setSelectedPersonalCollection(null);
     albumReturn.current = null;
     updateView(next);
     scrollParent?.scrollTo(0, 0);
@@ -4278,10 +4318,15 @@ export default function App() {
       requestAnimationFrame(() => scrollParent?.scrollTo(0, scrollPositions.current.playlists ?? 0));
       return;
     }
+    if (viewRef.current === "personalCollections" && selectedPersonalCollection) {
+      setSelectedPersonalCollection(null);
+      requestAnimationFrame(() => scrollParent?.scrollTo(0, scrollPositions.current.personalCollections ?? 0));
+      return;
+    }
     const previousView = backStack.current.pop() ?? "home";
     updateView(previousView);
     requestAnimationFrame(() => scrollParent?.scrollTo(0, scrollPositions.current[previousView] ?? 0));
-  }, [scrollParent, selectedAlbum, selectedArtist, selectedPlaylist, updateView]);
+  }, [scrollParent, selectedAlbum, selectedArtist, selectedPlaylist, selectedPersonalCollection, updateView]);
 
   const performRemoteBack = useCallback((): boolean => {
     if (screenOverlayOpen) { setScreenOverlayOpen(false); return true; }
@@ -4293,14 +4338,15 @@ export default function App() {
     const openMenu = Array.from(document.querySelectorAll("details[open]")).at(-1) as HTMLDetailsElement | undefined;
     if (openMenu) { openMenu.open = false; return true; }
     if (selectedArtist && viewRef.current === "library") { navigateBack(); return true; }
-    const collectionLevelOpen = (viewRef.current === "library" || viewRef.current === "search")
-      && (collectionNavigationMemory.current.filter !== null || collectionNavigationMemory.current.folderTrail.length > 0 || collectionNavigationMemory.current.section !== "albums");
+    const collectionLevelOpen = albumReturn.current?.view !== "playlists"
+      && (viewRef.current === "library" || viewRef.current === "search") && (collectionNavigationMemory.current.filter !== null || collectionNavigationMemory.current.folderTrail.length > 0 || collectionNavigationMemory.current.section !== "albums");
     const action = resolveRemoteBackAction({
       dialogOpen: false,
       menuOpen: false,
       collectionLevelOpen,
       albumDetailOpen: Boolean(selectedAlbum && albumReturn.current),
-      playlistDetailOpen: viewRef.current === "playlists" && selectedPlaylist !== null,
+    playlistDetailOpen: (viewRef.current === "playlists" && selectedPlaylist !== null)
+      || (viewRef.current === "personalCollections" && selectedPersonalCollection !== null),
       routeDepth: backStack.current.length,
     });
     if (action === "collection-level") {
@@ -4313,7 +4359,7 @@ export default function App() {
       return true;
     }
     return false;
-  }, [drawerOpen, navigateBack, screenOverlayOpen, selectedAlbum, selectedArtist, selectedPlaylist]);
+  }, [drawerOpen, navigateBack, screenOverlayOpen, selectedAlbum, selectedArtist, selectedPlaylist, selectedPersonalCollection]);
 
   useEffect(() => {
     const nativeWindow = window as Window & { __sonanteRemoteHandleBack?: () => boolean };
@@ -4342,6 +4388,7 @@ export default function App() {
     setSelectedArtist(null);
     artistReturn.current = [];
     setSelectedPlaylist(null);
+    setSelectedPersonalCollection(null);
     albumReturn.current = null;
     if (next !== view || selectedAlbum) scrollParent?.scrollTo(0, 0);
     updateView(next);
@@ -4380,8 +4427,10 @@ export default function App() {
     operation: (isCurrent: () => boolean) => Promise<unknown>,
     queueChanged = false,
     feedback?: { onSuccess?: (result: unknown) => void; onFailure?: (code: RemoteErrorCode) => void },
+    playCommand = false,
   ) => {
-    if (controlInFlight.current || !playbackEnabled(snapshot, connection === "connected", false)) return;
+    const controlEnabled = playCommand ? playCommandEnabled : playbackEnabled;
+    if (controlInFlight.current || !controlEnabled(snapshot, connection === "connected", false)) return;
     controlInFlight.current = true;
     setControlBusy(true);
     setRemoteError(null);
@@ -4413,7 +4462,14 @@ export default function App() {
   }, [connection, refreshQueue, snapshot, stopSession]);
 
   const issueControl = useCallback((command: RemoteCommand) =>
-    runPlaybackAction(() => client.sendControl(command, requestId())), [client, runPlaybackAction]);
+    runPlaybackAction(async () => {
+      try {
+        return await client.sendControl(command, requestId());
+      } catch (error) {
+        if (command.action === "shared_mute") pollerRef.current?.refresh();
+        throw error;
+      }
+    }, false, undefined, command.action === "play"), [client, runPlaybackAction]);
 
   const screenSelection = useRef<(ScreenSelection & {
     auth: number;
@@ -4505,9 +4561,9 @@ export default function App() {
       await client.sendControl({ action: "queue_add", album, placement, revision, ...selection }, requestId());
     }, true);
 
-  const playFromCollection = (album: string, index?: number, preparation?: LibraryAlbum["preparation"]) => {
+  const playFromCollection = (album: string, index?: number, preparation?: LibraryAlbum["preparation"], track?: string) => {
     if (preparation !== "sacd") {
-      void runPlaybackAction(() => client.playLibraryAlbum(album, index), true);
+      void runPlaybackAction(() => client.playLibraryAlbum(album, index, undefined, track), true);
       return;
     }
     if (controlInFlight.current || !playbackEnabled(snapshot, connection === "connected", false)) return;
@@ -4518,7 +4574,7 @@ export default function App() {
       setSacdFeedback((current) => transitionSacdPlaybackFeedback(current, { type: "reveal", requestId: request }));
       sacdRevealTimer.current = null;
     }, 400);
-    void runPlaybackAction(() => client.playLibraryAlbum(album, index), true, {
+    void runPlaybackAction(() => client.playLibraryAlbum(album, index, undefined, track), true, {
       onSuccess: (result) => {
         if (sacdRevealTimer.current !== null) clearTimeout(sacdRevealTimer.current);
         sacdRevealTimer.current = null;
@@ -4745,7 +4801,8 @@ export default function App() {
   const androidRemote = globalThis.navigator?.userAgent.includes("SonanteRemoteAndroid");
   const viewTitles: Record<View, string> = {
     home: t.product, now: t.now, queue: t.queue, library: t.collection, search: t.searchNav,
-    explore: t.explore, favorites: t.favorites, playlists: t.playlists, radio: t.radio,
+    explore: t.explore, favorites: t.favorites, playlists: t.playlists,
+    personalCollections: t.personalCollections, radio: t.radio,
     audio: t.signalPath, equalizer: t.equalizer, sources: t.sources, settings: t.settings, about: t.aboutSonante, screen: t.screen,
   };
   const connectionLabel = connection === "connected" ? t.connectionActive
@@ -4867,6 +4924,8 @@ export default function App() {
         ) : (
           <div className={"controller" + (view === "now" ? " now-controller" : "")}>
             {displayedError ? <p className="error-message action-error" role="alert">{displayedError}</p> : null}
+            {connection === "connected" && snapshot?.state !== "play" && snapshot?.playback_error?.code === "output_busy"
+              ? <p className="error-message action-error" role="alert">{t.outputBusy}</p> : null}
             {view === "now" && sacdFeedback?.visible ? <SacdPreparationNotice feedback={sacdFeedback} locale={locale} /> : null}
 
             {view === "home" ? (
@@ -4875,10 +4934,10 @@ export default function App() {
                 onPlay={(id, index, preparation) => playFromCollection(id, index, preparation)} enabled={enabled} onUnauthorized={handleLibraryUnauthorized}
                 playlistEdit={capabilities?.features.playlistEdit === true}
                 onAddToQueue={capabilities?.features.queueAdd ? (album, selection, placement) => void addToQueue(album, selection, placement) : undefined}
+                onPlayRecent={(selection) => void runPlaybackAction(() => client.playRecentListening(selection), true)}
                 shortcuts={homeShortcuts} onShortcutsChange={changeHomeShortcuts} onOpenScreen={() => setScreenOverlayOpen(true)} />
             ) : view === "now" ? (
               <NowPlaying
-                client={client}
                 snapshot={snapshot}
                 connected={connection === "connected"}
                 busy={controlBusy}
@@ -4891,7 +4950,6 @@ export default function App() {
                 onVolume={commitVolume}
                 onOpenQueue={() => setViewMode("queue")}
                 onOpenCurrentNavigation={openCurrentNavigation}
-                onUnauthorized={handleLibraryUnauthorized}
                 optionsSupported={capabilities?.features.playbackOptions === true}
               />
             ) : view === "screen" ? (
@@ -4904,7 +4962,7 @@ export default function App() {
                 loader={queueArtworkLoader}
                 locale={locale}
                 enabled={enabled}
-                currentIndex={snapshot?.index ?? null}
+                playback={snapshot}
                 onLoadMore={() => void queueController.loadMore()}
                 onEdit={capabilities?.features.queueEdit ? (command) => void issueControl(command) : undefined}
                 onSelect={(track, revision) => {
@@ -4926,7 +4984,8 @@ export default function App() {
                 capabilities={capabilities}
                 query={searchTerm}
                 onQueryChange={setSearchTerm}
-                onPlay={(album, index, preparation) => playFromCollection(album, index, preparation)}
+                onPlay={(album, index, preparation, track) => playFromCollection(album, index, preparation,
+                  albumReturn.current?.view === "personalCollections" && selectedPersonalCollection ? track : undefined)}
                 onUnauthorized={handleLibraryUnauthorized}
                 selected={selectedAlbum}
                 onAlbumSelect={openAlbum}
@@ -4940,7 +4999,7 @@ export default function App() {
                 scrollParent={scrollParent}
               />
             ) : view === "favorites" ? (
-              <FavoritesPanel client={client} capabilities={capabilities} locale={locale} enabled={enabled && !controlBusy} onOpenAlbum={openAlbum} onPlay={(album, index, preparation) => playFromCollection(album, index, preparation)} onUnauthorized={handleLibraryUnauthorized}
+              <FavoritesPanel client={client} locale={locale} enabled={enabled && !controlBusy} onOpenAlbum={openAlbum} onPlay={(album, index, preparation) => playFromCollection(album, index, preparation)} onUnauthorized={handleLibraryUnauthorized}
                 playlistEdit={capabilities?.features.playlistEdit === true}
                 onAddToQueue={capabilities?.features.queueAdd ? (album, selection, placement) => void addToQueue(album, selection, placement) : undefined} />
             ) : view === "explore" ? (
@@ -4952,6 +5011,15 @@ export default function App() {
               <PlaylistsPanel client={client} locale={locale} enabled={enabled}
                 editable={capabilities?.features.playlistEdit === true} selected={selectedPlaylist}
                 onSelect={(id) => { setSelectedPlaylist(id); scrollParent?.scrollTo(0, 0); }} onPlay={(id, revision, index) => void playPlaylist(id, revision, index)} onUnauthorized={handleLibraryUnauthorized} />
+            ) : view === "personalCollections" ? (
+              <PersonalCollectionsPanel client={client} locale={locale} enabled={enabled}
+                selected={selectedPersonalCollection}
+                onSelect={(id) => {
+                  scrollPositions.current.personalCollections = scrollParent?.scrollTop ?? 0;
+                  setSelectedPersonalCollection(id);
+                  scrollParent?.scrollTo(0, 0);
+                }}
+                onOpenAlbum={openAlbum} onUnauthorized={handleLibraryUnauthorized} />
             ) : view === "radio" ? (
               <RadioPanel client={client} locale={locale} enabled={enabled} busy={controlBusy} onPlay={(station) => void playRadioStation(station)} onUnauthorized={handleLibraryUnauthorized} />
             ) : view === "audio" ? (
@@ -4968,7 +5036,6 @@ export default function App() {
             ) : (
               <SettingsPanel capabilities={capabilities} androidRemote={androidRemote} locale={locale} setLocale={setLocale} layout={layout} setLayout={changeLayout} collectionLayout={collectionLayout} setCollectionLayout={changeCollectionLayout} connection={connection} snapshot={snapshot} onDisconnect={() => stopSession(null)} onAudio={() => setViewMode("audio")} />
             )}
-
           </div>
         )}
       </main>
@@ -4979,6 +5046,7 @@ export default function App() {
           artwork={currentArtworkURL}
           locale={locale}
           enabled={enabled}
+          playEnabled={playCommandEnabled(snapshot, connection === "connected", controlBusy)}
           onToggle={() => nowCommand(snapshot?.state === "play" ? "pause" : "play")}
           onNext={() => nowCommand("next")}
           onOpenNow={() => setViewMode("now")}
@@ -5016,9 +5084,10 @@ export default function App() {
               {capabilities.sources.map((source) => <button className="remote-drawer-link" key={source.id} type="button" aria-current={librarySource === source.id && view === "library" ? "page" : undefined} onClick={() => chooseSourceFromDrawer(source.id)}><Disc3 size={19} aria-hidden="true" /><span>{source.name}</span></button>)}
               {drawerLink("sources", t.sources, Server)}
             </div></details> : null}
-            {hasCapability("favorites") || hasCapability("playlists") ? <details className="drawer-group"><summary>{t.myCollectionGroup}</summary><div className="drawer-group-links">
+            {hasCapability("favorites") || hasCapability("playlists") || hasCapability("personalCollections") ? <details className="drawer-group"><summary>{t.myCollectionGroup}</summary><div className="drawer-group-links">
               {hasCapability("favorites") ? drawerLink("favorites", t.favorites, Heart) : null}
               {hasCapability("playlists") ? drawerLink("playlists", t.playlists, ListMusic) : null}
+              {hasCapability("personalCollections") ? drawerLink("personalCollections", t.personalCollections, Library) : null}
             </div></details> : null}
             <details className="drawer-group"><summary>{t.playbackGroup}</summary><div className="drawer-group-links">
               {hasCapability("queue") ? drawerLink("now", t.player, Disc3) : null}

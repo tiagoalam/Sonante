@@ -2,14 +2,14 @@
 
 The desktop application remains the player. The web controller sends commands;
 no audio is streamed to the browser. Sonante Remote Android 0.1.0 uses this
-versioned HTTP API when paired with Sonante Linux 0.8.3. The initial web UI has
+versioned HTTP API when paired with Sonante Linux 0.8.5. The initial web UI has
 artwork and poster layouts,
 transport, seeking, supported volume control, and a paginated playback queue.
 Library browsing and audio-reactive visualizers are outside this first phase.
 
 ## Enable and pair
 
-In 0.8.3, enable **Remote control** in Preferences and apply an unprivileged port (default 8787). Open the displayed IPv4 address from a device on the same trusted local network. Sonante must remain running.
+In 0.8.5, enable **Remote control** in Preferences and apply an unprivileged port (default 8787). Open the displayed IPv4 address from a device on the same trusted local network. Sonante must remain running.
 
 Generate a pairing code on the desktop. It lasts 120 seconds, permits one pairing,
 and closes after five incorrect guesses. The QR code contains the access URL and

@@ -3,7 +3,9 @@ import { ChevronLeft, ChevronRight, CircleHelp } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import type { AudioLevelFrame } from "../../types/audio";
+import { SPECTRUM_MODELS, SPECTRUM_MODEL_IDS, VU_MODELS, VU_MODEL_IDS, type VuModel } from "../../utils/instrumentModels";
 import { AnalogVu } from "./AnalogVu";
+import { SpectrumCanvas } from "./SpectrumCanvas";
 import { SpectrumNeon } from "./SpectrumNeon";
 import { SpectrumSegmented } from "./SpectrumSegmented";
 import { InstrumentCanvas } from "./InstrumentCanvas";
@@ -11,11 +13,14 @@ import { AnalyzerUnavailableNotice } from "./AnalyzerUnavailableNotice";
 import type { TrackMetadata } from "../../types/audio";
 
 const STORAGE_KEY = "sonante.nowPlaying.visualizerMode";
-const MODES = ["combo", "spectrum-neon", "spectrum-segmented", "vu-amber", "vu-blue", "vu-radial"] as const;
+const MODES = ["combo", ...SPECTRUM_MODEL_IDS, ...VU_MODEL_IDS] as const;
 type VisualizerMode = (typeof MODES)[number];
 
 const isVisualizerMode = (value: string | null): value is VisualizerMode =>
   MODES.some((mode) => mode === value);
+
+const vuModel = (mode: VisualizerMode): mode is VuModel =>
+  Object.prototype.hasOwnProperty.call(VU_MODELS, mode);
 
 const initialMode = (): VisualizerMode => {
   try {
@@ -139,11 +144,13 @@ export const VisualizerPanel: React.FC<VisualizerPanelProps> = ({
             compact={compact}
           />
         )}
-        {(mode === "vu-amber" || mode === "vu-blue" || mode === "vu-radial") && (
+        {(mode === "spectrum-contour" || mode === "spectrum-orbit") && <SpectrumCanvas spectrum={levels.spectrum} active={active}
+          label={modeLabel} style={SPECTRUM_MODELS[mode]} fullscreen={fullscreen} compact={compact} />}
+        {vuModel(mode) && (
           <AnalogVu
             levels={levels}
             active={active}
-            variant={mode === "vu-radial" ? "radial" : mode === "vu-amber" ? "amber" : "blue"}
+            variant={VU_MODELS[mode]}
             leftLabel={t("nowPlaying.visualizer.left")}
             rightLabel={t("nowPlaying.visualizer.right")}
             relativeLabel={t("nowPlaying.visualizer.relativeLevel")}

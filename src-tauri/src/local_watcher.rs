@@ -1266,6 +1266,23 @@ mod tests {
     }
 
     #[test]
+    fn captured_source_identity_does_not_recover_when_root_path_is_recreated() {
+        let root = fixture();
+        let captured = SourceIdentity::capture(root.clone()).unwrap();
+        let parked = root.with_extension("old-source");
+        fs::rename(&root, &parked).unwrap();
+        fs::create_dir_all(&root).unwrap();
+
+        assert!(!captured.is_available(),
+            "a watcher bound to the prior root identity must stay unavailable after path reuse");
+        let recaptured = SourceIdentity::capture(root.clone()).unwrap();
+        assert!(recaptured.is_available(), "a fresh identity can monitor the current root");
+
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(parked).unwrap();
+    }
+
+    #[test]
     fn indexed_source_removal_worker_handoff_keeps_survivor_events_without_new_registration() {
         let root=fixture();let keep=root.join("Keep");let removed=root.join("Remove");
         fs::create_dir_all(&keep).unwrap();fs::create_dir_all(&removed).unwrap();

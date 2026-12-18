@@ -113,6 +113,8 @@ pub(crate) struct Snapshot {
     pub muted: bool,
     pub volume_writable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_mute_context: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub playback_error: Option<crate::audio::PlaybackDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playback_options: Option<crate::playback_options::PlaybackOptions>,
@@ -135,6 +137,7 @@ pub(crate) struct QueuePage {
     pub total: usize,
     pub offset: usize,
     pub tracks: Vec<QueueTrack>,
+    pub protected_index: Option<usize>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -182,6 +185,7 @@ pub(crate) enum Command {
     Previous { media: String },
     Seek { media: String, seconds: f64 },
     Volume { value: u32 },
+    SharedMute { muted: bool, context: String },
     QueuePlay { index: usize, revision: String },
     QueueRemove { occurrence: String, revision: String },
     QueueNext { occurrence: String, revision: String },
@@ -242,6 +246,7 @@ impl Command {
             }
             Self::ScreenLayout { revision, intent, .. } => valid_screen_revision(revision) && valid_screen_revision(intent),
             Self::Volume { value } => *value <= 100,
+            Self::SharedMute { context, .. } => opaque(context),
             Self::QueueRemove { occurrence, revision } | Self::QueueNext { occurrence, revision } =>
                 opaque(occurrence) && queue_revision(revision),
             Self::QueueMove { occurrence, target, revision } =>
@@ -330,7 +335,7 @@ pub(crate) trait Backend: Send + Sync + 'static {
     fn library_artwork(&self, _key: &str, _current: Guard) -> Result<Option<(String, Vec<u8>)>, String> {
         Err("REMOTE_UNAVAILABLE".into())
     }
-    fn library_play(&self, _album: &str, _index: Option<usize>, _current: Guard) -> Result<Option<String>, String> {
+    fn library_play(&self, _album: &str, _index: Option<usize>, _track: Option<&str>, _current: Guard) -> Result<Option<String>, String> {
         Err("REMOTE_UNAVAILABLE".into())
     }
     fn library_action(&self, _path: &str, _body: &[u8], _current: Guard) -> Result<serde_json::Value, String> {
@@ -363,7 +368,7 @@ pub(crate) fn public_error(error: &str) -> String {
         "desktop_required"
     } else if error == "REMOTE_SCREEN_CHANGED" {
         "screen_changed"
-    } else if error.contains("QUEUE_EDIT_CHANGED") || error.contains("REMOTE_CHANGED") {
+    } else if error.contains("QUEUE_EDIT_CHANGED") || error.contains("REMOTE_CHANGED") || error == "SHARED_MUTE_CONTEXT_CHANGED" {
         "changed"
     } else if error.contains("DIRECT")
         || error.contains("VOLUME_POLICY")
@@ -745,6 +750,11 @@ impl Shared {
                     if s.at.elapsed() > Duration::from_secs(6) {
                         v.available = false;
                         v.volume_writable = false;
+                        v.shared_mute_context = None;
+                        if v.playback_error == Some(crate::audio::PlaybackDiagnostic::OutputBusy) {
+                            // A stale observation cannot authorize a retry.
+                            v.playback_error = None;
+                        }
                     }
                     v
                 })

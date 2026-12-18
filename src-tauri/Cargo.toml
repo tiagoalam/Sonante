@@ -1,6 +1,6 @@
 [package]
 name = "sonante"
-version = "0.8.3"
+version = "0.8.5"
 description = "Linux audio player for Local, Plex and Subsonic/OpenSubsonic libraries"
 authors = ["Tiago Alam"]
 license = "GPL-3.0-only"
@@ -37,6 +37,8 @@ tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+chrono = { version = "=0.4.45", default-features = false }
+icu_normalizer = { version = "=2.3.0", default-features = false, features = ["compiled_data"] }
 sonante-sqlite-catalog = { path = "../experiments/sqlite-catalog" }
 gio = "=0.18.4"
 tokio = { version = "1", features = ["time", "sync", "macros", "net", "io-util", "fs"] }
@@ -52,7 +54,7 @@ socket2 = "=0.6.5"
 dirs = "5.0"
 base64 = "0.22"
 gdk-pixbuf = "0.18.5"
-rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }
+rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled", "backup"] }
 webkit2gtk = { version = "=2.0.2", features = ["v2_40"] }
 reqwest = { version = "0.12", features = ["json"] }
 rfd = "0.17.2"

@@ -17,7 +17,7 @@ test("names an unavailable Direct output and offers audio settings", () => {
 });
 
 test("does not relabel busy, unsupported, generic, or non-Direct failures as a missing DAC", () => {
-  for (const code of ["output_busy", "format_unsupported", "playback_error", "queue_uncertain", "persistence_failed"]) {
+  for (const code of ["format_unsupported", "playback_error", "queue_uncertain", "persistence_failed"]) {
     const result = playbackNoticePresentation(diagnostic(code), "direct", null, "USB DAC");
     assert.equal(result.key, `player.playbackError.${code}`);
     assert.equal(result.openAudioSettings, false);
@@ -37,4 +37,15 @@ test("DSD conversion rejection is reported without obsolete consent instructions
     key: "player.playbackError.dsd_conversion_requires_authorization",
     openAudioSettings: false,
   });
+});
+
+test("explains Direct exclusivity only for a confirmed busy output on that route", () => {
+  const busy = diagnostic("output_busy");
+  assert.deepEqual(playbackNoticePresentation(busy, "direct", "local", " USB DAC "), {
+    key: "player.directDeviceBusyNamed",
+    openAudioSettings: false,
+    values: { deviceName: "USB DAC" },
+  });
+  assert.equal(playbackNoticePresentation(busy, "direct", "local").key, "player.directDeviceBusy");
+  assert.equal(playbackNoticePresentation(busy, "shared", "local", "USB DAC").key, "player.playbackError.output_busy");
 });
