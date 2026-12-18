@@ -33,11 +33,10 @@ Sonante 0.8.5 keeps the Desktop and Appliance interfaces and retires the separat
 The [universal Linux installer](https://tiagoalam.github.io/Sonante/install.sh) is the recommended method. Run it as your normal user; it discovers the latest stable release, selects the matching official package, verifies its SHA-256, and asks before using your distribution's package manager:
 
 ```bash
-curl -fsSLO https://tiagoalam.github.io/Sonante/install.sh
-bash install.sh
+curl -fsSLO https://tiagoalam.github.io/Sonante/install.sh && bash install.sh
 ```
 
-The installer needs Bash, curl, Python 3, GNU coreutils, awk, sed, and pgrep. It uses the native package tools (including vercmp and bsdtar on Arch) and requires sudo only for installation. If the GitHub API is unavailable, retry later or use the manual release downloads.
+To inspect it first, download `install.sh` separately and review it before running. The installer also supports `bash install.sh --dry-run`. It needs Bash, curl, Python 3, GNU coreutils, awk, sed, and pgrep. It uses the native package tools (including vercmp and bsdtar on Arch) and requires sudo only for installation. If the GitHub API is unavailable, retry later or use the manual release downloads.
 
 Use `bash install.sh --dry-run` to check compatibility and package integrity without requesting administrator privileges or changing the system. SHA-256 detects file mismatch; it is not an independent cryptographic signature.
 

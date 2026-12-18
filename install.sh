@@ -32,8 +32,7 @@ msg() {
       cancel) printf 'Instalação cancelada; nenhuma alteração foi feita.\n' ;;
       confirm) printf 'Instalar Sonante %s usando %s? [s/N] ' "$1" "$2" ;;
       running) printf 'O Sonante parece estar em execução. Feche-o normalmente e execute novamente.\n' ;;
-      mdns) printf 'Descoberta local: o Sonante anuncia DNS-SD pela biblioteca incorporada quando o Remote é habilitado. Avahi não é obrigatório; a rede não foi alterada.\n' ;;
-      done) printf 'Instalação concluída. Abra o Sonante pelo menu quando desejar.\n' ;;
+      done) printf 'Sonante instalado. Aproveite sua música!\n' ;;
     esac
   else
     case "$key" in
@@ -50,8 +49,7 @@ msg() {
       cancel) printf 'Installation cancelled; no changes were made.\n' ;;
       confirm) printf 'Install Sonante %s using %s? [y/N] ' "$1" "$2" ;;
       running) printf 'Sonante appears to be running. Close it normally and run the installer again.\n' ;;
-      mdns) printf 'Local discovery: Sonante advertises DNS-SD through its bundled library when Remote is enabled. Avahi is not required; no network settings were changed.\n' ;;
-      done) printf 'Installation complete. Open Sonante from your application menu when ready.\n' ;;
+      done) printf 'Sonante is ready. Enjoy your music!\n' ;;
     esac
   fi
 }
@@ -352,7 +350,6 @@ main() {
     if (( cmp == 0 )); then msg current; return 0; fi
     if (( cmp > 0 )); then msg downgrade "$current" "$version-$revision"; return 2; fi
   fi
-  msg mdns
   if (( dry )); then msg dryrun; return 0; fi
   if pgrep -x sonante >/dev/null 2>&1; then msg running; return 2; fi
   case "$TARGET" in deb-amd64) label='DEB · amd64' ;; deb-arm64) label='DEB · arm64' ;; arch-x86_64) label='Arch · x86_64' ;; rpm-x86_64) label='RPM · x86_64' ;; esac

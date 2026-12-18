@@ -20,6 +20,12 @@ Sonante 0.8.5 consolidates the public 0.8.3 release line with improvements devel
 | Fedora 44 · x86_64 | `sonante-0.8.5-1.x86_64.rpm` |
 | Arch / Manjaro / CachyOS · x86_64 | `sonante-0.8.5-1-x86_64.pkg.tar.zst` |
 
-The [universal installer](../../../install.sh) selects the package for the supported distribution and architecture. Verify release assets using `sha256sum -c SHA256SUMS.txt`.
+The [universal installer](../../../install.sh) selects the package for the supported distribution and architecture. Run it as your normal user:
+
+```bash
+curl -fsSLO https://tiagoalam.github.io/Sonante/install.sh && bash install.sh
+```
+
+To inspect it first, download the script separately and review `install.sh` before running it. `bash install.sh --dry-run` checks compatibility and package integrity without system changes. Verify manual package downloads using `sha256sum -c SHA256SUMS.txt`.
 
 Automated package and installation checks passed in independent target images. This is not physical ARM64 audio qualification and does not establish bit-perfect output. The Android Remote remains version 0.1.0 and follows its existing distribution path.

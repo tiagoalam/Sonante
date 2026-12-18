@@ -57,16 +57,15 @@ source and build instructions](android-remote/README.md).
 
 ## Install Sonante on Linux
 
-Download the installer and run it as your normal user:
+Run the installer as your normal user:
 
 ```bash
-curl -fsSLO https://tiagoalam.github.io/Sonante/install.sh
-bash install.sh
+curl -fsSLO https://tiagoalam.github.io/Sonante/install.sh && bash install.sh
 ```
 
 The installer needs Bash, curl, Python 3, GNU coreutils, awk, sed, and pgrep. It uses the native package tools (including vercmp and bsdtar on Arch) and requires sudo only for installation. If the GitHub API is unavailable, retry later or use the manual release downloads.
 
-The installer detects a supported distribution, fetches the latest stable package from the official GitHub release, verifies its SHA-256 against `SHA256SUMS.txt`, and asks before installing with the native package manager. Review the script before running it if you prefer. SHA-256 detects file mismatch; it is not an independent cryptographic signature.
+The installer detects a supported distribution, fetches the latest stable package from the official GitHub release, verifies its SHA-256 against `SHA256SUMS.txt`, and asks before installing with the native package manager. To inspect it first, download the script separately, review `install.sh`, then run it. The installer also offers `--dry-run`. SHA-256 detects file mismatch; it is not an independent cryptographic signature.
 
 Use `bash install.sh --dry-run` to check compatibility, release selection and package integrity without requesting `sudo` or changing the system.
 

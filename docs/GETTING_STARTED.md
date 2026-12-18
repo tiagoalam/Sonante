@@ -4,16 +4,15 @@ Welcome to Sonante! This guide covers the basics so you can get from installatio
 
 ## 1. Install Sonante
 
-The recommended method is the [universal Linux installer](https://tiagoalam.github.io/Sonante/install.sh). Download it and run it as your normal user:
+The recommended method is the [universal Linux installer](https://tiagoalam.github.io/Sonante/install.sh). Run it as your normal user:
 
 ```bash
-curl -fsSLO https://tiagoalam.github.io/Sonante/install.sh
-bash install.sh
+curl -fsSLO https://tiagoalam.github.io/Sonante/install.sh && bash install.sh
 ```
 
 The installer needs Bash, curl, Python 3, GNU coreutils, awk, sed, and pgrep. It uses the native package tools (including vercmp and bsdtar on Arch) and requires sudo only for installation. If the GitHub API is unavailable, retry later or use the manual release downloads.
 
-It detects a supported system, selects the matching package from the latest stable release, checks its SHA-256 against the release checksum file, and asks before using your native package manager. Try `bash install.sh --dry-run` first to check the selected package without `sudo` or system changes. The checksum is an integrity check, not an independent cryptographic signature.
+It detects a supported system, selects the matching package from the latest stable release, checks its SHA-256 against the release checksum file, and asks before using your native package manager. To inspect it before running, download the script separately and review it. Try `bash install.sh --dry-run` first to check the selected package without `sudo` or system changes. The checksum is an integrity check, not an independent cryptographic signature.
 
 ### Supported installer profiles
 
