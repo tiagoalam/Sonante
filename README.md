@@ -79,7 +79,7 @@ The 0.8.5 distribution targets are listed below. The download link serves publis
 | --- | --- |
 | Ubuntu 22.04+ or Linux Mint based on Ubuntu 22.04/24.04 · x86_64 | `.deb` |
 | Debian 13 · ARM64 | `.deb` |
-| Fedora 44 validation target · x86_64 | `.rpm` |
+| Fedora 43 or 44 · x86_64 | `.rpm` |
 | Arch Linux / Manjaro / CachyOS · x86_64 | `.pkg.tar.zst` |
 
 Download the package that matches your distribution and install it using your package manager. Release assets include a checksum file and public build-provenance records. These are compatibility targets, not a claim that every derivative or device was tested. Native library and audio-session requirements still apply.

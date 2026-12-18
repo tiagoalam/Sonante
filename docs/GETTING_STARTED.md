@@ -21,7 +21,7 @@ It detects a supported system, selects the matching package from the latest stab
 | Ubuntu 22.04 or newer; Linux Mint on Ubuntu 22.04 or 24.04 bases | x86_64 |
 | Debian 13 | ARM64 |
 | Arch Linux, Manjaro or CachyOS | x86_64 |
-| Fedora 44 | x86_64 |
+| Fedora 43 or 44 | x86_64 |
 
 Other distribution and architecture combinations are not force-installed. For manual downloads, checksums and package-specific instructions, use the [latest stable release](https://github.com/tiagoalam/Sonante/releases/latest). These are qualified compatibility profiles, not a claim that every device or derivative was tested. Check the [system requirements](LINUX_GUIDE.md#system-requirements) before installing. An AppImage isn't available.
 

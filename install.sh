@@ -98,7 +98,7 @@ select_compatibility() {
       version_ge "$base" 22.04 || return 1; TARGET=deb-amd64; MANAGER=apt ;;
     debian:aarch64|debian:arm64) [[ "${version%%.*}" == 13 ]] || return 1; TARGET=deb-arm64; MANAGER=apt ;;
     arch:x86_64|manjaro:x86_64|cachyos:x86_64) TARGET=arch-x86_64; MANAGER=pacman ;;
-    fedora:x86_64) [[ "${version%%.*}" == 44 ]] || return 1; TARGET=rpm-x86_64; MANAGER=dnf ;;
+    fedora:x86_64) [[ "${version%%.*}" == 43 || "${version%%.*}" == 44 ]] || return 1; TARGET=rpm-x86_64; MANAGER=dnf ;;
     *) return 1 ;;
   esac
   case "$MANAGER" in

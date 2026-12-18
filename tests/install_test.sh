@@ -33,8 +33,10 @@ for distro in arch manjaro cachyos; do
   [[ "$TARGET:$MANAGER" == arch-x86_64:pacman ]] || fail "$distro maps to Arch package"
 done
 test_profile fedora 44 '' x86_64 || fail 'Fedora 44 x86_64'
-[[ "$TARGET:$MANAGER" == rpm-x86_64:dnf ]] || fail 'Fedora maps to RPM'
-for spec in 'ubuntu 24.04 aarch64' 'debian 13 x86_64' 'debian 12 aarch64' 'fedora 45 x86_64' 'manjaro rolling aarch64' 'linuxmint 22 unknown x86_64'; do
+[[ "$TARGET:$MANAGER" == rpm-x86_64:dnf ]] || fail 'Fedora 44 maps to RPM'
+test_profile fedora 43 '' x86_64 || fail 'Fedora 43 x86_64'
+[[ "$TARGET:$MANAGER" == rpm-x86_64:dnf ]] || fail 'Fedora 43 maps to RPM'
+for spec in 'ubuntu 24.04 aarch64' 'debian 13 x86_64' 'debian 12 aarch64' 'fedora 42 x86_64' 'fedora 45 x86_64' 'fedora 43 aarch64' 'fedora 44 aarch64' 'manjaro rolling aarch64' 'linuxmint 22 unknown x86_64'; do
   read -r id ver arch <<< "$spec"
   if [[ "$id" == linuxmint ]]; then test_profile "$id" "$ver" "$arch" x86_64 && fail "unsupported Mint base accepted"; else test_profile "$id" "$ver" '' "$arch" && fail "unsupported profile accepted: $spec"; fi
 done
