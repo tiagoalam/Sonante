@@ -53,7 +53,7 @@ pub(crate) fn set_experimental_profile_root(root: &std::path::Path) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(directory);
 }
 
-fn diagnostic_directory() -> Result<std::path::PathBuf, &'static str> {
+pub(crate) fn diagnostic_directory() -> Result<std::path::PathBuf, &'static str> {
     let directory = if let Some(directory) = PROFILE_LOG_DIRECTORY
         .get_or_init(|| RwLock::new(None))
         .read()
@@ -406,7 +406,7 @@ fn start_writer() -> Option<SyncSender<Vec<u8>>> {
     }
 }
 
-fn append_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), &'static str> {
+pub(crate) fn append_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), &'static str> {
     let parent = path.parent().ok_or("profile_path_invalid")?;
     let parent_meta = fs::symlink_metadata(parent).map_err(|_| "profile_unavailable")?;
     if !parent_meta.is_dir()

@@ -86,6 +86,8 @@ pub(crate) fn error_summary(error: impl Display) -> String {
         "SQLITE_WIZARD_SOURCE_REQUIRED" | "SQLITE_WIZARD_SOURCE_DISABLED"
         | "SQLITE_WIZARD_SOURCE_DUPLICATE" | "SQLITE_WIZARD_SOURCE_NOT_INDEXED" => Some("invalid_state"),
         "SQLITE_WIZARD_SOURCE_UNAVAILABLE" => Some("unavailable"),
+        "SQLITE_WIZARD_SOURCE_CHANGED" => Some("conflict"),
+        "SQLITE_WIZARD_SOURCE_NOT_AUTHORIZED" => Some("invalid_state"),
         "SOURCE_AVAILABILITY_BUSY" => Some("busy"),
         "FIRST_RUN_MANAGED_SAVE_UNCONFIRMED" | "FIRST_RUN_PREPARATION_INCOMPLETE" | "FIRST_RUN_DATABASE_UNCONFIRMED" => Some("uncertain"),
         "LIBRARY_RECOVERY_PROFILE_BUSY" | "CONFIG_SAVE_BUSY" => Some("busy"),

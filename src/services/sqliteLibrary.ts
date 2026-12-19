@@ -106,7 +106,7 @@ export type SqliteIndexProgress = {
   operationId: string;
   operation: "add" | "verify" | "reindex" | "remove" | "legacyImport";
   sourceName: string;
-  phase: "scanning" | "metadata" | "grouping" | "persisting" | "completed" | "failed";
+  phase: "pending" | "scanning" | "metadata" | "grouping" | "persisting" | "completed" | "failed";
   entriesVisited: number;
   filesExamined: number;
   audioFilesFound: number;
@@ -120,6 +120,18 @@ export type SqliteIndexProgress = {
   errorMessage?: string;
 };
 
+export type SqliteInitialIndexSnapshot = {
+  sequence: number;
+  retryRequired?: boolean;
+  roots: {
+    operationId: string;
+    sourceName: string;
+    status: "pending" | "indexing" | "complete" | "failed";
+    needsSelection?: boolean;
+    progress?: SqliteIndexProgress;
+  }[];
+};
+
 export type TrashFile = { relativePath: string; albumIds: string[]; trackLocators: string[]; eligible: boolean; recovered: boolean };
 export type TrashSource = { sourceId: number; originStatus: "confirmed" | "unconfirmed" | "changed" | "network_origin_unverified" | "unavailable_or_unconfirmed" | "pending_reconciliation" | "revalidation_failed"; total: number; files: TrashFile[] };
 export type TrashResult = { total: number; sources: TrashSource[] };
@@ -129,6 +141,10 @@ export const sqliteLibrary = {
   chooseFolder: () => invoke<FolderSelection | null>("sqlite_library_choose_folder"),
   cancelFolderSelection: (selectedFolderToken: string) =>
     invoke<void>("sqlite_library_cancel_folder_selection", { selectedFolderToken }),
+  initialIndexStatus: () => invoke<SqliteInitialIndexSnapshot>("sqlite_library_initial_index_status"),
+  retryInitialIndex: () => invoke<void>("sqlite_library_retry_initial_index"),
+  reauthorizeInitialIndex: (operationId: string, selectedFolderToken: string) =>
+    invoke<void>("sqlite_library_reauthorize_initial_index", { operationId, selectedFolderToken }),
   sources: () => invoke<Source[]>("sqlite_library_sources"),
   legacySourceMigrationStatus: () => invoke<LegacySourceMigrationStatus>("sqlite_library_legacy_source_migration_status"),
   importLegacySources: (operationId: string) =>

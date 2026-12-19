@@ -45,13 +45,87 @@ class PackagingTests(unittest.TestCase):
         self.assertNotIn('libappindicator', required)
         self.assertEqual(optional.count('libappindicator'), 1)
 
-    def test_distribution_requires_a_verified_originating_commit(self):
-        workflow = Path('.github/workflows/distribution-candidates.yml').read_text()
-        self.assertIn('.conclusion == "success"', workflow)
-        self.assertIn('.head_repository.full_name == $repo', workflow)
-        self.assertIn('git merge-base --is-ancestor "$source" HEAD', workflow)
-        self.assertIn('git diff --exit-code "$source" HEAD', workflow)
-        self.assertIn('package "$TARGET" "$SOURCE" "$REVISION"', workflow)
+    def source_gate_chain(self):
+        official = Path('.github/workflows/distribution-candidates.yml').read_text()
+        start = official.index('          if [[ "$TARGET" == rpm-x86_64 && "$BUILD_RUN" == 48763720067')
+        end = official.index('\n          fi\n', start) + len('\n          fi\n')
+        return official[start:end]
+
+    def run_gate(self, chain, source, run):
+        # Replace each branch body (the git diff) by a marker so only branch selection runs.
+        counter = iter(range(1, 10))
+        script = re.sub(r'^ *git diff --exit-code .*$',
+                        lambda match: f'echo BRANCH{next(counter)}', chain, flags=re.M)
+        done = subprocess.run(['bash', '-c', script], text=True, capture_output=True,
+                              env={'PATH': os.environ['PATH'], 'TARGET': 'deb-amd64',
+                                   'source': source, 'BUILD_RUN': run})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    def test_source_gate_086_branch_is_closed_until_exact_inputs_are_filled(self):
+        # Valid both before filling (PLACEHOLDER_* tokens) and after (exact SHA and run IDs):
+        # this test file must not change between the source commit and the package dispatch.
+        chain = self.source_gate_chain()
+        self.assertEqual(subprocess.run(['bash', '-n', '-c', chain]).returncode, 0)
+        lines = chain.splitlines()
+        last = max(index for index, line in enumerate(lines) if line.lstrip().startswith('elif '))
+        self.assertIn('else', lines[last + 2], '0.8.6 branch must be the last elif before the default')
+        match = re.fullmatch(r'\s*elif \[\[ "\$source" == (\S+) && "\$BUILD_RUN" =~ \^\(([^)]*)\)\$ \]\]; then',
+                             lines[last])
+        self.assertIsNotNone(match, '0.8.6 branch must follow the 0.8.5 branch')
+        self.assertEqual(lines[last - 1].lstrip()[:1], '#', 'the 0.8.6 branch is documented')
+        source, runs, body = match.group(1), match.group(2).split('|'), lines[last + 1]
+        self.assertEqual(len(runs), 4)
+        self.assertEqual(len(set(runs)), 4)
+        self.assertIn("':(exclude)packaging/distribution-0.8.6/redistribution.json'", body)
+        self.assertIn("':(exclude).github/workflows/distribution-candidates.yml'", body)
+        self.assertEqual(body.count('(exclude)'), 2)
+        # The step validates both inputs before the gate, so a placeholder can never match.
+        official = Path('.github/workflows/distribution-candidates.yml').read_text()
+        self.assertIn('[[ "$BUILD_RUN" =~ ^[0-9]+$', official)
+        self.assertIn('select(test("^[a-f0-9]{40}$"))', official)
+        filled = {'source': re.fullmatch(r'[a-f0-9]{40}', source) is not None,
+                  'runs': [re.fullmatch(r'[0-9]+', run) is not None for run in runs]}
+        if source.startswith('PLACEHOLDER_'):
+            self.assertFalse(filled['source'] or any(filled['runs']), 'partial fill is not allowed')
+            self.assertEqual(source, 'PLACEHOLDER_SOURCE_SHA_0_8_6')
+            self.assertEqual(runs, ['PLACEHOLDER_RUN_DEB_AMD64', 'PLACEHOLDER_RUN_DEB_ARM64',
+                                    'PLACEHOLDER_RUN_RPM_X86_64', 'PLACEHOLDER_RUN_ARCH_X86_64'])
+            # Unfilled: a plausible source and run fall through to the strict default.
+            self.assertEqual(self.run_gate(chain, 'a' * 40, '60000000001'), 'BRANCH4')
+            # Filled copy: only the exact source with one of the four runs selects the branch.
+            sha, numbers = 'a' * 40, ['60000000001', '60000000002', '60000000003', '60000000004']
+            copy = chain.replace(source, sha)
+            for token, number in zip(runs, numbers):
+                copy = copy.replace(token, number)
+        else:
+            self.assertTrue(filled['source'] and all(filled['runs']), 'fill every placeholder or none')
+            sha, numbers, copy = source, runs, chain
+        for number in numbers:
+            self.assertEqual(self.run_gate(copy, sha, number), 'BRANCH3')
+        self.assertEqual(self.run_gate(copy, sha, '60000000009'), 'BRANCH4')
+        self.assertEqual(self.run_gate(copy, 'b' * 40, numbers[0]), 'BRANCH4')
+
+    def test_source_gate_keeps_the_published_085_branch(self):
+        chain = self.source_gate_chain()
+        sha = 'cafed90470c14224085f95d0686ec9b514e7cfc3'
+        self.assertEqual(self.run_gate(chain, sha, '50195223266'), 'BRANCH2')
+        self.assertEqual(self.run_gate(chain, sha, '50195223267'), 'BRANCH4')
+        self.assertIn("':(exclude)packaging/distribution-0.8.5/redistribution.json' "
+                      "':(exclude)packaging/distribution-0.8.5/deb-runtime-preinst'", chain)
+
+    def test_development_ci_and_distribution_have_separate_triggers(self):
+        ci = Path('.github/workflows/ci.yml').read_text()
+        official = Path('.github/workflows/distribution-candidates.yml').read_text()
+        self.assertFalse(Path('.github/workflows/release.yml').exists())
+        self.assertIn("push:\n    branches-ignore:\n      - 'test/**'", ci)
+        self.assertIn('  pull_request:', ci)
+        self.assertIn('  workflow_dispatch:', ci)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' || github.repository == 'tiagoalam/Sonante'", ci)
+        self.assertNotIn('workflow_call:', ci)
+        self.assertIn('on:\n  workflow_dispatch:', official)
+        self.assertNotRegex(official, r'(?m)^  (push|pull_request|workflow_call):')
+        self.assertIn('persist-credentials: false', ci)
 
     def test_distribution_container_trust_is_scoped_before_candidate_verification(self):
         script = Path('scripts/ci-distribution.sh').read_text()

@@ -24,6 +24,23 @@ pub(crate) enum AudioModeTarget {
     Equalizer,
 }
 
+/// What the transition left behind. A recovery from an engine that was proven absent
+/// has no origin to restore, only the two configuration files. Journals written
+/// before this field existed never carry it and always mean a functional origin;
+/// a functional origin is not serialized, so ordinary journals stay byte-identical
+/// and a build that does not know the field preserves (and refuses) the rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum JournalOrigin {
+    #[default]
+    Functional,
+    Absent,
+}
+
+impl JournalOrigin {
+    fn is_functional(&self) -> bool { *self == Self::Functional }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum FixedFile {
     Journal,
@@ -162,6 +179,8 @@ struct JournalRecord {
     state: JournalState,
     generation: u64,
     target: AudioModeTarget,
+    #[serde(default, skip_serializing_if = "JournalOrigin::is_functional")]
+    origin: JournalOrigin,
     config: FileEntry,
     equalizer: FileEntry,
 }
@@ -344,6 +363,40 @@ impl AudioTransitionJournal {
         )
     }
 
+    /// Recovery of an engine that was proven absent. The operation is recorded as
+    /// such, so recovery never presumes an origin route to restore.
+    pub(crate) fn begin_expected_absent_origin(
+        generation: u64,
+        target: AudioModeTarget,
+        expected: &ConfigurationSnapshot,
+        config_target: &[u8],
+        equalizer_target: &[u8],
+    ) -> Result<Self, String> {
+        let io = FileJournalIo::profile();
+        Self::begin_inner_with_origin(
+            &io, Some(io.directory.clone()), generation, target, JournalOrigin::Absent,
+            Some(expected), config_target, equalizer_target,
+        )
+    }
+
+    pub(crate) fn origin(&self) -> JournalOrigin { self.record.origin }
+
+    #[cfg(test)]
+    pub(crate) fn begin_expected_absent_origin_at(
+        directory: &std::path::Path,
+        generation: u64,
+        target: AudioModeTarget,
+        expected: &ConfigurationSnapshot,
+        config_target: &[u8],
+        equalizer_target: &[u8],
+    ) -> Result<Self, String> {
+        let io = FileJournalIo { directory: directory.to_path_buf() };
+        Self::begin_inner_with_origin(
+            &io, Some(directory.to_path_buf()), generation, target, JournalOrigin::Absent,
+            Some(expected), config_target, equalizer_target,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn begin_expected_at(
         directory: &std::path::Path,
@@ -390,6 +443,23 @@ impl AudioTransitionJournal {
         config_target: &[u8],
         equalizer_target: &[u8],
     ) -> Result<Self, String> {
+        Self::begin_inner_with_origin(
+            io, directory, generation, target, JournalOrigin::Functional, expected,
+            config_target, equalizer_target,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_inner_with_origin(
+        io: &impl JournalIo,
+        directory: Option<PathBuf>,
+        generation: u64,
+        target: AudioModeTarget,
+        origin: JournalOrigin,
+        expected: Option<&ConfigurationSnapshot>,
+        config_target: &[u8],
+        equalizer_target: &[u8],
+    ) -> Result<Self, String> {
         if generation == 0
             || config_target.len() > MAX_CONFIG_BYTES
             || equalizer_target.len() > MAX_EQ_BYTES
@@ -411,6 +481,7 @@ impl AudioTransitionJournal {
             state: JournalState::Pending,
             generation,
             target,
+            origin,
             config: FileEntry {
                 original: OriginalFile::capture(config_before.as_deref()),
                 target_sha256: digest(config_target),
@@ -553,6 +624,11 @@ impl AudioTransitionJournal {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn recover_startup_at(directory: &std::path::Path) -> Result<RecoveryOutcome, String> {
+        Self::recover_with(&FileJournalIo { directory: directory.to_path_buf() })
+    }
+
     pub(crate) fn recover_startup() -> Result<RecoveryOutcome, String> {
         Self::recover_with(&FileJournalIo::profile())
     }
@@ -667,6 +743,7 @@ fn same_operation(left: &JournalRecord, right: &JournalRecord) -> bool {
     left.version == right.version
         && left.generation == right.generation
         && left.target == right.target
+        && left.origin == right.origin
         && left.config == right.config
         && left.equalizer == right.equalizer
 }
@@ -787,6 +864,7 @@ mod tests {
             state: JournalState::Pending,
             generation: 42,
             target: AudioModeTarget::Equalizer,
+            origin: JournalOrigin::Functional,
             config: FileEntry {
                 original: OriginalFile::capture(Some(b"c0")),
                 target_sha256: digest(b"config-target"),
@@ -1404,6 +1482,113 @@ mod tests {
                 FixedFile::Journal | FixedFile::Config | FixedFile::Equalizer
             )
         }));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // --- AUDIO-RELIABILITY-04B2: recovery of an engine that was proven absent ---
+
+    fn begin_absent(io: &impl JournalIo) -> AudioTransitionJournal {
+        AudioTransitionJournal::begin_inner_with_origin(
+            io, None, 42, AudioModeTarget::Equalizer, JournalOrigin::Absent, None,
+            b"config-target", b"eq-target",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_normal_journal_is_byte_identical_and_an_absent_origin_is_explicit() {
+        let dir = temp_dir();
+        seed(&dir, Some(b"c0"), Some(b"e0"));
+        let io = TestIo::new(dir.clone());
+        begin(&io);
+        let normal = fs::read(dir.join(JOURNAL_FILE)).unwrap();
+        assert!(!String::from_utf8(normal.clone()).unwrap().contains("\"origin\":"));
+        fs::remove_file(dir.join(JOURNAL_FILE)).unwrap();
+        let journal = begin_absent(&io);
+        assert_eq!(journal.origin(), JournalOrigin::Absent);
+        let absent = fs::read(dir.join(JOURNAL_FILE)).unwrap();
+        assert!(String::from_utf8(absent).unwrap().contains("\"origin\":\"absent\""));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn journals_written_before_the_field_existed_still_mean_a_functional_origin() {
+        let legacy = serde_json::to_vec(&record(JOURNAL_VERSION)).unwrap();
+        let parsed: JournalRecord = serde_json::from_slice(&legacy).unwrap();
+        assert_eq!(parsed.origin, JournalOrigin::Functional);
+        parsed.validate().unwrap();
+        // The two kinds are different operations: a Pending of one is never adopted as the other.
+        let mut other = parsed.clone();
+        other.origin = JournalOrigin::Absent;
+        assert!(!same_operation(&parsed, &other));
+        // An unknown origin is refused, not reinterpreted.
+        let mut value: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        value["origin"] = "somewhere_else".into();
+        assert!(serde_json::from_value::<JournalRecord>(value).is_err());
+    }
+
+    #[test]
+    fn an_absent_origin_journal_is_recovered_from_every_interruption_point() {
+        // Interrupted before any write, between the two writes, after both before the commit,
+        // and after the commit: files end byte-exact at the original pair, or confirmed target.
+        for point in ["before_writes", "between_writes", "after_writes", "committed"] {
+            let dir = temp_dir();
+            seed(&dir, Some(b"c0"), Some(b"e0"));
+            let io = TestIo::new(dir.clone());
+            let journal = begin_absent(&io);
+            if matches!(point, "between_writes" | "after_writes" | "committed") {
+                journal.persist_target(&io, FixedFile::Config, b"config-target").unwrap();
+            }
+            if matches!(point, "after_writes" | "committed") {
+                journal.persist_target(&io, FixedFile::Equalizer, b"eq-target").unwrap();
+            }
+            let mut journal = journal;
+            if point == "committed" { journal.commit_with(&io).unwrap(); }
+            // The process dies here; the next start recovers from the journal alone.
+            let outcome = AudioTransitionJournal::recover_with(&TestIo::new(dir.clone())).unwrap();
+            if point == "committed" {
+                assert_eq!(outcome, RecoveryOutcome::CommittedCleaned);
+                assert_eq!(read(&dir, CONFIG_FILE).as_deref(), Some(b"config-target".as_slice()));
+                assert_eq!(read(&dir, EQ_FILE).as_deref(), Some(b"eq-target".as_slice()));
+            } else {
+                assert_eq!(outcome, RecoveryOutcome::PendingRestored, "{point}");
+                assert_eq!(read(&dir, CONFIG_FILE).as_deref(), Some(b"c0".as_slice()), "{point}");
+                assert_eq!(read(&dir, EQ_FILE).as_deref(), Some(b"e0".as_slice()), "{point}");
+            }
+            assert!(!dir.join(JOURNAL_FILE).exists(), "{point}");
+            // Repeating the recovery is harmless.
+            assert_eq!(AudioTransitionJournal::recover_with(&TestIo::new(dir.clone())).unwrap(), RecoveryOutcome::NoJournal);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_rolled_back_absent_origin_leaves_the_exact_files_and_allows_a_new_attempt() {
+        let dir = temp_dir();
+        seed(&dir, Some(b"c0"), Some(b"e0"));
+        let io = TestIo::new(dir.clone());
+        let journal = begin_absent(&io);
+        journal.persist_target(&io, FixedFile::Config, b"config-target").unwrap();
+        journal.persist_target(&io, FixedFile::Equalizer, b"eq-target").unwrap();
+        journal.rollback_configuration_with(&io).unwrap();
+        assert_eq!(read(&dir, CONFIG_FILE).as_deref(), Some(b"c0".as_slice()));
+        assert_eq!(read(&dir, EQ_FILE).as_deref(), Some(b"e0".as_slice()));
+        // Not permanent: nothing is left to block the next legitimate attempt.
+        begin_absent(&io);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_external_edit_during_an_absent_origin_recovery_is_never_overwritten() {
+        let dir = temp_dir();
+        seed(&dir, Some(b"c0"), Some(b"e0"));
+        let io = TestIo::new(dir.clone());
+        let journal = begin_absent(&io);
+        journal.persist_target(&io, FixedFile::Config, b"config-target").unwrap();
+        fs::write(dir.join(EQ_FILE), b"edited elsewhere").unwrap();
+        assert_eq!(AudioTransitionJournal::recover_with(&io), Err("AUDIO_TRANSITION_CONFIG_DIVERGED".into()));
+        assert_eq!(read(&dir, EQ_FILE).as_deref(), Some(b"edited elsewhere".as_slice()));
+        assert!(dir.join(JOURNAL_FILE).exists(), "the journal is kept until it can be resolved");
         fs::remove_dir_all(dir).unwrap();
     }
 }

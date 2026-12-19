@@ -108,7 +108,7 @@ const Icon = ({ children, ...props }) => React.createElement("svg", props, child
 new Function("exports", "require", "module", panelJs)(panelModule.exports, name => {
   if (name === "react") return { ...React, default: React, __esModule: true };
   if (name === "react/jsx-runtime") return jsxRuntime;
-  if (name === "lucide-react") return { Database: Icon, X: Icon };
+  if (name === "lucide-react") return { Database: Icon, FolderOpen: Icon, RotateCw: Icon, X: Icon };
   if (name === "react-i18next") return { useTranslation: () => ({ t: key => key }) };
   throw new Error(`Unexpected module: ${name}`);
 }, panelModule);
@@ -167,6 +167,6 @@ test("App connects the lifecycle controller's hidden state to the rendered activ
   const browser = readFileSync(new URL("../components/LocalBrowserView.tsx", import.meta.url), "utf8");
   assert.match(app, /sqliteActivityVisibilityRef\.current\?\.update\(sqliteProgress\)/);
   assert.match(app, /sqliteActivityHidden:\s*hiddenSqliteActivityId === sqliteProgress\?\.operationId/);
-  assert.match(browser, /<LibraryActivityPanel activity=\{sqliteProgress\} hidden=\{sqliteActivityHidden\} onDismiss=\{onSqliteActivityDismiss\} \/>/);
+  assert.match(browser, /<LibraryActivityPanel activity=\{sqliteProgress\} hidden=\{sqliteActivityHidden\}\s+onDismiss=\{onSqliteActivityDismiss\} onRetry=\{onSqliteRetryInitialIndex\}/);
   assert.match(panelSource, /if \(!activity \|\| hidden\) return null/);
 });

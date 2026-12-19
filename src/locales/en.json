@@ -743,6 +743,8 @@
     "startupRestoring": "Restoring the queue and audio output…",
     "startupRecoveryRequired": "The queue or audio output could not be confirmed. The saved queue was preserved.",
     "startupRetry": "Retry playback setup",
+    "queueCachePreserved": "The previous queue could not be restored. A copy of its data was preserved.",
+    "queueCacheDismiss": "Got it",
     "repeat": {
       "off": "Repeat: off",
       "all": "Repeat: queue",
@@ -804,6 +806,11 @@
     "directVolumeChoiceSafety": "Sonante does not lower volume gradually. Turn down the equipment before continuing.",
     "directVolumeChoiceCancel": "Cancel",
     "directVolumeChoiceContinue": "Continue",
+    "directDeviceTitle": "Choose the output device",
+    "directDeviceDescription": "The previous Direct device is not available. Choose the device Direct should use; the change is applied right after you confirm.",
+    "directDeviceNone": "No output device was found. Connect a DAC and try again.",
+    "directDeviceCancel": "Cancel",
+    "directDeviceContinue": "Continue",
     "volumeBackend": {
       "direct_equipment": "Equipment",
       "alsa_hardware": "ALSA Hardware",
@@ -853,6 +860,7 @@
     "resumePending": "Playback has not started progressing yet. Check the player status.",
     "mediaUnavailable": "The selected media is unavailable.",
     "outputUnavailable": "The audio output is unavailable.",
+    "queueEmpty": "The queue is empty. Choose a track to play.",
     "spectrum": "Spectrum",
     "visualizer": {
       "measurements": "RMS · PEAK · 48 BANDS",
@@ -1543,12 +1551,14 @@
     "interfaceChangeLater": "You can change this choice later in Settings.",
     "deviceBusy": "The DAC is busy. Choose another device or return to Audio and check again. Your preferences have not been confirmed.",
     "deviceUnavailable": "The selected audio device is unavailable. Check its connection or choose another device.",
+    "localFolderRequired": "Add at least one music folder to continue with the Local source.",
     "folderError": "Could not select a folder. Try again.",
     "noPlexServers": "Authentication succeeded, but no server was found. Disconnect and try again.",
     "plexDiscoveryError": "Could not find a server connection. Disconnect and try again.",
     "plexNotReady": "Connect to Plex and select a server before continuing.",
     "unnamedServer": "Plex server",
     "libraryPreparationError": "The music library could not be prepared. Initial setup has not completed.",
+    "sqliteSourceDisabled": "The Local source is disabled and music folders are still selected. Enable Local or remove the folders before finishing setup.",
     "sqliteFolderSelectionRequired": "The Local folder could not be registered. Select it again and retry setup.",
     "preparationIncomplete": "Initial setup could not be completed. Close Sonante and preserve the configuration files for recovery.",
     "saveError": "Could not complete setup. Copy the diagnostic to help identify the cause.",
@@ -3391,9 +3401,14 @@
     "verifyChanges": "Check for changes",
     "addAndIndex": "Add and index",
     "indexing": "Indexing…",
+    "initialIndexReselect": "Select the same folder again to confirm its current location.",
+    "initialIndexFailed": "Check whether the folder is available and try indexing again.",
     "activity": {
+      "reselectFolder": "Select the folder again",
+      "retry": "Retry indexing",
       "title": "Library activity",
       "state": {
+        "pending": "Waiting",
         "running": "Indexing",
         "completed": "Completed",
         "failed": "Error"
@@ -3406,6 +3421,7 @@
         "remove": "Removing from catalog"
       },
       "phase": {
+        "pending": "Waiting to index",
         "scanning": "Scanning folders and files",
         "metadata": "Reading file metadata",
         "grouping": "Grouping albums and artists",

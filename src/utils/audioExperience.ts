@@ -17,6 +17,7 @@ export function audioModeFailureKey(error: unknown): string {
     case "DSP_REQUEST_PENDING":
       return "audioExperience.coordinated.busy";
     case "AUDIO_TRANSITION_DIRECT_DEVICE_NOT_SELECTED":
+    case "AUDIO_DIRECT_REQUIRES_CONFIGURATION_SAVE":
       return "audioExperience.coordinated.chooseDevice";
     case "EQ_DOP_REQUIRES_DIRECT":
       return "audioExperience.coordinated.dopDirect";

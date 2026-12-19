@@ -22,10 +22,15 @@ export const configService = {
   getNullOutputTestMode: (): Promise<boolean> => invoke<boolean>("is_null_output_test_mode"),
   checkDirectDeviceAvailability: (deviceId: string): Promise<DeviceAvailability[]> =>
     invoke<DeviceAvailability[]>("check_direct_device_availability", { deviceId }),
-  saveConfig: async (newConfig: AppConfig, queueClearAuthorization?: QueueClearAuthorization): Promise<ConfigSaveResponse> => {
+  saveConfig: async (
+    newConfig: AppConfig,
+    queueClearAuthorization?: QueueClearAuthorization,
+    selectedFolderTokens?: string[],
+  ): Promise<ConfigSaveResponse> => {
     const confirmed = await confirmDirectVolumeConfig(newConfig,askDirectVolumeChoice);
     return localSourceReadQueue.control(() => invoke<ConfigSaveResponse>("save_config", {
       newConfig: confirmed,
+      ...(selectedFolderTokens ? { selectedFolderTokens } : {}),
       ...(queueClearAuthorization ? { queueClearAuthorization } : {}),
     }));
   },

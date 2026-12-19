@@ -55,9 +55,10 @@ test("production launches the original Sonante UI with SQLite Local catalog read
   assert.match(browser, /reconcileLocalLibrarySourceSelection\(\s*selectedSourceId, sourceOptions, !sqliteBacked \|\| sqliteSourcesLoaded,/);
   assert.match(browser, /if \(!sqliteBacked \|\| !sqliteSourcesLoaded \|\| !catalog\.loaded \|\| catalog\.loading\) return/);
   assert.match(app, /sqliteSourcesLoaded,[\s\S]*?sqliteActivityHidden:/);
+  assert.match(app, /const refreshSqliteArtworkContext = useCallback[\s\S]*?const request = \+\+sqliteArtworkContextRequest\.current;[\s\S]*?if \(request !== sqliteArtworkContextRequest\.current\) return;\s*setSqliteSources\(sources\)/);
   assert.match(browser, /grid min-h-\[84px\] shrink-0 grid-cols-\[minmax\(0,1fr\)\]/);
   assert.match(browser, /sm:grid-cols-\[minmax\(220px,1fr\)_minmax\(0,1\.8fr\)_auto\]/);
-  assert.match(browser, /<div className="h-14 min-w-0 sm:h-16">[\s\S]*?<LibraryActivityPanel activity=\{sqliteProgress\}/);
+  assert.match(browser, /<div className="h-14 min-w-0 sm:h-16">\s*\{showArtworkActivity \? artworkProgress : sqliteActivity\}/);
   assert.match(browser, /className="w-32 shrink-0 rounded-lg/);
   assert.doesNotMatch(browser, /data-library-activity-reserved|h-\[132px\]/);
   assert.match(activityPanel, /sqliteLibrary\.activity\.title/);
@@ -90,7 +91,9 @@ test("production launches the original Sonante UI with SQLite Local catalog read
   assert.match(sqliteService, /sqlite_library_reindex_source/);
   assert.match(sqliteService, /sqlite_library_remove_source/);
   assert.match(rust, /pub async fn sqlite_library_add_and_index/);
-  assert.match(rust, /add_source_with_progress/);
+  assert.match(rust, /catalog\.add_source_with_publication_guard/);
+  const sqliteCatalog = read("../experiments/sqlite-catalog/src/lib.rs");
+  assert.match(sqliteCatalog, /fn add_source_with_progress[\s\S]*?self\.add_source_with_publication_guard/);
   assert.match(rust, /verify_source_with_progress/);
   assert.match(rust, /catalog\.rebuild_source_with_progress/);
   assert.match(rust, /catalog\.remove_source\(source_id\)/);

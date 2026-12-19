@@ -49,18 +49,20 @@ class DistributionPackagesTest(unittest.TestCase):
                         distribution.assemble(args, legacy)
 
     def test_distribution_manifest_contract(self):
-        # Pins are the descriptors recorded in the approved 0.8.2 receipts.
+        # The runtime descriptor bytes are pinned per release directory. The 0.8.6 ARM64
+        # descriptor is new (corrected homologation manifest); x86_64 stays 0.8.5-identical.
         profiles = {
             'deb-amd64': ('x86_64', '', '59c3c4158331cdd13a54a4963b4659249d3c66b6546df710554773346e33d0c6'),
-            'deb-arm64': ('aarch64', '', '99956a01a0ca549fbce8360ea452d273eb18204c656c489535930d01cfe6978d'),
+            'deb-arm64': ('aarch64', '', 'e3d8b23445256df6e46706987b62a25627f77f71faeb1b354bb4b729ecc2f3e0'),
             'arch-x86_64': ('x86_64', 'arch', '4a1ade72cbb4bb83193d2aaac56b82b85fb5c6c2d3342fea5c439b4363c92918'),
             'rpm-x86_64': ('x86_64', 'fedora', '9efc6ab7a92e7250657bb4864e290f9f84cc504bd6ec261eab96ded55556c027'),
         }
         rust = Path('src-tauri/src/installed_runtimes.rs').read_text()
         build = Path('scripts/ci-distribution.sh').read_text()
+        descriptor_directory = f'packaging/distribution-{distribution.VERSION}/'
         selectors = dict(re.findall(
             r'(?m)^#\[cfg\((.*)\)\]\nconst DISTRIBUTION_MANIFEST:.*'
-            r'include_bytes!\("../../packaging/distribution-0.8.3/([^"]+)"\);$', rust))
+            rf'include_bytes!\("../../{re.escape(descriptor_directory)}([^"]+)"\);$', rust))
         self.assertEqual(len(selectors), len(profiles))
         self.assertEqual(set(distribution.TARGETS), set(profiles))
         for target, (arch, suffix, pin) in profiles.items():
@@ -324,19 +326,47 @@ class DistributionPackagesTest(unittest.TestCase):
     def test_deb_arm64_depends_covers_private_curl_openssl_floor(self):
         valid = {
             'deb_depends': 'alsa-ucm-conf, libc6, libwebkit2gtk-4.1-0, libasound2, '
-                           'libssl3t64 (>= 3.2.0)',
+                           'libssl3t64 (>= 3.2.0), libpipewire-0.3-0t64',
             'alsa_card_profile_package': 'alsa-ucm-conf',
         }
         distribution.validate_deb_dependencies('deb-arm64', valid)
         for depends in (
-            'alsa-ucm-conf, libc6, libwebkit2gtk-4.1-0, libasound2, libssl3t64 (>= 3.0.0)',
-            'alsa-ucm-conf, libc6, libwebkit2gtk-4.1-0, libasound2, libssl3',
+            'alsa-ucm-conf, libc6, libwebkit2gtk-4.1-0, libasound2, libssl3t64 (>= 3.0.0), libpipewire-0.3-0t64',
+            'alsa-ucm-conf, libc6, libwebkit2gtk-4.1-0, libasound2, libssl3, libpipewire-0.3-0t64',
         ):
             with self.subTest(depends=depends), self.assertRaisesRegex(
                     ValueError, 'libssl3t64 >= 3.2.0'):
                 distribution.validate_deb_dependencies('deb-arm64', {
                     **valid, 'deb_depends': depends,
                 })
+
+    def test_deb_arm64_086_requires_the_system_libpipewire_only_for_that_version(self):
+        base = ('alsa-ucm-conf, libc6, libwebkit2gtk-4.1-0, libasound2, '
+                'libssl3t64 (>= 3.2.0)')
+        receipt = {'deb_depends': base, 'alsa_card_profile_package': 'alsa-ucm-conf'}
+        # 0.8.2-0.8.5 shipped a private libpipewire and validate exactly as before.
+        for version in ('0.8.2', '0.8.3', '0.8.4', '0.8.5'):
+            with self.subTest(version=version):
+                distribution.validate_deb_dependencies('deb-arm64', receipt, version=version)
+                distribution.validate_deb_dependencies(
+                    'deb-arm64', {**receipt, 'deb_depends': base + ', libpipewire-0.3-0t64'},
+                    version=version)
+        for depends in (base, base + ', pipewire', base + ', libpipewire-0.3-0t64-extra'):
+            with self.subTest(depends=depends), self.assertRaisesRegex(
+                    ValueError, 'ARM64 0.8.6 needs libpipewire-0.3-0t64'):
+                distribution.validate_deb_dependencies(
+                    'deb-arm64', {**receipt, 'deb_depends': depends}, version='0.8.6')
+        for depends in (base + ', libpipewire-0.3-0t64', base + ', libpipewire-0.3-0t64 (>= 1.4)'):
+            distribution.validate_deb_dependencies(
+                'deb-arm64', {**receipt, 'deb_depends': depends}, version='0.8.6')
+        # The other targets and the other ARM64 checks are not relaxed.
+        distribution.validate_deb_dependencies(
+            'deb-amd64', {'deb_depends': 'libc6, libwebkit2gtk-4.1-0, libasound2, libssl3'},
+            version='0.8.6')
+        with self.assertRaisesRegex(ValueError, 'libssl3t64 >= 3.2.0'):
+            distribution.validate_deb_dependencies(
+                'deb-arm64', {**receipt, 'deb_depends': base.replace('(>= 3.2.0)', '(>= 3.0.0)')
+                              + ', libpipewire-0.3-0t64'}, version='0.8.6')
 
     @unittest.skipUnless(native_aarch64_available() and shutil.which('dpkg-deb'),
                          'Native AArch64 compiler, readelf and dpkg-deb required')

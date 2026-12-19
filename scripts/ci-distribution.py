@@ -268,11 +268,30 @@ def eq_system_ssh2_from_system_rpm(eq, name, actual, runtime_root):
 RUNTIME_PATH = Path('usr/lib/sonante/runtimes/v1')
 
 
+def declared_arm64_depends(reviewed):
+    """The repository-owned ARM64 Depends line for versions that need the system libpipewire.
+
+    It must be exactly the reviewed input line plus the system provider, so the
+    historical reviewed ledger stays the single source of every other dependency."""
+    provider = distribution.ARM64_SYSTEM_PIPEWIRE[distribution.VERSION]
+    path = legacy.checked_file(ROOT / 'packaging' / f'distribution-{distribution.VERSION}' / 'deb-depends-arm64.txt')
+    declared = path.read_text().strip()
+    if declared != f"{reviewed['deb_depends']}, {provider}":
+        raise ValueError('ARM64 Depends must be the reviewed line plus ' + provider)
+    return declared
+
+
 def reviewed_deb_dependencies(target, inputs, reviewed):
     path = legacy.checked_file(inputs / 'deb-depends.txt')
     depends = path.read_text().strip()
     if not re.match(r'[a-z0-9]', depends):
         raise ValueError('Expected a DEB package relationship')
+    if target == 'deb-arm64' and distribution.VERSION in distribution.ARM64_SYSTEM_PIPEWIRE:
+        declared = declared_arm64_depends(reviewed)
+        # The pinned input archive carries either the reviewed line or the declared one.
+        if depends not in (declared, reviewed['deb_depends']):
+            raise ValueError('Input deb-depends.txt differs from the reviewed ARM64 Depends')
+        depends = declared
     distribution.validate_deb_dependencies(target, {
         'deb_depends': depends,
         'alsa_card_profile_package': reviewed.get('alsa_card_profile_package'),

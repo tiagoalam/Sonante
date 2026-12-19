@@ -47,6 +47,13 @@ const {SourceAudioBadges}=compile('../components/SourceAudioBadges.tsx',deps);de
 const {PlayerBar}=compile('../components/PlayerBar.tsx',{...deps,'./playerBar.css':{},react:renderHooks});
 const {NowPlayingPresentation}=compile('../components/NowPlayingPresentation.tsx',{...deps,'./TrackArtwork':{TrackArtwork:noop},'./visualizer/VisualizerPanel':{VisualizerPanel:noop},'./nowPlaying.css':{}});
 function html(f){const snapshot=f.snapshot();return [renderToStaticMarkup(PlayerBar({status:snapshot.playback,health:snapshot.health,route:snapshot.route,sourceInfo:snapshot.sourceInfo,isQueueOpen:false,onToggleQueue(){}})),...[true,false].map(embedded=>renderToStaticMarkup(React.createElement(NowPlayingPresentation,{snapshot,embedded,queue:null,queueOpen:false,levels:{spectrum:[]},seekValue:1,analyzerAvailable:false,analyzerInactiveLabel:'Fixture'})))];}
+function controlFailureHtml(f,controlFailureKind){const snapshot=f.snapshot();return renderToStaticMarkup(React.createElement(NowPlayingPresentation,{snapshot,embedded:true,queue:null,queueOpen:false,levels:{spectrum:[]},seekValue:1,analyzerAvailable:false,analyzerInactiveLabel:'Fixture',controlFailed:true,controlFailureKind}));}
+test('the Now Playing presentation explains an empty queue and keeps the generic message for other control failures',async()=>{
+ for(const lng of ['en','pt-BR']){await i18n.changeLanguage(lng);const f=mount({media:local()});f.render();
+  const empty=controlFailureHtml(f,'queue-empty'),generic=controlFailureHtml(f,'failed');
+  assert.ok(empty.includes(i18n.t('nowPlaying.queueEmpty')),lng);assert.ok(!empty.includes(i18n.t('nowPlaying.controlFailed')),lng);
+  assert.ok(generic.includes(i18n.t('nowPlaying.controlFailed')),lng);assert.ok(!generic.includes(i18n.t('nowPlaying.queueEmpty')),lng);}
+});
 function badges(f,expected,label='FLAC',hiRes=true){for(const h of html(f)){assert.equal(h.includes('data-source-audio='),expected);if(expected){assert.ok(h.includes(`>${label}</`));assert.equal(h.includes('>Hi-Res</'),hiRes);}}}
 
 test('actual App/hook/IPC acquires Plex facts during Local indexing and shares labels in bar, embedded and detached players',async()=>{

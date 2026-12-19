@@ -13,17 +13,19 @@ export function wizardPlexConnectionReady(config: AppConfig): boolean {
 
 export type WizardSaveErrorKey = "settings.localFolderOverlap" | "wizard.configPersistenceUncertain"
   | "wizard.deviceBusy" | "wizard.deviceUnavailable" | "wizard.saveError"
-  | "wizard.libraryPreparationError" | "wizard.preparationIncomplete" | "wizard.sqliteFolderSelectionRequired";
+  | "wizard.libraryPreparationError" | "wizard.preparationIncomplete" | "wizard.sqliteFolderSelectionRequired"
+  | "wizard.sqliteSourceDisabled";
 
 export function wizardSaveErrorKey(error: unknown): WizardSaveErrorKey {
   const message = typeof error === "string" ? error : error instanceof Error ? error.message : "";
-  if (message === "LOCAL_SOURCE_NEW_OVERLAP") return "settings.localFolderOverlap";
+  if (["LOCAL_SOURCE_NEW_OVERLAP", "SQLITE_WIZARD_SOURCE_OVERLAP", "SQLITE_WIZARD_SOURCE_DUPLICATE"].includes(message)) return "settings.localFolderOverlap";
   if (message.startsWith("CONFIG_PERSISTENCE_UNCERTAIN:")) return "wizard.configPersistenceUncertain";
   if (message.startsWith("FIRST_RUN_PREPARATION_INCOMPLETE:")) return "wizard.preparationIncomplete";
   if (message === "FIRST_RUN_DATABASE_UNCONFIRMED" || message.startsWith("FIRST_RUN_DATABASE_UNCONFIRMED.")) return "wizard.libraryPreparationError";
-  if (["SQLITE_WIZARD_FOLDER_SELECTION_REQUIRED", "SQLITE_WIZARD_INDEX_FAILED",
+  if (["SQLITE_WIZARD_FOLDER_SELECTION_REQUIRED", "SQLITE_WIZARD_INDEX_FAILED", "FOLDER_SELECTION_EXPIRED", "SQLITE_WIZARD_SOURCE_CHANGED",
     "SQLITE_WIZARD_SOURCE_REQUIRED", "SQLITE_WIZARD_SOURCE_NOT_INDEXED",
     "SQLITE_WIZARD_SOURCE_UNAVAILABLE"].includes(message)) return "wizard.sqliteFolderSelectionRequired";
+  if (message === "SQLITE_WIZARD_SOURCE_DISABLED") return "wizard.sqliteSourceDisabled";
   if (message === "ALSA_PREFLIGHT_OUTPUT_BUSY") return "wizard.deviceBusy";
   if (message === "ALSA_PREFLIGHT_OUTPUT_UNAVAILABLE") return "wizard.deviceUnavailable";
   return "wizard.saveError";

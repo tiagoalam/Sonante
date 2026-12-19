@@ -20,7 +20,10 @@ import {plexTrackArtist,plexTrackDurationSeconds} from './utils/plexTrackMetadat
 import { canToggleMute, directMuteRequest, sharedMuteRequest } from "./utils/signalPath";
 import { LibraryRecoveryPanel } from "./components/LibraryRecoveryPanel";
 import { LocalWatchNotice } from "./components/LocalWatchNotice";
-import { getRememberedAudioDeviceName } from "./utils/audioDeviceNames";
+import { getRememberedAudioDeviceName, rememberAudioDeviceName } from "./utils/audioDeviceNames";
+import { routeSaveFailureMessage, switchToDirectOperationally } from "./utils/operationalRoute";
+import { requestDirectVolumeChoice } from "./utils/directVolumeChoicePrompt";
+import { requestDirectDevice } from "./utils/directDevicePrompt";
 import { usePlaybackAttempt } from "./utils/usePlaybackAttempt";
 import { playbackNoticePresentation } from "./utils/playbackNoticePresentation";
 import { PlaybackRequestNotice } from "./components/PlaybackRequestNotice";
@@ -37,8 +40,10 @@ import { NowPlayingHosting, capturePagePresentation } from "./utils/nowPlayingHo
 import { APPLIANCE_ANALYZER_DEMAND_EVENT, APPLIANCE_ANALYZER_FRAME_EVENT, APPLIANCE_ANALYZER_STATUS_EVENT, NOW_PLAYING_WINDOW_LABEL, claimAudioAnalyzerHost, closeDetachedWindow, exchangeDetachedHost, onDetachedWindowClosed, releaseAudioAnalyzerHost, REINCORPORATE_EVENT, NAVIGATE_EVENT, OPEN_AUDIO_SETTINGS_EVENT } from "./services/nowPlayingWindow";
 import { configuredSignalRoute } from "./utils/signalPath";
 import { audioModeConfig, audioModeFailureKey, equalizerIsActive, latestEqualizerSnapshot } from "./utils/audioExperience";
+import { finishAudioModeRequest } from "./utils/audioModeRequest";
 import { AUDIO_MODE_CHANGED, equalizerService } from "./services/equalizer";
 import { logError, installInteractionProbe, recordInteractionState } from "./utils/frontendDiagnostics";
+import { reportShortcutFailure } from "./utils/playbackControlFailure";
 import React, { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo, useSyncExternalStore, memo } from "react";
 import {
   Headphones,
@@ -97,6 +102,7 @@ import { isSqliteCatalogEnabled } from "./utils/sqliteExperimentalMode";
 import { artworkReadBlocked } from "./utils/localArtwork";
 import { initialMediaSource, initialSqliteMediaSource, createMainSectionPreference, MAIN_SECTION_STORAGE_KEY, SQLITE_EXPERIMENTAL_MAIN_SECTION_STORAGE_KEY,
   preferredSqlitePlexLibrary, saveSqlitePlexLibraryPreference, type ApplianceShortcutId, type MainSection } from "./utils/appBootstrap";
+import { initialSqliteIndexActivity, observeInitialSqliteIndex } from "./utils/sqliteInitialIndex";
 import { createLibraryActivityVisibility } from "./utils/libraryActivityLifecycle";
 import { applianceLibraryNavigationFor } from "./utils/applianceNavigation";
 import { FavoritesView } from "./components/FavoritesView";
@@ -107,6 +113,7 @@ import type { SettingsPage } from "./components/SettingsPages";
 import { SettingsModal, QueueClearConfirmationDialog, formatConfigError } from "./components/SettingsModal";
 import { WelcomeWizard } from "./components/WelcomeWizard";
 import { DirectVolumeChoiceDialog } from "./components/DirectVolumeChoiceDialog";
+import { DirectDeviceDialog } from "./components/DirectDeviceDialog";
 import { PlexImage } from "./components/PlexImage";
 import type { VirtualAlbumGridHandle } from "./components/VirtualAlbumGrid";
 import { AlbumCatalog } from "./components/AlbumCatalog";
@@ -120,7 +127,7 @@ import { AlbumGenreGrid } from "./components/AlbumGenreGrid";
 import { SidebarNavItem } from "./components/SidebarNavItem";
 import { plexService } from "./services/plex";
 import { audioService, LOCAL_LIBRARY_RECONCILED_EVENT } from "./services/audio";
-import { sqliteLibrary, type Source as SqliteSource, type SqliteIndexProgress, type PersonalCollectionMember, type PersonalCollectionTarget } from "./services/sqliteLibrary";
+import { sqliteLibrary, type Source as SqliteSource, type SqliteIndexProgress, type SqliteInitialIndexSnapshot, type PersonalCollectionMember, type PersonalCollectionTarget } from "./services/sqliteLibrary";
 import { configService } from "./services/config";
 import { createImportArtworkCache } from "./utils/importArtworkCache";
 import { createLocalImportPreview } from "./utils/localImportPreview";
@@ -148,6 +155,7 @@ import {
   PlexTrack,
   PlexImageRef,
 } from "./types/plex";
+import { audioStartupSettled, awaitingAudioStartup as awaitingAudioStartupScreen } from "./utils/audioStartup";
 import { PlaybackStatus, AudioDevice, MpdHealth, AudioRouteProjection, type AnalyzerStatus, type AudioLevelFrame } from "./types/audio";
 import { acceptsAudioRouteGeneration } from "./utils/audioRoute";
 import { applianceAnalyzerRelayMatches, publishApplianceAnalyzerFrame, publishApplianceAnalyzerStatus, resetApplianceAnalyzer } from "./utils/applianceAnalyzer";
@@ -561,8 +569,10 @@ export function App() {
   }, [sqliteMode]);
   const refreshSqliteArtworkContext = useCallback(async () => {
     if (!sqliteMode) return;
+    const request = ++sqliteArtworkContextRequest.current;
     setSqliteSourcesLoaded(false);
     const sources = await sqliteLibrary.sources();
+    if (request !== sqliteArtworkContextRequest.current) return;
     setSqliteSources(sources);
     setSqliteSourcesLoaded(true);
   }, [sqliteMode]);
@@ -613,14 +623,29 @@ export function App() {
   const [playlistItems, setPlaylistItems] = useState<NewPlaylistItem[] | null>(null);
   const [localSelectedArtist, setLocalSelectedArtist] = useState<string | null>(null);
   const [localCatalogRevision, setLocalCatalogRevision] = useState(0);
-  const [sqliteIndexing, setSqliteIndexing] = useState(false);
-  const [sqliteProgress, setSqliteProgress] = useState<SqliteIndexProgress | null>(null);
+  const [manualSqliteIndexing, setSqliteIndexing] = useState(false);
+  const [manualSqliteProgress, setSqliteProgress] = useState<SqliteIndexProgress | null>(null);
+  const [initialSqliteIndex, setInitialSqliteIndex] = useState<SqliteInitialIndexSnapshot | null>(null);
+  const initialIndexActivity = initialSqliteIndexActivity(
+    initialSqliteIndex, t("sqliteLibrary.initialIndexFailed"), t("sqliteLibrary.title"),
+  );
+  const initialIndexRunning = initialIndexActivity !== null
+    && initialIndexActivity.phase !== "failed" && initialIndexActivity.phase !== "completed";
+  const sqliteIndexing = manualSqliteIndexing || initialIndexRunning;
+  const sqliteProgress = manualSqliteIndexing || (initialIndexActivity?.phase === "completed" && manualSqliteProgress)
+    ? manualSqliteProgress : initialIndexActivity ?? manualSqliteProgress;
+  const initialIndexFailed = !manualSqliteIndexing && initialIndexActivity?.phase === "failed";
+  const initialIndexNeedsSelection = initialIndexFailed && !!initialSqliteIndex?.roots.find(
+    root => root.operationId === initialIndexActivity?.operationId && root.needsSelection,
+  );
+  const selectingInitialFolder = useRef(false);
   const [hiddenSqliteActivityId, setHiddenSqliteActivityId] = useState<string | null>(null);
   const sqliteActivityVisibilityRef = useRef<ReturnType<typeof createLibraryActivityVisibility> | null>(null);
   if (!sqliteActivityVisibilityRef.current) {
     sqliteActivityVisibilityRef.current = createLibraryActivityVisibility(setHiddenSqliteActivityId);
   }
   useEffect(() => {
+    if (sqliteProgress) sqliteActivityVisibilityRef.current?.begin(sqliteProgress.operationId);
     sqliteActivityVisibilityRef.current?.update(sqliteProgress);
   }, [sqliteProgress?.operationId, sqliteProgress?.phase]);
   useEffect(() => () => sqliteActivityVisibilityRef.current?.dispose(), []);
@@ -791,14 +816,28 @@ export function App() {
   });
   const [mpdHealth, setMpdHealth] = useState<MpdHealth>({ state: "starting" });
   const [startupPlayback, setStartupPlayback] = useState<"ready" | "restoring" | "recovery_required">("ready");
+  const [queueCachePreserved, setQueueCachePreserved] = useState(false);
+  const [queueCacheNoticeDismissed, setQueueCacheNoticeDismissed] = useState(false);
   const startupRetryRef = useRef(false);
+  // Latches when the engine first resolves; later "starting" values are transitions, not startup.
+  const [audioStartupLatched, setAudioStartupLatched] = useState(false);
   const isPlaybackAvailable = mpdHealth.state === "available";
+  if (!audioStartupLatched && audioStartupSettled(false, mpdHealth.state, !!config && !config.first_run)) {
+    setAudioStartupLatched(true); // render-phase latch: applied before this render commits
+  }
   useEffect(() => {
     if (isPlaybackAvailable) frontendStartup.mark("playback_control_available");
   }, [isPlaybackAvailable]);
   const coordinatedAudio = playbackStatus.audio_route?.coordinatedMode;
-  const audioModeTransitioning = audioModeRequest !== null || playbackStatus.audio_route?.operation === "transitioning";
+  // An output Save is an audio transition: it blocks conflicting audio requests until it settles.
+  const audioModeTransitioning = audioModeRequest !== null || configSavePhase === "other"
+    || playbackStatus.audio_route?.operation === "transitioning";
   const audioModeBusy = startupPlayback !== "ready" || audioModeTransitioning;
+  // Route recovery: with the engine unavailable (recovery_required) the output route can still be
+  // chosen from the normal controls; playback and queue edits stay fenced by their own gates.
+  // While the queue is being restored, or another transition runs, nothing may start.
+  const routeRecoveryOpen = startupPlayback === "recovery_required" && !coordinatedAudio;
+  const operationalModeBusy = startupPlayback === "restoring" || audioModeTransitioning;
   const equalizerActive = equalizerIsActive(playbackStatus.shared_dsp, playbackStatus.audio_route);
   const equalizerShared = coordinatedAudio ? equalizerActive : configuredSignalRoute(config)?.mode === "shared";
   const refreshAudioStatusRef = useRef<(() => Promise<void>) | null>(null);
@@ -1228,6 +1267,49 @@ export function App() {
     // not use LocalAlbumCatalog's MPD readiness gate or start a filesystem scan.
     localAlbumCatalog.requestRefresh();
   }, [sqliteMode, config?.first_run, config?.sources?.local, config?.local_folders]);
+
+  const initialLocalEnabled = sqliteMode && !!config && !config.first_run && sourceEnabled(config, "local");
+  useEffect(() => {
+    if (!initialLocalEnabled) {
+      setInitialSqliteIndex(null);
+      return;
+    }
+    let completedRoots = 0;
+    return observeInitialSqliteIndex(
+      receive => listen<SqliteInitialIndexSnapshot>("sqlite-library-initial-index-status", event => receive(event.payload)),
+      sqliteLibrary.initialIndexStatus,
+      snapshot => {
+        if (snapshot.sequence === 0 && snapshot.roots.length === 0) return;
+        setInitialSqliteIndex(snapshot);
+        const completed = snapshot.roots.filter(root => root.status === "complete").length;
+        if (completed > completedRoots) {
+          localAlbumCatalog.requestRefresh();
+          setLocalCatalogRevision(revision => revision + 1);
+          void refreshSqliteArtworkContext().catch(error => logError("sqlite-library.initial-index-refresh", error));
+        }
+        completedRoots = completed;
+      },
+      error => logError("sqlite-library.initial-index-status", error),
+    );
+  }, [initialLocalEnabled, refreshSqliteArtworkContext]);
+  const retryInitialIndex = async () => {
+    if (selectingInitialFolder.current || !initialIndexActivity) return;
+    selectingInitialFolder.current = true;
+    let token: string | undefined;
+    try {
+      if (initialIndexNeedsSelection) {
+        token = (await sqliteLibrary.chooseFolder())?.token;
+        if (token) await sqliteLibrary.reauthorizeInitialIndex(initialIndexActivity.operationId, token);
+      } else {
+        await sqliteLibrary.retryInitialIndex();
+      }
+    } catch (error) {
+      logError("sqlite-library.initial-index-retry", error);
+    } finally {
+      if (token) void sqliteLibrary.cancelFolderSelection(token).catch(() => {});
+      selectingInitialFolder.current = false;
+    }
+  };
 
   const refreshLegacySqliteMigrationStatus = useCallback(async () => {
     if (!sqliteMode || !config || config.first_run || !sourceEnabled(config, "local")) {
@@ -1756,6 +1838,7 @@ export function App() {
           && !acceptsAudioRouteGeneration(route.generation, audioRouteGenerationRef.current)) return;
 
         setStartupPlayback(snapshot.startup_playback ?? "ready");
+        setQueueCachePreserved(snapshot.queue_cache_notice === "preserved");
         if (!route || !Number.isSafeInteger(route.generation)) {
           audioRouteSnapshotRef.current = null;
         } else {
@@ -1837,9 +1920,73 @@ export function App() {
     return () => { disposed = true; unlisten?.(); };
   }, [refreshAudioModeConfig]);
 
+  const beginRouteSave = (audioRestartExpected: boolean): boolean => {
+    if (!beginConfigSave("other")) return false;
+    if (audioRestartExpected) invalidateStatusRequests();
+    return true;
+  };
+  const handleConfigSaved = (audioRestartExpected: boolean, warning?: string) => {
+    if (warning === "position_not_restored") setConfigSaveNotice({ kind: "warning", positionNotRestored: true });
+    if (audioRestartExpected) invalidateStatusRequests();
+    configService.getConfig().then(setConfig).catch(error => logError("settings.reload", error));
+    refreshPlexFavorites();
+  };
+
+  // Direct from any operational control (Appliance shortcut, Equalizer screen): the
+  // same consent + transactional Save as the Preferences cards, with no Preferences
+  // and no Save click. A missing endpoint asks for a present device and then continues.
+  const operationalDirectRef = useRef(false);
+  const switchDirectOperationally = async () => {
+    if (operationalDirectRef.current || operationalModeBusy || audioModeBusyRef.current || configSaveInProgressRef.current) return;
+    operationalDirectRef.current = true;
+    setAudioModeError(null);
+    try {
+      await switchToDirectOperationally({
+        getConfig: configService.getConfig,
+        getDevices: configService.getAudioDevices,
+        chooseDevice: requestDirectDevice,
+        rememberDevice: device => rememberAudioDeviceName(device.id, device.name),
+        askConsent: requestDirectVolumeChoice,
+        begin: beginRouteSave,
+        save: candidate => configService.saveConfig(candidate),
+        accepted: operation => configSaveMonitorRef.current?.accepted(operation),
+        finished: finishConfigSave,
+      }, async outcome => {
+        if (outcome.status === "confirmed") { handleConfigSaved(true, outcome.warning); return; }
+        if (outcome.status !== "failed") return; // cancelled/blocked: the previous mode is untouched
+        const diagnostic = formatConfigError(outcome.error);
+        logError("settings.save", outcome.error);
+        if (outcome.stage === "save") {
+          await configService.getConfig().then(setConfig).catch(error => logError("settings.reload-confirmed", error));
+          alert(routeSaveFailureMessage(diagnostic, t));
+        }
+      });
+    } finally {
+      operationalDirectRef.current = false;
+      void refreshAudioModeConfig();
+      void refreshAudioStatusRef.current?.();
+    }
+  };
+
   const requestAudioMode = async (mode: CoordinatedAudioMode) => {
-    if (!coordinatedAudio || audioModeBusy || audioModeBusyRef.current || configSaveInProgressRef.current
-      || coordinatedAudio.confirmed === mode) return;
+    if (mode === "direct") {
+      if (showSettings) return;
+      if (!coordinatedAudio && !routeRecoveryOpen) {
+        if (audioModeBusy || audioModeBusyRef.current || configSaveInProgressRef.current) return;
+        setAudioModeError(null);
+        setSettingsInitialPage("audio");
+        setShowSettings(true);
+        return;
+      }
+      if (coordinatedAudio?.confirmed === "direct") return;
+      await switchDirectOperationally();
+      return;
+    }
+    // Shared EQ is also a recovery destination: with the engine gone the backend coordinator
+    // proves the absence itself and refuses anything it cannot prove.
+    if ((!coordinatedAudio && !routeRecoveryOpen) || (routeRecoveryOpen ? operationalModeBusy : audioModeBusy)
+      || audioModeBusyRef.current || configSaveInProgressRef.current
+      || coordinatedAudio?.confirmed === mode) return;
     audioModeBusyRef.current = true;
     setAudioModeRequest(mode);
     setAudioModeError(null);
@@ -1849,9 +1996,10 @@ export function App() {
       logError("audio.health", error);
       setAudioModeError(audioModeFailureKey(error));
     } finally {
-      await Promise.all([refreshAudioModeConfig(), refreshAudioStatusRef.current?.()]);
-      audioModeBusyRef.current = false;
-      setAudioModeRequest(null);
+      finishAudioModeRequest(audioModeBusyRef, () => setAudioModeRequest(null), [
+        refreshAudioModeConfig,
+        () => refreshAudioStatusRef.current?.(),
+      ]);
     }
   };
 
@@ -1932,7 +2080,7 @@ export function App() {
 
       if (e.code === "Space") {
         e.preventDefault();
-        audioService.togglePlay().catch(error => logError("player.toggle", error));
+        audioService.togglePlay().catch(error => reportShortcutFailure("player.toggle", error, logError));
       } else if (e.code === "ArrowRight") {
         e.preventDefault();
         playerNavigationRequests.invalidate();
@@ -2526,8 +2674,10 @@ export function App() {
     }
   };
 
-  const awaitingAudioStartup = !bootstrapError && !config?.first_run
-    && !startupRetryRef.current && mpdHealth.state === "starting";
+  const awaitingAudioStartup = awaitingAudioStartupScreen({
+    bootstrapError, firstRun: config?.first_run, retrying: startupRetryRef.current,
+    health: mpdHealth.state, settled: audioStartupLatched,
+  });
   if (!config || mediaSource === null || awaitingAudioStartup) {
     return (
       <main className="h-screen w-screen overflow-y-auto flex items-start justify-center py-12 bg-[var(--theme-surface-base,#121212)] text-[color:var(--theme-fg-primary,#E0E0E0)]">
@@ -2554,9 +2704,21 @@ export function App() {
             setInterfaceMode(selectedMode);
             setConfig(newConfig);
             mainSectionPreference.finishSetup(newConfig);
+            if (sqliteMode && sourceEnabled(newConfig, "local") && newConfig.local_folders.length > 0) {
+              const firstFolder = newConfig.local_folders[0].split(/[\\/]/).filter(Boolean).pop();
+              setInitialSqliteIndex({
+                sequence: 0,
+                roots: [{
+                  operationId: "initial-local-pending",
+                  sourceName: firstFolder || t("sqliteLibrary.title"),
+                  status: "pending",
+                }],
+              });
+            }
           }}
         />
         <DirectVolumeChoiceDialog />
+        <DirectDeviceDialog />
       </>
     );
   }
@@ -2642,7 +2804,9 @@ export function App() {
   };
   const handleApplianceShortcut = (shortcut: ApplianceShortcutId) => {
     if (shortcut === "direct" || shortcut === "equalizer") {
-      if (!coordinatedAudio) {
+      if (routeRecoveryOpen) {
+        void requestAudioMode(shortcut);
+      } else if (!coordinatedAudio) {
         if (!configSaveInProgressRef.current) { setSettingsInitialPage("audio"); setShowSettings(true); }
       } else if (shortcut === "direct") {
         if (coordinatedAudio.confirmed !== "direct") void requestAudioMode("direct");
@@ -2758,6 +2922,9 @@ export function App() {
     sqliteSourcesLoaded,
     sqliteActivityHidden: hiddenSqliteActivityId === sqliteProgress?.operationId,
     onSqliteActivityDismiss: operationId => sqliteActivityVisibilityRef.current?.dismiss(operationId),
+    onSqliteRetryInitialIndex: initialIndexFailed ? retryInitialIndex : undefined,
+    sqliteInitialIndexRunning: initialIndexRunning,
+    sqliteInitialIndexNeedsSelection: initialIndexNeedsSelection,
     onSqliteAddFolder: addSqliteFolder,
     legacySqliteSourcesPending,
     onImportLegacySqliteSources: importLegacySqliteSources,
@@ -2934,13 +3101,13 @@ export function App() {
           <div className={nowPlayingEmbedded || playerTarget || !showManualEqualizer ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col"}
             id="equalizer-page"
             inert={nowPlayingEmbedded || playerTarget || !showManualEqualizer ? true : undefined} data-equalizer-page>
-            {equalizerActive || coordinatedAudio || audioModeRequest !== null
+            {equalizerActive || coordinatedAudio || routeRecoveryOpen || audioModeRequest !== null
               ? <EqualizerView shared={equalizerShared}
                   transitioning={audioModeTransitioning}
                   onRefreshStatus={() => void refreshAudioStatusRef.current?.()}
-                  coordinated={coordinatedAudio ? {
+                  coordinated={coordinatedAudio || routeRecoveryOpen ? {
                     active: equalizerActive,
-                    busy: audioModeBusy,
+                    busy: routeRecoveryOpen ? operationalModeBusy : audioModeBusy,
                     switchMode: () => void requestAudioMode(equalizerActive ? "direct" : "equalizer"),
                   } : undefined}
                   available={mpdHealth.state === "starting" ? null : mpdHealth.state === "available"} runtime={playbackStatus.shared_dsp}
@@ -3796,6 +3963,14 @@ export function App() {
           {t(applianceBusyNotice.key, applianceBusyNotice.values)}
         </p>
       )}
+      {queueCachePreserved && !queueCacheNoticeDismissed && (
+        <div className="flex items-center justify-between gap-3 border-t border-[color:var(--theme-border-soft,#383838)] px-4 py-2 text-xs" data-queue-cache-notice>
+          <span role="status">{t("player.queueCachePreserved")}</span>
+          <button type="button" className="rounded border px-3 py-1" onClick={() => setQueueCacheNoticeDismissed(true)}>
+            {t("player.queueCacheDismiss")}
+          </button>
+        </div>
+      )}
       {startupPlayback !== "ready" && (
         <div className="flex items-center justify-between gap-3 border-t border-[color:var(--theme-border-soft,#383838)] px-4 py-2 text-xs">
           <span role={startupPlayback === "restoring" ? "status" : "alert"}>
@@ -3975,20 +4150,11 @@ export function App() {
           onClose={() => { setShowSettings(false); setLocalFoldersDraft(null); }}
           isLibraryUpdating={playbackStatus.is_updating}
           onLibraryRescanned={() => setLocalCatalogRevision((revision) => revision + 1)}
-          onSaveStarted={(audioRestartExpected) => {
-            if (!beginConfigSave("other")) return false;
-            if (audioRestartExpected) invalidateStatusRequests();
-            return true;
-          }}
+          onSaveStarted={beginRouteSave}
           onSaveFinished={finishConfigSave}
           onSaveAccepted={(operation) => configSaveMonitorRef.current?.accepted(operation)}
           onStartLocalFoldersSave={startLocalFoldersSave}
-          onSaved={(audioRestartExpected, warning) => {
-            if (warning === "position_not_restored") setConfigSaveNotice({ kind: "warning", positionNotRestored: true });
-            if (audioRestartExpected) invalidateStatusRequests();
-            configService.getConfig().then(setConfig).catch(error => logError("settings.reload", error));
-            refreshPlexFavorites();
-          }}
+          onSaved={handleConfigSaved}
         />
       )}
 
@@ -4002,6 +4168,7 @@ export function App() {
       {updateNotice && <UpdateAvailableNotice update={updateNotice} onDismiss={dismissUpdateNotice} />}
       {showAbout && <AboutModal onClose={() => setShowAbout(false)} />}
       <DirectVolumeChoiceDialog />
+      <DirectDeviceDialog />
     </div></PersonalCollectionSelectionProvider>
   );
 }

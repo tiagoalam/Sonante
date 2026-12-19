@@ -475,6 +475,7 @@ test("actual App polling carries route evidence and clears it when a newer snaps
       localAlbumCatalog: { onMpdStatus: value => updates.push(value) },
       setMpdHealth: value => healthStates.push(value),
       setStartupPlayback: value => startupStates.push(value),
+      setQueueCachePreserved: () => {},
       setPlaybackStatus: value => { current = typeof value === "function" ? value(current) : value; values.push(current); },
       logError: (...args) => diagnostics.push(args),
       window: { setTimeout(fn, milliseconds) { assert.equal(milliseconds, 1000); timerCallbacks.push(fn); return timerCallbacks.length; }, clearTimeout() {} },

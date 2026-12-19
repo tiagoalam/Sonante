@@ -1085,6 +1085,9 @@ async fn set_route(
     shared_dsp::diagnostics::event("route.confirmation", "confirmed", None, serde_json::json!({"requested_mode": requested_mode}));
     match persist_preference_after_route(&store, &preference) {
         Ok(()) => {
+            if matches!(preference, PreferenceUpdate::SetEnabled(false)) {
+                persist_confirmed_shared_preference(app);
+            }
             let enabled = match &preference {
                 PreferenceUpdate::SetEnabled(value) => Some(*value),
                 _ => None,
@@ -1110,6 +1113,36 @@ async fn set_route(
             );
             Err(error)
         }
+    }
+}
+
+/// Shared is encoded in config.json as the absence of a coordinated preference
+/// (`coordinated_audio_mode` omitted or null). A new persisted value would make
+/// 0.8.5 refuse to load the profile, so Shared stays additive-compatible. A
+/// confirmed Shared route must therefore not leave a stale Equalizer/Direct
+/// preference behind. Returns the reconciled config only when a change is needed.
+fn reconcile_confirmed_shared_preference(config: &AppConfig) -> Option<AppConfig> {
+    if config.coordinated_audio_mode.is_none() || !crate::is_shared_output(config) {
+        return None;
+    }
+    let mut reconciled = config.clone();
+    reconciled.coordinated_audio_mode = None;
+    Some(reconciled)
+}
+
+/// Runs while the route admission guard is still held, so no Save or other
+/// route operation can interleave. A failure is benign: startup already treats
+/// an Equalizer preference with EQ disabled as superseded and never enables EQ.
+fn persist_confirmed_shared_preference(app: &AppHandle) {
+    let state = app.state::<ConfigState>();
+    let Ok(mut config) = state.0.lock() else { return };
+    let Some(reconciled) = reconcile_confirmed_shared_preference(&config) else { return };
+    match reconciled.save() {
+        Ok(()) => {
+            *config = reconciled;
+            shared_dsp::diagnostics::event("audio_mode.shared_preference", "confirmed", None, serde_json::json!({}));
+        }
+        Err(_) => shared_dsp::diagnostics::event("audio_mode.shared_preference", "error", None, serde_json::json!({"code": "AUDIO_MODE_PREFERENCE_NOT_PERSISTED"})),
     }
 }
 
@@ -1620,14 +1653,10 @@ fn target_mode_configuration(
     config.coordinated_audio_mode = Some(mode);
     let processing = match mode {
         CoordinatedAudioMode::Direct => {
-            if !crate::alsa_preflight::is_physical_address(&config.alsa_device) {
-                return Err("AUDIO_TRANSITION_DIRECT_DEVICE_NOT_SELECTED".into());
-            }
-            config.audio_output_type = "alsa".into();
-            config.direct_volume_choice = config.direct_context();
-            config.validate_direct_choice()?;
-            equalizer.set_enabled(false).map_err(|_| "EQ_PRESET_INVALID")?;
-            crate::audio_route::AudioProcessing::Off
+            // Direct is a configuration Save because selecting it must pass
+            // through the volume-consent prompt and the editable ALSA device
+            // selector. A coordinated mode IPC has neither piece of evidence.
+            return Err("AUDIO_DIRECT_REQUIRES_CONFIGURATION_SAVE".into());
         }
         CoordinatedAudioMode::Equalizer => {
             config.audio_output_type = "pipewire".into();
@@ -2076,7 +2105,22 @@ async fn coordinate_audio_mode_inner(
     {
         return Err("AUDIO_TRANSITION_CONFIG_DIVERGED".into());
     }
-    let (origin, source_pid, observation) = confirmed_mode_source(&app)?;
+    let (origin, source_pid, observation) = match confirmed_mode_source(&app) {
+        Ok(confirmed) => confirmed,
+        // Only a local request, for Shared EQ, with the absence of the engine proven by the
+        // supervisor, the FIFO, the DSP and the logical queue. Anything else keeps its error:
+        // a communication failure or an unproven identity is not an absent engine.
+        Err(error) => {
+            if mode == CoordinatedAudioMode::Equalizer && remote.is_none()
+                && collect_origin_absence_evidence(&app).proven()
+            {
+                return recover_equalizer_without_origin(
+                    app.clone(), &mut transaction, origin_config, origin_eq, expected_files,
+                ).await;
+            }
+            return Err(error);
+        }
+    };
     if let Some(request) = &remote {
         if !(request.current)() || request.revision != remote_mode_revision(
             &origin_config, &origin_eq, source_pid, observation.generation,
@@ -2224,7 +2268,7 @@ async fn coordinate_audio_mode_inner(
             app: app_worker.clone(),
             mode: mode_worker,
             remote_request: remote.is_some(),
-            origin: origin_worker,
+            origin: Some(origin_worker),
             destination: destination_worker,
             origin_config: origin_config_worker,
             target_config: target_config_worker,
@@ -2297,11 +2341,286 @@ async fn coordinate_audio_mode_inner(
     }
 }
 
+/// Direct recovery of Shared EQ while the previous engine is proven absent. Same journal,
+/// same destination start, confirmation, queue restore and persistence as a normal
+/// transition; there is no origin to capture, suspend, stop or restore.
+async fn recover_equalizer_without_origin(
+    app: AppHandle,
+    transaction: &mut config_save_operation::Transaction<'_>,
+    origin_config: AppConfig,
+    origin_eq: EqualizerConfig,
+    expected_files: crate::audio_transition_journal::ConfigurationSnapshot,
+) -> Result<(), String> {
+    require_eq_server_supported().await?;
+    if let Some(error) = runtime_diagnostic() { return Err(error.into()); }
+    let engine = crate::mpd_engine::MpdEngine::resolve_eq().map_err(|_| "EQ_MPD_RUNTIME_UNAVAILABLE")?;
+    if !engine.supports_coordinated_eq() { return Err("EQ_MPD_COORDINATED_MODE_UNSUPPORTED".into()); }
+    let (target_config, target_eq, destination) =
+        target_mode_configuration(CoordinatedAudioMode::Equalizer, &origin_config, origin_eq)?;
+    let target_preset = target_eq.preset(&target_eq.active_preset).map_err(|_| "EQ_PRESET_INVALID")?;
+    validate_eq_activation_preset(&target_preset).map_err(|error| match error {
+        EqActivationPresetError::Invalid => "EQ_PRESET_INVALID",
+        EqActivationPresetError::UnsafeHeadroom => "EQ_UNSAFE_HEADROOM",
+    })?;
+    // Intentional silence is carried into the new engine; if it cannot be read the
+    // request is refused rather than assumed audible.
+    let source_muted = if crate::is_shared_output(&origin_config) {
+        let value = crate::shared_volume::read_pipewire_volume()?;
+        value.muted || value.value == 0
+    } else {
+        origin_config.direct_muted
+    };
+    let transactions = app.state::<ConfigTransactionState>();
+    let generation = transaction.begin_audio_transition(
+        destination.clone(), config_save_operation::AudioTransitionKind::Equalizer,
+    )?;
+    let route = transactions.operations.audio_transition_handle(generation);
+    let plex = app.state::<PlexState>().0.lock().map_err(|_| "EQ_QUEUE_UNAVAILABLE")?.clone();
+    let sqlite_library = app.state::<SqliteLibraryState>().clone();
+    let roots = origin_config.local_folders.clone();
+    let resolved = match resolve_device_switch_queue(
+        &app.state::<AudioState>().0, &plex, Some(&sqlite_library), &roots,
+    ).await {
+        Ok(resolved) => resolved,
+        Err(error) => { route.fail(); return Err(error); }
+    };
+    let watch = app.state::<AudioState>().0.lock()
+        .map_err(|_| "EQ_AUDIO_UNAVAILABLE")?.watch_eq_transition();
+    let playback = audio::AudioTransitionPlayback::new(
+        resolved, audio::TransitionPlaybackContract::ConfigurationSave, Some(watch),
+    );
+    let app_worker = app.clone();
+    let route_worker = route.clone();
+    let worker = tauri::async_runtime::spawn_blocking(move || {
+        let transactions = app_worker.state::<ConfigTransactionState>();
+        let Some(_restart) = transactions.try_begin_restart() else {
+            let failure = coordinated_flow_error("audio_mode.restart_admission", "AUDIO_TRANSITION_CANCELLED".into());
+            return (CoordinatedFlowOutcome::FailedBeforeMutation, Some(failure), None, playback);
+        };
+        let driver = CoordinatedAudioModeDriver {
+            app: app_worker.clone(),
+            mode: CoordinatedAudioMode::Equalizer,
+            remote_request: false,
+            origin: None,
+            destination,
+            origin_config,
+            target_config,
+            origin_preset: None,
+            target_preset: Some(target_preset),
+            target_eq,
+            expected_files,
+            source_muted,
+            route: route_worker,
+            playback,
+            origin_identity: None,
+            destination_identity: None,
+            journal: None,
+            analyzer_capture: None,
+            route_changed: false,
+            playback_suspended: false,
+            resume_attempted: false,
+        };
+        let mut flow = AbsentOriginFlow::new(driver);
+        let (outcome, error) = execute_coordinated_flow(&mut flow);
+        let mut driver = flow.effects;
+        (outcome, error, driver.analyzer_capture.take(), driver.playback)
+    }).await;
+    let (outcome, error, capture, mut playback) = match worker {
+        Ok(result) => result,
+        Err(_) => {
+            transaction.mark_audio_transition_uncertain();
+            return Err("AUDIO_TRANSITION_WORKER_INTERRUPTED".into());
+        }
+    };
+    match outcome {
+        CoordinatedFlowOutcome::DestinationConfirmed => {
+            app.state::<Arc<crate::direct_playback::Gate>>().set_eq_restore_required(false);
+            transaction.confirm_audio_transition();
+            playback.release_queue_after_confirmed_state();
+            drop(playback);
+            resume_mode_analyzer(app.clone(), capture);
+            Ok(())
+        }
+        CoordinatedFlowOutcome::Uncertain => {
+            app.state::<Arc<crate::direct_playback::Gate>>().set_eq_restore_required(true);
+            playback.mark_resources_mutating();
+            transaction.mark_audio_transition_uncertain();
+            Err(error.map(|failure| failure.error).unwrap_or_else(|| "AUDIO_TRANSITION_FAILED".into()))
+        }
+        CoordinatedFlowOutcome::OriginRestored | CoordinatedFlowOutcome::FailedBeforeMutation => {
+            // Safe end state: files rolled back, no engine, queue recoverable again.
+            if outcome == CoordinatedFlowOutcome::OriginRestored {
+                transaction.fail_audio_transition_after_rollback();
+            } else {
+                route.fail();
+            }
+            playback.release_queue_after_confirmed_state();
+            drop(playback);
+            crate::declare_engine_absence_if_confirmed(&app);
+            resume_mode_analyzer(app.clone(), capture);
+            Err(error.map(|failure| failure.error).unwrap_or_else(|| "AUDIO_TRANSITION_FAILED".into()))
+        }
+    }
+}
+
+/// Evidence that the engine being left is gone, as opposed to merely not answering.
+/// A failed observation (lock, communication, identity) is never absence: only the
+/// supervisor owning no process at all, no FIFO in use, an idle DSP and a logical
+/// queue that is coherent and declared recoverable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OriginAbsenceEvidence {
+    process_absent: bool,
+    eq_pipe_free: bool,
+    dsp_idle: bool,
+    queue_recoverable: bool,
+}
+
+impl OriginAbsenceEvidence {
+    fn proven(&self) -> bool {
+        self.engine_gone() && self.queue_recoverable
+    }
+
+    /// The engine facts alone; after a rollback the queue state is settled by the caller
+    /// once its reservation is released.
+    fn engine_gone(&self) -> bool {
+        self.process_absent && self.eq_pipe_free && self.dsp_idle
+    }
+}
+
+fn collect_origin_absence_evidence(app: &AppHandle) -> OriginAbsenceEvidence {
+    let process_absent = crate::supervisor_confirms_engine_absent(app);
+    let eq_pipe_free = app.state::<SupervisorState>().0.lock()
+        .map(|supervisor| supervisor.shared_eq_pipe().is_none() && !supervisor.process_may_use_shared_eq_pipe())
+        .unwrap_or(false);
+    let dsp_idle = matches!(
+        app.state::<shared_dsp::State>().snapshot().phase,
+        shared_dsp::Phase::Off | shared_dsp::Phase::Error
+    );
+    crate::declare_engine_absence_if_confirmed(app);
+    let queue_recoverable = app.state::<AudioState>().0.lock()
+        .map(|audio| audio.engine_unavailable())
+        .unwrap_or(false);
+    OriginAbsenceEvidence { process_absent, eq_pipe_free, dsp_idle, queue_recoverable }
+}
+
+/// The effects a recovery needs from the real driver. Policy (what is skipped, what is
+/// never done, what rollback means) lives in `AbsentOriginFlow` and is tested with fakes.
+pub(crate) trait AbsentOriginEffects {
+    fn capture_logical_playback(&mut self) -> Result<(), String>;
+    fn verify_origin_absent(&mut self) -> Result<(), String>;
+    fn confirm_engine_unavailable(&mut self) -> Result<(), String>;
+    fn begin_pending(&mut self) -> Result<(), String>;
+    fn start_destination(&mut self) -> Result<(), String>;
+    fn confirm_destination(&mut self) -> Result<(), String>;
+    fn restore_destination_paused(&mut self) -> Result<(), String>;
+    fn persist_targets(&mut self) -> Result<(), String>;
+    fn finish_pending(&mut self) -> Result<(), String>;
+    fn stop_partial_destination(&mut self) -> Result<(), String>;
+    fn preserve_pending_for_recovery(&mut self) -> Result<(), String>;
+    fn rollback_configuration(&mut self) -> Result<(), String>;
+}
+
+/// Recovery with a proven-absent origin, expressed over the existing flow contract:
+/// nothing is captured from or suspended in an engine that does not exist, nothing
+/// is ever resumed, and a failed attempt is not "restored" to a route that cannot be
+/// proven. It returns to the safe unavailable state with the files rolled back.
+struct AbsentOriginFlow<E: AbsentOriginEffects> {
+    effects: E,
+    route_changed: bool,
+}
+
+/// Test entry point: run the recovery policy over caller-provided effects and report the
+/// outcome by name, so integration tests outside this module need no private types.
+#[cfg(test)]
+pub(crate) fn run_absent_origin_flow(effects: impl AbsentOriginEffects) -> (&'static str, Option<String>) {
+    let mut flow = AbsentOriginFlow::new(effects);
+    let (outcome, error) = execute_coordinated_flow(&mut flow);
+    let name = match outcome {
+        CoordinatedFlowOutcome::DestinationConfirmed => "confirmed",
+        CoordinatedFlowOutcome::OriginRestored => "rolled_back",
+        CoordinatedFlowOutcome::FailedBeforeMutation => "failed_before_mutation",
+        CoordinatedFlowOutcome::Uncertain => "uncertain",
+    };
+    (name, error.map(|failure| failure.error))
+}
+
+impl<E: AbsentOriginEffects> AbsentOriginFlow<E> {
+    fn new(effects: E) -> Self { Self { effects, route_changed: false } }
+}
+
+impl<E: AbsentOriginEffects> CoordinatedFlowDriver for AbsentOriginFlow<E> {
+    fn capture_playback(&mut self) -> Result<(), String> { self.effects.capture_logical_playback() }
+    fn begin_pending(&mut self) -> Result<(), String> { self.effects.begin_pending() }
+    fn suspend_playback(&mut self) -> Result<(), String> { Ok(()) }
+    fn stop_origin(&mut self) -> Result<(), String> { self.effects.verify_origin_absent() }
+    fn start_destination(&mut self) -> Result<(), String> {
+        self.route_changed = true; // start may take effect before returning an error
+        self.effects.start_destination()
+    }
+    fn confirm_destination(&mut self) -> Result<(), String> { self.effects.confirm_destination() }
+    fn restore_destination_paused(&mut self) -> Result<(), String> { self.effects.restore_destination_paused() }
+    fn persist_targets(&mut self) -> Result<(), String> { self.effects.persist_targets() }
+    fn should_resume(&self) -> bool { false }
+    fn resume_if_playing(&mut self) -> Result<(), String> { Ok(()) }
+    fn finish_pending(&mut self) -> Result<(), String> { self.effects.finish_pending() }
+    fn route_may_have_changed(&self) -> bool { self.route_changed }
+    fn playback_was_suspended(&self) -> bool { false }
+    fn resume_was_attempted(&self) -> bool { false }
+    fn pause_after_failed_resume(&mut self) -> Result<(), String> { Ok(()) }
+    fn stop_partial_destination(&mut self) -> Result<(), String> { self.effects.stop_partial_destination() }
+    fn preserve_pending_for_recovery(&mut self) -> Result<(), String> { self.effects.preserve_pending_for_recovery() }
+    fn rollback_configuration(&mut self) -> Result<(), String> { self.effects.rollback_configuration() }
+    // There is no origin route to restore. The safe end state is "engine unavailable",
+    // confirmed by proving again that nothing owns the engine.
+    fn restore_origin(&mut self) -> Result<(), String> { Ok(()) }
+    fn restore_origin_paused(&mut self) -> Result<(), String> { Ok(()) }
+    fn confirm_origin(&mut self) -> Result<(), String> { self.effects.confirm_engine_unavailable() }
+}
+
+impl AbsentOriginEffects for CoordinatedAudioModeDriver {
+    fn capture_logical_playback(&mut self) -> Result<(), String> {
+        self.check_current()?;
+        let audio_state = self.app.state::<AudioState>();
+        let mut audio = audio_state.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+        // Logical cursor and queue only: no query reaches the absent engine.
+        if let Err(error) = self.playback.capture(&mut audio) { return Err(error.cause); }
+        drop(audio);
+        self.capture_analyzer()?;
+        self.check_current()
+    }
+
+    fn verify_origin_absent(&mut self) -> Result<(), String> {
+        self.check_current()?;
+        if !collect_origin_absence_evidence(&self.app).proven() {
+            return Err("AUDIO_RECOVERY_ORIGIN_NOT_PROVEN_ABSENT".into());
+        }
+        Ok(())
+    }
+
+    fn confirm_engine_unavailable(&mut self) -> Result<(), String> {
+        if !collect_origin_absence_evidence(&self.app).engine_gone() {
+            return Err("AUDIO_RECOVERY_ENGINE_STATE_UNCONFIRMED".into());
+        }
+        Ok(())
+    }
+
+    fn begin_pending(&mut self) -> Result<(), String> { CoordinatedFlowDriver::begin_pending(self) }
+    fn start_destination(&mut self) -> Result<(), String> { CoordinatedFlowDriver::start_destination(self) }
+    fn confirm_destination(&mut self) -> Result<(), String> { CoordinatedFlowDriver::confirm_destination(self) }
+    fn restore_destination_paused(&mut self) -> Result<(), String> { CoordinatedFlowDriver::restore_destination_paused(self) }
+    fn persist_targets(&mut self) -> Result<(), String> { CoordinatedFlowDriver::persist_targets(self) }
+    fn finish_pending(&mut self) -> Result<(), String> { CoordinatedFlowDriver::finish_pending(self) }
+    fn stop_partial_destination(&mut self) -> Result<(), String> { CoordinatedFlowDriver::stop_partial_destination(self) }
+    fn preserve_pending_for_recovery(&mut self) -> Result<(), String> { CoordinatedFlowDriver::preserve_pending_for_recovery(self) }
+    fn rollback_configuration(&mut self) -> Result<(), String> { CoordinatedFlowDriver::rollback_configuration(self) }
+}
+
 struct CoordinatedAudioModeDriver {
     remote_request: bool,
     app: AppHandle,
     mode: CoordinatedAudioMode,
-    origin: crate::audio_route::AudioRoute,
+    /// None only for a recovery whose origin engine is proven absent: no origin is fabricated.
+    origin: Option<crate::audio_route::AudioRoute>,
     destination: crate::audio_route::AudioRoute,
     origin_config: AppConfig,
     target_config: AppConfig,
@@ -2322,6 +2641,10 @@ struct CoordinatedAudioModeDriver {
 }
 
 impl CoordinatedAudioModeDriver {
+    fn origin_is_exclusive(&self) -> bool {
+        self.origin.as_ref().is_some_and(|origin| origin.access == crate::audio_route::AudioAccess::Exclusive)
+    }
+
     fn check_current(&self) -> Result<(), String> {
         let tx = self.app.state::<ConfigTransactionState>();
         if tx.shutdown_requested() { return Err("AUDIO_TRANSITION_CANCELLED".into()); }
@@ -2392,11 +2715,12 @@ impl CoordinatedAudioModeDriver {
             admitted.commit().map_err(|error| error.to_string())
         }).map_err(|failure| failure.error)?;
         coordinated_flow_step("audio_mode.eq_route_confirm", || {
-            self.confirm_route(if config == &self.target_config {
+            let expected = if config == &self.target_config {
                 &self.destination
             } else {
-                &self.origin
-            })
+                self.origin.as_ref().ok_or("AUDIO_TRANSITION_ORIGIN_ABSENT")?
+            };
+            self.confirm_route(expected)
         }).map_err(|failure| failure.error)
     }
 
@@ -2420,7 +2744,8 @@ impl CoordinatedAudioModeDriver {
     fn current_status_and_input(&self) -> Result<audio::PlaybackStatus, String> {
         self.check_current()?;
         let (route, pid, observation) = confirmed_mode_source(&self.app)?;
-        if route != self.origin { return Err("AUDIO_TRANSITION_SOURCE_CHANGED".into()); }
+        let origin = self.origin.as_ref().ok_or("AUDIO_TRANSITION_ORIGIN_ABSENT")?;
+        if &route != origin { return Err("AUDIO_TRANSITION_SOURCE_CHANGED".into()); }
         if self.origin_preset.is_some()
             && self.app.state::<shared_dsp::State>().snapshot().applied != self.origin_preset
         {
@@ -2445,7 +2770,7 @@ impl CoordinatedAudioModeDriver {
         let socket = audio.local_album_socket_path();
         drop(audio);
         if self.destination.processing == crate::audio_route::AudioProcessing::Equalizer
-            && self.origin.processing != crate::audio_route::AudioProcessing::Equalizer
+            && origin.processing != crate::audio_route::AudioProcessing::Equalizer
             && status.current_media.is_some()
         {
             let transport = crate::signal_processing::read_output_transport(std::path::Path::new(&socket), pid);
@@ -2512,9 +2837,15 @@ impl CoordinatedFlowDriver for CoordinatedAudioModeDriver {
             CoordinatedAudioMode::Direct => crate::audio_transition_journal::AudioModeTarget::Direct,
             CoordinatedAudioMode::Equalizer => crate::audio_transition_journal::AudioModeTarget::Equalizer,
         };
-        self.journal = Some(crate::audio_transition_journal::AudioTransitionJournal::begin_expected(
-            self.route.generation(), target, &self.expected_files, &config_bytes, &equalizer_bytes,
-        )?);
+        self.journal = Some(if self.origin.is_none() {
+            crate::audio_transition_journal::AudioTransitionJournal::begin_expected_absent_origin(
+                self.route.generation(), target, &self.expected_files, &config_bytes, &equalizer_bytes,
+            )?
+        } else {
+            crate::audio_transition_journal::AudioTransitionJournal::begin_expected(
+                self.route.generation(), target, &self.expected_files, &config_bytes, &equalizer_bytes,
+            )?
+        });
         Ok(())
     }
 
@@ -2600,7 +2931,7 @@ impl CoordinatedFlowDriver for CoordinatedAudioModeDriver {
         self.check_current()?;
         self.route_changed = true; // start/stop may take effect before returning an error.
         self.stop_supervisor_and_dsp()?;
-        let release_identity = if self.origin.access == crate::audio_route::AudioAccess::Exclusive {
+        let release_identity = if self.origin_is_exclusive() {
             self.origin_identity.as_ref()
         } else {
             self.destination_identity.as_ref()
@@ -2701,7 +3032,7 @@ impl CoordinatedFlowDriver for CoordinatedAudioModeDriver {
         self.stop_supervisor_and_dsp()?;
         let identity = if self.destination.access == crate::audio_route::AudioAccess::Exclusive {
             self.destination_identity.as_ref()
-        } else if self.origin.access == crate::audio_route::AudioAccess::Exclusive {
+        } else if self.origin_is_exclusive() {
             self.origin_identity.as_ref()
         } else {
             None
@@ -2726,7 +3057,8 @@ impl CoordinatedFlowDriver for CoordinatedAudioModeDriver {
 
     fn restore_origin(&mut self) -> Result<(), String> {
         self.check_current()?;
-        match self.origin.access {
+        let origin = self.origin.clone().ok_or("AUDIO_TRANSITION_ORIGIN_ABSENT")?;
+        match origin.access {
             crate::audio_route::AudioAccess::Exclusive => {
                 self.wait_for_released_direct_device(self.origin_identity.as_ref())?;
                 self.app.state::<Arc<direct_playback::Gate>>().commit_choice(&self.origin_config);
@@ -2735,7 +3067,7 @@ impl CoordinatedFlowDriver for CoordinatedAudioModeDriver {
                     .start(&self.origin_config)?;
             }
             crate::audio_route::AudioAccess::Shared
-                if self.origin.processing == crate::audio_route::AudioProcessing::Equalizer =>
+                if origin.processing == crate::audio_route::AudioProcessing::Equalizer =>
             {
                 self.start_eq_pipeline(&self.origin_config, self.origin_preset.as_ref().ok_or("EQ_PRESET_INVALID")?)?;
             }
@@ -2745,8 +3077,8 @@ impl CoordinatedFlowDriver for CoordinatedAudioModeDriver {
                     .start_shared_eq_output(&self.origin_config, None, false)?;
             }
         }
-        self.confirm_route(&self.origin)?;
-        self.preserve_mute_on_route(&self.origin)
+        self.confirm_route(&origin)?;
+        self.preserve_mute_on_route(&origin)
     }
 
     fn restore_origin_paused(&mut self) -> Result<(), String> {
@@ -2759,7 +3091,7 @@ impl CoordinatedFlowDriver for CoordinatedAudioModeDriver {
     }
 
     fn confirm_origin(&mut self) -> Result<(), String> {
-        self.confirm_route(&self.origin)
+        self.confirm_route(self.origin.as_ref().ok_or("AUDIO_TRANSITION_ORIGIN_ABSENT")?)
     }
 }
 
@@ -3365,20 +3697,12 @@ mod tests {
         origin_eq.active_preset = PresetRef::User { id: saved_preset.id.clone() };
         origin_eq.user_presets.push(saved_preset);
 
-        let (direct, direct_eq, direct_route) = target_mode_configuration(
-            CoordinatedAudioMode::Direct, &source, origin_eq.clone(),
-        ).unwrap();
-        assert_eq!(direct.audio_output_type, "alsa");
-        assert_eq!(direct.coordinated_audio_mode, Some(CoordinatedAudioMode::Direct));
-        assert_eq!(direct.dsd_to_pcm_authorized, Some(true));
-        assert_eq!(direct.direct_volume_choice, direct.direct_context());
-        assert_eq!(direct_route.access, crate::audio_route::AudioAccess::Exclusive);
-        assert_eq!(direct_route.processing, crate::audio_route::AudioProcessing::Off);
-        assert_eq!(current_mode(&direct_route), Some(CoordinatedAudioMode::Direct));
-        assert!(!direct_eq.enabled);
-        assert_eq!(direct_eq.active_preset, origin_eq.active_preset);
-        assert_eq!(direct_eq.user_presets, origin_eq.user_presets);
-        assert_eq!(direct_eq.equipment_profiles, origin_eq.equipment_profiles);
+        assert_eq!(
+            target_mode_configuration(CoordinatedAudioMode::Direct, &source, origin_eq.clone())
+                .unwrap_err(),
+            "AUDIO_DIRECT_REQUIRES_CONFIGURATION_SAVE",
+            "coordinated transitions must not grant Direct volume consent implicitly"
+        );
 
         let (shared, eq, eq_route) = target_mode_configuration(
             CoordinatedAudioMode::Equalizer, &source, origin_eq.clone(),
@@ -3428,6 +3752,134 @@ mod tests {
         assert!(!coordinated_startup_preference_matches(CoordinatedAudioMode::Equalizer, &config, false));
         config.audio_output_type = "alsa".into();
         assert!(!coordinated_startup_preference_matches(CoordinatedAudioMode::Equalizer, &config, true));
+    }
+
+    #[test]
+    fn confirmed_shared_bypass_clears_the_stale_coordinated_preference_only() {
+        let mut config = AppConfig::default();
+        config.first_run = false;
+        config.audio_output_type = "pipewire".into();
+        config.alsa_device = "hw:CARD=Gone,DEV=0".into();
+        // Contradiction found on the Orange Pi: Equalizer persisted, EQ off, MPD Shared.
+        config.coordinated_audio_mode = Some(CoordinatedAudioMode::Equalizer);
+        let reconciled = reconcile_confirmed_shared_preference(&config).unwrap();
+        assert_eq!(reconciled.coordinated_audio_mode, None);
+        assert_eq!(reconciled.alsa_device, config.alsa_device, "the previous Direct endpoint is kept, never replaced");
+        assert_eq!(reconciled.audio_output_type, "pipewire");
+        assert!(!coordinated_startup_preference_matches(CoordinatedAudioMode::Equalizer, &config, false));
+        // Legacy 0.8.5 encodings of Shared are already canonical.
+        assert!(reconcile_confirmed_shared_preference(&reconciled).is_none());
+        // Never reconcile a Direct profile as if it were Shared.
+        config.audio_output_type = "alsa".into();
+        config.coordinated_audio_mode = Some(CoordinatedAudioMode::Direct);
+        assert!(reconcile_confirmed_shared_preference(&config).is_none());
+    }
+
+    // --- AUDIO-RELIABILITY-04B2: recovery with a proven-absent origin ---
+
+    #[derive(Default)]
+    struct FakeEffects {
+        events: Vec<&'static str>,
+        fail_at: Option<&'static str>,
+        fail_rollback_at: Option<&'static str>,
+    }
+
+    impl FakeEffects {
+        fn step(&mut self, name: &'static str) -> Result<(), String> {
+            self.events.push(name);
+            if self.fail_at == Some(name) || self.fail_rollback_at == Some(name) { Err(format!("injected {name}")) } else { Ok(()) }
+        }
+    }
+
+    impl AbsentOriginEffects for FakeEffects {
+        fn capture_logical_playback(&mut self) -> Result<(), String> { self.step("capture_logical") }
+        fn verify_origin_absent(&mut self) -> Result<(), String> { self.step("verify_absent") }
+        fn confirm_engine_unavailable(&mut self) -> Result<(), String> { self.step("confirm_unavailable") }
+        fn begin_pending(&mut self) -> Result<(), String> { self.step("pending") }
+        fn start_destination(&mut self) -> Result<(), String> { self.step("start_destination") }
+        fn confirm_destination(&mut self) -> Result<(), String> { self.step("confirm_destination") }
+        fn restore_destination_paused(&mut self) -> Result<(), String> { self.step("restore_queue") }
+        fn persist_targets(&mut self) -> Result<(), String> { self.step("persist") }
+        fn finish_pending(&mut self) -> Result<(), String> { self.step("finish") }
+        fn stop_partial_destination(&mut self) -> Result<(), String> { self.step("stop_destination") }
+        fn preserve_pending_for_recovery(&mut self) -> Result<(), String> { self.step("preserve_pending") }
+        fn rollback_configuration(&mut self) -> Result<(), String> { self.step("rollback_config") }
+    }
+
+    fn run_absent(effects: FakeEffects) -> (CoordinatedFlowOutcome, Option<CoordinatedFlowFailure>, Vec<&'static str>) {
+        let mut flow = AbsentOriginFlow::new(effects);
+        let (outcome, error) = execute_coordinated_flow(&mut flow);
+        (outcome, error, flow.effects.events)
+    }
+
+    #[test]
+    fn absence_requires_every_proof_and_a_failed_observation_is_never_one() {
+        let proven = OriginAbsenceEvidence { process_absent: true, eq_pipe_free: true, dsp_idle: true, queue_recoverable: true };
+        assert!(proven.proven());
+        for broken in 0..4 {
+            let mut e = proven;
+            match broken { 0 => e.process_absent = false, 1 => e.eq_pipe_free = false, 2 => e.dsp_idle = false, _ => e.queue_recoverable = false }
+            assert!(!e.proven(), "missing proof {broken}");
+        }
+        // The queue is settled by the caller after a rollback: only engine facts are asked then.
+        let mut e = proven; e.queue_recoverable = false;
+        assert!(e.engine_gone());
+    }
+
+    #[test]
+    fn a_recovery_runs_the_destination_steps_only_and_never_touches_an_origin_or_playback() {
+        let (outcome, error, events) = run_absent(FakeEffects::default());
+        assert_eq!(outcome, CoordinatedFlowOutcome::DestinationConfirmed);
+        assert!(error.is_none());
+        assert_eq!(events, ["capture_logical", "pending", "verify_absent", "start_destination", "confirm_destination", "restore_queue", "persist", "finish"]);
+        // Nothing is resumed (no autoplay) and nothing is "restored" on success.
+        let flow = AbsentOriginFlow::new(FakeEffects::default());
+        assert!(!flow.should_resume() && !flow.playback_was_suspended() && !flow.resume_was_attempted());
+    }
+
+    #[test]
+    fn every_failure_rolls_the_files_back_to_a_confirmed_unavailable_state_without_restoring_an_origin() {
+        // MPD start, CamillaDSP start and confirmation all fail inside the destination start/confirm.
+        for failing in ["start_destination", "confirm_destination", "restore_queue", "persist", "finish"] {
+            let (outcome, error, events) = run_absent(FakeEffects { fail_at: Some(failing), ..Default::default() });
+            assert_eq!(outcome, CoordinatedFlowOutcome::OriginRestored, "{failing}");
+            assert!(error.is_some());
+            let tail: Vec<_> = events.iter().skip_while(|e| **e != failing).skip(1).collect();
+            assert_eq!(tail, [&"stop_destination", &"rollback_config", &"confirm_unavailable"], "{failing}");
+            assert!(!events.contains(&"verify_absent") || events.iter().position(|e| *e == "verify_absent") < events.iter().position(|e| *e == failing));
+        }
+    }
+
+    #[test]
+    fn a_failure_before_any_engine_is_started_changes_nothing_and_skips_the_destination_rollback() {
+        for failing in ["capture_logical", "pending", "verify_absent"] {
+            let (outcome, _, events) = run_absent(FakeEffects { fail_at: Some(failing), ..Default::default() });
+            assert_eq!(outcome, CoordinatedFlowOutcome::FailedBeforeMutation, "{failing}");
+            assert!(!events.contains(&"start_destination") && !events.contains(&"stop_destination"), "{failing}");
+        }
+        // A nothing-started failure after the journal still rolls the files back.
+        let (_, _, events) = run_absent(FakeEffects { fail_at: Some("verify_absent"), ..Default::default() });
+        assert!(events.contains(&"rollback_config"));
+    }
+
+    #[test]
+    fn a_destination_that_cannot_be_stopped_or_a_failed_rollback_is_uncertain_not_restored() {
+        let (outcome, _, events) = run_absent(FakeEffects { fail_at: Some("persist"), fail_rollback_at: Some("stop_destination"), ..Default::default() });
+        assert_eq!(outcome, CoordinatedFlowOutcome::Uncertain);
+        assert!(events.contains(&"preserve_pending"), "the journal stays pending for the startup recovery");
+        assert!(!events.contains(&"rollback_config"));
+        let (outcome, _, _) = run_absent(FakeEffects { fail_at: Some("persist"), fail_rollback_at: Some("rollback_config"), ..Default::default() });
+        assert_eq!(outcome, CoordinatedFlowOutcome::Uncertain);
+        let (outcome, _, _) = run_absent(FakeEffects { fail_at: Some("persist"), fail_rollback_at: Some("confirm_unavailable"), ..Default::default() });
+        assert_eq!(outcome, CoordinatedFlowOutcome::Uncertain, "an unavailable state that cannot be confirmed is not declared safe");
+    }
+
+    #[test]
+    fn a_repeated_attempt_after_a_failure_starts_from_the_same_clean_sequence() {
+        let first = run_absent(FakeEffects { fail_at: Some("start_destination"), ..Default::default() });
+        assert_eq!(first.0, CoordinatedFlowOutcome::OriginRestored);
+        let second = run_absent(FakeEffects::default());
+        assert_eq!(second.0, CoordinatedFlowOutcome::DestinationConfirmed);
     }
 
     struct FakeCoordinatedFlow {

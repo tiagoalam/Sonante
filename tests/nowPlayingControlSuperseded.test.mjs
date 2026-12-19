@@ -94,7 +94,8 @@ test("superseded controls stay silent and older completions cannot overwrite the
   older.resolve();
   await flush();
 
-  assert.deepEqual(host.writes, [true], "the older success must not clear the newer failure");
+  // The control failure state holds its kind ("failed" here), not a boolean.
+  assert.deepEqual(host.writes, ["failed"], "the older success must not clear the newer failure");
   assert.equal(host.errors.length, 1);
   assert.equal(host.errors[0][0], "now-playing.control");
 

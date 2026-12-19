@@ -1,5 +1,5 @@
 import React from "react";
-import { Database, X } from "lucide-react";
+import { Database, FolderOpen, RotateCw, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { SqliteIndexProgress } from "../services/sqliteLibrary";
 
@@ -7,9 +7,11 @@ type Props = {
   activity: SqliteIndexProgress | null;
   hidden?: boolean;
   onDismiss?: (operationId: string) => void;
+  onRetry?: () => void;
+  retryNeedsFolder?: boolean;
 };
 
-export const LibraryActivityPanel: React.FC<Props> = ({ activity, hidden = false, onDismiss }) => {
+export const LibraryActivityPanel: React.FC<Props> = ({ activity, hidden = false, onDismiss, onRetry, retryNeedsFolder }) => {
   const { t } = useTranslation();
   if (!activity || hidden) return null;
 
@@ -30,8 +32,12 @@ export const LibraryActivityPanel: React.FC<Props> = ({ activity, hidden = false
     ? "sqliteLibrary.activity.filesExamined" : "sqliteLibrary.activity.filesProcessed");
   const phaseLabel = t(`sqliteLibrary.activity.phase.${activity.phase}`);
   const operationLabel = t(`sqliteLibrary.activity.operation.${activity.operation}`);
-  const stateLabel = t(failed ? "sqliteLibrary.activity.state.failed" : complete
+  const stateLabel = t(activity.phase === "pending" ? "sqliteLibrary.activity.state.pending" : failed ? "sqliteLibrary.activity.state.failed" : complete
     ? "sqliteLibrary.activity.state.completed" : "sqliteLibrary.activity.state.running");
+
+  const retryLabel = t(retryNeedsFolder ? "sqliteLibrary.activity.reselectFolder" : "sqliteLibrary.activity.retry");
+  const retryIcon = retryNeedsFolder ? <FolderOpen size={13} /> : <RotateCw size={13} />;
+  const failureMessage = retryNeedsFolder ? t("sqliteLibrary.initialIndexReselect") : activity.errorMessage;
 
   return <section aria-labelledby="sqlite-library-activity-title" data-library-activity={activity.phase}
     className="flex h-full min-h-0 min-w-0 flex-col justify-center overflow-hidden rounded-lg border border-[color:var(--theme-border-soft,#303030)] bg-[var(--theme-surface-panel,#181818)] px-2 py-1 sm:px-2.5">
@@ -49,16 +55,20 @@ export const LibraryActivityPanel: React.FC<Props> = ({ activity, hidden = false
           : "bg-[color:var(--theme-surface-raised,#242424)] text-[color:var(--theme-fg-accent,#E5A00D)]"}`}>
         {stateLabel}
       </span>
-      {(complete || failed) && <button type="button" onClick={() => onDismiss?.(activity.operationId)} aria-label={t("sqliteLibrary.activity.dismiss")}
+      {failed && onRetry ? <button type="button" onClick={onRetry} aria-label={retryLabel}
+        title={retryLabel}
+        className="shrink-0 rounded p-0.5 text-[color:var(--theme-fg-muted,#888888)] hover:bg-[var(--theme-surface-hover,#2A2A2A)] hover:text-[color:var(--theme-fg-primary,#ffffff)]">
+        {retryIcon}
+      </button> : (complete || failed) && <button type="button" onClick={() => onDismiss?.(activity.operationId)} aria-label={t("sqliteLibrary.activity.dismiss")}
         className="shrink-0 rounded p-0.5 text-[color:var(--theme-fg-muted,#999999)] hover:bg-[var(--theme-surface-hover,#292929)]">
         <X size={13} />
       </button>}
     </header>
 
     <div className="mt-0.5 flex min-h-0 min-w-0 items-center gap-2 text-[9px] leading-3 text-[color:var(--theme-fg-secondary,#aaaaaa)] sm:text-[10px]">
-      <p title={failed ? activity.errorMessage : `${operationLabel} · ${phaseLabel}`}
+      <p title={failed ? failureMessage : `${operationLabel} · ${phaseLabel}`}
         className={`min-w-0 flex-1 truncate whitespace-nowrap ${failed ? "text-[color:var(--theme-fg-error,#f87171)]" : ""}`}>
-        {failed ? activity.errorMessage : complete && activity.resultSummary
+        {failed ? failureMessage : complete && activity.resultSummary
           ? t(`sqliteLibrary.activity.${activity.resultSummary}`, { tracks: activity.removedTrackCount ?? 0 }) : `${operationLabel} · ${phaseLabel}`}
       </p>
       <div className="flex max-w-[64%] shrink-0 items-center gap-1 whitespace-nowrap overflow-hidden text-ellipsis tabular-nums sm:gap-1.5">

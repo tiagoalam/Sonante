@@ -131,6 +131,13 @@ jobs:
           # No source or packaging script changes are allowed for that build.
           if [[ "$TARGET" == rpm-x86_64 && "$BUILD_RUN" == 48763720067 && "$source" == c0b1969ec6e29ee64532e44037383229d0a9095f ]]; then
             git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.2/redistribution.json' ':(exclude).github/workflows/distribution-candidates.yml'
+          elif [[ "$source" == cafed90470c14224085f95d0686ec9b514e7cfc3 && "$BUILD_RUN" =~ ^(50195223266|50195262011|50195288077|50195313080)$ ]]; then
+            git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.5/redistribution.json' ':(exclude)packaging/distribution-0.8.5/deb-runtime-preinst' ':(exclude).github/workflows/distribution-candidates.yml'
+          # 0.8.6: source commit and the four phase-A build runs (deb-amd64 50519474340,
+          # deb-arm64 50519483815, rpm-x86_64 50519492794, arch-x86_64 50519501763) whose
+          # receipts the maintainer approved. Only the ledger and this workflow may differ.
+          elif [[ "$source" == 85be6ab1dc4a417510cb39cfed9635680aea7934 && "$BUILD_RUN" =~ ^(50519474340|50519483815|50519492794|50519501763)$ ]]; then
+            git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.6/redistribution.json' ':(exclude).github/workflows/distribution-candidates.yml'
           else
             git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.3/redistribution.json'
           fi

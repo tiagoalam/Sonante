@@ -41,6 +41,7 @@ export interface NowPlayingPresentationProps {
   analyzerInactiveLabel: string;
   analyzerInactiveHelp?: string;
   controlFailed: boolean;
+  controlFailureKind?: "queue-empty" | "failed" | null;
   isSeeking: boolean;
   seekValue: number;
   onSeekStart: () => void;
@@ -156,7 +157,7 @@ export const NowPlayingPresentation: React.FC<NowPlayingPresentationProps> = pro
                 <p>{t(playbackNoticeView.key, playbackNoticeView.values)}</p>
                 {playbackNoticeView.openAudioSettings && props.onOpenAudioSettings && <button type="button" onClick={props.onOpenAudioSettings}>{t("player.openAudioSettings")}</button>}
               </div>}
-              {props.controlFailed && <p role="alert" className="np-error">{t("nowPlaying.controlFailed")}</p>}
+              {props.controlFailed && <p role="alert" className="np-error">{t(props.controlFailureKind === "queue-empty" ? "nowPlaying.queueEmpty" : "nowPlaying.controlFailed")}</p>}
               {layout === "sleeve" && hasTrack && <div className="np-sleeve-notes">
                 <span className="np-notes-label">{t("nowPlaying.look.recordDetails")}</span>
                 <dl>

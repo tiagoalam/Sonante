@@ -42,7 +42,8 @@ const SCHEMA_V9_VERSION: i64 = 9;
 const SCHEMA_V10_VERSION: i64 = 10;
 const SCHEMA_V11_VERSION: i64 = 11;
 const SCHEMA_V12_VERSION: i64 = 12;
-const CURRENT_SCHEMA_VERSION: i64 = 13;
+const SCHEMA_V13_VERSION: i64 = 13;
+const CURRENT_SCHEMA_VERSION: i64 = 14;
 const TRASH_SCHEMA: &str = "CREATE TABLE trash_origins(
     source_id INTEGER PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
     identity TEXT NOT NULL
@@ -53,6 +54,10 @@ const AVAILABILITY_SCHEMA: &str = "CREATE TABLE unavailable_files(
     relative_path BLOB NOT NULL,
     PRIMARY KEY(source_id, relative_path)
 );";
+const CATALOG_IDENTITY_SCHEMA: &str = "CREATE TABLE catalog_identity(\
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),\
+    identity_version INTEGER NOT NULL CHECK(identity_version=1),\
+    catalog_id TEXT NOT NULL CHECK(length(catalog_id)=32 AND catalog_id NOT GLOB '*[^0-9a-f]*'));";
 const BASE_SCHEMA_SQL: &str = "CREATE TABLE sources(\
     id INTEGER PRIMARY KEY AUTOINCREMENT, path_format INTEGER NOT NULL CHECK(path_format IN (1,2)),\
     canonical_path BLOB NOT NULL CHECK(typeof(canonical_path)='blob'), display_name TEXT NOT NULL,\
@@ -525,12 +530,6 @@ fn ensure_schema(connection: &mut Connection) -> Result<()> {
     }
 
     if version == 0 {
-        if has_user_schema_objects(connection)? {
-            return Err(
-                "unversioned legacy catalog has schema objects; explicit migration is required"
-                    .into(),
-            );
-        }
         return initialize_current_schema(connection);
     }
 
@@ -624,9 +623,14 @@ fn ensure_schema(connection: &mut Connection) -> Result<()> {
     }
 
     if version == SCHEMA_V12_VERSION {
-        apply_schema_change(connection, CURRENT_SCHEMA_VERSION, |tx| {
+        apply_schema_change(connection, SCHEMA_V13_VERSION, |tx| {
             tx.execute_batch(TRASH_SCHEMA).map_err(|error| error.to_string())
         })?;
+        version = SCHEMA_V13_VERSION;
+    }
+
+    if version == SCHEMA_V13_VERSION {
+        migrate_v13_to_v14(connection)?;
         version = CURRENT_SCHEMA_VERSION;
     }
 
@@ -636,15 +640,26 @@ fn ensure_schema(connection: &mut Connection) -> Result<()> {
         ));
     }
 
-    validate_schema_v8(connection)?;
-    collections::validate_schema(connection)?;
-    collections::validate_evidence_schema(connection)?;
-    validate_sacd_schema(connection)?;
-    validate_path_formats(connection)
+    validate_current_schema(connection)
 }
 
 fn initialize_current_schema(connection: &mut Connection) -> Result<()> {
     apply_schema_change(connection, CURRENT_SCHEMA_VERSION, |transaction| {
+        match schema_version(transaction)? {
+            CURRENT_SCHEMA_VERSION => return validate_current_schema(transaction),
+            0 if !has_user_schema_objects(transaction)? => {}
+            0 => {
+                return Err(
+                    "unversioned legacy catalog has schema objects; explicit migration is required"
+                        .into(),
+                )
+            }
+            version => {
+                return Err(format!(
+                    "catalog changed during initialization to unexpected schema version {version}"
+                ))
+            }
+        }
         transaction
             .execute_batch(BASE_SCHEMA_SQL)
             .map_err(|error| format!("create base schema: {error}"))?;
@@ -673,15 +688,122 @@ fn initialize_current_schema(connection: &mut Connection) -> Result<()> {
         collections::validate_schema(transaction)?;
         transaction.execute_batch(collections::EVIDENCE_SCHEMA).map_err(|e| e.to_string())?;
         collections::validate_evidence_schema(transaction)?;
-        validate_sacd_schema(transaction)
+        validate_sacd_schema(transaction)?;
+        create_catalog_identity(transaction)
     })
     .map_err(|error| format!("sqlite schema initialization: {error}"))
-    .and_then(|()| {
-        validate_schema_v8(connection)?;
-        collections::validate_schema(connection)?;
-        collections::validate_evidence_schema(connection)?;
-        validate_sacd_schema(connection)
+    .and_then(|()| validate_current_schema(connection))
+}
+
+fn validate_schema_v13(connection: &Connection) -> Result<()> {
+    validate_schema_v8(connection)?;
+    collections::validate_schema(connection)?;
+    collections::validate_evidence_schema(connection)?;
+    validate_sacd_schema(connection)?;
+    validate_path_formats(connection)
+}
+
+fn migrate_v13_to_v14(connection: &mut Connection) -> Result<()> {
+    migrate_v13_to_v14_with_hook(connection, |_| Ok(()))
+}
+
+#[cfg(test)]
+fn migrate_v13_to_v14_failing(connection: &mut Connection) -> Result<()> {
+    migrate_v13_to_v14_with_hook(connection, |_| Err("injected v13-to-v14 migration failure".into()))
+}
+
+fn migrate_v13_to_v14_with_hook<F>(connection: &mut Connection, after_identity: F) -> Result<()>
+where
+    F: FnOnce(&Transaction<'_>) -> Result<()>,
+{
+    apply_schema_change(connection, CURRENT_SCHEMA_VERSION, |transaction| {
+        match schema_version(transaction)? {
+            SCHEMA_V13_VERSION => {
+                validate_schema_v13(transaction)?;
+                create_catalog_identity_table(transaction)?;
+                after_identity(transaction)?;
+                validate_catalog_identity(transaction).map(|_| ())
+            }
+            CURRENT_SCHEMA_VERSION => validate_current_schema(transaction),
+            version => Err(format!(
+                "catalog changed during v13-to-v14 migration to unexpected schema version {version}"
+            )),
+        }
     })
+    .map_err(|error| format!("catalog v13 to v14 migration failed: {error}"))
+}
+
+fn create_catalog_identity_table(connection: &Connection) -> Result<()> {
+    connection
+        .execute_batch(CATALOG_IDENTITY_SCHEMA)
+        .map_err(|error| format!("create catalog identity table: {error}"))?;
+    let inserted = connection
+        .execute(
+            "INSERT INTO catalog_identity(singleton,identity_version,catalog_id) \
+             VALUES(1,1,(SELECT lower(hex(randomblob(16)))))",
+            [],
+        )
+        .map_err(|error| format!("initialize catalog identity: {error}"))?;
+    if inserted != 1 {
+        return Err("catalog identity initialization did not insert exactly one row".into());
+    }
+    validate_catalog_identity(connection).map(|_| ())
+}
+
+fn create_catalog_identity(connection: &Connection) -> Result<()> {
+    create_catalog_identity_table(connection)
+}
+
+fn validate_catalog_identity(connection: &Connection) -> Result<String> {
+    validate_table_columns(
+        connection,
+        "catalog_identity",
+        &[
+            ("singleton", "INTEGER", 0, 1),
+            ("identity_version", "INTEGER", 1, 0),
+            ("catalog_id", "TEXT", 1, 0),
+        ],
+    )?;
+    let sql = normalize_schema_sql(&schema_table_sql(connection, "catalog_identity")?);
+    if !sql.contains("check(singleton=1)")
+        || !sql.contains("check(identity_version=1)")
+        || !sql.contains("check(length(catalog_id)=32andcatalog_idnotglob'*[^0-9a-f]*')")
+    {
+        return Err("catalog identity table is missing required constraints".into());
+    }
+    let row_count: i64 = connection
+        .query_row("SELECT count(*) FROM catalog_identity", [], |row| row.get(0))
+        .map_err(|error| format!("read catalog identity: {error}"))?;
+    if row_count != 1 {
+        return Err("catalog identity is missing or has conflicting rows".into());
+    }
+    let (singleton, version, catalog_id): (i64, i64, String) = connection
+        .query_row(
+            "SELECT singleton,identity_version,catalog_id FROM catalog_identity",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|error| format!("read catalog identity: {error}"))?;
+    if singleton != 1 || version != 1 || !valid_catalog_id(&catalog_id) {
+        return Err("catalog identity is invalid; refusing to generate a replacement".into());
+    }
+    Ok(catalog_id)
+}
+
+fn valid_catalog_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn validate_current_schema(connection: &Connection) -> Result<()> {
+    validate_schema_v8(connection)?;
+    collections::validate_schema(connection)?;
+    collections::validate_evidence_schema(connection)?;
+    validate_sacd_schema(connection)?;
+    validate_path_formats(connection)?;
+    validate_catalog_identity(connection).map(|_| ())
 }
 
 #[cfg(target_os = "linux")]
@@ -1218,10 +1340,18 @@ fn validate_schema_base(
         );
     }
     let version = schema_version(connection)?;
-    if version == CURRENT_SCHEMA_VERSION {
+    if version == SCHEMA_V13_VERSION || version == CURRENT_SCHEMA_VERSION {
         expected_objects.push(("table".into(), "trash_origins".into()));
         validate_table_columns(connection, "trash_origins", &[
             ("source_id", "INTEGER", 0, 1), ("identity", "TEXT", 1, 0),
+        ])?;
+    }
+    if version == CURRENT_SCHEMA_VERSION {
+        expected_objects.push(("table".into(), "catalog_identity".into()));
+        validate_table_columns(connection, "catalog_identity", &[
+            ("singleton", "INTEGER", 0, 1),
+            ("identity_version", "INTEGER", 1, 0),
+            ("catalog_id", "TEXT", 1, 0),
         ])?;
     }
     if version >= SCHEMA_V12_VERSION {
@@ -3974,6 +4104,14 @@ impl Catalog {
         })
     }
 
+    /// Return the persistent identity for this catalog database.
+    ///
+    /// This identifies the catalog history only. It is not evidence that any
+    /// configured source or media file is the same as one observed previously.
+    pub fn catalog_id(&self) -> Result<String> {
+        validate_catalog_identity(&self.db.connection)
+    }
+
     /// Holds SQLite's cross-connection writer reservation while a caller
     /// performs a short operation that depends on the listed source
     /// generations. Filesystem enumeration must happen before this call.
@@ -4022,7 +4160,27 @@ impl Catalog {
         &mut self,
         folder: impl AsRef<Path>,
         display_name: impl Into<String>,
+        progress: F,
+    ) -> Result<AddReport>
+    where
+        F: FnMut(IndexProgress),
+    {
+        self.add_source_with_publication_guard(folder, display_name, progress, None, |_| Ok(()))
+    }
+
+    pub fn capture_index_source_identity(root: &Path) -> Result<String> {
+        scanner::capture_index_source_identity(root)
+    }
+
+    /// For deferred indexing, prove the same root at traversal and before commit.
+    /// The authorization guard may hold current application policy through commit.
+    pub fn add_source_with_publication_guard<F, G>(
+        &mut self,
+        folder: impl AsRef<Path>,
+        display_name: impl Into<String>,
         mut progress: F,
+        expected_identity: Option<&str>,
+        authorize: impl FnOnce(&Path) -> Result<G>,
     ) -> Result<AddReport>
     where
         F: FnMut(IndexProgress),
@@ -4031,20 +4189,23 @@ impl Catalog {
         let root = canonical_dir(folder.as_ref())?;
         let trash_origin = scanner::trash_origin(&root).ok();
         validate_non_overlap(&self.db.connection, &root)?;
-        let scanned =
-            scanner::walk_with_progress(&root, |entries, files_examined, audio_files| {
-                progress(IndexProgress {
-                    phase: IndexPhase::Scanning,
-                    entries_visited: entries,
-                    files_examined,
-                    audio_files_found: audio_files,
-                    metadata_processed: 0,
-                    metadata_total: 0,
-                    identified_albums: 0,
-                    identified_artists: 0,
-                    counts_provisional: true,
-                });
-            })?;
+        let scan_progress = |entries, files_examined, audio_files| {
+            progress(IndexProgress {
+                phase: IndexPhase::Scanning,
+                entries_visited: entries,
+                files_examined,
+                audio_files_found: audio_files,
+                metadata_processed: 0,
+                metadata_total: 0,
+                identified_albums: 0,
+                identified_artists: 0,
+                counts_provisional: true,
+            });
+        };
+        let scanned = match expected_identity {
+            Some(expected) => scanner::walk_with_index_source_identity(&root, expected, scan_progress)?,
+            None => scanner::walk_with_progress(&root, scan_progress)?,
+        };
         let cue_work = prepare_cue_work(
             &root,
             None,
@@ -4129,7 +4290,14 @@ impl Catalog {
             && scanner::trash_origin(&root).as_ref() == Ok(identity)) {
             tx.execute("INSERT INTO trash_origins VALUES(?,?)", &[val_i(id), val_t(identity)])?;
         }
+        if let Some(expected_identity) = expected_identity {
+            if scanner::capture_index_source_identity(&root)? != expected_identity {
+                return Err("SQLITE_WIZARD_SOURCE_CHANGED".into());
+            }
+        }
+        let authorization = authorize(&root)?;
         tx.commit()?;
+        drop(authorization);
         progress(IndexProgress {
             phase: IndexPhase::Completed,
             entries_visited: scanned.entries,
@@ -5857,6 +6025,50 @@ mod tests {
         assert!(rows.next().unwrap().is_none());
     }
 
+    fn user_table_snapshot(path: &Path) -> Vec<(String, Vec<String>)> {
+        let connection = Connection::open(path).unwrap();
+        let mut names = connection
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='catalog_identity' ORDER BY name")
+            .unwrap();
+        let names = names
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        names
+            .into_iter()
+            .map(|name| {
+                let quoted = name.replace('"', "\"\"");
+                let mut statement = connection.prepare(&format!("SELECT * FROM \"{quoted}\"")).unwrap();
+                let count = statement.column_count();
+                let mut rows = statement
+                    .query_map([], |row| {
+                        let mut values = Vec::with_capacity(count);
+                        for index in 0..count {
+                            values.push(row.get::<_, rusqlite::types::Value>(index)?);
+                        }
+                        Ok(format!("{values:?}"))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                rows.sort();
+                (name, rows)
+            })
+            .collect()
+    }
+
+    fn downgrade_fixture_to_v13(path: &Path) {
+        let connection = Connection::open(path).unwrap();
+        connection.execute_batch("DROP TABLE catalog_identity; PRAGMA user_version=13;").unwrap();
+        drop(connection);
+        assert_database_integrity(path);
+    }
+
+    fn valid_catalog_id(value: &str) -> bool {
+        super::valid_catalog_id(value)
+    }
+
     fn assert_single_track_state(path: &Path, source_id: i64, generation: i64, size: i64) {
         let catalog = Catalog::open(path).unwrap();
         let sources = catalog.sources().unwrap();
@@ -6577,7 +6789,7 @@ mod tests {
              ALTER TABLE cue_tracks DROP COLUMN audio_device;\
              ALTER TABLE cue_tracks DROP COLUMN audio_inode;\
              ALTER TABLE cue_tracks DROP COLUMN audio_ctime_ns;\
-             DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=7;",
+             DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=7;",
         ).unwrap();
         drop(connection);
         let schema_v7 = schema_signature(&Connection::open(fixture.db()).unwrap());
@@ -8661,7 +8873,7 @@ mod tests {
         let saved = legacy.collection_member(collection, member).unwrap();
         drop(legacy);
         Connection::open(fixture.db()).unwrap().execute_batch(
-            "DROP TABLE trash_origins; DROP TABLE unavailable_files; PRAGMA user_version=11;"
+            "DROP TABLE catalog_identity; DROP TABLE trash_origins; DROP TABLE unavailable_files; PRAGMA user_version=11;"
         ).unwrap();
         let mut catalog = Catalog::open(fixture.db()).unwrap();
         assert_eq!(schema_version(&catalog.db.connection).unwrap(), CURRENT_SCHEMA_VERSION);
@@ -9135,7 +9347,7 @@ mod tests {
         let connection = Connection::open(path).unwrap();
         connection
             .execute_batch(
-                "DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; DROP TABLE track_metadata; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=2;",
+                "DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; DROP TABLE track_metadata; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=2;",
             )
             .unwrap();
     }
@@ -9143,7 +9355,7 @@ mod tests {
     fn downgrade_fixture_to_v3(path: &Path) {
         let connection = Connection::open(path).unwrap();
         connection
-            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=3;")
+            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=3;")
             .unwrap();
     }
 
@@ -9153,7 +9365,7 @@ mod tests {
         let fixture = Fixture::new();
         drop(Catalog::open(fixture.db()).unwrap());
         let db = Connection::open(fixture.db()).unwrap();
-        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=8;").unwrap();
+        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=8;").unwrap();
         drop(db);
         let mut catalog = Catalog::open(fixture.db()).unwrap();
         let first = catalog.collection_create("Favorites").unwrap();
@@ -9198,7 +9410,7 @@ mod tests {
         }).unwrap();
         drop(catalog);
         let db = Connection::open(fixture.db()).unwrap();
-        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=9;").unwrap();
+        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=9;").unwrap();
         drop(db);
         let catalog = Catalog::open(fixture.db()).unwrap();
         assert_eq!(catalog.collection_members(collection).unwrap().len(), 2);
@@ -9243,11 +9455,207 @@ mod tests {
     fn new_database_is_initialized_at_current_schema_version() {
         let f = Fixture::new();
         let catalog = Catalog::open(f.db()).unwrap();
+        let id = catalog.catalog_id().unwrap();
+        assert!(valid_catalog_id(&id));
         drop(catalog);
 
         let connection = Connection::open(f.db()).unwrap();
         assert_eq!(schema_version(&connection).unwrap(), CURRENT_SCHEMA_VERSION);
         validate_schema_v8(&connection).unwrap();
+        assert_eq!(validate_catalog_identity(&connection).unwrap(), id);
+        assert_database_integrity(&f.db());
+    }
+
+    #[test]
+    fn v13_catalog_migration_preserves_catalog_rows_and_external_personal_stores() {
+        let f = Fixture::new();
+        let root = f.dir("legacy-source/album");
+        Fixture::file(&root.join("01.wv"), &metadata::synthetic_wavpack());
+        let mut catalog = Catalog::open(f.db()).unwrap();
+        let source_id = catalog.add_source(root.parent().unwrap(), "Legacy source").unwrap().source_id;
+        let before_source = catalog.sources().unwrap().into_iter().find(|source| source.id == source_id).unwrap();
+        let before_tracks = catalog.tracks(source_id).unwrap();
+        assert_eq!(before_tracks.len(), 1);
+        let before_albums = catalog.albums_for_source(source_id).unwrap()
+            .into_iter().map(|album| (album.id, album.title)).collect::<Vec<_>>();
+
+        let local = b"album/01.wv".to_vec();
+        let cue = b"album/disc.cue".to_vec();
+        catalog.db.connection.execute(
+            "INSERT INTO cue_sheets(source_id,relative_path,size,mtime_ns,device,inode,ctime_ns,parser_version,status,error_code,track_count) \
+             VALUES(?1,?2,10,20,?3,?4,30,1,1,NULL,1)",
+            rusqlite::params![source_id, cue, vec![0u8;8], vec![1u8;8]],
+        ).unwrap();
+        catalog.db.connection.execute(
+            "INSERT INTO cue_tracks(source_id,cue_path,track_number,audio_path,start_frame,end_frame,title,album,genre,date_text,disc_number) \
+             VALUES(?1,?2,1,?3,0,100,'Track','Album','Genre','2024',1)",
+            rusqlite::params![source_id, cue, local],
+        ).unwrap();
+        catalog.db.connection.execute(
+            "INSERT INTO cue_track_artists(source_id,cue_path,track_number,artist_role,ordinal,value) VALUES(?1,?2,1,1,1,'Artist')",
+            rusqlite::params![source_id, cue],
+        ).unwrap();
+        let image = b"album/disc.iso".to_vec();
+        catalog.db.connection.execute(
+            "INSERT INTO sacd_images(source_id,relative_path,size,mtime_ns,device,inode,ctime_ns,parser_version,status,rejection_code,toc_fingerprint,image_sectors,sector_format,album_title,album_artist,disc_title,disc_artist) \
+             VALUES(?1,?2,100,200,?3,?4,300,1,1,NULL,?5,1000,1,'SACD Album','SACD Artist','Disc','Artist')",
+            rusqlite::params![source_id, image, vec![2u8;8], vec![3u8;8], vec![4u8;8]],
+        ).unwrap();
+        catalog.db.connection.execute(
+            "INSERT INTO sacd_areas(source_id,relative_path,area_slot,area_kind,channel_count,sample_frequency_code,frame_format,area_config,audio_start_lsn,audio_end_lsn,description) \
+             VALUES(?1,?2,1,1,2,0,0,0,0,999,'Stereo')",
+            rusqlite::params![source_id, image],
+        ).unwrap();
+        catalog.db.connection.execute(
+            "INSERT INTO sacd_tracks(source_id,relative_path,area_slot,track_number,start_frame,duration_frames,title,performer) \
+             VALUES(?1,?2,1,1,0,100,'SACD Track','Performer')",
+            rusqlite::params![source_id, image],
+        ).unwrap();
+        let collection = catalog.collection_create("Migration fixture").unwrap();
+        let member = catalog.collection_add(collection, collections::NewMember {
+            source: "local".into(), scope: format!("local:{source_id}"),
+            reference: "sqlite-track:1:album/01.wv".into(),
+            title: "Fixture album".into(), artist: Some("Fixture artist".into()),
+        }).unwrap();
+        let before_member = catalog.collection_member(collection, member).unwrap();
+        drop(catalog);
+
+        Fixture::file(&f.path("favorites.json"), b"{\"fixture\":\"favorite\"}");
+        Fixture::file(&f.path("playlists.json"), b"{\"fixture\":\"playlist\"}");
+        let events_path = f.path("listening-events.sqlite");
+        {
+            let events = Connection::open(&events_path).unwrap();
+            events.execute_batch("CREATE TABLE events(id INTEGER PRIMARY KEY, payload TEXT); INSERT INTO events(payload) VALUES('fixture event');").unwrap();
+        }
+        let personal_before = ["favorites.json", "playlists.json", "listening-events.sqlite"]
+            .map(|name| (name, fs::read(f.path(name)).unwrap()));
+
+        downgrade_fixture_to_v13(&f.db());
+        let rows_before = user_table_snapshot(&f.db());
+        assert_database_integrity(&f.db());
+        let first = Catalog::open(f.db()).unwrap();
+        let catalog_id = first.catalog_id().unwrap();
+        assert!(valid_catalog_id(&catalog_id));
+        assert_eq!(schema_version(&first.db.connection).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(first.sources().unwrap().into_iter().find(|source| source.id == source_id).unwrap(), before_source);
+        assert_eq!(first.tracks(source_id).unwrap(), before_tracks);
+        assert_eq!(first.albums_for_source(source_id).unwrap().into_iter().map(|album| (album.id, album.title)).collect::<Vec<_>>(), before_albums);
+        assert_eq!(first.collection_member(collection, member).unwrap(), before_member);
+        assert_eq!(user_table_snapshot(&f.db()), rows_before);
+        for (name, bytes) in personal_before {
+            assert_eq!(fs::read(f.path(name)).unwrap(), bytes);
+        }
+        drop(first);
+        assert_database_integrity(&f.db());
+
+        let reopened = Catalog::open(f.db()).unwrap();
+        assert_eq!(reopened.catalog_id().unwrap(), catalog_id);
+        assert_eq!(user_table_snapshot(&f.db()), rows_before);
+        drop(reopened);
+        assert_database_integrity(&f.db());
+    }
+
+    #[test]
+    fn v13_identity_migration_is_atomic_and_retryable_after_interruption() {
+        let f = Fixture::new();
+        let root = f.dir("source");
+        make_audio(&root, 1);
+        let source_id = Catalog::open(f.db()).unwrap().add_source(&root, "source").unwrap().source_id;
+        downgrade_fixture_to_v13(&f.db());
+        let before_rows = user_table_snapshot(&f.db());
+        let before_schema = schema_signature(&Connection::open(f.db()).unwrap());
+        assert_database_integrity(&f.db());
+
+        let mut connection = Connection::open(f.db()).unwrap();
+        let error = migrate_v13_to_v14_failing(&mut connection).unwrap_err();
+        assert!(error.contains("injected v13-to-v14"));
+        assert_eq!(schema_version(&connection).unwrap(), SCHEMA_V13_VERSION);
+        assert_eq!(schema_signature(&connection), before_schema);
+        assert_eq!(user_table_snapshot(&f.db()), before_rows);
+        drop(connection);
+        assert_database_integrity(&f.db());
+
+        let migrated = Catalog::open(f.db()).unwrap();
+        assert!(valid_catalog_id(&migrated.catalog_id().unwrap()));
+        assert_eq!(migrated.sources().unwrap()[0].id, source_id);
+        assert_eq!(user_table_snapshot(&f.db()), before_rows);
+        drop(migrated);
+        assert_database_integrity(&f.db());
+    }
+
+    #[test]
+    fn concurrent_v13_openers_commit_one_shared_catalog_identity() {
+        use std::sync::{Arc, Barrier};
+        let f = Fixture::new();
+        let root = f.dir("source");
+        make_audio(&root, 1);
+        Catalog::open(f.db()).unwrap().add_source(&root, "source").unwrap();
+        downgrade_fixture_to_v13(&f.db());
+        let barrier = Arc::new(Barrier::new(8));
+        let path = f.db();
+        let workers = (0..8).map(|_| {
+            let barrier = barrier.clone();
+            let path = path.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                Catalog::open(path).unwrap().catalog_id().unwrap()
+            })
+        }).collect::<Vec<_>>();
+        let identities = workers.into_iter().map(|worker| worker.join().unwrap()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(identities.len(), 1);
+        assert!(valid_catalog_id(identities.iter().next().unwrap()));
+        assert_database_integrity(&f.db());
+    }
+
+    #[test]
+    fn catalog_identity_is_stable_across_generation_changes_and_distinct_for_new_databases() {
+        let f = Fixture::new();
+        let root = f.dir("source");
+        make_audio(&root, 1);
+        let mut first = Catalog::open(f.db()).unwrap();
+        let id = first.catalog_id().unwrap();
+        let source_id = first.add_source(&root, "source").unwrap().source_id;
+        let before_generation = first.sources().unwrap()[0].generation;
+        let changed = root.join("track-00001.flac");
+        Fixture::file(&changed, b"another synthetic track");
+        first.verify_source(source_id).unwrap();
+        assert!(first.sources().unwrap()[0].generation > before_generation);
+        assert_eq!(first.catalog_id().unwrap(), id);
+        drop(first);
+        assert_eq!(Catalog::open(f.db()).unwrap().catalog_id().unwrap(), id);
+
+        let other_path = f.path("other.sqlite3");
+        let other = Catalog::open(&other_path).unwrap();
+        let other_id = other.catalog_id().unwrap();
+        assert!(valid_catalog_id(&other_id));
+        assert_ne!(id, other_id);
+        drop(other);
+
+        let copy_path = f.path("copy.sqlite3");
+        drop(Catalog::open(f.db()).unwrap());
+        fs::copy(f.db(), &copy_path).unwrap();
+        let copied = Catalog::open(&copy_path).unwrap();
+        assert_eq!(copied.catalog_id().unwrap(), id);
+        assert_database_integrity(&copy_path);
+        assert_database_integrity(&f.db());
+    }
+
+    #[test]
+    fn corrupt_catalog_identity_is_rejected_without_replacement() {
+        let f = Fixture::new();
+        let catalog = Catalog::open(f.db()).unwrap();
+        let id = catalog.catalog_id().unwrap();
+        drop(catalog);
+        {
+            let connection = Connection::open(f.db()).unwrap();
+            connection.execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE catalog_identity SET catalog_id='corrupted';").unwrap();
+        }
+        let error = Catalog::open(f.db()).err().expect("corrupt catalog identity must reject open");
+        assert!(error.contains("catalog identity is invalid"), "{error}");
+        let connection = Connection::open(f.db()).unwrap();
+        let stored: String = connection.query_row("SELECT catalog_id FROM catalog_identity", [], |row| row.get(0)).unwrap();
+        assert_eq!(stored, "corrupted");
+        assert_ne!(stored, id);
     }
 
     #[cfg(target_os = "linux")]
@@ -9260,7 +9668,7 @@ mod tests {
         let before_tracks = Catalog::open(f.db()).unwrap().tracks(source_id).unwrap();
         {
             let connection = Connection::open(f.db()).unwrap();
-            connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=6;").unwrap();
+            connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=6;").unwrap();
         }
         let before_schema = schema_signature(&Connection::open(f.db()).unwrap());
         let mut connection = Connection::open(f.db()).unwrap();
@@ -9287,7 +9695,7 @@ mod tests {
         assert!(before_tracks.iter().all(|track| track.first_seen_ns.is_some()));
 
         let connection = Connection::open(f.db()).unwrap();
-        connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=5;").unwrap();
+        connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=5;").unwrap();
         drop(connection);
         let before_schema = schema_signature(&Connection::open(f.db()).unwrap());
         let mut connection = Connection::open(f.db()).unwrap();
@@ -9399,7 +9807,7 @@ mod tests {
                 .execute_batch(
                     "CREATE TABLE sentinel(value TEXT NOT NULL);\
                      INSERT INTO sentinel(value) VALUES('preserve');\
-                     DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=2;",
+                     DROP TABLE IF EXISTS catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=2;",
                 )
                 .unwrap();
         }
@@ -9689,7 +10097,7 @@ mod tests {
         }
         Connection::open(f.db())
             .unwrap()
-            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=4;")
+            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=4;")
             .unwrap();
         let before = schema_signature(&Connection::open(f.db()).unwrap());
 

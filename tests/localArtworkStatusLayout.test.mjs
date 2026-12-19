@@ -24,7 +24,8 @@ test("cover progress uses the reserved Local header slot and does not compete wi
   assert.match(view, /artworkStatus\.onlineFound > 0/);
   assert.match(view, /text-\[color:var\(--theme-fg-accent,#E5A00D\)\]/);
   assert.match(view, /artworkStatus\.total > 0 && artworkProgressVisible && <div role="progressbar"/);
-  assert.match(view, /artworkStatus\.active && viewMode === "albums" \? artworkProgress/);
+  assert.match(view, /const showArtworkActivity = artworkStatus\.active && viewMode === "albums" && !onSqliteRetryInitialIndex\s*&& !sqliteInitialIndexRunning/);
+  assert.equal((view.match(/showArtworkActivity \? artworkProgress : sqliteActivity/g) ?? []).length, 2);
   assert.doesNotMatch(view, /artwork\.searchingOnline|onlineArtworkSearchStarted|showOnlineArtworkSearch/);
   assert.doesNotMatch(view, /artwork\.found\b/);
 });

@@ -1,6 +1,6 @@
 [package]
 name = "sonante"
-version = "0.8.5"
+version = "0.8.6"
 description = "Linux audio player for Local, Plex and Subsonic/OpenSubsonic libraries"
 authors = ["Tiago Alam"]
 license = "GPL-3.0-only"

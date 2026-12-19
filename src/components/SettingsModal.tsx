@@ -1,5 +1,8 @@
 import { AboutModal } from "./AboutModal";
 import { logError } from "../utils/frontendDiagnostics";
+import { confirmDirectVolumeConfig } from "../utils/directVolumeChoice";
+import { directEndpointIsPresent } from "../utils/operationalRoute";
+import { requestDirectVolumeChoice } from "../utils/directVolumeChoicePrompt";
 import React, { useEffect, useState, useRef, useId } from "react";
 import {
   X,
@@ -457,6 +460,35 @@ export const SettingsModal: React.FC<Props> = ({
       saveInProgressRef.current = false;
       return;
     }
+    await submitConfig(config, restartExpected, false);
+  };
+
+  // Adopt only the confirmed audio-route fields, keeping unrelated draft edits.
+  const adoptConfirmedRoute = async () => {
+    const confirmed = await configService.getConfig();
+    const route = audioModeConfig(confirmed);
+    const original = originalConfigRef.current;
+    originalConfigRef.current = original ? { ...original, ...route }
+      : { ...confirmed, local_folders: [...confirmed.local_folders] };
+    setPendingDirect(false);
+    setConfig(draft => draft ? { ...draft, ...route } : draft);
+  };
+
+  // Shared by the Save button (preferences) and the operational mode cards.
+  // `operational` applies one confirmed route change without closing the modal
+  // or touching unrelated draft edits. Consent is asked while this modal and the
+  // dialog presenter are still mounted (see AUDIO-RELIABILITY-02): onSaveStarted
+  // may mark the engine as starting, and a prompt requested afterwards would
+  // never reach the user.
+  const submitConfig = async (candidate: AppConfig, restartExpected: boolean, operational: boolean) => {
+    let toSave = candidate;
+    try {
+      toSave = await confirmDirectVolumeConfig(candidate, requestDirectVolumeChoice);
+    } catch (err) {
+      saveInProgressRef.current = false;
+      if (formatConfigError(err) !== "DIRECT_CHOICE_CANCELLED") logError("settings.save", err);
+      return; // Preserve this complete draft; nothing was changed.
+    }
     if (!onSaveStarted(restartExpected)) {
       saveInProgressRef.current = false;
       return;
@@ -464,15 +496,15 @@ export const SettingsModal: React.FC<Props> = ({
     setSaving(true);
     let transferred = false;
     try {
-      const response = await configService.saveConfig(config);
+      const response = await configService.saveConfig(toSave);
       if (response.status === "accepted") {
         transferred = true;
         onSaveAccepted(response.operation);
-        onClose();
+        if (!operational) onClose();
         return;
       }
       onSaved(restartExpected, response.warning);
-      onClose();
+      if (operational) await adoptConfirmedRoute(); else onClose();
     } catch (err) {
       const diagnostic = formatConfigError(err);
       if (diagnostic === "SOURCE_IN_QUEUE") { alert(t("sources.inQueue")); return; }
@@ -484,27 +516,27 @@ export const SettingsModal: React.FC<Props> = ({
         return; // Keep this draft and the confirmed baseline for correction.
       }
       try {
-        const confirmedConfig = await configService.getConfig();
-        originalConfigRef.current = { ...confirmedConfig, local_folders: [...confirmedConfig.local_folders] };
-        setConfig(confirmedConfig);
+        if (operational) {
+          await adoptConfirmedRoute();
+        } else {
+          const confirmedConfig = await configService.getConfig();
+          originalConfigRef.current = { ...confirmedConfig, local_folders: [...confirmedConfig.local_folders] };
+          setConfig(confirmedConfig);
+        }
       } catch (reloadError) {
         logError(
           "settings.reload-confirmed",
           reloadError,
         );
       }
-      if (diagnostic === "LOCAL_FOLDERS_MIXED_CONFIG_CHANGE") {
-        alert(t("settings.separateFolderChanges"));
-      } else {
-        const summary = diagnostic.startsWith("CONFIG_PERSISTENCE_UNCERTAIN:")
-          ? t("settings.configPersistenceUncertain")
-          : diagnostic.startsWith("Falha ao persistir configuração:")
-            ? t("settings.configPersistenceError")
-            : diagnostic.startsWith("Falha ao iniciar nova saída:")
-              ? t("settings.outputStartError")
-              : t("settings.outputConfigChangeError");
-        alert(`${summary}\n\n${t("settings.backendReportedStep")}\n${diagnostic}`);
-      }
+      const summary = diagnostic.startsWith("CONFIG_PERSISTENCE_UNCERTAIN:")
+        ? t("settings.configPersistenceUncertain")
+        : diagnostic.startsWith("Falha ao persistir configuração:")
+          ? t("settings.configPersistenceError")
+          : diagnostic.startsWith("Falha ao iniciar nova saída:")
+            ? t("settings.outputStartError")
+            : t("settings.outputConfigChangeError");
+      alert(`${summary}\n\n${t("settings.backendReportedStep")}\n${diagnostic}`);
     } finally {
       saveInProgressRef.current = false;
       setSaving(false);
@@ -519,14 +551,16 @@ export const SettingsModal: React.FC<Props> = ({
   const routeDraftChanged = Boolean(originalConfigRef.current
     && (config.audio_output_type !== originalConfigRef.current.audio_output_type
       || config.alsa_device !== originalConfigRef.current.alsa_device));
-  const selectedAudioMode: AudioExperienceMode = coordinatedAudio?.confirmed === "direct" ? "direct"
-    : coordinatedAudio?.confirmed === "equalizer" ? "equalized"
-      : coordinatedAudio?.confirmed === "shared" ? "shared"
-        : pendingDirect || effectiveIsDirect ? "direct"
-          : equalizerIsActive(equalizerRuntime, audioRoute) ? "equalized" : "shared";
-  const isDirect = coordinatedAudio?.confirmed
-    ? coordinatedAudio.confirmed === "direct"
-    : pendingDirect || effectiveIsDirect;
+  const draftAudioMode: AudioExperienceMode = pendingDirect || effectiveIsDirect ? "direct"
+    : equalizerIsActive(equalizerRuntime, audioRoute) ? "equalized" : "shared";
+  const selectedAudioMode: AudioExperienceMode = routeDraftChanged || pendingDirect ? draftAudioMode
+    : coordinatedAudio?.confirmed === "direct" ? "direct"
+      : coordinatedAudio?.confirmed === "equalizer" ? "equalized"
+        : coordinatedAudio?.confirmed === "shared" ? "shared" : draftAudioMode;
+  const isDirect = routeDraftChanged || pendingDirect ? pendingDirect || effectiveIsDirect
+    : coordinatedAudio?.confirmed
+      ? coordinatedAudio.confirmed === "direct"
+      : pendingDirect || effectiveIsDirect;
   const confirmedAudioAccess = coordinatedAudio
     ? coordinatedAudio.confirmed === "direct" ? "exclusive"
       : coordinatedAudio.confirmed === "shared" || coordinatedAudio.confirmed === "equalizer" ? "shared" : null
@@ -549,7 +583,9 @@ export const SettingsModal: React.FC<Props> = ({
       setConfig({ ...config, audio_output_type: "pipewire" });
       return;
     }
-    if (config.alsa_device === "default" || !config.alsa_device) {
+    // A saved endpoint that is no longer enumerated (e.g. a disconnected DAC)
+    // must not be re-proposed for Direct: require an explicit present device.
+    if (!directEndpointIsPresent(config, devices)) {
       setPendingDirect(true);
       return;
     }
@@ -559,6 +595,42 @@ export const SettingsModal: React.FC<Props> = ({
     if (shouldCheckContextualDevice(originalConfigRef.current, proposed, devices.map(device => device.id))) {
       void availabilityQueryRef.current?.check(proposed.alsa_device);
     }
+  };
+  const discardRouteDraft = () => {
+    const original = originalConfigRef.current;
+    setPendingDirect(false);
+    if (original) setConfig(draft => draft ? { ...draft, ...audioModeConfig(original) } : draft);
+  };
+  // Operational mode change: applies one route change now, with the confirmed
+  // configuration as its base, through the same consent + transactional Save
+  // path. Unrelated draft edits stay in the draft; Save remains for preferences.
+  const switchOperationalMode = async (mode: "shared" | "direct") => {
+    if (!coordinatedAudio || saveInProgressRef.current || saving || readOnly || nullOutputTestMode
+      || coordinatedAudio.busy || !originalConfigRef.current) return;
+    availabilityQueryRef.current?.invalidate();
+    const hasRouteDraft = routeDraftChanged || pendingDirect;
+    if (coordinatedAudio.confirmed === mode) { if (hasRouteDraft) discardRouteDraft(); return; }
+    if (mode === "direct" && pendingDirect) return;
+    saveInProgressRef.current = true;
+    let confirmed: AppConfig;
+    try {
+      confirmed = await configService.getConfig();
+    } catch (error) {
+      saveInProgressRef.current = false;
+      logError("settings.reload-confirmed", error);
+      return;
+    }
+    if (mode === "direct") {
+      // A previously configured endpoint that is not enumerated now must not be
+      // re-proposed: the user chooses a present device (Save flow) instead.
+      if (!directEndpointIsPresent(confirmed, devices)) {
+        saveInProgressRef.current = false;
+        setPendingDirect(true);
+        return;
+      }
+    }
+    if (hasRouteDraft) discardRouteDraft();
+    await submitConfig({ ...confirmed, audio_output_type: mode === "direct" ? "alsa" : "pipewire" }, true, true);
   };
   const isSelectedInList = devices.some((d) => d.id === config.alsa_device);
   const isPlexConnected = Boolean(config.plex_token && config.plex_token.trim().length > 0);
@@ -697,12 +769,15 @@ export const SettingsModal: React.FC<Props> = ({
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3" data-coordinated-audio-modes>
                   <AudioModeSelector selected={selectedAudioMode} pendingSave={routeDraftChanged}
                     availableModes={["direct", "equalized"]} layout="contents"
-                    onSelect={mode => { if (mode === "direct") coordinatedAudio.request("direct"); else if (mode === "equalized") coordinatedAudio.request("equalizer"); }}
-                    disabled={readOnly || saving || nullOutputTestMode || coordinatedAudio.busy || routeDraftChanged || pendingDirect} />
+                    onSelect={mode => {
+                      if (mode === "direct") void switchOperationalMode("direct");
+                      else if (mode === "equalized") { if (routeDraftChanged || pendingDirect) discardRouteDraft(); coordinatedAudio.request("equalizer"); }
+                    }}
+                    disabled={readOnly || saving || nullOutputTestMode || coordinatedAudio.busy} />
                   <EqualizerToggle bypassOnly shared={equalizerShared && !isDirect} available={equalizerAvailable}
                     runtime={equalizerRuntime} audioRoute={audioRoute}
-                    activeMode={selectedAudioMode} onRequestShared={() => requestOutputMode("shared")}
-                    disabled={readOnly || saving || nullOutputTestMode || coordinatedAudio.busy || routeDraftChanged || pendingDirect}
+                    activeMode={selectedAudioMode} onRequestShared={() => void switchOperationalMode("shared")}
+                    disabled={readOnly || saving || nullOutputTestMode || coordinatedAudio.busy}
                     onAudioRouteConfirmed={onAudioRouteConfirmed} />
                 </div>
                 {coordinatedAudio.error && <p role="alert" className="mt-2 text-xs text-[color:var(--theme-fg-error,#FF8686)]">{t(coordinatedAudio.error)}</p>}

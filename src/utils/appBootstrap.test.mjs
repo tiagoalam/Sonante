@@ -1,3 +1,4 @@
+import { awaitingAudioStartup } from "./audioStartup.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -330,13 +331,14 @@ test("startup recovery stays behind the opening screen until ready or persistent
   const source = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
   const gate = source.match(/const awaitingAudioStartup = ([\s\S]*?);\n  if \(!config \|\| mediaSource === null \|\| awaitingAudioStartup\)/);
   assert.ok(gate);
-  const hidesShell = new Function("config", "bootstrapError", "startupRetryRef", "mpdHealth",
+  const hidesShell = new Function("config", "bootstrapError", "startupRetryRef", "mpdHealth", "audioStartupLatched", "awaitingAudioStartupScreen",
     "return (" + gate[1] + ").valueOf();");
-  const opening = (state, firstRun, retry) =>
-    hidesShell({ first_run: firstRun }, false, { current: retry }, { state });
+  const opening = (state, firstRun, retry, latched = false) =>
+    hidesShell({ first_run: firstRun }, false, { current: retry }, { state }, latched, awaitingAudioStartup);
   assert.equal(opening("starting", false, false), true);
   assert.equal(opening("available", false, false), false);
   assert.equal(opening("unavailable", false, false), false);
   assert.equal(opening("starting", true, false), false);
+  assert.equal(opening("starting", false, false, true), false, "after the engine resolved once, starting is a transition");
   assert.match(source, /startupPlayback === "recovery_required" && \(\s*<button/);
 });

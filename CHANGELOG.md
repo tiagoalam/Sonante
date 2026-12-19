@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.6 — stable release
+
+Sonante 0.8.6 improves audio-mode reliability and first-run setup, and fixes the ARM64 package to use the system libpipewire. See the [0.8.6 release notes](docs/releases/0.8.6/README.md) for user-facing details, validation and limitations.
+
+- Audio reliability: one-click mode cards and the Direct device dialog, recovery when the audio engine is absent (including Shared EQ), and a notice when a queue is preserved after a restart.
+- Pressing Play with an empty queue now says so, in the player bar, in full-screen Now Playing and for the space key; transient player-bar messages disappear after 6 seconds.
+- First run: the wizard requires a Local folder and indexes it in the background, with reselect and retry; Preferences report save errors in more detail.
+- Engine start diagnostics are written to `engine-start-diagnostics.jsonl` in the profile.
+- ARM64 packaging: the MPD engines load the system libpipewire and the ARM64 DEB depends on `libpipewire-0.3-0t64`; the ARM64 runtime descriptor is new.
+
 ## 0.8.5 — stable release
 
 This release consolidates the publicly released 0.8.3 line and improvements developed in the internal 0.8.4 cycle.

@@ -53,7 +53,7 @@ export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, bus
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isSeeking, setIsSeeking] = useState(false);
   const [seekValue, setSeekValue] = useState(0);
-  const [controlFailed, setControlFailed] = useState(false);
+  const [controlFailure, setControlFailure] = useState<"queue-empty" | "failed" | null>(null);
   const controlSequenceRef = useRef(0);
   const [levels, setLevels] = useState<AudioLevelFrame>(zeroLevels);
   const [analyzerAvailable, setAnalyzerAvailable] = useState(false);
@@ -230,10 +230,10 @@ export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, bus
     const sequence = ++controlSequenceRef.current;
     try {
       await control();
-      if (sequence === controlSequenceRef.current) setControlFailed(false);
+      if (sequence === controlSequenceRef.current) setControlFailure(null);
     } catch (err) {
       if (sequence !== controlSequenceRef.current || isPlaybackSuperseded(err)) return;
-      setControlFailed(true);
+      setControlFailure(err === "PLAYBACK_QUEUE_EMPTY" ? "queue-empty" : "failed");
       logError("now-playing.control", err);
     }
   };
@@ -276,7 +276,7 @@ export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, bus
     onDetach={onDetach} onReincorporate={onReincorporate} onNavigate={onNavigate} onOpenAudioSettings={onOpenAudioSettings} levels={levels} fullscreen={isFullscreen}
     optionsControls={<PlaybackOptionsControls options={status?.options ?? null} disabled={!isAvailable || status?.current_media?.kind === "radio"} />}
     queueOpen={queueOpen} queue={<NowPlayingQueue open={queueOpen} available={isAvailable} status={status} artworkContext={snapshot?.queueArtwork} detached={!embedded} />}
-    analyzerAvailable={analyzerAvailable} analyzerFailed={!!analyzerReason && analyzerReason !== "stopped"} analyzerInactiveLabel={analyzerInactiveLabel} analyzerInactiveHelp={analyzerInactiveHelp} controlFailed={controlFailed}
+    analyzerAvailable={analyzerAvailable} analyzerFailed={!!analyzerReason && analyzerReason !== "stopped"} analyzerInactiveLabel={analyzerInactiveLabel} analyzerInactiveHelp={analyzerInactiveHelp} controlFailed={controlFailure !== null} controlFailureKind={controlFailure}
     isSeeking={isSeeking} seekValue={seekValue} onSeekStart={() => setIsSeeking(true)} onSeekChange={setSeekValue} onSeekCommit={handleSeekCommit}
     onPrevious={() => void runControl(audioService.previous)} onTogglePlay={() => void runControl(audioService.togglePlay)}
     onNext={() => void runControl(audioService.next)} onVolume={value => void runControl(() => audioService.setVolume(value))}

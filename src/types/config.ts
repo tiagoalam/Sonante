@@ -39,7 +39,7 @@ export interface ConfigSaveOperation {
   confirmed_playback?: boolean;
 }
 export type ConfigSaveWarning = "position_not_restored";
-export type ConfigSaveResponse = { status: "completed"; warning?: ConfigSaveWarning } | { status: "accepted"; operation: ConfigSaveOperation };
+export type ConfigSaveResponse = { status: "completed"; warning?: ConfigSaveWarning; confirmedLocalFolders?: string[] } | { status: "accepted"; operation: ConfigSaveOperation };
 
 export interface QueueClearAuthorization {
   confirmed: true;

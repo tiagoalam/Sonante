@@ -13,17 +13,17 @@ const MANIFEST: &[u8] = include_bytes!("../../packaging/private-runtimes.json");
 #[cfg(target_arch = "aarch64")]
 const MANIFEST: &[u8] = include_bytes!("../../packaging/aarch64-private-runtimes.json");
 #[cfg(all(not(debug_assertions), not(any(feature = "homologation-package", feature = "experimental-package")), target_arch = "x86_64", not(any(feature = "arch-runtime-profile", feature = "rpm-runtime-profile"))))]
-const DISTRIBUTION_MANIFEST: &[u8] = include_bytes!("../../packaging/distribution-0.8.5/x86_64.runtime.json");
+const DISTRIBUTION_MANIFEST: &[u8] = include_bytes!("../../packaging/distribution-0.8.6/x86_64.runtime.json");
 #[cfg(all(not(debug_assertions), not(any(feature = "homologation-package", feature = "experimental-package")), target_arch = "x86_64", feature = "arch-runtime-profile"))]
-const DISTRIBUTION_MANIFEST: &[u8] = include_bytes!("../../packaging/distribution-0.8.5/x86_64-arch.runtime.json");
+const DISTRIBUTION_MANIFEST: &[u8] = include_bytes!("../../packaging/distribution-0.8.6/x86_64-arch.runtime.json");
 #[cfg(all(not(debug_assertions), not(any(feature = "homologation-package", feature = "experimental-package")), target_arch = "x86_64", feature = "rpm-runtime-profile"))]
-const DISTRIBUTION_MANIFEST: &[u8] = include_bytes!("../../packaging/distribution-0.8.5/x86_64-fedora.runtime.json");
+const DISTRIBUTION_MANIFEST: &[u8] = include_bytes!("../../packaging/distribution-0.8.6/x86_64-fedora.runtime.json");
 #[cfg(all(feature = "arch-runtime-profile", feature = "rpm-runtime-profile"))]
 compile_error!("Arch and Fedora runtime profiles are mutually exclusive");
 #[cfg(all(feature = "rpm-runtime-profile", not(target_arch = "x86_64")))]
 compile_error!("The Fedora runtime profile is qualified only for x86_64");
 #[cfg(all(not(debug_assertions), not(any(feature = "homologation-package", feature = "experimental-package")), target_arch = "aarch64"))]
-const DISTRIBUTION_MANIFEST: &[u8] = include_bytes!("../../packaging/distribution-0.8.5/aarch64.runtime.json");
+const DISTRIBUTION_MANIFEST: &[u8] = include_bytes!("../../packaging/distribution-0.8.6/aarch64.runtime.json");
 
 #[cfg(all(feature = "homologation-package", target_arch = "x86_64"))]
 const HOMOLOGATION_MANIFEST: &[u8] = include_bytes!("../../packaging/homologation-runtimes.json");
@@ -34,7 +34,7 @@ const HOMOLOGATION_MANIFEST_SHA256: &str =
 const HOMOLOGATION_MANIFEST: &[u8] = include_bytes!("../../packaging/aarch64-homologation-runtimes.json");
 #[cfg(all(feature = "homologation-package", target_arch = "aarch64"))]
 const HOMOLOGATION_MANIFEST_SHA256: &str =
-    "d8d4df76ce0ffb5febbfc98cf286622394c52bf3228561005def688e32b23739";
+    "add6a1ea35c331a054f33b55b924e02ae170529a5970809a27dcad30b747a356";
 #[cfg(any(test, not(feature = "homologation-package")))]
 #[cfg(all(debug_assertions, target_arch = "x86_64"))]
 const ARCH_DEV_MANIFEST: &[u8] =
@@ -440,21 +440,49 @@ mod tests {
 
     #[cfg(all(feature = "homologation-package", target_arch = "aarch64"))]
     #[test]
-    fn arm_homologation_manifest_pins_only_the_new_eq() {
+    fn arm_homologation_manifest_is_the_pinned_pipewire_repair_and_keeps_the_new_eq() {
         assert_eq!(sha256(HOMOLOGATION_MANIFEST), HOMOLOGATION_MANIFEST_SHA256);
         let candidate: serde_json::Value = serde_json::from_slice(HOMOLOGATION_MANIFEST).unwrap();
         let installed: serde_json::Value = serde_json::from_slice(MANIFEST).unwrap();
         assert_eq!(manifest_machine(&candidate).unwrap(), 183);
-        for engine in ["mpd-direct", "camilladsp"] {
-            assert_eq!(candidate["binaries"][engine], installed["binaries"][engine]);
-        }
         assert_ne!(candidate["binaries"]["mpd-eq"], installed["binaries"]["mpd-eq"]);
         let eq = crate::mpd_engine::MpdEngine::startup_fixture(
             PathBuf::from("/unused/mpd-eq"), Some(candidate["binaries"]["mpd-eq"].as_str().unwrap().into()),
         );
         assert!(eq.supports_coordinated_eq());
-        assert_eq!(candidate["resources"], installed["resources"]);
         assert!(!trusted_manifests().unwrap().contains(&HOMOLOGATION_MANIFEST));
+    }
+
+    // AUDIO-RELIABILITY-03: the v1 ARM64 bundle shipped a private libpipewire 0.3.65 that MPD
+    // loaded through DT_RPATH ahead of the system library, which broke the system ALSA
+    // PipeWire plugin and with it Shared playback. These invariants run on every architecture.
+    #[test]
+    fn arm64_homologation_runtime_never_hands_mpd_a_private_pipewire_client() {
+        let text = include_str!("../../packaging/aarch64-homologation-runtimes.json");
+        let manifest: serde_json::Value = serde_json::from_str(text).unwrap();
+        for engine in ["mpd-direct", "mpd-eq"] {
+            let resources = manifest["resources"][engine].as_object().unwrap();
+            assert!(
+                !resources.keys().any(|name| name.ends_with("libpipewire-0.3.so.0")),
+                "{engine} must resolve the system libpipewire"
+            );
+        }
+        // The isolated client remains CamillaDSP's, selected only by its scoped environment.
+        let camilla = manifest["resources"]["camilladsp"].as_object().unwrap();
+        assert!(camilla.contains_key("lib/camilla/libpipewire-0.3.so.0"));
+        assert!(!camilla.contains_key("lib/libpipewire-0.3.so.0"));
+        assert!(!text.contains("/home/"), "no absolute build path in the prepared manifest");
+        // The previous manifest stays pinned as the input of the published 0.8.x derivations.
+        let v1 = include_bytes!("../../packaging/aarch64-homologation-runtimes.v1.json");
+        assert_eq!(sha256(v1), "d8d4df76ce0ffb5febbfc98cf286622394c52bf3228561005def688e32b23739");
+        assert_eq!(
+            manifest["build_provenance"]["pipewire_runtime_fix"]["input_manifest_sha256"].as_str(),
+            Some(sha256(v1).as_str())
+        );
+        let v1: serde_json::Value = serde_json::from_slice(v1).unwrap();
+        assert!(v1["resources"]["mpd-direct"].get("lib/libpipewire-0.3.so.0").is_some());
+        // The only identities that may differ from v1 are search-path relocations and the removal.
+        assert_eq!(manifest["binaries"]["mpd-eq"], v1["binaries"]["mpd-eq"], "mpd-eq code and search path are unchanged");
     }
 
     #[cfg(feature = "homologation-package")]

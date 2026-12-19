@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import ts from 'typescript';
 import {createMainSectionPreference, disabledAutoEqFallback, initialMediaSource} from '../src/utils/appBootstrap.ts';
+import {finishAudioModeRequest} from '../src/utils/audioModeRequest.ts';
 
 const source=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');
 const ast=ts.createSourceFile('App.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
@@ -132,18 +133,22 @@ test("mode requests reject a concurrent touch and read back actual backend state
     compilerOptions: { target: ts.ScriptTarget.ES2020 },
   }).outputText;
   const events = [];
+  const coordinated = { confirmed: "direct" };
   const busy = { current: false };
   let complete;
   const inFlight = new Promise((_, reject) => { complete = reject; });
   const request = new Function(
     "coordinatedAudio", "audioModeBusy", "audioModeBusyRef", "configSaveInProgressRef",
     "setAudioModeRequest", "setAudioModeError", "equalizerService", "window", "t",
-    "logError", "audioModeFailureKey", "refreshAudioModeConfig", "refreshAudioStatusRef", code,
-  )({ confirmed: "direct" }, false, busy, { current: false },
+    "logError", "audioModeFailureKey", "refreshAudioModeConfig", "refreshAudioStatusRef",
+    "finishAudioModeRequest", "setSettingsInitialPage", "setShowSettings", "showSettings", "switchDirectOperationally", "routeRecoveryOpen", "operationalModeBusy", code,
+  )(coordinated, false, busy, { current: false },
     mode => events.push(["pending", mode]), error => events.push(["error", error]),
     { coordinateMode: mode => { events.push(["invoke", mode]); return inFlight; } },
     {}, key => key, () => {}, () => "audioExperience.coordinated.failed",
-    async () => events.push(["config"]), { current: async () => events.push(["status", "direct"]) });
+    async () => events.push(["config"]), { current: async () => events.push(["status", "direct"]) },
+    finishAudioModeRequest, page => events.push(["settings-page", page]), open => events.push(["settings-open", open]),
+    false, async () => events.push(["direct-operational"]), false, false);
   const first = request("equalizer");
   await request("direct");
   await request("equalizer");
@@ -153,8 +158,16 @@ test("mode requests reject a concurrent touch and read back actual backend state
   await first;
   assert.equal(busy.current, false);
   assert.deepEqual(events.slice(3), [
-    ["error", "audioExperience.coordinated.failed"], ["config"], ["status", "direct"], ["pending", null],
+    ["error", "audioExperience.coordinated.failed"], ["pending", null], ["config"], ["status", "direct"],
   ]);
+
+  // AUDIO-RELIABILITY-04A: Direct is requested operationally, never through Preferences.
+  const before = events.length;
+  await request("direct");
+  assert.equal(events.length, before, "already Direct: nothing to do");
+  coordinated.confirmed = "equalizer";
+  await request("direct");
+  assert.deepEqual(events.slice(before), [["direct-operational"]]);
 });
 
 test("Equalizer selection issues a single request without a DSD consent dialog", async () => {
@@ -166,14 +179,16 @@ test("Equalizer selection issues a single request without a DSD consent dialog",
     const request = new Function(
       "coordinatedAudio", "audioModeBusy", "audioModeBusyRef", "configSaveInProgressRef",
       "setAudioModeRequest", "setAudioModeError", "equalizerService", "window", "t",
-      "logError", "audioModeFailureKey", "refreshAudioModeConfig", "refreshAudioStatusRef", code,
+      "logError", "audioModeFailureKey", "refreshAudioModeConfig", "refreshAudioStatusRef",
+      "finishAudioModeRequest", "setSettingsInitialPage", "setShowSettings", "showSettings", "switchDirectOperationally", "routeRecoveryOpen", "operationalModeBusy", code,
     )({ confirmed: "direct" }, false, { current: false }, { current: false }, () => {}, () => {},
       { coordinateMode: async (mode, authorized) => {
         events.push([mode, authorized]);
         if (reject) throw "EQ_DSD_CONVERSION_REQUIRES_AUTHORIZATION";
       } },
       { confirm: message => { events.push(message); return true; } }, key => key,
-      () => {}, () => {}, async () => {}, { current: async () => {} });
+      () => {}, () => {}, async () => {}, { current: async () => {} }, finishAudioModeRequest,
+      () => {}, () => {}, false, async () => {}, false, false);
     await request("equalizer");
     assert.deepEqual(events, [
       ["equalizer", undefined],

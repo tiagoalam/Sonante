@@ -177,6 +177,7 @@ pub struct MpdSupervisor {
     output_only_restart: bool,
     startup_early_exit: bool,
     startup_cleanup_confirmed: bool,
+    start_trace: crate::engine_start_diagnostics::StartTrace,
     null_output_test_mode: bool,
     // Read-only route projection state. It records successful supervisor
     // admission and never participates in lifecycle decisions.
@@ -314,6 +315,7 @@ impl MpdSupervisor {
             output_only_restart: false,
             startup_early_exit: false,
             startup_cleanup_confirmed: false,
+            start_trace: crate::engine_start_diagnostics::StartTrace::new(),
             null_output_test_mode: crate::null_output_test_mode(),
             route_generation: 0,
             route_operation: crate::audio_route::RouteOperationState::Uncertain,
@@ -348,6 +350,7 @@ impl MpdSupervisor {
             output_only_restart: false,
             startup_early_exit: false,
             startup_cleanup_confirmed: false,
+            start_trace: crate::engine_start_diagnostics::StartTrace::new(),
             null_output_test_mode: false,
             route_generation: 0,
             route_operation: crate::audio_route::RouteOperationState::Uncertain,
@@ -1225,8 +1228,11 @@ decoder {{
         self.route_generation = self.route_generation.saturating_add(1);
         self.route_operation = crate::audio_route::RouteOperationState::Transitioning;
         self.requested_shared_eq_pipe = Some(requested_pipe.clone());
+        self.start_trace = crate::engine_start_diagnostics::StartTrace::new();
+        let equalizer = requested_pipe.is_some();
         let result = start(self);
         self.requested_shared_eq_pipe = None;
+        self.record_start_diagnostics(cfg, equalizer, result.as_ref().err());
         match result {
             Ok(library_sync) => {
                 self.shared_eq_pipe = requested_pipe;
@@ -1252,6 +1258,20 @@ decoder {{
         }
     }
 
+    /// One diagnostic row per start. Best effort: it only queues a row for a writer
+    /// thread and has no way to change the outcome of the start.
+    fn record_start_diagnostics(&self, cfg: &AppConfig, equalizer: bool, error: Option<&String>) {
+        if self.null_output_test_mode {
+            return;
+        }
+        crate::engine_start_diagnostics::emit(self.start_trace.row(
+            self.route_generation,
+            crate::is_shared_output(cfg),
+            equalizer,
+            error.map(String::as_str),
+        ));
+    }
+
     fn start_inner(
         &mut self,
         cfg: &AppConfig,
@@ -1266,6 +1286,8 @@ decoder {{
         // the current owned MPD. No override keeps the established path.
         let eq_output = self.requested_eq_pipe().is_some();
         if eq_output && (self.pending_eq_reservation.is_none() || !self.reserved_start_in_progress) {return Err("EQ_FIFO_RESERVATION_REQUIRED".into())}
+        self.start_trace.set_initial_admission(existing.is_some());
+        self.start_trace.enter(crate::engine_start_diagnostics::Stage::Resolve);
         let resolve_started = Instant::now();
         let engine_result = crate::diagnostics::startup_stage("engine.resolve", crate::local_diagnostics::timed(crate::local_diagnostics::Stage::StartupEngineResolve, || if eq_output { crate::mpd_engine::MpdEngine::resolve_eq() } else { crate::mpd_engine::MpdEngine::resolve() }));
         if eq_output {
@@ -1276,6 +1298,7 @@ decoder {{
                 serde_json::json!({"private_engine_selected": engine_result.is_ok(), "integrity_verified": engine_result.is_ok(), "code": engine_result.as_ref().err().map(|error| crate::shared_dsp::diagnostics::safe_error_code(error))}),
             );
         }
+        self.start_trace.resolved(resolve_started.elapsed(), if eq_output { "mpd-eq" } else { "mpd-direct" });
         let engine = engine_result?;
         if self.requested_eq_pipe().is_some() && !crate::is_shared_output(cfg) { return Err("EQ_SHARED_ONLY".into()); }
         if self.requested_eq_pipe().is_some()
@@ -1303,10 +1326,12 @@ decoder {{
             // copying Direct's unity gain or assuming a previous listening level.
             self.shared_software_volume = Some(0);
         }
+        self.start_trace.enter(crate::engine_start_diagnostics::Stage::PreviousStop);
         crate::diagnostics::startup_stage("previous.stop", self.stop())
             .map_err(|e| format!("Falha ao encerrar a instância anterior do MPD: {}", e))?;
         self.health = MpdHealth::Starting;
 
+        self.start_trace.enter(crate::engine_start_diagnostics::Stage::Config);
         crate::diagnostics::startup_stage("profile.ensure", crate::persistence::ensure_sonante_config_dir())?;
 
         let dir = Self::sonante_config_dir();
@@ -1332,9 +1357,14 @@ decoder {{
                 serde_json::json!({"private_fifo_output": self.requested_eq_pipe().is_some(), "shared_route": crate::is_shared_output(cfg), "analyzer_control_enabled": self.analyzer_control_enabled()}),
             );
         }
-        crate::diagnostics::startup_stage("runtime.prepare", crate::local_diagnostics::timed(crate::local_diagnostics::Stage::StartupEngineRuntime, || self.prepare_runtime_files()))?;
+        self.start_trace.enter(crate::engine_start_diagnostics::Stage::RuntimePrepare);
+        let runtime_prepare_started = Instant::now();
+        let runtime_prepare_result = crate::diagnostics::startup_stage("runtime.prepare", crate::local_diagnostics::timed(crate::local_diagnostics::Stage::StartupEngineRuntime, || self.prepare_runtime_files()));
+        self.start_trace.runtime_prepared(runtime_prepare_started.elapsed());
+        runtime_prepare_result?;
 
         if let Some(admission)=existing {
+            self.start_trace.enter(crate::engine_start_diagnostics::Stage::Admission);
             if let Err(error)=admission.validate(cfg){return Err(self.cleanup_after_start_failure(error));}
         }
 
@@ -1434,16 +1464,21 @@ decoder {{
             if compatibility {
                 command.env("OPENBLAS_NUM_THREADS", "1").env("OMP_NUM_THREADS", "1");
             }
+            self.start_trace.enter(crate::engine_start_diagnostics::Stage::Spawn);
             let child = match spawn_owned_mpd(command) {
                 Ok(child) => child,
                 Err(error) => {
                     let failure = format!("Falha ao executar o processo do MPD: {}", error);
-                    return match self.cleanup_owned_runtime_files(None, false) {
+                    let cleanup = self.cleanup_owned_runtime_files(None, false);
+                    self.start_trace.failed("spawn_failed", None, Some(if cleanup.is_ok() { "confirmed" } else { "failed" }));
+                    return match cleanup {
                         Ok(()) => Err(failure),
                         Err(cleanup_error) => Err(format!("{}; cleanup: {}", failure, cleanup_error)),
                     };
                 }
             };
+            self.start_trace.spawned(child.id());
+            self.start_trace.enter(crate::engine_start_diagnostics::Stage::Identity);
             let identity = crate::local_diagnostics::timed(crate::local_diagnostics::Stage::StartupEngineVerify,
                 || engine.verify_child(&child));
             self.owned_process_eq_pipe = identity
@@ -1455,6 +1490,7 @@ decoder {{
             let result = match identity {
                 Ok(()) => {
                     let wait_started = Instant::now();
+                    self.start_trace.enter(crate::engine_start_diagnostics::Stage::WaitSocket);
                     let wait = self.wait_for_startup(50, Duration::from_millis(50));
                     let elapsed = wait_started.elapsed();
                     match wait {
@@ -1465,6 +1501,7 @@ decoder {{
                             Ok(())
                         }
                         Err(failure) => {
+                            self.start_trace.failed(failure.reason, failure.last_observation, Some(failure.cleanup_outcome));
                             crate::local_diagnostics::record_startup_wait(
                                 elapsed,
                                 Some(&failure.primary_message),
@@ -1494,6 +1531,7 @@ decoder {{
             match result {
                 Ok(()) => return Ok(()),
                 Err(failure) => {
+                    self.start_trace.note_early_exit(self.startup_early_exit);
                     if compatibility || !self.startup_early_exit || !self.startup_cleanup_confirmed || self.process.is_some() {
                         return Err(failure);
                     }
@@ -1510,6 +1548,7 @@ decoder {{
                     self.prepare_runtime_files()?;
                     eprintln!("[Supervisor] MPD pre-main background-thread failure confirmed; retrying once with child-only compatibility limits.");
                     compatibility = true;
+                    self.start_trace.note_compatibility_retry();
                 }
             }
         }
@@ -1743,8 +1782,10 @@ decoder {{
             }
 
             if Path::new(&self.socket_path).exists() {
+                self.start_trace.socket_seen();
                 match self.validate_started_process(child_pid) {
                     Ok(StartupReadiness::Ready) => {
+                        self.start_trace.greeting_ok();
                         self.owns_runtime_files = true;
                         println!("[Supervisor] MPD instance started successfully.");
                         return Ok(());

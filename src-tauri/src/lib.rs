@@ -32,6 +32,7 @@ mod album_file_sizes;
 mod bounded_artwork_io;
 mod config_save_operation;
 mod diagnostics;
+mod engine_start_diagnostics;
 #[cfg(target_os = "linux")]
 mod energy_inhibition;
 #[cfg(feature = "homologation-package")]
@@ -105,6 +106,7 @@ mod source_retirement;
 #[cfg(target_os = "linux")]
 mod sqlite_artwork;
 mod sqlite_library;
+mod sqlite_initial_index;
 mod supervisor;
 mod system_tray;
 mod tags;
@@ -2640,8 +2642,9 @@ fn prepare_initial_sqlite_preferences(
     app: &AppHandle,
     observed: &AppConfig,
     next: &AppConfig,
+    selected_folder_tokens: Option<&[String]>,
     operation: &config_save_operation::Operation,
-) -> (Result<(), String>, bool) {
+) -> (Result<Option<Vec<String>>, String>, bool) {
     let committed = Cell::new(false);
     let uncertain_save = Cell::new(false);
     let started_here = Cell::new(false);
@@ -2682,21 +2685,30 @@ fn prepare_initial_sqlite_preferences(
                     .map_err(|_| "Config unavailable".to_string())
             },
         )?;
+        let library = app.state::<SqliteLibraryState>();
+        let pending = selected_folder_tokens
+            .map(|tokens| library.initial_folder_selection(tokens))
+            .transpose()?;
+        let mut next = next.clone();
+        if let Some(pending) = &pending {
+            library.validate_initial_folder_selection(pending)?;
+            next.local_folders = pending.folders();
+        }
+        let next = &next;
         local_diagnostics::wizard_step(
             local_diagnostics::Stage::WizardPreparationValidation,
             || validate_config_change_preflight(observed, &current, next, alsa_preflight::probe),
         )?;
-        let library = app.state::<SqliteLibraryState>();
-        local_diagnostics::wizard_step(
-            local_diagnostics::Stage::WizardPreparationSqliteSources,
-            || {
-                library.with_initial_sources_guard(
+        if pending.is_none() {
+            local_diagnostics::wizard_step(
+                local_diagnostics::Stage::WizardPreparationSqliteSources,
+                || library.with_initial_sources_guard(
                     &next.local_folders,
                     next.sources.unwrap_or_default().local,
                     || Ok(()),
-                )
-            },
-        )?;
+                ),
+            )?;
+        }
         // The null-output test already owns its private MPD on first run.
         // Normal first run admits the requested output before committing the
         // completed preferences, as the legacy Wizard does.
@@ -2713,7 +2725,7 @@ fn prepare_initial_sqlite_preferences(
                 }
                 Ok(())
             })?;
-        confirm_sqlite_initial_preferences(&current, next, &library, || {
+        let publish = || {
             owner.validate()?;
             recovery_fs::check(&cancelled)?;
             match persist_experimental_local_folders_config(app, &current, next) {
@@ -2727,7 +2739,28 @@ fn prepare_initial_sqlite_preferences(
                     Err(config_save_error_message(&error))
                 }
             }
-        })
+        };
+        match (selected_folder_tokens, pending) {
+            (Some(tokens), Some(pending)) => {
+                if !is_finishing_first_run(&current, next) {
+                    return Err("FIRST_RUN_CONFIG_CHANGED".into());
+                }
+                let initial_index = app.state::<sqlite_initial_index::InitialIndexState>();
+                let _mutation = initial_index.try_source_mutation()?;
+                library.with_initial_folder_selection(tokens, &pending, || {
+                    owner.validate()?;
+                    recovery_fs::check(&cancelled)?;
+                    pending.write_then_publish(owner.root(), publish)
+                })?;
+                Ok(Some(next.local_folders.clone()))
+            }
+            _ => confirm_sqlite_initial_preferences(&current, next, &library, || {
+                owner.validate()?;
+                recovery_fs::check(&cancelled)?;
+                sqlite_initial_index::PendingRoots::clear_unconfirmed(owner.root())?;
+                publish()
+            }).map(|()| None),
+        }
     })();
     // A confirmed write is terminal success unless a later generation-guard
     // validation fails. Only an unconfirmed rename, or a post-write failure,
@@ -3867,6 +3900,9 @@ pub struct MpdStatusSnapshot {
     pub manual_check_playback: bool,
     pub manual_check_artwork: bool,
     pub(crate) startup_playback: direct_playback::StartupPlayback,
+    /// "preserved": the previous queue could not be restored; a copy of its data was kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) queue_cache_notice: Option<&'static str>,
     pub health: MpdHealth,
     pub playback: Option<PlaybackStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4181,6 +4217,7 @@ fn unavailable_snapshot(health: MpdHealth) -> MpdStatusSnapshot {
         manual_check_playback: false,
         manual_check_artwork: false,
         startup_playback: direct_playback::StartupPlayback::Ready,
+        queue_cache_notice: audio::queue_cache_preserved_notice().then_some("preserved"),
         health,
         playback: None,
         output_observation: None,
@@ -4564,6 +4601,7 @@ fn collect_mpd_status_snapshot_with_diagnostic(
                 manual_check_playback: false,
         manual_check_artwork: false,
                 startup_playback: direct_playback::StartupPlayback::Ready,
+        queue_cache_notice: audio::queue_cache_preserved_notice().then_some("preserved"),
                 health,
                 playback: Some(playback),
                 output_observation: None,
@@ -5667,14 +5705,42 @@ async fn complete_startup_after_ready(app: AppHandle, manual: bool) -> bool {
     result == StartupAttemptResult::Ready
 }
 
+/// True only when the supervisor owns no engine process at all.
+fn supervisor_confirms_engine_absent(app: &AppHandle) -> bool {
+    let state = app.state::<SupervisorState>();
+    let Ok(mut supervisor) = state.0.lock() else { return false };
+    matches!(supervisor.observe_health(), Ok(MpdProcessObservation::NotRunning(_)))
+}
+
+fn declare_engine_absence_if_confirmed(app: &AppHandle) {
+    settle_engine_absence(&app.state::<AudioState>().0, supervisor_confirms_engine_absent(app));
+}
+
+/// The engine-state half of the absence declaration, free of the AppHandle so the
+/// route-recovery sequence can be exercised end to end with synthetic engines.
+fn settle_engine_absence(audio: &Mutex<AudioEngine>, confirmed_absent: bool) -> bool {
+    if !confirmed_absent { return false; }
+    audio.lock().map(|mut audio| audio.declare_engine_unavailable()).unwrap_or(false)
+}
+
+/// Startup could not reach Ready: record why, without turning an absent engine
+/// into a lost queue or an unproven queue into a recoverable one.
+fn record_startup_failure(audio: &Mutex<AudioEngine>, engine_absent: bool) {
+    if let Ok(mut audio) = audio.lock() {
+        if engine_absent {
+            audio.fail_startup_queue_restore_engine_absent();
+        } else {
+            audio.fail_startup_queue_restore();
+        }
+    }
+}
+
 fn finish_startup_playback(app: &AppHandle, result: StartupAttemptResult) {
     if result == StartupAttemptResult::Cancelled { return; }
     use direct_playback::StartupPlayback;
     let ready = result == StartupAttemptResult::Ready;
     if !ready {
-        if let Ok(mut audio) = app.state::<AudioState>().0.lock() {
-            audio.fail_startup_queue_restore();
-        }
+        record_startup_failure(&app.state::<AudioState>().0, supervisor_confirms_engine_absent(app));
         eprintln!("[Audio] startup_recovery=exhausted intervention_required=true");
     }
     app.state::<Arc<direct_playback::Gate>>().set_startup(
@@ -8345,6 +8411,7 @@ impl<F: FnMut(&analyzer::AnalyzerOwner) -> Result<(), String>> Drop for Analyzer
 async fn save_config(
     new_config: AppConfig,
     queue_clear_authorization: Option<QueueClearAuthorization>,
+    selected_folder_tokens: Option<Vec<String>>,
     app: AppHandle,
     config_state: State<'_, ConfigState>,
     transaction_state: State<'_, ConfigTransactionState>,
@@ -8354,7 +8421,7 @@ async fn save_config(
     analyzer_state: State<'_, AnalyzerState>,
 ) -> Result<config_save_operation::SaveResponse, String> {
     let started = Instant::now();
-    let result = save_config_inner(new_config, queue_clear_authorization, app, config_state,
+    let result = save_config_inner(new_config, queue_clear_authorization, selected_folder_tokens, app, config_state,
         transaction_state, plex_state, sup_state, audio_state, analyzer_state,
     ).await;
     local_diagnostics::observe(local_diagnostics::Stage::PreferencesSave, started.elapsed(), &result,
@@ -8365,6 +8432,7 @@ async fn save_config(
 async fn save_config_inner(
     mut new_config: AppConfig,
     queue_clear_authorization: Option<QueueClearAuthorization>,
+    selected_folder_tokens: Option<Vec<String>>,
     app: AppHandle,
     config_state: State<'_, ConfigState>,
     transaction_state: State<'_, ConfigTransactionState>,
@@ -8390,6 +8458,15 @@ async fn save_config_inner(
         .lock()
         .map_err(|e| format!("Falha ao acessar a configuração atual: {}", e))?
         .clone();
+
+    if selected_folder_tokens.is_some()
+        && (!is_finishing_first_run(&observed_cfg, &new_config)
+            || app.try_state::<SqliteLibraryState>().is_none()
+            || !new_config.sources.unwrap_or_default().local
+            || !new_config.local_folders.is_empty())
+    {
+        return Err("SQLITE_WIZARD_SELECTION_NOT_APPLICABLE".into());
+    }
 
     // Older Desktop serializers may omit fields unknown to them. Preserve the
     // private audio-mode preferences on ordinary Saves; an explicit output or
@@ -8446,6 +8523,7 @@ async fn save_config_inner(
                             &worker_app,
                             &observed_cfg,
                             &new_config,
+                            selected_folder_tokens.as_deref(),
                             &operation,
                         );
                         uncertain.set(pending);
@@ -8455,10 +8533,15 @@ async fn save_config_inner(
                 ((result, uncertain.get()), operation)
             }).await.map_err(|_| "FIRST_RUN_PREPARATION_INCOMPLETE".to_string())?;
             let ((result, uncertain), operation) = prepared;
-            operation.finish(result.clone(), uncertain);
-            result?;
-            return Ok(config_save_operation::SaveResponse::completed(audio::DeviceSwitchRestoreOutcome::Complete,
-            ));
+            operation.finish(result.as_ref().map(|_| ()).map_err(Clone::clone), uncertain);
+            let confirmed_local_folders = result?;
+            if confirmed_local_folders.is_some() {
+                sqlite_initial_index::spawn(app.clone());
+            }
+            return Ok(config_save_operation::SaveResponse::Completed {
+                warning: None,
+                confirmed_local_folders,
+            });
         }
         local_diagnostics::record(
             local_diagnostics::Stage::WizardPreparationManagedMode,
@@ -8546,6 +8629,9 @@ async fn save_config_inner(
             .map_err(|_| "O estado da conexão Plex está indisponível.".to_string())?
             .clone();
         let sqlite_library = app.state::<SqliteLibraryState>().clone();
+        // An owned engine that is confirmed absent must not make the queue unrecoverable:
+        // the logical queue is then rebuilt in the newly confirmed destination.
+        declare_engine_absence_if_confirmed(&app);
         Some(resolve_device_switch_queue(&audio_state.0, &plex_client, Some(&sqlite_library), &observed_cfg.local_folders,
             ).await?,
         )
@@ -8616,7 +8702,11 @@ async fn save_config_inner(
         if is_shared_output(&current_cfg) {
             let backend=sup_state.0
                 .lock().map_err(|_|"OUTPUT_SAVE_VOLUME_UNAVAILABLE")?.shared_volume_backend();
-            if backend==Some(shared_volume::SharedVolumeBackend::PipeWire) {
+            // With the owned engine confirmed absent only the system sink can be observed;
+            // if that cannot be read the Save is refused, never assumed audible.
+            let engine_absent = audio_state.0
+                .lock().map_err(|_|"OUTPUT_SAVE_VOLUME_UNAVAILABLE")?.engine_unavailable();
+            if backend==Some(shared_volume::SharedVolumeBackend::PipeWire) || engine_absent {
                 let value=shared_volume::read_pipewire_volume()?; value.muted||value.value==0
             } else {
                 audio_state.0
@@ -10518,6 +10608,9 @@ pub fn run() {
             if let Err(reason) = system_tray::install(app.handle()) {
                 eprintln!("[Tray] Optional system tray disabled: {reason}.");
             }
+            if config_valid {
+                sqlite_initial_index::spawn(app.handle().clone());
+            }
             setup_span.finish(None, None);
             Ok(())
         })
@@ -10546,6 +10639,7 @@ pub fn run() {
         .manage(remote_state)
         .manage(remote_bridge::MediaState::default())
         .manage(sqlite_library)
+        .manage(sqlite_initial_index::InitialIndexState::default())
         .manage(sqlite_artwork)
         .manage(energy_inhibition)
         .manage(lyrics_store)
@@ -10732,6 +10826,9 @@ pub fn run() {
             sqlite_library::sqlite_library_choose_folder,
             sqlite_library::sqlite_library_cancel_folder_selection,
             sqlite_library::sqlite_library_sources,
+            sqlite_initial_index::sqlite_library_initial_index_status,
+            sqlite_initial_index::sqlite_library_retry_initial_index,
+            sqlite_initial_index::sqlite_library_reauthorize_initial_index,
             sqlite_library::sqlite_library_artwork_cache_namespace,
             sqlite_library::personal_collection_add_subsonic,
             sqlite_library::personal_collection_add_plex,

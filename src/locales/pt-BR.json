@@ -743,6 +743,8 @@
     "startupRestoring": "Restaurando a fila e a saída de áudio…",
     "startupRecoveryRequired": "Não foi possível confirmar a fila ou a saída de áudio. A fila salva foi preservada.",
     "startupRetry": "Tentar restaurar a reprodução",
+    "queueCachePreserved": "A fila anterior não pôde ser restaurada. Uma cópia dos dados foi preservada.",
+    "queueCacheDismiss": "Entendi",
     "repeat": {
       "off": "Repetir: desligado",
       "all": "Repetir: toda a fila",
@@ -804,6 +806,11 @@
     "directVolumeChoiceSafety": "O Sonante não reduz o volume gradualmente. Abaixe o volume do equipamento antes de continuar.",
     "directVolumeChoiceCancel": "Cancelar",
     "directVolumeChoiceContinue": "Continuar",
+    "directDeviceTitle": "Escolher o dispositivo de saída",
+    "directDeviceDescription": "O dispositivo Direct anterior não está disponível. Escolha o dispositivo que o Direct deve usar; a troca é aplicada logo após você confirmar.",
+    "directDeviceNone": "Nenhum dispositivo de saída foi encontrado. Conecte um DAC e tente novamente.",
+    "directDeviceCancel": "Cancelar",
+    "directDeviceContinue": "Continuar",
     "volumeBackend": {
       "direct_equipment": "Equipamento",
       "alsa_hardware": "ALSA Hardware",
@@ -853,6 +860,7 @@
     "resumePending": "A reprodução ainda não avançou. Confira o estado do player.",
     "mediaUnavailable": "A mídia selecionada está indisponível.",
     "outputUnavailable": "A saída de áudio está indisponível.",
+    "queueEmpty": "A fila está vazia. Escolha uma música para tocar.",
     "spectrum": "Espectro",
     "visualizer": {
       "measurements": "RMS · PICO · 48 BANDAS",
@@ -1543,12 +1551,14 @@
     "interfaceChangeLater": "Você poderá alterar esta escolha posteriormente em Configurações.",
     "deviceBusy": "O DAC está ocupado. Escolha outro dispositivo ou volte à etapa Áudio e verifique novamente. Suas preferências ainda não foram confirmadas.",
     "deviceUnavailable": "O dispositivo de áudio selecionado está indisponível. Confira a conexão ou escolha outro dispositivo.",
+    "localFolderRequired": "Adicione pelo menos uma pasta de músicas para continuar com a fonte Local.",
     "folderError": "Não foi possível selecionar uma pasta. Tente novamente.",
     "noPlexServers": "A autenticação foi aceita, mas nenhum servidor foi encontrado. Desconecte e tente novamente.",
     "plexDiscoveryError": "Não foi possível encontrar uma conexão com o servidor. Desconecte e tente novamente.",
     "plexNotReady": "Conecte ao Plex e selecione um servidor antes de continuar.",
     "unnamedServer": "Servidor Plex",
     "libraryPreparationError": "Não foi possível preparar a biblioteca de músicas. A configuração inicial não foi concluída.",
+    "sqliteSourceDisabled": "A fonte Local está desativada e ainda há pastas de músicas selecionadas. Ative a fonte Local ou remova as pastas antes de concluir.",
     "sqliteFolderSelectionRequired": "Não foi possível registrar a pasta Local. Selecione-a novamente e tente concluir a configuração.",
     "preparationIncomplete": "Não foi possível concluir a configuração inicial. Feche o Sonante e preserve os arquivos de configuração para recuperação.",
     "saveError": "Não foi possível concluir a configuração. Copie o diagnóstico para ajudar a identificar a causa.",
@@ -3391,9 +3401,14 @@
     "verifyChanges": "Verificar alterações",
     "addAndIndex": "Adicionar e indexar",
     "indexing": "Indexando…",
+    "initialIndexReselect": "Selecione a mesma pasta novamente para confirmar sua origem.",
+    "initialIndexFailed": "Confira se a pasta está acessível e tente indexar novamente.",
     "activity": {
+      "reselectFolder": "Selecionar a pasta novamente",
+      "retry": "Tentar indexar novamente",
       "title": "Atividade da biblioteca",
       "state": {
+        "pending": "Aguardando",
         "running": "Indexando",
         "completed": "Concluído",
         "failed": "Erro"
@@ -3406,6 +3421,7 @@
         "remove": "Removendo do catálogo"
       },
       "phase": {
+        "pending": "Aguardando indexação",
         "scanning": "Percorrendo pastas e arquivos",
         "metadata": "Lendo metadados dos arquivos",
         "grouping": "Organizando álbuns e artistas",

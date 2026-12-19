@@ -154,7 +154,8 @@ test("unmount cancels an active seek and releases global pointer/focus listeners
   const input = f.seek(f.render());
   input.props.onPointerDown({ pointerId: 9, currentTarget: { value: "12" } });
   input.props.onChange({ target: { value: "70" } });
-  assert.deepEqual([...f.listeners.keys()].sort(), ["blur", "pointercancel", "pointerup"]);
+  // Besides the three seek listeners, the bar listens for the shortcut's empty-queue announcement.
+  assert.deepEqual([...f.listeners.keys()].sort(), ["blur", "pointercancel", "pointerup", "sonante:queue-empty"]);
   f.unmount();
   assert.deepEqual(f.calls, [], "unmount never submits an unfinished gesture");
   assert.equal(f.listeners.size, 0);

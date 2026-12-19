@@ -115,6 +115,12 @@ impl SqliteLibraryState {
         })
     }
 
+    /// Read the persistent identity of this SQLite catalog.
+    #[allow(dead_code)] // Reserved for a future catalog identity consumer.
+    pub(crate) fn catalog_id(&self) -> Result<String, String> {
+        self.catalog()?.catalog_id()
+    }
+
     pub(crate) fn export_personal_collections(&self) -> Result<Vec<u8>, String> {
         let data=self.catalog()?.export_personal_collections()?;
         serde_json::to_vec(&data).map_err(|_|"COLLECTION_PORTABLE_UNAVAILABLE".into())
@@ -943,6 +949,50 @@ impl SqliteLibraryState {
 
     pub(crate) fn has_indexed_sources(&self) -> Result<bool, String> {
         Ok(!self.catalog()?.sources()?.is_empty())
+    }
+
+    pub(crate) fn initial_folder_selection(
+        &self,
+        tokens: &[String],
+    ) -> Result<crate::sqlite_initial_index::PendingRoots, String> {
+        let selected = lock_error(self.inner.selected_roots.lock(), "folder selection")?;
+        capture_initial_folder_selection(&selected, tokens)
+    }
+
+    pub(crate) fn validate_initial_folder_selection(
+        &self,
+        pending: &crate::sqlite_initial_index::PendingRoots,
+    ) -> Result<(), String> {
+        let sources = self.catalog()?.sources()?;
+        for folder in pending.folders() {
+            let folder = Path::new(&folder);
+            if sources.iter().any(|source| {
+                source.canonical_path != folder
+                    && (folder.starts_with(&source.canonical_path)
+                        || source.canonical_path.starts_with(folder))
+            }) {
+                return Err("SQLITE_WIZARD_SOURCE_OVERLAP".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_initial_folder_selection<T>(
+        &self,
+        tokens: &[String],
+        expected: &crate::sqlite_initial_index::PendingRoots,
+        publish: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut selected = lock_error(self.inner.selected_roots.lock(), "folder selection")?;
+        if capture_initial_folder_selection(&selected, tokens)? != *expected {
+            return Err("SQLITE_WIZARD_SOURCE_CHANGED".into());
+        }
+        self.validate_initial_folder_selection(expected)?;
+        let value = publish()?;
+        for token in tokens {
+            selected.remove(token);
+        }
+        Ok(value)
     }
 
     /// Confirms the exact configured roots against committed SQLite sources.
@@ -1962,10 +2012,40 @@ impl SqliteLibraryState {
         self.add_and_index_with_progress(folder, |_| {})
     }
 
+    pub(crate) fn has_indexed_initial_root(&self, folder: &Path) -> Result<bool, String> {
+        Ok(self.catalog()?.sources()?.iter().any(|source| {
+            source.generation > 0 && source.canonical_path == folder
+        }))
+    }
+
+    pub(crate) fn index_initial_root<G>(
+        &self,
+        folder: &Path,
+        expected_identity: &str,
+        progress: impl FnMut(IndexProgress),
+        authorize: impl FnOnce(&Path) -> Result<G, String>,
+    ) -> Result<(), String> {
+        self.add_and_index_with_publication_guard(folder, progress, Some(expected_identity), authorize)
+            .map(|_| ())
+    }
+
     fn add_and_index_with_progress<F>(
         &self,
         folder: &Path,
         progress: F,
+    ) -> Result<IndexResultDto, String>
+    where
+        F: FnMut(IndexProgress),
+    {
+        self.add_and_index_with_publication_guard(folder, progress, None, |_| Ok(()))
+    }
+
+    fn add_and_index_with_publication_guard<F, G>(
+        &self,
+        folder: &Path,
+        progress: F,
+        expected_identity: Option<&str>,
+        authorize: impl FnOnce(&Path) -> Result<G, String>,
     ) -> Result<IndexResultDto, String>
     where
         F: FnMut(IndexProgress),
@@ -1999,7 +2079,9 @@ impl SqliteLibraryState {
             self.install_view(view)?;
             return Ok(response);
         }
-        let report = catalog.add_source_with_progress(&canonical_root, display_name, progress)?;
+        let report = catalog.add_source_with_publication_guard(
+            &canonical_root, display_name, progress, expected_identity, authorize,
+        )?;
         let source = catalog
             .sources()?
             .into_iter()
@@ -2087,7 +2169,16 @@ impl SqliteLibraryState {
         Ok(response)
     }
 
+    #[cfg(test)]
     fn remove_source(&self, source_id: i64) -> Result<RemoveSourceDto, String> {
+        self.remove_source_with(source_id, |_| Ok(()))
+    }
+
+    fn remove_source_with(
+        &self,
+        source_id: i64,
+        before_removal: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<RemoveSourceDto, String> {
         // Serialize removal with publication so a view built before removal
         // cannot be installed after its cache entry has been cleared.
         let _view_lifecycle = self
@@ -2101,6 +2192,7 @@ impl SqliteLibraryState {
             .into_iter()
             .find(|source| source.id == source_id)
             .ok_or_else(|| "source not found".to_owned())?;
+        before_removal(&source.canonical_path)?;
         let removed_track_count = catalog.remove_source(source_id)?;
         drop(catalog);
 
@@ -2927,7 +3019,7 @@ pub struct SqliteIndexProgressDto {
     counts_provisional: bool,
 }
 
-fn index_progress_dto(
+pub(crate) fn index_progress_dto(
     operation_id: &str,
     operation: &'static str,
     source_name: &str,
@@ -3196,6 +3288,16 @@ pub async fn sqlite_library_choose_folder(
     }))
 }
 
+fn capture_initial_folder_selection(
+    selected: &HashMap<String, PathBuf>,
+    tokens: &[String],
+) -> Result<crate::sqlite_initial_index::PendingRoots, String> {
+    let paths = tokens.iter()
+        .map(|token| selected.get(token).cloned().ok_or("FOLDER_SELECTION_EXPIRED"))
+        .collect::<Result<Vec<_>, _>>()?;
+    crate::sqlite_initial_index::PendingRoots::capture(&paths)
+}
+
 fn revoke_folder_selection(inner: &Inner, token: &str) -> Result<bool, String> {
     Ok(lock_error(inner.selected_roots.lock(), "folder selection")?
         .remove(token)
@@ -3243,6 +3345,7 @@ fn authorized_legacy_roots(config: &crate::ConfigState) -> Result<Option<Vec<Str
 
 #[tauri::command]
 pub async fn sqlite_library_legacy_source_migration_status(
+    app: AppHandle,
     state: State<'_, SqliteLibraryState>,
     config: State<'_, crate::ConfigState>,
 ) -> Result<LegacySourceMigrationStatusDto, String> {
@@ -3250,7 +3353,12 @@ pub async fn sqlite_library_legacy_source_migration_status(
         return Ok(LegacySourceMigrationStatusDto { eligible: false, pending_sources: 0 });
     };
     let state = SqliteLibraryState { inner: state.inner.clone() };
-    blocking(move || state.legacy_source_migration_status(&roots)).await
+    blocking(move || {
+        let owner = app.state::<crate::profile_lease::State>().lease()?;
+        owner.validate()?;
+        let roots = crate::sqlite_initial_index::PendingRoots::exclude_legacy(owner.root(), roots)?;
+        state.legacy_source_migration_status(&roots)
+    }).await
 }
 
 #[tauri::command]
@@ -3269,10 +3377,17 @@ pub async fn sqlite_library_import_legacy_sources(
         .filter(|roots| !roots.is_empty())
         .ok_or_else(|| "SQLITE_LEGACY_SOURCE_MIGRATION_NOT_AVAILABLE".to_owned())?;
     let state = SqliteLibraryState { inner: state.inner.clone() };
-    blocking(move || state.import_legacy_sources_with_progress(&roots, |source_name, progress| {
-        let payload = index_progress_dto(&operation_id, "legacyImport", source_name, progress);
-        let _ = app.emit("sqlite-library-index-progress", payload);
-    })).await
+    blocking(move || {
+        let initial_index = app.state::<crate::sqlite_initial_index::InitialIndexState>();
+        let _mutation = initial_index.try_source_mutation()?;
+        let owner = app.state::<crate::profile_lease::State>().lease()?;
+        owner.validate()?;
+        let roots = crate::sqlite_initial_index::PendingRoots::exclude_legacy(owner.root(), roots)?;
+        state.import_legacy_sources_with_progress(&roots, |source_name, progress| {
+            let payload = index_progress_dto(&operation_id, "legacyImport", source_name, progress);
+            let _ = app.emit("sqlite-library-index-progress", payload);
+        })
+    }).await
 }
 
 #[tauri::command]
@@ -3332,12 +3447,13 @@ fn index_selected_folder(
     app_state: Arc<Inner>,
     selected_folder_token: String,
 ) -> Result<IndexResultDto, String> {
-    index_selected_folder_with_progress(app_state, selected_folder_token, |_, _| {})
+    index_selected_folder_with_progress(app_state, selected_folder_token, |_| Ok(()), |_, _| {})
 }
 
-fn index_selected_folder_with_progress<F>(
+fn index_selected_folder_with_progress<F, G>(
     app_state: Arc<Inner>,
     selected_folder_token: String,
+    admit: impl FnOnce(&Path) -> Result<G, String>,
     mut progress: F,
 ) -> Result<IndexResultDto, String>
 where
@@ -3347,17 +3463,15 @@ where
         inner: app_state.clone(),
     };
     let path = lock_error(app_state.selected_roots.lock(), "folder selection")?
-        .get(&selected_folder_token)
-        .cloned()
+        .remove(&selected_folder_token)
         .ok_or_else(|| "FOLDER_SELECTION_EXPIRED: choose the folder again".to_owned())?;
+    let _admission = admit(&path)?;
     let source_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "Local music".to_owned());
-    let result = state.add_and_index_with_progress(&path, |event| progress(&source_name, event));
-    lock_error(app_state.selected_roots.lock(), "folder selection")?.remove(&selected_folder_token);
-    result
+    state.add_and_index_with_progress(&path, |event| progress(&source_name, event))
 }
 
 #[tauri::command]
@@ -3377,9 +3491,19 @@ pub async fn sqlite_library_add_and_index(
     }
     let app_state = state.inner.clone();
     blocking(move || {
+        let initial_index = app.state::<crate::sqlite_initial_index::InitialIndexState>();
         index_selected_folder_with_progress(
             app_state,
             selected_folder_token,
+            |path| {
+                let mutation = initial_index.try_source_mutation()?;
+                let owner = app.state::<crate::profile_lease::State>().lease()?;
+                owner.validate()?;
+                let config = app.state::<crate::ConfigState>().0.lock()
+                    .map_err(|_| "CONFIG_UNAVAILABLE")?.clone();
+                crate::sqlite_initial_index::PendingRoots::admit_manual_add(owner.root(), path, &config)?;
+                Ok((mutation, owner))
+            },
             |source_name, progress| {
                 let payload = index_progress_dto(&operation_id, "add", source_name, progress);
                 let _ = app.emit("sqlite-library-index-progress", payload);
@@ -3560,10 +3684,17 @@ pub async fn sqlite_library_remove_source(
     let app_state = state.inner.clone();
     let artwork = artwork.inner().clone();
     blocking(move || {
+        let initial_index = app.state::<crate::sqlite_initial_index::InitialIndexState>();
+        let _mutation = initial_index.try_source_mutation()?;
+        let owner = app.state::<crate::profile_lease::State>().lease()?;
+        owner.validate()?;
         let audio_state = app.state::<AudioState>();
         let mut audio = audio_state.0.lock().map_err(|_| "Playback unavailable".to_owned())?;
         let (mut result, queue_stopped) = audio.remove_sqlite_source_with(source_id, || {
-            SqliteLibraryState { inner: app_state }.remove_source(source_id)
+            SqliteLibraryState { inner: app_state }.remove_source_with(source_id, |path| {
+                owner.validate()?;
+                crate::sqlite_initial_index::PendingRoots::retire(owner.root(), path)
+            })
         })?;
         result.queue_stopped = queue_stopped;
         let _ = artwork.remove_source(source_id);
@@ -3681,6 +3812,65 @@ mod tests {
     use sonante_sqlite_catalog::{MetadataStatus, SacdTrackLocator};
     use std::{fs, sync::mpsc, thread, time::Duration};
     use tempfile::tempdir;
+
+    #[test]
+    fn catalog_id_is_preserved_by_a_complete_database_copy() {
+        let temp = tempdir().unwrap();
+        let database = temp.path().join("catalog.sqlite");
+        let root = fixture_root(temp.path());
+        let state = SqliteLibraryState::open(&database).unwrap();
+        let source = state.add_and_index(&root).unwrap().source;
+        let expected = state.catalog_id().unwrap();
+        drop(state);
+
+        let copy = temp.path().join("copy.sqlite");
+        fs::copy(&database, &copy).unwrap();
+        let copied = SqliteLibraryState::open(&copy).unwrap();
+        assert_eq!(copied.catalog_id().unwrap(), expected);
+        assert_eq!(copied.open_view(source.id).unwrap().generation, source.generation);
+    }
+
+    #[test]
+    fn catalog_id_is_preserved_by_sqlite_backup_and_restore() {
+        use rusqlite::{backup::Backup, Connection, OpenFlags};
+
+        let temp = tempdir().unwrap();
+        let database = temp.path().join("catalog.sqlite");
+        let backup = temp.path().join("backup.sqlite");
+        let restored = temp.path().join("restored.sqlite");
+        let root = fixture_root(temp.path());
+        let state = SqliteLibraryState::open(&database).unwrap();
+        let source = state.add_and_index(&root).unwrap().source;
+        let expected = state.catalog_id().unwrap();
+
+        for (from, to) in [(&database, &backup), (&backup, &restored)] {
+            let input = Connection::open_with_flags(from, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let mut output = Connection::open(to).unwrap();
+            Backup::new(&input, &mut output)
+                .unwrap()
+                .run_to_completion(64, Duration::from_millis(1), None)
+                .unwrap();
+        }
+        let restored = SqliteLibraryState::open(&restored).unwrap();
+        assert_eq!(restored.catalog_id().unwrap(), expected);
+        let view = restored.open_view(source.id).unwrap();
+        assert_eq!(view.generation, source.generation);
+        assert_eq!(view.albums[0].track_count, source.track_count);
+    }
+
+    #[test]
+    fn new_sqlite_library_at_the_same_path_gets_a_new_catalog_id() {
+        let temp = tempdir().unwrap();
+        let database = temp.path().join("catalog.sqlite");
+        let state = SqliteLibraryState::open(&database).unwrap();
+        let expected = state.catalog_id().unwrap();
+        drop(state);
+        assert_eq!(SqliteLibraryState::open(&database).unwrap().catalog_id().unwrap(), expected);
+
+        fs::rename(&database, temp.path().join("previous.sqlite")).unwrap();
+        let replacement = SqliteLibraryState::open(&database).unwrap().catalog_id().unwrap();
+        assert_ne!(replacement, expected);
+    }
 
     #[test]
     fn local_collection_relational_snapshots_reopen_and_detect_sample_changes() {
@@ -5486,6 +5676,22 @@ mod tests {
     }
 
     #[test]
+    fn initial_index_mutation_denial_consumes_a_manual_add_token() {
+        let temp = tempdir().unwrap();
+        let state = SqliteLibraryState::open(temp.path().join("catalog.sqlite3")).unwrap();
+        let token = "manual-add".to_owned();
+        state.inner.selected_roots.lock().unwrap().insert(token.clone(), temp.path().join("source"));
+        let result = index_selected_folder_with_progress(
+            state.inner.clone(),
+            token.clone(),
+            |_| Err::<(), _>("SQLITE_WIZARD_INDEX_BUSY".into()),
+            |_, _| panic!("admission denied before scanning"),
+        );
+        assert_eq!(result.unwrap_err(), "SQLITE_WIZARD_INDEX_BUSY");
+        assert!(!state.inner.selected_roots.lock().unwrap().contains_key(&token));
+    }
+
+    #[test]
     fn selected_folder_command_preserves_existing_catalog_on_failure_and_allows_retry() {
         let temp = tempdir().unwrap();
         let first_root = fixture_root(temp.path());
@@ -6003,6 +6209,245 @@ mod tests {
         assert_eq!(moved_restored.track_count, 2);
         assert_eq!(state.list_sources().unwrap()[0].track_count, 3);
         assert!(state.smart_playlist_albums().unwrap().iter().any(|album| album.id == moved.id));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identity_characterization_renamed_track_keeps_album_but_not_track_locator() {
+        let temp = tempdir().unwrap();
+        let root = fixture_root(temp.path());
+        let state = SqliteLibraryState::open(temp.path().join("catalog.sqlite")).unwrap();
+        let source = state.add_and_index(&root).unwrap().source;
+        let album = state.local_browser_albums().unwrap().remove(0);
+        let old = sqlite_track_locator(source.id, Path::new("01-first.wav")).unwrap();
+        let new = sqlite_track_locator(source.id, Path::new("renamed.wav")).unwrap();
+        let unchanged = sqlite_track_locator(source.id, Path::new("02-second.wav")).unwrap();
+
+        fs::rename(root.join("01-first.wav"), root.join("renamed.wav")).unwrap();
+        assert_eq!(
+            state.resolve_playback_locator(&old).unwrap_err(),
+            "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED"
+        );
+        let report = state.verify(source.id).unwrap();
+        assert_eq!(report.metrics.files_new, 1);
+        assert_eq!(report.metrics.files_removed, 0);
+        assert_eq!(report.source.track_count, 2);
+        assert_eq!(report.source.unavailable_file_count, 1);
+        assert_eq!(
+            state.catalog().unwrap().track_count_for(source.id).unwrap(),
+            3
+        );
+        assert_eq!(state.local_browser_albums().unwrap()[0].id, album.id);
+        assert!(state.resolve_playback_locator(&old).is_err());
+        assert_eq!(
+            PathBuf::from(state.resolve_playback_locator(&new).unwrap()),
+            root.join("renamed.wav")
+        );
+        assert!(state.resolve_playback_locator(&unchanged).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identity_characterization_album_move_preserves_personal_references_without_rebinding() {
+        use crate::favorites::FavoriteAlbum;
+        use crate::playlists::{NewPlaylistItem, PlaylistItemMetadata, PlaylistStore};
+
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("library");
+        let before = root.join("before");
+        let after = root.join("after");
+        fs::create_dir_all(&before).unwrap();
+        fs::write(
+            before.join("track.wav"),
+            synthetic_wav("Track", "Album", "Artist"),
+        )
+        .unwrap();
+        let database = temp.path().join("catalog.sqlite");
+        let state = SqliteLibraryState::open(&database).unwrap();
+        let source = state.add_and_index(&root).unwrap().source;
+        let album = state.local_browser_albums().unwrap().remove(0);
+        let old = sqlite_track_locator(source.id, Path::new("before/track.wav")).unwrap();
+        let locator = MediaLocator::Local { uri: old.clone() };
+        assert!(state.resolve_playback_locator(&old).is_ok());
+
+        let favorites_path = temp.path().join("favorites.json");
+        fs::write(
+            &favorites_path,
+            serde_json::to_vec(&[FavoriteAlbum {
+                id: album.id.clone(),
+                source: "local".into(),
+                title: album.title.clone(),
+                artist: album.artist.clone(),
+                year: None,
+                thumb: None,
+                plex_image: None,
+                path_or_key: album.folder_path.clone(),
+                exists: true,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        let playlist_path = temp.path().join("playlists.json");
+        let playlist = PlaylistStore::new(playlist_path.clone())
+            .create_with_items(
+                "Fixture",
+                vec![NewPlaylistItem {
+                    media_locator: locator.clone(),
+                    metadata: PlaylistItemMetadata {
+                        title: "Track".into(),
+                        artist: "Artist".into(),
+                        album: "Album".into(),
+                        duration: None,
+                    },
+                }],
+            )
+            .unwrap();
+        let queue_path = temp.path().join("queue_cache.json");
+        let queue = serde_json::json!({
+            "version": 2,
+            "tracks": [{
+                "title": "Track", "artist": "Artist", "album": "Album",
+                "media_locator": locator, "uri": ""
+            }]
+        });
+        let queue_bytes = serde_json::to_vec(&queue).unwrap();
+        fs::write(&queue_path, &queue_bytes).unwrap();
+
+        fs::rename(&before, &after).unwrap();
+        state.verify(source.id).unwrap();
+        drop(state);
+        let state = SqliteLibraryState::open(&database).unwrap();
+        let visible = state.local_browser_albums().unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_ne!(visible[0].id, album.id);
+        let new = sqlite_track_locator(source.id, Path::new("after/track.wav")).unwrap();
+        assert_eq!(
+            PathBuf::from(state.resolve_playback_locator(&new).unwrap()),
+            after.join("track.wav")
+        );
+
+        let favorites: Vec<FavoriteAlbum> =
+            serde_json::from_slice(&FavoriteAlbum::portable_snapshot(&favorites_path).unwrap())
+                .unwrap();
+        assert_eq!(favorites.len(), 1);
+        assert_eq!(favorites[0].path_or_key, album.folder_path);
+        assert!(favorites[0].exists);
+        let references = state.local_browser_reference_albums().unwrap();
+        let old_album = references
+            .iter()
+            .find(|reference| reference.id == album.id)
+            .unwrap();
+        assert!(!old_album.playback_available);
+        assert!(state
+            .local_browser_album_tracks(&album.id)
+            .unwrap()
+            .is_empty());
+
+        assert_eq!(
+            PlaylistStore::new(playlist_path).list().unwrap(),
+            vec![playlist.clone()]
+        );
+        let item = &playlist.items[0];
+        let availability = crate::local_playlist_item_availability(
+            item.id.clone(),
+            state.resolve_playback_locator(&old).map(|_| true),
+        );
+        assert_eq!(item.media_locator, locator);
+        assert_eq!(
+            availability.status,
+            crate::PlaylistItemAvailabilityStatus::Unavailable
+        );
+
+        let saved_queue = fs::read(&queue_path).unwrap();
+        assert_eq!(saved_queue, queue_bytes);
+        let saved_queue: serde_json::Value = serde_json::from_slice(&saved_queue).unwrap();
+        let tracks: Vec<audio::TrackMetadata> =
+            serde_json::from_value(saved_queue["tracks"].clone()).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].media_locator.as_ref(), Some(&locator));
+        assert_eq!(tracks[0].title, "Track");
+        let plex = crate::plex::PlexClient::from_config(&AppConfig::default());
+        let resolved = tauri::async_runtime::block_on(crate::resolve_playback_uris(
+            &tracks,
+            &plex,
+            Some(&state),
+            &[],
+        ));
+        assert_eq!(resolved.unwrap_err(), "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED");
+        assert_eq!(fs::read(&queue_path).unwrap(), queue_bytes);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identity_characterization_offline_root_keeps_snapshot_and_new_mount_path_gets_new_source() {
+        let temp = tempdir().unwrap();
+        let root = fixture_root(temp.path());
+        let relocated = temp.path().join("other-mount");
+        let state = SqliteLibraryState::open(temp.path().join("catalog.sqlite")).unwrap();
+        let source = state.add_and_index(&root).unwrap().source;
+        let album = state.local_browser_albums().unwrap().remove(0);
+        let old = sqlite_track_locator(source.id, Path::new("01-first.wav")).unwrap();
+
+        fs::rename(&root, &relocated).unwrap();
+        assert!(state.verify(source.id).is_err());
+        let offline = state.list_sources().unwrap().remove(0);
+        assert_eq!(offline.generation, source.generation);
+        assert_eq!(offline.unavailable_file_count, 0);
+        assert_eq!(state.local_browser_albums().unwrap()[0].id, album.id);
+        assert!(state.resolve_playback_locator(&old).is_err());
+
+        let new_source = state.add_and_index(&relocated).unwrap().source;
+        assert_ne!(new_source.id, source.id);
+        assert_eq!(state.list_sources().unwrap().len(), 2);
+        assert_eq!(state.local_browser_albums().unwrap().len(), 2);
+        assert!(state.resolve_playback_locator(&old).is_err());
+        let new = sqlite_track_locator(new_source.id, Path::new("01-first.wav")).unwrap();
+        assert_eq!(
+            PathBuf::from(state.resolve_playback_locator(&new).unwrap()),
+            relocated.join("01-first.wav")
+        );
+
+        fs::rename(&relocated, &root).unwrap();
+        assert_eq!(
+            state.verify(source.id).unwrap().source.generation,
+            source.generation
+        );
+        assert!(state.resolve_playback_locator(&old).is_ok());
+        assert!(state.resolve_playback_locator(&new).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identity_characterization_empty_replacement_root_marks_rows_unavailable() {
+        let temp = tempdir().unwrap();
+        let root = fixture_root(temp.path());
+        let original = temp.path().join("unmounted");
+        let state = SqliteLibraryState::open(temp.path().join("catalog.sqlite")).unwrap();
+        let source = state.add_and_index(&root).unwrap().source;
+        let album = state.local_browser_albums().unwrap().remove(0);
+
+        fs::rename(&root, &original).unwrap();
+        fs::create_dir(&root).unwrap();
+        let report = state.verify(source.id).unwrap();
+        assert!(report.source.generation > source.generation);
+        assert_eq!(report.metrics.files_removed, 0);
+        assert_eq!(report.source.track_count, 0);
+        assert_eq!(report.source.unavailable_file_count, source.track_count);
+        assert_eq!(
+            state.catalog().unwrap().track_count_for(source.id).unwrap(),
+            source.track_count
+        );
+        assert!(state.local_browser_albums().unwrap().is_empty());
+        let snapshot = state.local_browser_reference_albums().unwrap().remove(0);
+        assert_eq!(snapshot.id, album.id);
+        assert!(!snapshot.playback_available);
+
+        fs::remove_dir(&root).unwrap();
+        fs::rename(&original, &root).unwrap();
+        let restored = state.verify(source.id).unwrap();
+        assert_eq!(restored.source.track_count, source.track_count);
+        assert_eq!(restored.source.unavailable_file_count, 0);
+        assert_eq!(state.local_browser_albums().unwrap()[0].id, album.id);
     }
 
     #[test]

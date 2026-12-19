@@ -14,6 +14,9 @@ import { createDeviceAvailabilityQuery, newPhysicalOutputChoice, releasesSharedB
 import * as audioRoute from "./audioRoute.ts";
 import * as audioDeviceNames from "./audioDeviceNames.ts";
 import * as audioExperience from "./audioExperience.ts";
+import * as directVolumeChoice from "./directVolumeChoice.ts";
+import * as directVolumePrompt from "./directVolumeChoicePrompt.ts";
+import * as operationalRoute from "./operationalRoute.ts";
 
 const source = name => readFileSync(new URL(`../components/${name}.tsx`, import.meta.url), "utf8");
 const t = key => key;
@@ -93,12 +96,28 @@ async function modal(overrides = {}) {
   const calls = { config: 0, devices: 0, save: [], started: [], saved: [], accepted: [], local: [], closed: 0, finished: 0, availability: 0, scans: 0, pins: 0, servers: 0 };
   const query = { resolve: null, requests: [] };
   const configService = {
-    async getConfig() { calls.config++; return structuredClone(overrides.config ?? base); },
+    async getConfig() { calls.config++; return structuredClone(calls.confirmedConfig ?? overrides.config ?? base); },
     async getAudioDevices() { calls.devices++; return overrides.devices ?? [{ id: base.alsa_device, name: "Fixture DAC" }]; },
     async getNullOutputTestMode() { return overrides.nullOutputTestMode ?? false; },
     async checkDirectDeviceAvailability(id) { calls.availability++; return new Promise((resolve, reject) => { query.resolve = resolve; query.requests.push({ id, resolve, reject }); }); },
-    async saveConfig(config) { calls.save.push(config); return overrides.save ? overrides.save(config) : overrides.response ?? { status: "completed" }; },
+    // Same first step as services/config.ts: Direct volume consent through the shared prompt.
+    async saveConfig(config) {
+      const confirmed = await directVolumeChoice.confirmDirectVolumeConfig(config, directVolumePrompt.requestDirectVolumeChoice);
+      calls.save.push(confirmed);
+      return overrides.save ? overrides.save(confirmed) : overrides.response ?? { status: "completed" };
+    },
   };
+  // Stand-in for the mounted DirectVolumeChoiceDialog: the user answers when it opens.
+  calls.prompts = 0;
+  let presenter = null;
+  const mountPresenter = () => { presenter ??= directVolumePrompt.subscribeDirectVolumeChoicePrompt(() => {
+    if (!directVolumePrompt.getDirectVolumeChoicePromptSnapshot().open) return;
+    calls.prompts++;
+    if (overrides.holdConsent) { calls.heldConsent = answer => directVolumePrompt.respondToDirectVolumeChoice(answer); return; }
+    queueMicrotask(() => directVolumePrompt.respondToDirectVolumeChoice(overrides.consent ?? true));
+  }); };
+  const unmountPresenter = () => { presenter?.(); presenter = null; };
+  mountPresenter();
   const audioService = { async pickDirectory() { return "/new-fixture"; }, async checkLocalLibrary() { calls.scans++; return false; }, async rescanLibrary() { calls.scans++; } };
   const plexService = { async getServers() { calls.servers++; return []; }, async createPin() { calls.pins++; return { id: 7, code: "fixture", auth_url: "https://example.invalid" }; }, async openExternalUrl() {} };
   const h = component("SettingsModal", {
@@ -127,6 +146,7 @@ async function modal(overrides = {}) {
     "./LocalIndexCoverage": { LocalIndexCoverageStatus: function LocalIndexCoverageStatus() {} },
     "./AudioSignalDiagram": { AudioSignalDiagram: function AudioSignalDiagram() {} },
     "../utils/platform": { isWindowsPreview: () => Boolean(overrides.windowsPreview) },
+    "../utils/directVolumeChoice": directVolumeChoice, "../utils/operationalRoute": operationalRoute, "../utils/directVolumeChoicePrompt": directVolumePrompt,
     "../services/config": { configService }, "../services/audio": { audioService }, "../services/plex": { plexService },
     "../utils/audioConfigChange": { audioRestartExpected, localFoldersOnlyChanged },
     "../utils/deviceAvailability": { createDeviceAvailabilityQuery, newPhysicalOutputChoice, releasesSharedBeforeDirect, shouldCheckContextualDevice },
@@ -136,7 +156,13 @@ async function modal(overrides = {}) {
     },
   });
   const props = {
-    onClose() { calls.closed++; }, onSaveStarted(restart) { calls.started.push(restart); return true; },
+    onClose() { calls.closed++; }, onSaveStarted(restart) {
+      calls.started.push(restart);
+      // App.beginConfigSave -> invalidateStatusRequests puts the whole App on the
+      // audio-restart screen, unmounting every dialog presenter, whenever audio restarts.
+      if (restart && overrides.appUnmountsOnRestart !== false) unmountPresenter();
+      return true;
+    },
     onSaved(restart) { calls.saved.push(restart); }, onSaveFinished() { calls.finished++; },
     onSaveAccepted(operation) { calls.accepted.push(operation); },
     onStartLocalFoldersSave(config) { calls.local.push(config); return true; },
@@ -146,6 +172,7 @@ async function modal(overrides = {}) {
   const render = (next = {}) => { Object.assign(props, next); tree = h.render(props); h.effects(); return tree; };
   assert.equal(render(), null);
   await flush(); render();
+  const dispose = h.dispose; h.dispose = () => { unmountPresenter(); dispose(); };
   return { h, calls, query, render, tree: () => tree };
 }
 
@@ -345,21 +372,79 @@ test("coordinated audio cards reflect the confirmed backend route and keep Share
   const modes = () => nodes(f.tree()).filter(node => node.props["data-audio-mode"]);
   assert.deepEqual(modes().map(node => node.props["data-audio-mode"]), ["direct", "equalized", "shared"]);
   assert.deepEqual(modes().map(node => node.props["aria-pressed"]), [false, true, false]);
-  modes().find(node => node.props["data-audio-mode"] === "direct").props.onClick();
   modes().find(node => node.props["data-audio-mode"] === "equalized").props.onClick();
-  assert.deepEqual(requests, ["direct", "equalizer"]);
+  assert.deepEqual(requests, ["equalizer"]);
   f.h.dispose();
 
+  // Operational mode change: Shared applies now, through the transactional Save path, without the Save button.
   const shared = await modal({ props: { coordinatedAudio: {
-    confirmed: "direct", busy: false, error: null, config: { ...base }, request() { assert.fail("Shared is handled by the existing saved route preference"); },
+    confirmed: "direct", busy: false, error: null, config: { ...base }, request() { assert.fail("Shared is not a coordinator EQ request"); },
   } } });
   const sharedModes = () => nodes(shared.tree()).filter(node => node.props["data-audio-mode"]);
   sharedModes().find(node => node.props["data-audio-mode"] === "shared").props.onClick();
-  const rerendered = shared.render();
-  const rerenderedModes = nodes(rerendered).filter(node => node.props["data-audio-mode"]);
-  assert.deepEqual(rerenderedModes.map(node => node.props["aria-pressed"]), [true, false, false], "the selected card remains the backend-confirmed Direct route until Save");
-  assert.ok(find(rerendered, node => node.props["data-audio-route-status"]));
+  await flush(); shared.render();
+  assert.equal(shared.calls.save.length, 1);
+  assert.equal(shared.calls.save[0].audio_output_type, "pipewire");
+  assert.equal(shared.calls.closed, 0, "the preferences stay open");
   shared.h.dispose();
+});
+
+test("Direct from Shared EQ opens the saved device-selection flow instead of routing to the stale endpoint", async () => {
+  const stale = "hw:CARD=Velvet,DEV=0";
+  const device = { id: "hw:CARD=E70,DEV=0", name: "E70 USB DAC" };
+  const requests = [];
+  const f = await modal({
+    config: { ...base, audio_output_type: "pipewire", alsa_device: stale },
+    devices: [device],
+    props: { coordinatedAudio: {
+      confirmed: "equalizer", busy: false, error: null,
+      config: { ...base, audio_output_type: "pipewire", alsa_device: stale },
+      request: mode => requests.push(mode),
+    } },
+  });
+  modeButton(f.tree(), "direct").props.onClick(); await flush();
+  let tree = f.render();
+  assert.deepEqual(requests, [], "Direct must not dispatch a mode request bound to the missing persisted endpoint");
+  assert.equal(select(tree, "-device").props.value, stale);
+  assert.ok(nodes(select(tree, "-device")).some(node => node.type === "option" && node.props.value === device.id));
+  assert.equal(modeButton(tree, "direct").props["aria-pressed"], true, "the pending route draft exposes device selection");
+  assert.equal(button(tree, "settings.save").props.disabled, true,
+    "a disconnected saved endpoint cannot be re-proposed for Direct; a present device must be chosen");
+  button(tree, "settings.save").props.onClick(); await flush();
+  assert.equal(f.calls.save.length, 0);
+
+  select(tree, "-device").props.onChange({ target: { value: device.id } });
+  tree = f.render();
+  assert.deepEqual(f.query.requests.map(request => request.id), [device.id], "only the connected DAC is probed");
+  f.query.requests[0].resolve([{ id: device.id, state: "available" }]); await flush();
+  tree = f.render();
+  assert.ok(find(tree, node => node.props["data-audio-route-status"]), "the new device is a pending route draft");
+  assert.equal(button(tree, "settings.save").props.disabled, false);
+  button(tree, "settings.save").props.onClick(); await flush(); f.render();
+  assert.equal(f.calls.save.length, 1);
+  assert.equal(f.calls.save[0].audio_output_type, "alsa");
+  assert.equal(f.calls.save[0].alsa_device, device.id, "Save binds Direct to the connected DAC, not the stale endpoint");
+  assert.deepEqual(requests, []);
+  f.h.dispose();
+});
+
+test("Direct from Shared EQ exposes device selection when the saved ALSA endpoint is the system default", async () => {
+  const config = { ...base, audio_output_type: "pipewire", alsa_device: "default" };
+  const f = await modal({
+    config,
+    devices: availableDevices,
+    props: { coordinatedAudio: {
+      confirmed: "equalizer", busy: false, error: null, config,
+      request: mode => assert.fail(`Direct selection must remain a config draft, got ${mode}`),
+    } },
+  });
+  modeButton(f.tree(), "direct").props.onClick(); await flush();
+  const tree = f.render();
+  assert.equal(modeButton(tree, "direct").props["aria-pressed"], true);
+  assert.equal(select(tree, "-device").props.value, "default");
+  assert.ok(nodes(select(tree, "-device")).some(node => node.type === "option" && node.props.value === "hw:Fixture,0"));
+  assert.equal(button(tree, "settings.save").props.disabled, true, "Direct cannot be saved before a physical endpoint is selected");
+  f.h.dispose();
 });
 
 test("legacy ALSA default remains Shared until the user chooses a physical Direct endpoint", async () => {
@@ -481,8 +566,9 @@ test("pending Save fences duplicate submissions and disables global closing cont
   const f = await modal({ save: () => new Promise(resolve => { complete = resolve; }) });
   const save = button(f.tree(), "settings.save");
   const pending = save.props.onClick(); f.render();
+  await flush(); f.render(); // Direct volume consent (the prompt) precedes the backend call.
   await save.props.onClick();
-  assert.equal(f.calls.save.length, 1);
+  assert.equal(f.calls.save.length, 1); assert.equal(f.calls.prompts, 1);
   assert.equal(button(f.tree(), "settings.cancel").props.disabled, true);
   assert.equal(button(f.tree(), "settings.savingSettings").props.disabled, true);
   assert.equal(find(f.tree(), node => node.props["aria-label"] === "settings.close").props.disabled, true);
@@ -942,7 +1028,7 @@ test("SQLite experimental settings expose writable audio without triggering prov
   const config = { ...base, audio_output_type: "pipewire", alsa_device: "hw:CARD=K17,DEV=0" };
   const sqliteCalls = [];
   const sqliteSources = [{ id: 11, displayName: "Fixture NAS", generation: 8, trackCount: 26 }];
-  const f = await modal({ config, devices: [], props: { sqliteExperimental: true, sqliteSources, sqliteIndexing: false,
+  const f = await modal({ config, devices: [{ id: config.alsa_device, name: "K17" }], props: { sqliteExperimental: true, sqliteSources, sqliteIndexing: false,
     onSqliteAddFolder: () => sqliteCalls.push("add"), onSqliteVerifySource: async id => { sqliteCalls.push(["verify", id]); return false; },
     onSqliteReindexSource: async id => sqliteCalls.push(["reindex", id]), onSqliteRemoveSource: async id => sqliteCalls.push(["remove", id]) } });
   const pages = pageProps(f.tree());
@@ -966,7 +1052,7 @@ test("SQLite experimental settings expose writable audio without triggering prov
   assert.equal(f.calls.save[0].audio_output_type, "alsa");
   assert.equal(f.calls.pins, 0);
   assert.equal(f.calls.servers, 0);
-  assert.equal(f.calls.availability, 0);
+  assert.equal(f.calls.availability, 1, "only the selected enumerated Direct device is checked");
   f.h.dispose();
 });
 
@@ -1054,7 +1140,8 @@ test("legacy Simple preferences expose network controls without saving or changi
 });
 
 test("equipment name uses ordinary Preferences Save without changing audio or sources", async () => {
-  const config = { ...base, equipment_name: "Sala", audio_output_type: "alsa" };
+  const config = { ...base, equipment_name: "Sala", audio_output_type: "alsa",
+    direct_volume_choice: { version: 1, endpoint: base.alsa_device, dop_enabled: false } };
   const f = await modal({ config });
   const field = () => find(pageProps(f.tree()).interfacePage, node => node.type === "input" && node.props.placeholder === "Sonante");
   assert.equal(field().props.value, "Sala");
@@ -1064,5 +1151,352 @@ test("equipment name uses ordinary Preferences Save without changing audio or so
   await button(f.tree(), "settings.save").props.onClick();
   assert.deepEqual(f.calls.save, [{ ...config, equipment_name: "Escritório" }]);
   assert.deepEqual(f.calls.started, [false]);
+  f.h.dispose();
+});
+
+// AUDIO-RELIABILITY-02 — observed on the Orange Pi: Velvet unplugged, E70 ESS present, saved route Shared EQ
+// with direct_volume_choice null. Gravar called App.onSaveStarted, whose audio-restart screen unmounted the
+// dialog presenter before the Direct volume consent was shown. The prompt was cancelled silently, save_config
+// was never invoked and the modal reset with the draft lost.
+const velvet = "hw:CARD=Velvet,DEV=0";
+const presentDevices = [
+  { id: "hw:CARD=E70,DEV=0", name: "E70 — DAC USB (hw:CARD=E70,DEV=0)" },
+  { id: "hw:CARD=rockchipes8388,DEV=0", name: "rockchip,es8388 — onboard (hw:CARD=rockchipes8388,DEV=0)" },
+];
+for (const target of presentDevices) {
+  test(`Shared EQ with the saved DAC unplugged saves Direct on ${target.id} through the normal Save`, async () => {
+    const order = [];
+    const config = { ...base, audio_output_type: "pipewire", alsa_device: velvet, direct_volume_choice: null };
+    const f = await modal({
+      config, devices: presentDevices,
+      props: { coordinatedAudio: { confirmed: "equalizer", busy: false, error: null, config, request() {} },
+        onSaveStarted(restart) { order.push("started"); f.calls.started.push(restart); return true; } },
+      appUnmountsOnRestart: true,
+    });
+    modeButton(f.tree(), "direct").props.onClick(); await flush(); f.render();
+    select(f.tree(), "-device").props.onChange({ target: { value: target.id } });
+    let tree = f.render();
+    f.query.requests.at(-1).resolve([{ id: target.id, state: "available" }]); await flush(); tree = f.render();
+    assert.equal(button(tree, "settings.save").props.disabled, false);
+    // The same Direct volume confirmation protection applies; it is asked once, before the App leaves this screen.
+    const unsubscribed = directVolumePrompt.subscribeDirectVolumeChoicePrompt(() => {
+      if (directVolumePrompt.getDirectVolumeChoicePromptSnapshot().open) order.push("prompt");
+    });
+    const save = button(tree, "settings.save").props.onClick(); f.render();
+    await save; await flush(); f.render(); unsubscribed();
+    assert.deepEqual(order, ["prompt", "started"], "consent is requested while the presenter is still mounted");
+    assert.equal(f.calls.prompts, 1);
+    assert.equal(f.calls.save.length, 1, "save_config is reached");
+    assert.equal(f.calls.save[0].audio_output_type, "alsa");
+    assert.equal(f.calls.save[0].alsa_device, target.id);
+    assert.deepEqual(f.calls.save[0].direct_volume_choice, { version: 1, endpoint: target.id, dop_enabled: base.dop_enabled });
+    assert.deepEqual(f.calls.started, [true]);
+    assert.equal(f.calls.closed, 1); assert.equal(f.calls.finished, 1);
+    f.h.dispose();
+  });
+}
+
+test("declining the Direct volume confirmation changes nothing, keeps the draft and allows another attempt", async () => {
+  const config = { ...base, audio_output_type: "pipewire", alsa_device: velvet, direct_volume_choice: null };
+  const f = await modal({ config, devices: presentDevices, consent: false,
+    props: { coordinatedAudio: { confirmed: "equalizer", busy: false, error: null, config, request() {} } } });
+  modeButton(f.tree(), "direct").props.onClick(); await flush(); f.render();
+  select(f.tree(), "-device").props.onChange({ target: { value: presentDevices[0].id } });
+  f.render(); f.query.requests.at(-1).resolve([{ id: presentDevices[0].id, state: "available" }]); await flush(); f.render();
+  await button(f.tree(), "settings.save").props.onClick(); await flush(); const tree = f.render();
+  assert.equal(f.calls.prompts, 1);
+  assert.deepEqual(f.calls.started, [], "no restart screen, no effects");
+  assert.equal(f.calls.save.length, 0);
+  assert.equal(f.calls.closed, 0); assert.equal(f.calls.finished, 0);
+  assert.equal(select(tree, "-device").props.value, presentDevices[0].id, "the chosen DAC remains in the draft");
+  assert.equal(button(tree, "settings.save").props.disabled, false);
+  await button(tree, "settings.save").props.onClick(); await flush();
+  assert.equal(f.calls.prompts, 2, "Save can be retried; it is not left fenced");
+  f.h.dispose();
+});
+
+// AUDIO-RELIABILITY-03 R1 — the App shell must stay mounted during an output Save.
+// The real expressions are extracted from App.tsx so the test fails if the gate there changes.
+const appSource = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+function appNode(match) {
+  const ast = ts.createSourceFile("App.tsx", appSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let found; (function visit(n) { if (!found && match(n)) found = n; ts.forEachChild(n, visit); })(ast);
+  assert.ok(found, "App.tsx fragment exists"); return found;
+}
+const declaration = name => appNode(n => ts.isVariableDeclaration(n) && n.name.getText() === name).initializer.getText();
+const js = code => ts.transpileModule(code, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+const evaluate = (expression, scope) => new Function(...Object.keys(scope), `${js(`const result = (${expression});`)}\nreturn result;`)(...Object.values(scope));
+const latchIf = appNode(n => ts.isIfStatement(n) && n.getText().includes("setAudioStartupLatched(true)")).getText();
+const startupMod = await import("./audioStartup.ts");
+function appShell(initial = {}) {
+  const s = { health: "starting", latched: false, config: { first_run: false }, retrying: false, savePhase: null, audioModeRequest: null, route: null, ...initial };
+  const scope = () => ({ audioStartupLatched: s.latched, mpdHealth: { state: s.health }, config: s.config, bootstrapError: null,
+    startupRetryRef: { current: s.retrying }, configSavePhase: s.savePhase, audioModeRequest: s.audioModeRequest, playbackStatus: { audio_route: s.route },
+    audioStartupSettled: startupMod.audioStartupSettled, awaitingAudioStartupScreen: startupMod.awaitingAudioStartup,
+    setAudioStartupLatched: v => { s.latched = v; } });
+  return Object.assign(s, {
+    // One App render: the render-phase latch, then the early-return gate.
+    screen() {
+      new Function(...Object.keys(scope()), js(latchIf))(...Object.values(scope()));
+      return evaluate(declaration("awaitingAudioStartup"), scope()) ? "startup" : "app";
+    },
+    transitioning() { return evaluate(declaration("audioModeTransitioning"), scope()); },
+  });
+}
+
+test("App keeps the real startup screen, then never returns to it for later 'starting' values", () => {
+  const app = appShell();
+  assert.equal(app.screen(), "startup", "real startup");
+  app.health = "available"; assert.equal(app.screen(), "app");
+  app.health = "starting"; assert.equal(app.screen(), "app", "invalidateStatusRequests during a Save");
+  app.health = "starting"; assert.equal(app.screen(), "app", "a late status response that still says starting");
+  app.health = "unavailable"; assert.equal(app.screen(), "app");
+  assert.equal(app.health, "unavailable", "an unavailable engine stays visible as unavailable");
+});
+
+test("first-run completion still shows the startup screen for the real first engine start", () => {
+  const app = appShell({ config: { first_run: true }, health: "unavailable" });
+  assert.equal(app.screen(), "app", "wizard is rendered by its own branch");
+  assert.equal(app.latched, false, "first run does not latch");
+  app.config = { first_run: false }; app.health = "starting";
+  assert.equal(app.screen(), "startup");
+});
+
+test("an output Save is an audio transition that blocks conflicting audio requests", () => {
+  const app = appShell({ health: "available" });
+  assert.equal(app.transitioning(), false);
+  app.savePhase = "other"; assert.equal(app.transitioning(), true);
+  app.savePhase = "local"; assert.equal(app.transitioning(), false, "a library-only Save is not an audio transition");
+  app.savePhase = null; app.audioModeRequest = "equalizer"; assert.equal(app.transitioning(), true);
+});
+
+for (const outcome of ["success", "failure"]) {
+  test(`Direct Save to a new DAC keeps the whole UI mounted until ${outcome}; controls are released and nothing is lost`, async () => {
+    const app = appShell({ health: "available" }); app.screen();
+    const screens = [];
+    let settle, finished = 0;
+    const alerts = [], oldAlert = globalThis.alert, oldError = console.error;
+    globalThis.alert = message => alerts.push(message); console.error = () => {};
+    const config = { ...base, audio_output_type: "pipewire", alsa_device: velvet, direct_volume_choice: null };
+    const f = await modal({
+      config, devices: presentDevices, appUnmountsOnRestart: false,
+      props: {
+        coordinatedAudio: { confirmed: "equalizer", busy: false, error: null, config, request() {} },
+        // Same as App: begin the Save, mark the engine as starting, and re-render the shell.
+        onSaveStarted(restart) {
+          if (app.savePhase) return false;
+          app.savePhase = "other"; if (restart) app.health = "starting"; screens.push(app.screen()); return true;
+        },
+        onSaveFinished() { finished++; app.savePhase = null; screens.push(app.screen()); },
+      },
+      save: () => new Promise((resolve, reject) => { settle = outcome === "success" ? () => resolve({ status: "completed" }) : () => reject("fixture failure"); }),
+    });
+    try {
+      modeButton(f.tree(), "direct").props.onClick(); await flush(); f.render();
+      select(f.tree(), "-device").props.onChange({ target: { value: presentDevices[0].id } });
+      f.render(); f.query.requests.at(-1).resolve([{ id: presentDevices[0].id, state: "available" }]); await flush(); f.render();
+      const first = button(f.tree(), "settings.save").props.onClick(); f.render();
+      await flush(); const tree = f.render();
+      // In flight: consent given once, shell mounted, modal still the same instance with its draft.
+      assert.equal(f.calls.prompts, 1);
+      assert.deepEqual(screens, ["app"], "no startup screen while the Save is in flight");
+      assert.equal(app.transitioning(), true);
+      assert.equal(button(tree, "settings.savingSettings").props.disabled, true, "Save is fenced");
+      assert.equal(button(tree, "settings.cancel").props.disabled, true);
+      assert.equal(select(tree, "-device").props.value, presentDevices[0].id, "draft is preserved");
+      // A conflicting second Save is refused: no second prompt, no second backend call.
+      await button(tree, "settings.savingSettings").props.onClick?.();
+      assert.equal(f.calls.save.length, 1); assert.equal(f.calls.prompts, 1);
+      app.health = "starting"; assert.equal(app.screen(), "app", "a late status response does not bring the startup screen back");
+      settle(); await first; await flush(); const after = f.render();
+      assert.equal(app.screen(), "app");
+      assert.equal(app.savePhase, null, "transition state released");
+      assert.equal(finished, 1);
+      if (outcome === "success") { assert.equal(f.calls.closed, 1); assert.deepEqual(alerts, []); }
+      else {
+        assert.equal(f.calls.closed, 0, "the modal stays open on failure");
+        assert.equal(alerts.length, 1);
+        assert.equal(button(after, "settings.save").props.disabled, false, "controls are released after failure");
+      }
+      assert.ok(screens.every(screen => screen === "app"));
+    } finally { f.h.dispose(); globalThis.alert = oldAlert; console.error = oldError; }
+  });
+}
+
+
+// AUDIO-RELIABILITY-03 R3 — one-click operational transitions, independent of Save.
+const e70 = "hw:CARD=E70,DEV=0";
+const r3Devices = [{ id: e70, name: "Topping E70" }, { id: "hw:CARD=Onboard,DEV=0", name: "Onboard" }];
+const r3Config = (mode, extra = {}) => ({ ...base, alsa_device: e70, dop_enabled: true,
+  audio_output_type: mode === "direct" ? "alsa" : "pipewire",
+  direct_volume_choice: mode === "direct" ? { version: 1, endpoint: e70, dop_enabled: true } : null, ...extra });
+async function r3(confirmed, over = {}) {
+  const config = over.config ?? r3Config(confirmed === "direct" ? "direct" : "shared");
+  const requests = [];
+  const alerts = [];
+  const shell = appShell({ health: "available" }); shell.screen();
+  const f = await modal({ config, devices: over.devices ?? r3Devices, ...over.modal, props: {
+    coordinatedAudio: { confirmed, busy: false, error: null, config, request: mode => requests.push(mode) },
+    onSaveStarted(restart) {
+      if (shell.savePhase) return false;
+      shell.savePhase = "other"; if (restart) shell.health = "starting"; shell.screen(); f.calls.started.push(restart); return true;
+    },
+    onSaveFinished() { shell.savePhase = null; shell.screen(); f.calls.finished++; },
+    ...over.props } });
+  return Object.assign(f, { requests, alerts, shell, config,
+    card: mode => modeButton(f.tree(), mode),
+    click: async mode => { modeButton(f.tree(), mode).props.onClick(); await flush(); await flush(); return f.render(); } });
+}
+const withAlerts = async (fn) => {
+  const alerts = [], oldAlert = globalThis.alert, oldError = console.error;
+  globalThis.alert = message => alerts.push(message); console.error = () => {};
+  try { await fn(alerts); } finally { globalThis.alert = oldAlert; console.error = oldError; }
+};
+
+test("R3: Direct -> Shared is one click, needs no consent and no Save, and keeps the UI mounted", async () => {
+  const f = await r3("direct");
+  await f.click("shared");
+  assert.equal(f.calls.save.length, 1);
+  assert.equal(f.calls.save[0].audio_output_type, "pipewire");
+  assert.equal(f.calls.save[0].direct_volume_choice, null, "Direct authorization is cleared on Shared");
+  assert.equal(f.calls.prompts, 0);
+  assert.deepEqual(f.calls.started, [true]);
+  assert.equal(f.calls.closed, 0); assert.equal(f.calls.finished, 1);
+  assert.equal(f.shell.screen(), "app"); assert.equal(f.shell.savePhase, null);
+  f.h.dispose();
+});
+
+test("R3: Shared EQ and Shared reach Shared EQ through the coordinator, with no config Save", async () => {
+  for (const origin of ["direct", "shared"]) {
+    const f = await r3(origin);
+    nodes(f.tree()).find(node => node.props["data-audio-mode"] === "equalized").props.onClick();
+    await flush();
+    assert.deepEqual(f.requests, ["equalizer"], `${origin} -> Shared EQ`);
+    assert.equal(f.calls.save.length, 0); assert.equal(f.calls.started.length, 0);
+    f.h.dispose();
+  }
+});
+
+for (const origin of ["shared", "equalizer"]) {
+  test(`R3: ${origin} -> Direct is one click: consent on click, automatic continuation, no Save`, async () => {
+    const f = await r3(origin, { config: r3Config("shared") });
+    const order = [];
+    const off = directVolumePrompt.subscribeDirectVolumeChoicePrompt(() => {
+      if (directVolumePrompt.getDirectVolumeChoicePromptSnapshot().open) order.push("prompt");
+    });
+    await f.click("direct"); off();
+    assert.deepEqual(order, ["prompt"]); assert.equal(f.calls.prompts, 1);
+    assert.equal(f.calls.save.length, 1, "accepting continues the original intent");
+    assert.equal(f.calls.save[0].audio_output_type, "alsa");
+    assert.equal(f.calls.save[0].alsa_device, e70, "the same confirmed endpoint, never another device");
+    assert.deepEqual(f.calls.save[0].direct_volume_choice, { version: 1, endpoint: e70, dop_enabled: true }, "consent is bound to endpoint and DoP");
+    assert.deepEqual(f.calls.started, [true]);
+    assert.equal(f.calls.closed, 0); assert.equal(f.shell.screen(), "app");
+    f.h.dispose();
+  });
+}
+
+test("R3: cancelling the Direct consent changes nothing and leaves the UI usable", async () => {
+  const f = await r3("shared", { config: r3Config("shared"), modal: { consent: false } });
+  await f.click("direct");
+  assert.equal(f.calls.prompts, 1);
+  assert.equal(f.calls.save.length, 0); assert.deepEqual(f.calls.started, []);
+  assert.equal(f.calls.closed, 0); assert.equal(f.shell.savePhase, null);
+  assert.equal(f.card("direct").props.disabled, false, "controls released after cancel");
+  await f.click("direct");
+  assert.equal(f.calls.prompts, 2, "a new request asks again; no stale consent is reused");
+  assert.equal(f.calls.save.length, 0);
+  f.h.dispose();
+});
+
+test("R3: a stored consent for the same endpoint and DoP is reused; a different DoP or endpoint is not", async () => {
+  const matching = r3Config("shared", { direct_volume_choice: { version: 1, endpoint: e70, dop_enabled: true } });
+  // Shared normally holds no choice; a matching one is reusable when present.
+  const reused = await r3("shared", { config: matching });
+  await reused.click("direct");
+  assert.equal(reused.calls.prompts, 0); assert.equal(reused.calls.save.length, 1);
+  reused.h.dispose();
+  for (const stale of [{ version: 1, endpoint: e70, dop_enabled: false }, { version: 1, endpoint: "hw:CARD=Other,DEV=0", dop_enabled: true }]) {
+    const f = await r3("shared", { config: r3Config("shared", { direct_volume_choice: stale }) });
+    await f.click("direct");
+    assert.equal(f.calls.prompts, 1, "consent for another intent is invalidated");
+    assert.deepEqual(f.calls.save[0].direct_volume_choice, { version: 1, endpoint: e70, dop_enabled: true });
+    f.h.dispose();
+  }
+});
+
+test("R3: an absent Direct endpoint never saves or prompts; the device flow opens and Shared stays reachable", async () => {
+  const gone = "hw:CARD=Velvet,DEV=0";
+  const f = await r3("shared", { config: r3Config("shared", { alsa_device: gone }) });
+  await f.click("direct");
+  assert.equal(f.calls.save.length, 0); assert.equal(f.calls.prompts, 0);
+  assert.ok(select(f.tree(), "-device"), "the user is taken to choose a present device");
+  assert.equal(select(f.tree(), "-device").props.value, gone, "the absent device is not silently replaced");
+  assert.equal(f.card("shared").props.disabled, false, "Shared stays reachable while choosing a device");
+  assert.equal(f.card("direct").props.disabled, false, "cards are not locked while choosing");
+  f.h.dispose();
+  // Leaving the device flow: from Direct, Shared discards the draft and applies.
+  const g = await r3("direct", { config: r3Config("direct", { alsa_device: e70 }) });
+  await g.click("shared");
+  assert.equal(g.calls.save.length, 1); assert.equal(g.calls.save[0].alsa_device, e70);
+  g.h.dispose();
+});
+
+test("R3: a backend failure releases the controls, keeps the modal and allows a new request", async () => {
+  await withAlerts(async alerts => {
+    let fail = true;
+    const f = await r3("shared", { modal: { consent: true, save: () => { if (fail) throw "Falha ao iniciar nova saída: fixture"; return { status: "completed" }; } } });
+    await f.click("direct");
+    assert.equal(f.calls.save.length, 1);
+    assert.equal(alerts.length, 1, "the failure is reported, not masked");
+    assert.equal(f.calls.closed, 0); assert.equal(f.calls.finished, 1); assert.equal(f.shell.savePhase, null);
+    assert.equal(f.shell.screen(), "app");
+    assert.equal(f.card("direct").props["data-pending-save"], undefined, "no draft route is left behind");
+    assert.equal(f.card("shared").props["aria-pressed"], true, "the confirmed mode is still shown");
+    fail = false;
+    await f.click("direct");
+    assert.equal(f.calls.save.length, 2, "a new operation can be requested after the failure");
+    f.h.dispose();
+  });
+});
+
+test("R3: a second request cannot overlap an in-flight or consent-pending operation", async () => {
+  let finish;
+  const f = await r3("shared", { modal: { holdConsent: true, save: () => new Promise(resolve => { finish = () => resolve({ status: "completed" }); }) } });
+  modeButton(f.tree(), "direct").props.onClick(); await flush();
+  assert.ok(f.calls.heldConsent, "consent is pending on click");
+  modeButton(f.tree(), "direct").props.onClick(); await flush();
+  assert.equal(f.calls.prompts, 1, "no second intent while consent is pending");
+  f.calls.heldConsent(true); await flush(); await flush(); f.render();
+  assert.equal(f.calls.save.length, 1); assert.equal(f.shell.transitioning(), true);
+  assert.equal(f.card("direct").props.disabled, true, "conflicting controls are fenced while in flight");
+  modeButton(f.tree(), "shared").props.onClick(); await flush();
+  assert.equal(f.calls.save.length, 1, "the replacement intent is refused");
+  assert.equal(f.shell.screen(), "app");
+  finish(); await flush(); await flush(); f.render();
+  assert.equal(f.shell.savePhase, null); assert.equal(f.calls.finished, 1);
+  f.h.dispose();
+});
+
+test("R3: the operation applies only the route; unrelated draft edits are neither saved nor lost", async () => {
+  const confirmed = r3Config("shared");
+  const f = await r3("shared", { config: confirmed, modal: { initialDraft: { ...confirmed, replay_gain: "track" } } });
+  assert.equal(button(f.tree(), "settings.save").props.disabled, false, "draft is dirty");
+  await f.click("direct");
+  assert.equal(f.calls.save[0].replay_gain, "off", "the confirmed configuration is the base");
+  assert.equal(f.calls.save[0].audio_output_type, "alsa");
+  assert.equal(button(f.tree(), "settings.save").props.disabled, false, "the unrelated edit is still pending for Save");
+  f.h.dispose();
+});
+
+test("R3: after success the draft adopts the confirmed route, so nothing is left pending for Save", async () => {
+  const config = r3Config("shared");
+  const f = await r3("shared", { config, modal: { save: () => { f.calls.confirmedConfig = r3Config("direct"); return { status: "completed" }; } } });
+  await f.click("direct");
+  assert.equal(f.calls.save.length, 1);
+  // App now reports the confirmed Direct route; a stale draft would show up as a pending Save.
+  f.render({ coordinatedAudio: { confirmed: "direct", busy: false, error: null, config: r3Config("direct"), request() {} } });
+  assert.equal(modeButton(f.tree(), "direct").props["aria-pressed"], true, "the persisted result is what the cards show");
+  assert.equal(nodes(f.tree()).some(node => node.props["data-pending-save"] === "true"), false, "no pending route draft");
   f.h.dispose();
 });

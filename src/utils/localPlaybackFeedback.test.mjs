@@ -52,7 +52,7 @@ function load(path){
   if(!name.startsWith('.'))return nativeRequire(name);
   const base=resolve(dirname(path),name);const file=[base,base+'.ts',base+'.tsx',base+'.js'].find(p=>existsSync(p));
   assert.ok(file,`dependency ${name}`);
-  if(extname(file)==='.tsx')return new Proxy({},{get:()=>()=>null});
+  if(extname(file)==='.tsx'&&!file.endsWith('/LibraryActivityPanel.tsx'))return new Proxy({},{get:()=>()=>null});
   return load(file);
  };
  new Function('require','exports',js)(localRequire,module);return module;
@@ -341,4 +341,48 @@ test('Local track context menu and ellipsis prepare exact album metadata without
   assert.deepEqual(opened[0].track.media_locator,{kind:'local',uri:track.path});assert.equal(opened[0].track.duration,track.duration);
   const full=await opened[0].album();assert.deepEqual(full.map(item=>item.media_locator.uri),groups.flatMap(group=>group.tracks.map(item=>item.path)));assert.equal(requests.length,baseline);
  }finally{h.close();passiveQueueInsertion['./QueueInsertionMenu'].useQueueInsertion=saved;}
+});
+
+test("Local renders initial progress and retry ahead of empty-catalog feedback on Desktop and Appliance", async () => {
+ language = i18next.createInstance();
+ await language.init({lng:"en",resources:{en:{translation:JSON.parse(readFileSync(resolve(root,"src/locales/en.json"),"utf8"))}}});
+ snapshot={albums:[],loaded:true,loading:false,saveBlocked:false,mpdBusy:false,error:null};
+ requests=[];logs=[];coverRead=async()=>null;confirmedRevision=1;
+ const progress={
+  operationId:"initial-local-1",operation:"add",sourceName:"Fixture source",phase:"metadata",
+  entriesVisited:8,filesExamined:8,audioFilesFound:6,metadataProcessed:3,metadataTotal:6,
+  identifiedAlbums:1,identifiedArtists:1,countsProvisional:true,
+ };
+ for (const appliance of [false,true]) {
+  let retries=0;
+  const props={appliance,isPlaybackAvailable:false,isLibraryUpdating:false,onlineArtworkEnabled:false,configuredLocalFolders:[],catalogRefreshRevision:0};
+  const sqlite={sqliteBacked:true,sqliteSourcesLoaded:true};
+  const h=new Harness({...props,catalogContext:sqlite},LocalBrowserEntry);
+  try {
+   const empty=markup(await h.settle());
+   assert.ok(empty.includes(language.t("localBrowser.emptyAlbums")));
+   const active=markup(h.render({...props,catalogContext:{...sqlite,sqliteIndexing:true,sqliteInitialIndexRunning:true,sqliteProgress:progress}}));
+   assert.match(active,/data-library-activity="metadata"/);
+   assert.match(active,/aria-valuenow="50"/);
+   assert.ok(!active.includes(language.t("localBrowser.emptyAlbums")));
+   const errorMessage=language.t("sqliteLibrary.initialIndexFailed");
+   const failed=markup(h.render({...props,catalogContext:{
+    ...sqlite,sqliteProgress:{...progress,phase:"failed",errorMessage},
+    onSqliteRetryInitialIndex:()=>{retries++;},
+   }}));
+   assert.ok(failed.includes(errorMessage));
+   assert.ok(!failed.includes(language.t("localBrowser.emptyAlbums")));
+   const panel=nodes(h.tree,n=>n.type?.name==="LibraryActivityPanel")[0];
+   const rendered=panel.type(panel.props);
+   const retry=nodes(rendered,n=>n.props?.["aria-label"]===language.t("sqliteLibrary.activity.retry"))[0];
+   retry.props.onClick();
+   assert.equal(retries,1);
+   const reselect=markup(h.render({...props,catalogContext:{
+    ...sqlite,sqliteProgress:{...progress,phase:"failed",errorMessage},
+    onSqliteRetryInitialIndex:()=>{retries++;},sqliteInitialIndexNeedsSelection:true,
+   }}));
+   assert.ok(reselect.includes(language.t("sqliteLibrary.initialIndexReselect")));
+   assert.ok(reselect.includes(language.t("sqliteLibrary.activity.reselectFolder")));
+  } finally { h.close(); }
+ }
 });

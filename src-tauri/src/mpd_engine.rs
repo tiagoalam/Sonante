@@ -16,6 +16,15 @@ const PRIVATE_SHA256: &str = "46ea7b1eaa1969f377698155b041589e9475998a3859a4c96f
 const INSTALLED_DIRECT_SHA256: &str = "63b9906909ee2781860c2f8acbe29b527351a28d22bed89065ba942447efdacc";
 #[cfg(target_arch = "aarch64")]
 const INSTALLED_DIRECT_SHA256: &str = "44a69f9c5113059d2b5666d872e5f95454746239e4a70268cdb46a3cb77ff731";
+// The ARM64 homologation runtime derives mpd-direct from the pinned v1 binary only by
+// shortening its RPATH (scripts/repair-aarch64-private-pipewire.py). Same code and
+// same evidence, different file identity; the x86_64 runtime is unchanged.
+#[cfg(target_arch = "x86_64")]
+const HOMOLOGATION_DIRECT_SHA256: &str = INSTALLED_DIRECT_SHA256;
+#[cfg(target_arch = "aarch64")]
+const HOMOLOGATION_DIRECT_SHA256: &str = ARM64_HOMOLOGATION_DIRECT_SHA256;
+#[allow(dead_code)]
+const ARM64_HOMOLOGATION_DIRECT_SHA256: &str = "aaaedd31912655b6a0913f88ab48144185d79074e7ecf1f86022fef5df3a0977";
 #[cfg(any(test, not(feature = "homologation-package")))]
 #[cfg(target_arch = "x86_64")]
 const INSTALLED_EQ_SHA256: &str = "6b9cb9820c1704175af312377fae6f20ad80486f69ee17cd190bc6390bc1d5ff";
@@ -91,7 +100,11 @@ impl MpdEngine {
             let program = crate::installed_runtimes::resolve_homologation(
                 crate::installed_runtimes::Kind::Direct,
             )?;
-            return Self::from_packaged_identity(program.clone(), hash_file(&program)?);
+            let actual = hash_file(&program)?;
+            if actual == HOMOLOGATION_DIRECT_SHA256 {
+                return Ok(Self { program, private_sha256: Some(actual) });
+            }
+            return Self::from_packaged_identity(program.clone(), actual);
         }
         #[cfg(not(feature = "homologation-package"))]
         {
@@ -248,7 +261,7 @@ impl MpdEngine {
     }
 
     fn evidence_for_arch(&self, is_shared: bool, arm64: bool) -> Option<EngineEvidence> {
-        [PRIVATE_SHA256, INSTALLED_DIRECT_SHA256, DISTRIBUTION_DIRECT_SHA256]
+        [PRIVATE_SHA256, INSTALLED_DIRECT_SHA256, DISTRIBUTION_DIRECT_SHA256, HOMOLOGATION_DIRECT_SHA256]
             .iter().any(|sha| self.private_sha256.as_deref() == Some(*sha)).then_some(
             EngineEvidence::Identified {
                 evidence_id: if self.private_sha256.as_deref() != Some(PRIVATE_SHA256) {
@@ -624,6 +637,46 @@ mod tests {
         let f = Fixture::new();
         assert!(MpdEngine::resolve_override(Some(f.0.as_os_str()), true, PRIVATE_SHA256).is_err());
     }
+    // The engine identity pins must follow the prepared manifests. A manifest-only change
+    // (AUDIO-RELIABILITY-03: RPATH repair) once left mpd-direct refused at startup, which
+    // the manifest checks could not see. Runs on every architecture.
+    #[test]
+    fn arm64_homologation_manifest_binaries_match_the_engine_identity_pins() {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../packaging/aarch64-homologation-runtimes.json"
+        ))
+        .unwrap();
+        assert_eq!(manifest["binaries"]["mpd-direct"].as_str(), Some(ARM64_HOMOLOGATION_DIRECT_SHA256));
+        let v1: serde_json::Value = serde_json::from_str(include_str!(
+            "../../packaging/aarch64-homologation-runtimes.v1.json"
+        ))
+        .unwrap();
+        // The repaired Direct binary is the pinned v1 build with only its RPATH shortened.
+        assert_eq!(v1["binaries"]["mpd-direct"].as_str(), Some("44a69f9c5113059d2b5666d872e5f95454746239e4a70268cdb46a3cb77ff731"));
+        #[cfg(target_arch = "aarch64")]
+        {
+            let engine = MpdEngine::startup_fixture(PathBuf::from("/unused"), Some(ARM64_HOMOLOGATION_DIRECT_SHA256.into()));
+            assert!(engine.evidence_for_arch(false, true).is_some());
+        }
+        assert_eq!(manifest["binaries"]["mpd-eq"].as_str(), Some("fa57f29b202a5c17fb967c84b96fda291842c8f2cbdfb609c52df5293ad5c091"));
+    }
+
+    // The real startup path: the engine the supervisor will launch must be admitted and
+    // carry the identity its live process is later checked against. Runs on the target
+    // with the prepared runtime; this is the check that was missing when the ARM64
+    // runtime repair left the engine's own identity pin behind.
+    #[cfg(feature = "homologation-package")]
+    #[test]
+    fn homologation_direct_resolver_admits_the_prepared_runtime_with_its_own_identity() {
+        let root = crate::installed_runtimes::homologation_runtime_root().unwrap();
+        let engine = MpdEngine::resolve().unwrap();
+        assert_eq!(engine.program(), root.join("mpd-direct"));
+        let actual = hash_file(engine.program()).unwrap();
+        assert_eq!(actual, HOMOLOGATION_DIRECT_SHA256);
+        assert_eq!(engine.private_sha256.as_deref(), Some(actual.as_str()));
+        assert!(engine.evidence(false).is_some());
+    }
+
     #[cfg(feature = "homologation-package")]
     #[test]
     fn homologation_eq_resolver_uses_the_manifest_verified_candidate() {
@@ -650,13 +703,13 @@ mod tests {
     fn distribution_manifests_match_owned_engine_and_capability_pins() {
         #[cfg(target_arch = "x86_64")]
         let manifests = [
-            include_str!("../../packaging/distribution-0.8.5/x86_64.runtime.json"),
-            include_str!("../../packaging/distribution-0.8.5/x86_64-arch.runtime.json"),
-            include_str!("../../packaging/distribution-0.8.5/x86_64-fedora.runtime.json"),
+            include_str!("../../packaging/distribution-0.8.6/x86_64.runtime.json"),
+            include_str!("../../packaging/distribution-0.8.6/x86_64-arch.runtime.json"),
+            include_str!("../../packaging/distribution-0.8.6/x86_64-fedora.runtime.json"),
         ];
         #[cfg(target_arch = "aarch64")]
         let manifests = [
-            include_str!("../../packaging/distribution-0.8.5/aarch64.runtime.json"),
+            include_str!("../../packaging/distribution-0.8.6/aarch64.runtime.json"),
         ];
         for manifest in manifests {
             let value: serde_json::Value = serde_json::from_str(manifest).unwrap();

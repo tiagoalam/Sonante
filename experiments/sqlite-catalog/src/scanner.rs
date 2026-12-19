@@ -147,6 +147,52 @@ mod platform {
         Ok(file)
     }
 
+    fn index_source_identity(file: &File) -> Result<String> {
+        const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+        let fd = file.as_raw_fd();
+        let metadata = file.metadata().map_err(|_| "SQLITE_WIZARD_SOURCE_UNAVAILABLE")?;
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map_err(|_| "SQLITE_WIZARD_SOURCE_UNAVAILABLE")?;
+        let mut identity = LinuxStatx::default();
+        let stat = unsafe {
+            statx(
+                fd,
+                c"".as_ptr(),
+                AT_EMPTY_PATH | AT_STATX_FORCE_SYNC,
+                STATX_MNT_ID_UNIQUE | libc::STATX_BTIME,
+                &mut identity,
+            )
+        };
+        let mount = if stat == 0 && identity.mask & STATX_MNT_ID_UNIQUE != 0 {
+            format!("mount:{}", identity.mount_id)
+        } else {
+            // Old kernels only expose recyclable mount IDs. Restrict that
+            // fallback to the process which captured the selection.
+            let fdinfo = fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
+                .map_err(|_| "SQLITE_WIZARD_SOURCE_UNAVAILABLE")?;
+            let mount_id = fd_mount_id(&fdinfo).ok_or("SQLITE_WIZARD_SOURCE_UNAVAILABLE")?;
+            let process = fs::read_to_string("/proc/self/stat")
+                .map_err(|_| "SQLITE_WIZARD_SOURCE_UNAVAILABLE")?;
+            let process_start = process
+                .rsplit_once(')')
+                .and_then(|(_, fields)| fields.split_ascii_whitespace().nth(19))
+                .ok_or("SQLITE_WIZARD_SOURCE_UNAVAILABLE")?;
+            format!("process:{}:{process_start}:{mount_id}", std::process::id())
+        };
+        let birth = if stat == 0 && identity.mask & libc::STATX_BTIME != 0 {
+            format!("{}:{}", identity.birth_time.seconds, identity.birth_time.nanoseconds)
+        } else {
+            String::new()
+        };
+        Ok(format!("{}:{mount}:{}:{}:{birth}", boot.trim(), metadata.dev(), metadata.ino()))
+    }
+
+    pub(crate) fn capture_index_source_identity(root: &Path) -> Result<String> {
+        let file = open_root(root).map_err(|_| "SQLITE_WIZARD_SOURCE_UNAVAILABLE")?;
+        fs::read_dir(descriptor_path(&file)).map_err(|_| "SQLITE_WIZARD_SOURCE_UNAVAILABLE")?;
+        index_source_identity(&file)
+    }
+
     fn block_aliases(directory: &str, device: u64) -> Option<Vec<String>> {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         let mut matches = Vec::new();
@@ -1642,6 +1688,7 @@ mod platform {
 
     fn walk_impl<F, G, H>(
         root: &Path,
+        expected_identity: Option<&str>,
         mut before_open: F,
         mut before_metadata: G,
         mut progress: H,
@@ -1652,6 +1699,11 @@ mod platform {
         H: FnMut(usize, usize, usize),
     {
         let root_fd = open_root(root)?;
+        if let Some(expected_identity) = expected_identity {
+            if index_source_identity(&root_fd)? != expected_identity {
+                return Err("SQLITE_WIZARD_SOURCE_CHANGED".into());
+            }
+        }
         let mut out = WalkResult::default();
         walk_dir(
             &root_fd,
@@ -1669,20 +1721,32 @@ mod platform {
     }
 
     pub(crate) fn walk(root: &Path) -> Result<WalkResult> {
-        walk_impl(root, |_| Ok(()), |_| Ok(()), |_, _, _| {})
+        walk_impl(root, None, |_| Ok(()), |_| Ok(()), |_, _, _| {})
     }
 
     pub(crate) fn walk_with_progress<F>(root: &Path, progress: F) -> Result<WalkResult>
     where
         F: FnMut(usize, usize, usize),
     {
-        walk_impl(root, |_| Ok(()), |_| Ok(()), progress)
+        walk_impl(root, None, |_| Ok(()), |_| Ok(()), progress)
+    }
+
+    pub(crate) fn walk_with_index_source_identity<F>(
+        root: &Path,
+        expected_identity: &str,
+        progress: F,
+    ) -> Result<WalkResult>
+    where
+        F: FnMut(usize, usize, usize),
+    {
+        walk_impl(root, Some(expected_identity), |_| Ok(()), |_| Ok(()), progress)
     }
 
     #[cfg(test)]
     pub(crate) fn walk_with_hook<F: FnMut(&Path)>(root: &Path, mut hook: F) -> Result<WalkResult> {
         walk_impl(
             root,
+            None,
             |path| {
                 hook(path);
                 Ok(())
@@ -1697,6 +1761,7 @@ mod platform {
         let mut visited = 0;
         walk_impl(
             root,
+            None,
             |_| {
                 visited += 1;
                 if visited == entry_count {
@@ -1720,6 +1785,7 @@ mod platform {
     ) -> Result<WalkResult> {
         walk_impl(
             root,
+            None,
             |_| Ok(()),
             |relative| {
                 if relative == failed_relative {
@@ -1825,6 +1891,26 @@ mod platform {
     ) -> Result<Option<Vec<u8>>> {
         Err("secure descriptor-anchored file reads are currently supported only on Linux".into())
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use platform::{capture_index_source_identity, walk_with_index_source_identity};
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn capture_index_source_identity(_: &Path) -> Result<String> {
+    Err("secure source identity is currently supported only on Linux".into())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn walk_with_index_source_identity<F>(
+    _: &Path,
+    _: &str,
+    _: F,
+) -> Result<super::WalkResult>
+where
+    F: FnMut(usize, usize, usize),
+{
+    Err("secure descriptor-anchored scanning is currently supported only on Linux".into())
 }
 
 #[cfg(target_os = "linux")]

@@ -4,7 +4,6 @@ import { NavidromeConnectionSetting } from "./NavidromeConnectionSetting";
 import { sourceEnabled } from "../utils/musicSources";
 import { logError } from "../utils/frontendDiagnostics";
 import React, { useState, useEffect, useRef, useId } from "react";
-import { listen } from "@tauri-apps/api/event";
 import {
   Sparkles,
   Sliders,
@@ -36,11 +35,18 @@ import { createDeviceAvailabilityQuery, shouldCheckContextualDevice, type Availa
 import { interpretLegacyAudioRoute } from "../utils/audioRoute.ts";
 import { wizardPlexConnectionReady, wizardSaveErrorKey, type WizardSaveErrorKey } from "../utils/welcomeWizard";
 import { isSqliteCatalogEnabled } from "../utils/sqliteExperimentalMode";
-import { sqliteLibrary, type SqliteIndexProgress } from "../services/sqliteLibrary";
+import { sqliteLibrary } from "../services/sqliteLibrary";
 import { rememberAudioDeviceName } from "../utils/audioDeviceNames";
 import { readInterfaceMode, type InterfaceMode } from "../utils/interfaceMode";
 
 const OPENING_PAGES = ["appearance", "interface", "audio", "sources"];
+
+function revokeFolderSelections(tokens: Map<string, string>) {
+  for (const token of tokens.values()) {
+    void sqliteLibrary.cancelFolderSelection(token).catch(() => {});
+  }
+  tokens.clear();
+}
 
 interface Props {
   initialConfig: AppConfig;
@@ -66,12 +72,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
   const [connectionBusy, setConnectionBusy] = useState(false);
   const [isFinishing, setIsFinishing] = useState<boolean>(false);
   const [isPickingFolder, setIsPickingFolder] = useState(false);
-  const [sqliteIndexProgress, setSqliteIndexProgress] = useState<SqliteIndexProgress | null>(null);
   const sqliteFolderTokensRef = useRef(new Map<string, string>());
-  // An indexed source survives a failed preferences save. The backend checks
-  // its committed identity and generation again before accepting completion.
-  const indexedSqliteFoldersRef = useRef(new Set<string>());
-  const sqliteOperationSequenceRef = useRef(0);
   const pickingFolderRef = useRef(false);
   const finishingRef = useRef(false);
   const [completionError, setCompletionError] = useState<WizardSaveErrorKey | "wizard.plexNotReady" | "wizard.navidromeNotReady" | "wizard.folderError" | null>(null);
@@ -102,10 +103,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
       authGenerationRef.current++;
       query.dispose();
       availabilityQueryRef.current = null;
-      for (const token of sqliteFolderTokensRef.current.values()) {
-        void sqliteLibrary.cancelFolderSelection(token).catch(() => {});
-      }
-      sqliteFolderTokensRef.current.clear();
+      revokeFolderSelections(sqliteFolderTokensRef.current);
     };
   }, []);
 
@@ -130,9 +128,12 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
       if (isSqliteCatalogEnabled()) {
         const selection = await sqliteLibrary.chooseFolder();
         if (selection) {
+          if (!mountedRef.current) {
+            void sqliteLibrary.cancelFolderSelection(selection.token).catch(() => {});
+            return;
+          }
           const existingToken = sqliteFolderTokensRef.current.get(selection.displayPath);
           if (existingToken) void sqliteLibrary.cancelFolderSelection(existingToken).catch(() => {});
-          indexedSqliteFoldersRef.current.delete(selection.displayPath);
           sqliteFolderTokensRef.current.set(selection.displayPath, selection.token);
           setConfig((prev) => prev.local_folders.includes(selection.displayPath) ? prev : {
             ...prev,
@@ -155,8 +156,15 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
     }
   };
 
+  const handleLocalToggle = (enabled: boolean) => {
+    setUseLocal(enabled);
+    if (!enabled) {
+      revokeFolderSelections(sqliteFolderTokensRef.current);
+      setConfig(prev => ({ ...prev, local_folders: [] }));
+    }
+  };
+
   const handleRemoveFolder = (folderToRemove: string) => {
-    indexedSqliteFoldersRef.current.delete(folderToRemove);
     const token = sqliteFolderTokensRef.current.get(folderToRemove);
     if (token) {
       sqliteFolderTokensRef.current.delete(folderToRemove);
@@ -268,6 +276,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
       case "wizard.configPersistenceUncertain": return t("wizard.configPersistenceUncertain");
       case "wizard.libraryPreparationError": return t("wizard.libraryPreparationError");
       case "wizard.sqliteFolderSelectionRequired": return t("wizard.sqliteFolderSelectionRequired");
+      case "wizard.sqliteSourceDisabled": return t("wizard.sqliteSourceDisabled");
       case "wizard.preparationIncomplete": return t("wizard.preparationIncomplete");
       case "wizard.deviceBusy": return t("wizard.deviceBusy");
       case "wizard.deviceUnavailable": return t("wizard.deviceUnavailable");
@@ -300,41 +309,24 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
         sources: !initialConfig.first_run && useLocal === sourceEnabled(initialConfig, 'local') && usePlex === sourceEnabled(initialConfig, 'plex') && useNavidrome === sourceEnabled(initialConfig, 'navidrome')
           ? initialConfig.sources : { local: useLocal, plex: usePlex, navidrome: useNavidrome },
       };
-      if (isSqliteCatalogEnabled() && initialConfig.first_run && useLocal) {
-        for (const folder of finalConfig.local_folders) {
-          if (indexedSqliteFoldersRef.current.has(folder)) continue;
+      const selectedFolderTokens = isSqliteCatalogEnabled() && initialConfig.first_run && useLocal
+        ? finalConfig.local_folders.map(folder => {
           const token = sqliteFolderTokensRef.current.get(folder);
           if (!token) throw new Error("SQLITE_WIZARD_FOLDER_SELECTION_REQUIRED");
-          const operationId = `wizard-${Date.now().toString(36)}-${(++sqliteOperationSequenceRef.current).toString(36)}`;
-          let unlisten: (() => void) | undefined;
-          setSqliteIndexProgress({ operationId, operation: "add", sourceName: folder.split(/[\\/]/).filter(Boolean).slice(-1)[0] || "Local music",
-            phase: "scanning", entriesVisited: 0, filesExamined: 0, audioFilesFound: 0,
-            metadataProcessed: 0, metadataTotal: 0, identifiedAlbums: 0, identifiedArtists: 0, countsProvisional: true });
-          try {
-            try {
-              unlisten = await listen<SqliteIndexProgress>("sqlite-library-index-progress", event => {
-                if (event.payload.operationId === operationId && mountedRef.current) setSqliteIndexProgress(event.payload);
-              });
-            } catch { /* Progress display is optional; the catalog operation remains authoritative. */ }
-            const result = await sqliteLibrary.addAndIndex(token, operationId);
-            sqliteFolderTokensRef.current.delete(folder);
-            indexedSqliteFoldersRef.current.add(folder);
-            if (mountedRef.current) setSqliteIndexProgress(current => current?.operationId === operationId ? {
-              ...current, phase: "completed", identifiedAlbums: result.view.albums.length,
-              identifiedArtists: result.view.artists.length, countsProvisional: false,
-            } : current);
-          } catch {
-            sqliteFolderTokensRef.current.delete(folder);
-            if (mountedRef.current) setSqliteIndexProgress(current => current?.operationId === operationId
-              ? { ...current, phase: "failed", countsProvisional: false } : current);
-            throw new Error("SQLITE_WIZARD_INDEX_FAILED");
-          } finally { unlisten?.(); }
-        }
-      }
-      const response = await configService.saveConfig(finalConfig);
+          return token;
+        })
+        : undefined;
+      const response = await configService.saveConfig(
+        selectedFolderTokens ? { ...finalConfig, local_folders: [] } : finalConfig,
+        undefined,
+        selectedFolderTokens,
+      );
       if (response.status === "accepted" && onSaveAccepted) { onSaveAccepted(response.operation); return; }
       if (response.status !== "completed") throw new Error(t("settings.librarySaveUncertain"));
-      onFinish(finalConfig, selectedInterfaceMode);
+      if (selectedFolderTokens) sqliteFolderTokensRef.current.clear();
+      const confirmedConfig = response.confirmedLocalFolders
+        ? { ...finalConfig, local_folders: response.confirmedLocalFolders } : finalConfig;
+      onFinish(confirmedConfig, selectedInterfaceMode);
     } catch (err) {
       logError("wizard.save", err);
       const error = wizardSaveErrorKey(err);
@@ -349,11 +341,12 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
   const pages = [...OPENING_PAGES, ...(useLocal ? ["local"] : []), ...(usePlex ? ["plex"] : []), ...(useNavidrome ? ["navidrome"] : []), "review"];
   const totalSteps = pages.length;
   const currentPage = pages[step - 1];
+  const localFolderRequired = currentPage === "local" && config.local_folders.length === 0;
   const plexReady = wizardPlexConnectionReady(config) && !loadingServers && !plexError;
   const plexRequired = usePlex;
 
   const nextStep = () => {
-    if (connectionBusy || isFinishing || currentPage === "audio" && pendingDirect) return;
+    if (pickingFolderRef.current || localFolderRequired || connectionBusy || isFinishing || currentPage === "audio" && pendingDirect) return;
     if (currentPage === "navidrome" && !navidromeReady) { setCompletionError("wizard.navidromeNotReady"); return; }
     if (currentPage === "sources" && !useLocal && !usePlex && !useNavidrome) {
       alert(t("wizard.sourceRequired"));
@@ -367,6 +360,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
   };
 
   const prevStep = () => {
+    if (pickingFolderRef.current) return;
     setStep((s) => Math.max(1, s - 1));
   };
 
@@ -588,7 +582,13 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
               </div>
 
               <SourceCards value={{local:useLocal,plex:usePlex,navidrome:useNavidrome}} disabled={isFinishing}
-                onChange={(source,enabled)=>{if(source==='local')setUseLocal(enabled);else if(source==='plex'){if(!enabled)cancelPlexAuth();setUsePlex(enabled);}else setUseNavidrome(enabled);}} />
+                onChange={(source, enabled) => {
+                  if (source === "local") handleLocalToggle(enabled);
+                  else if (source === "plex") {
+                    if (!enabled) cancelPlexAuth();
+                    setUsePlex(enabled);
+                  } else setUseNavidrome(enabled);
+                }} />
             </div>
           )}
 
@@ -616,7 +616,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
                 {config.local_folders.length === 0 ? (
                   <div className="h-32 flex flex-col items-center justify-center text-[color:var(--theme-fg-muted,#666666)] space-y-2">
                     <Disc3 size={32} className="opacity-40" />
-                    <span className="text-xs">{t("settings.noFolders")}</span>
+                    <span role="status" className="text-xs">{t("wizard.localFolderRequired")}</span>
                   </div>
                 ) : (
                   config.local_folders.map((folder, idx) => (
@@ -745,9 +745,6 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
             </div>
           )}
 
-          {sqliteIndexProgress && currentPage === "review" && <p role="status" aria-live="polite" className="mt-3 text-xs text-[color:var(--theme-fg-secondary,#AAAAAA)]">
-            {t(`sqliteLibrary.activity.phase.${sqliteIndexProgress.phase}`)} · {sqliteIndexProgress.identifiedAlbums} {t("sqliteLibrary.activity.albumsShort")}
-          </p>}
           {completionError && <div className="mt-4 space-y-3">
             <p role="alert" className="text-xs text-[color:var(--theme-fg-error,#FF8686)]">{completionErrorMessage(completionError)}</p>
             <LocalDiagnostics />
@@ -759,7 +756,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
             <button
               type="button"
               onClick={prevStep}
-              disabled={isFinishing || connectionBusy || completionError === "wizard.preparationIncomplete"}
+              disabled={isFinishing || connectionBusy || isPickingFolder || completionError === "wizard.preparationIncomplete"}
               className="flex items-center space-x-2 px-4 py-2 rounded-xl bg-[var(--theme-surface-raised,#222222)] hover:bg-[var(--theme-surface-hover,#2A2A2A)] text-xs font-bold text-[color:var(--theme-fg-secondary,#CCCCCC)] hover:text-[color:var(--theme-fg-primary,#ffffff)] transition-colors cursor-pointer"
             >
               <ArrowLeft size={15} />
@@ -773,8 +770,8 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
             <button
               type="button"
               onClick={nextStep}
-              disabled={isFinishing || connectionBusy || (currentPage === "audio" && pendingDirect) || (currentPage === "plex" && !plexReady) || (currentPage === "navidrome" && !navidromeReady)}
-              className="flex items-center space-x-2 px-6 py-2.5 rounded-xl bg-[#E5A00D] hover:bg-[#F5B01D] text-black font-bold text-xs shadow-md transition-transform active:scale-95 cursor-pointer"
+              disabled={isFinishing || connectionBusy || isPickingFolder || localFolderRequired || (currentPage === "audio" && pendingDirect) || (currentPage === "plex" && !plexReady) || (currentPage === "navidrome" && !navidromeReady)}
+              className="flex items-center space-x-2 px-6 py-2.5 rounded-xl bg-[#E5A00D] hover:bg-[#F5B01D] text-black font-bold text-xs shadow-md transition-transform active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <span>{t("wizard.next")}</span>
               <ArrowRight size={15} />

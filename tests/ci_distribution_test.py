@@ -105,7 +105,9 @@ class DistributionCITest(unittest.TestCase):
                        'libjack-jackd2-0 (>= 1.9) | libjack-0.125')
             path = root / 'deb-depends.txt'
             path.write_text(depends + '\n')
+            # This fixture exercises the 0.8.5 contract: no system libpipewire entry.
             with (patch.object(ci, 'INPUT_LEDGER', ledger),
+                  patch.object(ci.distribution, 'VERSION', '0.8.5'),
                   patch.object(ci.legacy, 'run', return_value='libc6:arm64\t2.41\n'),
                   patch.object(ci.subprocess, 'run') as run):
                 ci.provision_deb('deb-arm64', root)
@@ -117,6 +119,53 @@ class DistributionCITest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         ci.provision_deb('deb-arm64', root)
                     run.assert_not_called()
+
+    def reviewed_arm64(self):
+        ledger = json.loads(ci.INPUT_LEDGER.read_text())
+        entry = ledger['targets']['deb-arm64']
+        if 'deb_depends' not in entry:
+            self.skipTest('the sanitized public input ledger does not carry the reviewed deb_depends')
+        return entry
+
+    def write_inputs(self, root, text):
+        (root / 'deb-depends.txt').write_text(text + '\n')
+
+    def test_arm64_086_depends_is_the_reviewed_line_plus_the_system_libpipewire(self):
+        reviewed = self.reviewed_arm64()
+        declared = ci.declared_arm64_depends(reviewed)
+        self.assertEqual(declared, reviewed['deb_depends'] + ', libpipewire-0.3-0t64')
+        self.assertNotIn('libpipewire', reviewed['deb_depends'])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # The reviewed input archive line and the declared line are both accepted
+            # and both resolve to the declared line.
+            for text in (reviewed['deb_depends'], declared):
+                self.write_inputs(root, text)
+                self.assertEqual(ci.reviewed_deb_dependencies('deb-arm64', root, reviewed), declared)
+            self.write_inputs(root, reviewed['deb_depends'] + ', libpipewire-0.3-0t64, unreviewed-extra')
+            with self.assertRaisesRegex(ValueError, 'differs from the reviewed ARM64 Depends'):
+                ci.reviewed_deb_dependencies('deb-arm64', root, reviewed)
+
+    def test_arm64_086_depends_file_must_match_the_reviewed_ledger(self):
+        reviewed = self.reviewed_arm64()
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory)
+            profile = fake / 'packaging' / f'distribution-{ci.distribution.VERSION}'
+            profile.mkdir(parents=True)
+            for text in (reviewed['deb_depends'], reviewed['deb_depends'] + ', libpipewire-0.3-0t64, extra'):
+                (profile / 'deb-depends-arm64.txt').write_text(text + '\n')
+                with patch.object(ci, 'ROOT', fake), self.assertRaisesRegex(
+                        ValueError, 'reviewed line plus libpipewire-0.3-0t64'):
+                    ci.declared_arm64_depends(reviewed)
+
+    def test_other_targets_and_versions_keep_their_reviewed_dependencies(self):
+        reviewed = self.reviewed_arm64()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_inputs(root, reviewed['deb_depends'])
+            with patch.object(ci.distribution, 'VERSION', '0.8.5'):
+                self.assertEqual(ci.reviewed_deb_dependencies('deb-arm64', root, reviewed),
+                                 reviewed['deb_depends'])
 
     def test_loader_checks_private_contexts_and_reports_all_failures(self):
         with tempfile.TemporaryDirectory() as directory:

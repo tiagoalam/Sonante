@@ -12,6 +12,10 @@ import subprocess
 runtime = importlib.import_module('prepare-distribution-runtimes')
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = runtime.VERSION
+# Versions whose ARM64 DEB must declare the system libpipewire, because the MPD
+# engines link libpipewire-0.3.so.0 and no private copy is shipped. Earlier
+# versions shipped a private copy and keep their reviewed dependency lines.
+ARM64_SYSTEM_PIPEWIRE = {'0.8.6': 'libpipewire-0.3-0t64'}
 TARGETS = {
     'deb-amd64': ('x86_64', 'linux'),
     'rpm-x86_64': ('x86_64', 'fedora'),
@@ -106,7 +110,8 @@ def copy_app(stage, app):
         path.chmod(0o755 if name == 'usr/bin/sonante' else 0o644)
 
 
-def validate_deb_dependencies(target, receipt):
+def validate_deb_dependencies(target, receipt, version=None):
+    version = version or VERSION
     depends = receipt.get('deb_depends', '')
     require(re.fullmatch(r'[a-z0-9+., |:()><=~\-]+', depends)
             and all(name in depends for name in ('libc6', 'libwebkit2gtk-4.1-0', 'libasound2', 'libssl3')),
@@ -117,6 +122,10 @@ def validate_deb_dependencies(target, receipt):
                 'ARM64 needs a reviewed ALSA card-profile provider')
         require('libssl3t64 (>= 3.2.0)' in packages,
                 'ARM64 needs libssl3t64 >= 3.2.0 for the pinned private curl runtime')
+        provider = ARM64_SYSTEM_PIPEWIRE.get(version)
+        if provider:
+            require(any(name == provider or name.startswith(provider + ' (') for name in packages),
+                    f'ARM64 {version} needs {provider} for the system libpipewire')
 
 
 def assemble(args, legacy):

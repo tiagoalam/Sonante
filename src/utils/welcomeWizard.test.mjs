@@ -47,7 +47,7 @@ function wizard(overrides = {}) {
   const slots = [], effects = [], timers = new Map();
   let cursor = 0, sequence = 0, timerSequence = 0;
   const calls = { reads: [], saves: [], finished: [], pins: 0, pinChecks: 0, servers: 0, browser: [], pickers: 0, focused: [], palettes: [], appearanceWrites: 0,
-    sqliteChoices: 0, sqliteAdds: [], sqliteCancels: [], sqliteListeners: [] };
+    sqliteChoices: 0, sqliteAdds: [], sqliteCancels: [], sqliteListeners: [], selectedFolderTokens: [] };
   let appearanceRaw = overrides.appearanceRaw ?? null;
   const appearance = createAppearance({origin:"wizard-fixture",storage:()=>({getItem:()=>appearanceRaw,setItem:(key,value)=>{assert.equal(key,APPEARANCE_KEY);appearanceRaw=value;calls.appearanceWrites++;}}),apply:value=>calls.palettes.push(value),onStorage:()=>()=>{}});
   const stopAppearance = appearance.start();
@@ -97,7 +97,11 @@ function wizard(overrides = {}) {
     "../services/audio": { audioService: { async pickDirectory() { calls.pickers++; return "/fixture/local"; } } },
     "../services/config": { configService: {
       async checkDirectDeviceAvailability(id) { const d = deferred(); calls.reads.push({ id, ...d }); return d.promise; },
-      async saveConfig(config) { calls.saves.push(config); return overrides.save ? overrides.save(config) : { status: "completed" }; },
+      async saveConfig(config, _authorization, selectedFolderTokens) {
+        calls.saves.push(config);
+        calls.selectedFolderTokens.push(selectedFolderTokens);
+        return overrides.save ? overrides.save(config) : { status: "completed" };
+      },
     } },
     "../services/plex": { plexService: {
       async createPin() { calls.pins++; return overrides.createPin ? overrides.createPin() : { id: 7, code: "PIN7", auth_url: "https://example.invalid/auth" }; },
@@ -133,6 +137,10 @@ const selectSources = (f, local, plex) => {
   next(f);
 };
 const enterPlex = (f, local = false) => { selectSources(f, local, true); if (local) next(f); };
+const addLocalFolder = async f => {
+  await button(f, "settings.addFolder").props.onClick();
+  f.render();
+};
 const auth = async f => { await button(f, "settings.connectPlex").props.onClick(); f.render(); await f.tick(); };
 const statusText = f => nodes(f.tree).filter(node => node.props.role === "status").map(text).join(" ");
 
@@ -175,7 +183,7 @@ test("Wizard shares Audio terminology, maps legacy alsa/default to Shared and ne
 
   const shared = audioWizard({ config: { ...base, audio_output_type: "alsa", alsa_device: "default" } });
   mode(shared, "shared").props.onClick(); shared.render();
-  selectSources(shared, true, false); next(shared);
+  selectSources(shared, true, false); await addLocalFolder(shared); next(shared);
   await button(shared, "wizard.start").props.onClick();
   assert.equal(shared.calls.saves[0].audio_output_type, "pipewire");
   assert.equal(Object.hasOwn(shared.calls.saves[0], "equalizer_enabled"), false);
@@ -352,72 +360,112 @@ test("failed/busy/uncertain/accepted Save never finishes early or discards the r
     await button(f, "wizard.start").props.onClick(); assert.equal(f.calls.finished.length, 1); f.dispose();
   }
   const f = audioWizard({ save: async () => ({ status: "accepted", operation: { id: "op", phase: "preparing" } }) });
-  selectSources(f, true, false); next(f); await button(f, "wizard.start").props.onClick(); f.render(); assert.equal(f.calls.finished.length, 0);
+  selectSources(f, true, false); await addLocalFolder(f); next(f); await button(f, "wizard.start").props.onClick(); f.render(); assert.equal(f.calls.finished.length, 0);
 });
 
-test("SQLite wizard registers the authorized folder, reports progress and finishes after catalog commit", async () => {
+test("Local requires a folder before continuing to review", async () => {
   const f = audioWizard({ sqlite: true });
-  selectSources(f, true, false); await button(f, "settings.addFolder").props.onClick(); f.render(); next(f);
-  const completion = button(f, "wizard.start").props.onClick(); f.render();
+  selectSources(f, true, false);
+  assert.equal(button(f, "wizard.next").props.disabled, true);
+  assert.match(text(f.tree), /wizard.localFolderRequired/);
+  assert.doesNotMatch(text(f.tree), /wizard.stepFinalTitle/);
   assert.equal(f.calls.saves.length, 0);
-  assert.equal(f.calls.finished.length, 0);
-  await completion; f.render();
-  assert.equal(f.calls.saves.length, 1);
-  assert.deepEqual(f.calls.sqliteAdds.map(({ token }) => token), ["fixture-token-1"]);
-  assert.match(f.calls.sqliteAdds[0].operationId, /^wizard-[a-z0-9]+-1$/);
-  assert.equal(f.calls.finished.length, 1);
-  assert.match(text(f.tree), /sqliteLibrary.activity.phase.completed/);
-  assert.match(text(f.tree), /2 sqliteLibrary.activity.albumsShort/);
-  f.dispose();
+
+  await button(f, "settings.addFolder").props.onClick();
+  f.render();
+  assert.doesNotMatch(text(f.tree), /wizard.localFolderRequired/);
+  next(f);
+  assert.match(text(f.tree), /wizard.stepFinalTitle/);
 });
 
-test("SQLite wizard does not finish when indexing fails and hides backend details", async () => {
-  const f = audioWizard({ sqlite: true, sqliteAdd: async () => { throw "SQLITE_INTERNAL: /private/SECRET"; } });
-  selectSources(f, true, false); await button(f, "settings.addFolder").props.onClick(); f.render(); next(f);
-  await button(f, "wizard.start").props.onClick(); f.render();
+test("SQLite wizard sends the selected token and only waits for confirmed preferences", async () => {
+  const confirmation = deferred();
+  const scan = deferred();
+  const f = audioWizard({ sqlite: true, save: () => confirmation.promise, sqliteAdd: () => scan.promise });
+  selectSources(f, true, false);
+  await addLocalFolder(f);
+  next(f);
+
+  const completion = button(f, "wizard.start").props.onClick();
+  await flush();
+  assert.deepEqual(f.calls.selectedFolderTokens, [["fixture-token-1"]]);
+  assert.deepEqual(f.calls.saves[0].local_folders, []);
   assert.equal(f.calls.finished.length, 0);
-  assert.equal(f.calls.saves.length, 0);
-  assert.match(text(f.tree), /wizard.sqliteFolderSelectionRequired/);
-  assert.doesNotMatch(text(f.tree), /SECRET|private|SQLITE_INTERNAL/);
-  f.dispose();
+  assert.deepEqual(f.calls.sqliteAdds, []);
+  confirmation.resolve({ status: "completed", confirmedLocalFolders: ["/fixture/canonical"] });
+  await completion;
+  assert.deepEqual(f.calls.finished[0].local_folders, ["/fixture/canonical"]);
+  assert.equal(f.calls.finished[0].first_run, false);
+  assert.deepEqual(f.calls.sqliteListeners, []);
 });
 
-test("SQLite catalog survives a later preference-save failure and retries the same folder by reusing its source", async () => {
+test("SQLite wizard keeps the draft after a rejected save and retries with the same token", async () => {
   let saves = 0;
   const f = audioWizard({ sqlite: true, save: async () => {
     if (++saves === 1) throw "synthetic preferences write failure";
     return { status: "completed" };
   } });
-  selectSources(f, true, false); await button(f, "settings.addFolder").props.onClick(); f.render(); next(f);
-  await button(f, "wizard.start").props.onClick(); f.render();
-  assert.equal(f.calls.sqliteAdds.length, 1);
+  selectSources(f, true, false);
+  await addLocalFolder(f);
+  next(f);
+  await button(f, "wizard.start").props.onClick();
+  f.render();
   assert.equal(f.calls.finished.length, 0);
   assert.match(text(f.tree), /wizard.saveError/);
 
-  await button(f, "wizard.start").props.onClick(); f.render();
-  assert.equal(f.calls.sqliteAdds.length, 1);
-  assert.equal(f.calls.saves.length, 2);
+  await button(f, "wizard.start").props.onClick();
+  assert.deepEqual(f.calls.selectedFolderTokens, [["fixture-token-1"], ["fixture-token-1"]]);
   assert.equal(f.calls.finished.length, 1);
-  f.dispose();
 });
 
-test("SQLite Wizard reselects and reindexes when a previously indexed source disappears", async () => {
+test("SQLite wizard submits the replacement token after the backend rejects a folder", async () => {
   let saves = 0;
   const f = audioWizard({ sqlite: true, save: async () => {
-    if (++saves === 1) throw "SQLITE_WIZARD_SOURCE_NOT_INDEXED";
+    if (++saves === 1) throw "SQLITE_WIZARD_SOURCE_UNAVAILABLE";
     return { status: "completed" };
   } });
-  selectSources(f, true, false); await button(f, "settings.addFolder").props.onClick(); f.render(); next(f);
-  await button(f, "wizard.start").props.onClick(); f.render();
-  assert.equal(f.calls.sqliteAdds.length, 1);
+  selectSources(f, true, false);
+  await addLocalFolder(f);
+  next(f);
+  await button(f, "wizard.start").props.onClick();
+  f.render();
   assert.equal(f.calls.finished.length, 0);
   assert.match(text(f.tree), /wizard.sqliteFolderSelectionRequired/);
-  back(f); await button(f, "settings.addFolder").props.onClick(); f.render(); next(f);
+  back(f);
+  await addLocalFolder(f);
+  next(f);
   await button(f, "wizard.start").props.onClick();
-  assert.equal(f.calls.sqliteAdds.length, 2);
-  assert.equal(f.calls.saves.length, 2);
+  assert.deepEqual(f.calls.selectedFolderTokens, [["fixture-token-1"], ["fixture-token-2"]]);
+  assert.deepEqual(f.calls.sqliteCancels, ["fixture-token-1"]);
   assert.equal(f.calls.finished.length, 1);
-  f.dispose();
+});
+
+test("disabling Local clears the draft and revokes selected folder tokens", async () => {
+  const f = audioWizard({ config: connected, sqlite: true });
+  selectSources(f, true, true);
+  await addLocalFolder(f);
+  back(f);
+  sourceButton(f, "local").props.onClick();
+  f.render();
+  assert.deepEqual(f.calls.sqliteCancels, ["fixture-token-1"]);
+
+  sourceButton(f, "local").props.onClick();
+  f.render();
+  next(f);
+  assert.doesNotMatch(text(f.tree), /\/fixture\/local/);
+  assert.equal(button(f, "wizard.next").props.disabled, true);
+  await addLocalFolder(f);
+  back(f);
+  sourceButton(f, "local").props.onClick();
+  f.render();
+
+  next(f);
+  next(f);
+  await button(f, "wizard.start").props.onClick();
+  assert.deepEqual(f.calls.sqliteCancels, ["fixture-token-1", "fixture-token-2"]);
+  assert.deepEqual(f.calls.sqliteAdds, []);
+  assert.deepEqual(f.calls.finished[0].local_folders, []);
+  assert.deepEqual(f.calls.finished[0].sources, { local: false, plex: true, navidrome: false });
 });
 
 test("SQLite wizard revokes a selected folder token when canceled", async () => {
@@ -443,7 +491,7 @@ test("postcommit preparation failure preserves the draft and blocks another comp
 });
 
 test("pending Save and PIN reads are deduplicated; audio queries cannot run during conclusion", async () => {
-  const save = deferred(); const f = audioWizard({ save: () => save.promise }); selectSources(f, true, false); next(f);
+  const save = deferred(); const f = audioWizard({ save: () => save.promise }); selectSources(f, true, false); await addLocalFolder(f); next(f);
   const complete = button(f, "wizard.start").props.onClick(); button(f, "wizard.start").props.onClick(); f.render();
   assert.equal(f.calls.saves.length, 1); assert.equal(button(f, "wizard.starting").props.disabled, true); assert.equal(button(f, "wizard.back").props.disabled, true);
   assert.equal(f.calls.finished.length, 0); assert.equal(f.calls.reads.length, 0);
@@ -452,6 +500,24 @@ test("pending Save and PIN reads are deduplicated; audio queries cannot run duri
   const start = button(f2, "settings.connectPlex").props.onClick(); button(f2, "settings.connectPlex").props.onClick(); await start; f2.render();
   assert.equal(f2.calls.pins, 1); const callback = [...f2.timers.values()][0]; const read = callback(); await callback(); assert.equal(f2.calls.pinChecks, 1);
   pin.resolve(null); await read;
+});
+
+test("disabled Local folders returned by the backend have a specific diagnostic", async () => {
+  const f = audioWizard({ sqlite: true, save: async () => { throw "SQLITE_WIZARD_SOURCE_DISABLED"; } });
+  selectSources(f, true, false);
+  await addLocalFolder(f);
+  next(f);
+  await button(f, "wizard.start").props.onClick();
+  f.render();
+
+  const alert = find(f.tree, node => node.props.role === "alert");
+  assert.equal(text(alert), "wizard.sqliteSourceDisabled");
+  assert.equal(f.calls.finished.length, 0);
+  for (const language of ["en", "pt-BR"]) {
+    const locale = JSON.parse(readFileSync(new URL(`../locales/${language}.json`, import.meta.url), "utf8"));
+    assert.ok(locale.wizard.sqliteSourceDisabled);
+    assert.notEqual(locale.wizard.sqliteSourceDisabled, locale.wizard.saveError);
+  }
 });
 
 test("connection readiness and completion diagnostics are conservative, translated and contain no raw error data", () => {
@@ -476,7 +542,7 @@ test("connection readiness and completion diagnostics are conservative, translat
 test("a stale busy observation cannot veto completion; only the Save backend accepts or refuses it", async () => {
   const f = audioWizard(); mode(f, "direct").props.onClick(); f.render(); choose(f, devices[0].id);
   f.calls.reads[0].resolve([{ id: devices[0].id, state: "busy" }]); await flush(); f.render();
-  selectSources(f, true, false); next(f);
+  selectSources(f, true, false); await addLocalFolder(f); next(f);
   assert.equal(button(f, "wizard.start").props.disabled, false);
   await button(f, "wizard.start").props.onClick();
   assert.equal(f.calls.reads.length, 1); assert.equal(f.calls.saves.length, 1); assert.equal(f.calls.finished.length, 1);
@@ -502,7 +568,7 @@ test("retained Plex credentials remain saved when the wizard disables Plex", asy
   await button(f, "wizard.start").props.onClick();
   assert.deepEqual(f.calls.finished[0].local_folders, ["/fixture/retained"]);
   assert.equal(f.calls.finished[0].plex_url, connected.plex_url); f.dispose();
-  const incomplete = audioWizard({ config: { ...connected, plex_server_id: null } }); selectSources(incomplete, true, false); next(incomplete);
+  const incomplete = audioWizard({ config: { ...connected, plex_server_id: null } }); selectSources(incomplete, true, false); await addLocalFolder(incomplete); next(incomplete);
   assert.match(text(incomplete.tree), /wizard.disabled/);
   assert.equal(button(incomplete, "wizard.start").props.disabled, false);
   await button(incomplete, "wizard.start").props.onClick(); assert.equal(incomplete.calls.saves.length, 1); assert.equal(incomplete.calls.saves[0].sources.plex, false); assert.equal(incomplete.calls.saves[0].plex_token, connected.plex_token);
@@ -562,7 +628,7 @@ test("interface choice defaults to Desktop, survives back navigation, and is ret
   if(selected==="appliance")radios().find(node=>node.props.value==="appliance").props.onChange();f.render();
   assert.equal(radios().find(node=>node.props.value===selected).props.checked,true);
   if(selected==="appliance"){next(f);back(f);assert.equal(radios().find(node=>node.props.value==="appliance").props.checked,true);}
-  next(f);next(f);next(f);next(f);await button(f,"wizard.start").props.onClick();assert.equal(f.calls.finishedMode,selected);assert.equal(f.calls.saves[0].first_run,false);f.dispose();
+  next(f);next(f);next(f);await addLocalFolder(f);next(f);await button(f,"wizard.start").props.onClick();assert.equal(f.calls.finishedMode,selected);assert.equal(f.calls.saves[0].first_run,false);f.dispose();
  }
 });
 
@@ -603,7 +669,7 @@ test("confirmed first preferences enter the app while catalogue indexing remains
   const indexing = deferred(); let indexed = false;
   void indexing.promise.then(() => { indexed = true; });
   const f = audioWizard({save: async () => ({status: "completed"})});
-  selectSources(f, true, false); next(f);
+  selectSources(f, true, false); await addLocalFolder(f); next(f);
   await button(f, "wizard.start").props.onClick();
   assert.equal(indexed, false); assert.equal(f.calls.finished.length, 1);
   assert.equal(f.calls.finished[0].first_run, false);
@@ -626,7 +692,7 @@ test("Navidrome-only setup waits for a saved connection and saves the actual sou
 
 test("failed completion exposes the existing safe report before Settings is available", async () => {
   const f = audioWizard({ save: async () => { throw "SONANTE_RUNTIME_MISSING: /private?token=SECRET (os error 2)"; } });
-  selectSources(f, true, false); next(f);
+  selectSources(f, true, false); await addLocalFolder(f); next(f);
   assert.equal(nodes(f.tree).some(n => n.type?.name === "LocalDiagnostics"), false);
   await button(f, "wizard.start").props.onClick(); f.render();
   assert.equal(f.calls.finished.length, 0);
@@ -642,7 +708,7 @@ test("failed completion exposes the existing safe report before Settings is avai
 test("onboarding saves either audio route without presenting the retired selectors", async () => {
  for (const audio_output_type of ['alsa', 'pipewire']) {
   const f = audioWizard({config:{...base,audio_output_type}});
-  selectSources(f,true,false); next(f);
+  selectSources(f,true,false); await addLocalFolder(f); next(f);
   assert.equal(nodes(f.tree).some(node => ['UsageModeSetting','ExperimentalFeaturesSetting'].includes(node.type?.name)), false);
   await button(f,'wizard.start').props.onClick();
   assert.equal(f.calls.saves.length,1);

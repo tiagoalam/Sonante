@@ -626,6 +626,13 @@ enum StartupQueueRestore {
     Indeterminate { pid: u32 },
     Ready,
     Failed,
+    /// The owned audio engine is confirmed absent while the logical queue is
+    /// coherent and untouched. This is not evidence that the queue is empty or
+    /// that it is present in any MPD: it only authorises a route recovery that
+    /// rebuilds the queue in a newly confirmed engine through the existing
+    /// identity-checked restore. Everything else still fails closed.
+    EngineUnavailable,
+    CacheUnreadable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -867,6 +874,27 @@ fn get_queue_cache_path() -> Option<PathBuf> {
     }
 }
 
+const QUEUE_CACHE_QUARANTINE_SLOTS: usize = 8;
+const QUEUE_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Set when a damaged queue cache was secured in a preserved copy and an empty queue was
+/// started: the interface says the previous queue could not be restored, never that the
+/// data was discarded. Per process; there is no manual recovery manager in this build.
+static QUEUE_CACHE_PRESERVED_NOTICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn queue_cache_preserved_notice() -> bool {
+    QUEUE_CACHE_PRESERVED_NOTICE.load(Ordering::SeqCst)
+}
+
+/// What the persisted queue proves. Only `Absent` and a cache that decodes are
+/// evidence about the queue; damaged content is secured and reported as empty
+/// only after a byte-exact copy exists, and anything else stays protected.
+enum QueueCacheLoad {
+    Absent,
+    Loaded(Vec<TrackMetadata>, Option<PlaybackResumeSnapshot>),
+    Preserved,
+    Unproven,
+}
 const MAX_LOCAL_COVER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_EMBEDDED_COVER_TRACK_PROBES: usize = 3;
 
@@ -3207,6 +3235,9 @@ impl AudioEngine {
     }
 
     fn save_queue_cache(&self) -> Result<(), String> {
+        if self.startup_restore == StartupQueueRestore::CacheUnreadable {
+            return Err("PLAYBACK_QUEUE_CACHE_UNPROVEN".into());
+        }
         let path = get_queue_cache_path()
             .ok_or_else(|| "Não foi possível determinar o caminho do cache da fila.".to_string())?;
         let json = Self::encode_queue_cache_with_resume(&self.queue, self.restored_resume.as_ref())?;
@@ -3487,61 +3518,123 @@ impl AudioEngine {
         }
     }
 
+    /// Compatibility view for callers that only need the queue: anything that is
+    /// not a proven cache is an empty list here. `new` and the recovery path use
+    /// `load_queue_cache_state`, which keeps the distinction.
     fn load_queue_cache() -> (Vec<TrackMetadata>, Option<PlaybackResumeSnapshot>) {
-        if let Some(p) = get_queue_cache_path() {
-            if let Err(error) =
-                crate::persistence::prepare_private_file_for_load(&p, "queue_cache.json")
-            {
-                eprintln!(
-                    "[Persistence] Failed to validate queue cache permissions: {}",
-                    crate::diagnostics::error_summary(&error)
-                );
-                return (Vec::new(), None);
-            }
-            if p.exists() {
-                match std::fs::File::open(&p) {
-                    Ok(file) => match Self::decode_queue_cache_with_resume(BufReader::new(file)) {
-                        Ok((queue, resume, changed)) => {
-                            if changed {
-                                match Self::encode_queue_cache_with_resume(&queue, resume.as_ref()) {
-                                    Ok(json) => {
-                                        if let Err(error) = crate::persistence::atomic_write_private(
-                                            &p,
-                                            &json,
-                                            "queue_cache.json",
-                                        ) {
-                                            eprintln!("[Persistence] Failed to persist migrated queue cache: {}", crate::diagnostics::error_summary(&error));
-                                        }
-                                    }
-                                    Err(error) => eprintln!("[Persistence] Failed to encode migrated queue cache: {}", crate::diagnostics::error_summary(&error)),
-                                }
+        match Self::load_queue_cache_state() {
+            QueueCacheLoad::Loaded(queue, resume) => (queue, resume),
+            _ => (Vec::new(), None),
+        }
+    }
+
+    /// Classify the persisted queue. An absent file is the only legitimate empty
+    /// queue besides a cache that decodes to zero tracks; damaged or unreadable
+    /// content is never reported as empty without its bytes being secured first.
+    fn load_queue_cache_state() -> QueueCacheLoad {
+        let Some(p) = get_queue_cache_path() else { return QueueCacheLoad::Absent };
+        if let Err(error) = crate::persistence::prepare_private_file_for_load(&p, "queue_cache.json") {
+            eprintln!(
+                "[Persistence] Failed to validate queue cache permissions: {}",
+                crate::diagnostics::error_summary(&error)
+            );
+            return match std::fs::symlink_metadata(&p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => QueueCacheLoad::Absent,
+                _ => QueueCacheLoad::Unproven,
+            };
+        }
+        let bytes = match std::fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return QueueCacheLoad::Absent,
+            Err(_) => return QueueCacheLoad::Unproven,
+            Ok(meta) if !meta.is_file() || meta.len() > QUEUE_CACHE_MAX_BYTES => return QueueCacheLoad::Unproven,
+            Ok(_) => match std::fs::read(&p) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    eprintln!("[Persistence] Failed to read queue cache: {}", crate::diagnostics::error_summary(&error));
+                    return QueueCacheLoad::Unproven;
+                }
+            },
+        };
+        match Self::decode_queue_cache_with_resume(bytes.as_slice()) {
+            Ok((queue, resume, changed)) => {
+                if changed {
+                    match Self::encode_queue_cache_with_resume(&queue, resume.as_ref()) {
+                        Ok(json) => {
+                            // The legacy payload converts losslessly (track data only).
+                            if let Err(error) = crate::persistence::atomic_write_private(&p, &json, "queue_cache.json") {
+                                eprintln!("[Persistence] Failed to persist migrated queue cache: {}", crate::diagnostics::error_summary(&error));
                             }
-                            return (queue, resume);
                         }
-                        Err(error) => eprintln!(
-                            "[Persistence] Failed to decode queue cache: {}",
-                            crate::diagnostics::error_summary(&error)
-                        ),
-                    },
-                    Err(error) => {
-                        eprintln!(
-                            "[Persistence] Failed to open queue cache: {}",
-                            crate::diagnostics::error_summary(&error)
-                        )
+                        Err(error) => eprintln!("[Persistence] Failed to encode migrated queue cache: {}", crate::diagnostics::error_summary(&error)),
                     }
+                }
+                QueueCacheLoad::Loaded(queue, resume)
+            }
+            Err(error) => {
+                eprintln!("[Persistence] Failed to decode queue cache: {}", crate::diagnostics::error_summary(&error));
+                if Self::preserve_unprovable_queue_cache(&p, &bytes) {
+                    eprintln!("[Persistence] queue_cache=preserved copy_secured=true");
+                    QUEUE_CACHE_PRESERVED_NOTICE.store(true, Ordering::SeqCst);
+                    QueueCacheLoad::Preserved
+                } else {
+                    eprintln!("[Persistence] queue_cache=unproven copy_secured=false");
+                    QueueCacheLoad::Unproven
                 }
             }
         }
-        (Vec::new(), None)
+    }
+
+    /// Keep a byte-exact copy of cache content that cannot be proven, in a slot
+    /// that is never reused or evicted. Already-secured content is recognised, so
+    /// repeated starts do not multiply copies. Returns false when no slot is free.
+    fn preserve_unprovable_queue_cache(path: &Path, bytes: &[u8]) -> bool {
+        for slot in 1..=QUEUE_CACHE_QUARANTINE_SLOTS {
+            let copy = path.with_file_name(format!("queue_cache.json.invalid-{slot}"));
+            match std::fs::symlink_metadata(&copy) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return crate::persistence::atomic_write_private(&copy, bytes, "queue_cache.json.invalid").is_ok();
+                }
+                Ok(meta) if meta.is_file() && std::fs::read(&copy).map(|found| found == bytes).unwrap_or(false) => return true,
+                _ => continue,
+            }
+        }
+        false
+    }
+
+    /// Adopt a (re)classified cache. Only a proven cache can leave the protected state.
+    fn adopt_queue_cache(&mut self, load: QueueCacheLoad) {
+        match load {
+            QueueCacheLoad::Loaded(queue, resume) => {
+                self.startup_restore = if queue.is_empty() { StartupQueueRestore::Ready } else { StartupQueueRestore::Pending };
+                self.queue = queue;
+                self.restored_resume = resume;
+            }
+            QueueCacheLoad::Absent | QueueCacheLoad::Preserved => {
+                self.startup_restore = StartupQueueRestore::Ready;
+                self.queue = Vec::new();
+                self.restored_resume = None;
+            }
+            QueueCacheLoad::Unproven => {
+                self.startup_restore = StartupQueueRestore::CacheUnreadable;
+                self.queue = Vec::new();
+                self.restored_resume = None;
+            }
+        }
     }
 
     pub fn new(socket_path: &str, music_dir: &str) -> Self {
-        let (queue, restored_resume) = Self::load_queue_cache();
-        let startup_restore = if queue.is_empty() {
-            StartupQueueRestore::Ready
-        } else {
-            StartupQueueRestore::Pending
-        };
+        let mut queue = Vec::new();
+        let mut restored_resume = None;
+        let mut startup_restore = StartupQueueRestore::Ready;
+        match Self::load_queue_cache_state() {
+            QueueCacheLoad::Loaded(loaded, resume) => {
+                startup_restore = if loaded.is_empty() { StartupQueueRestore::Ready } else { StartupQueueRestore::Pending };
+                queue = loaded;
+                restored_resume = resume;
+            }
+            QueueCacheLoad::Absent | QueueCacheLoad::Preserved => {}
+            QueueCacheLoad::Unproven => startup_restore = StartupQueueRestore::CacheUnreadable,
+        }
         Self {
             socket_path: socket_path.to_string(),
             music_dir: music_dir.to_string(),
@@ -4541,7 +4634,12 @@ impl AudioEngine {
     /// Called under AudioState, before copying the logical queue. Startup must
     /// be ready; device/catalog recovery is serialized by the Save slot.
     pub(crate) fn reserve_queue_structure(&mut self) -> Option<QueueStructureReservation> {
-        if self.startup_restore != StartupQueueRestore::Ready
+        self.reserve_queue(false)
+    }
+
+    fn reserve_queue(&mut self, allow_engine_unavailable: bool) -> Option<QueueStructureReservation> {
+        if !(self.startup_restore == StartupQueueRestore::Ready
+            || (allow_engine_unavailable && self.startup_restore == StartupQueueRestore::EngineUnavailable))
             || self
                 .queue_structure_reserved
                 .compare_exchange(
@@ -4581,12 +4679,58 @@ impl AudioEngine {
         }
         self.invalidate_playback_intents();
         let owner = self
-            .reserve_queue_structure()
-            .ok_or("A fila não está disponível para preparar a troca de saída.")?;
+            .reserve_queue(true)
+            .ok_or_else(|| self.queue_unavailable_for_route_switch())?;
         Ok(DeviceSwitchQueueSnapshot {
             owner,
             tracks: self.queue.clone(),
         })
+    }
+
+    /// Distinguish why the queue cannot be reserved for a route change, so the
+    /// interface never reports an unavailable engine as an unavailable queue.
+    fn queue_unavailable_for_route_switch(&self) -> String {
+        if self.queue_structure_reserved.load(Ordering::SeqCst) != 0 {
+            return "AUDIO_QUEUE_RESERVED_BY_ANOTHER_OPERATION: A fila está reservada por outra operação; aguarde a conclusão.".into();
+        }
+        match self.startup_restore {
+            StartupQueueRestore::Pending | StartupQueueRestore::Indeterminate { .. } =>
+                "AUDIO_QUEUE_RESTORE_IN_PROGRESS: A fila ainda está sendo restaurada no MPD.".into(),
+            _ => "A fila não está disponível para preparar a troca de saída.".into(),
+        }
+    }
+
+    /// Declare that the owned engine is confirmed absent (the supervisor owns no
+    /// process). Only a coherent, unreserved logical queue qualifies; an uncertain
+    /// queue, an interrupted destructive operation or a pending recovery keep
+    /// their protection. Returns whether the recovery state is in effect.
+    pub(crate) fn declare_engine_unavailable(&mut self) -> bool {
+        if self.startup_restore == StartupQueueRestore::EngineUnavailable {
+            return true;
+        }
+        if !self.queue_coherent
+            || self.pending_queue_recovery.is_some()
+            || self.queue_structure_reserved.load(Ordering::SeqCst) != 0
+            || !matches!(self.startup_restore, StartupQueueRestore::Ready | StartupQueueRestore::Pending)
+        {
+            return false;
+        }
+        self.startup_restore = StartupQueueRestore::EngineUnavailable;
+        true
+    }
+
+    pub(crate) fn engine_unavailable(&self) -> bool {
+        self.startup_restore == StartupQueueRestore::EngineUnavailable
+    }
+
+    /// The queue was rebuilt and checked in a newly confirmed engine.
+    fn confirm_engine_recovered(&mut self) {
+        if self.startup_restore == StartupQueueRestore::EngineUnavailable {
+            self.startup_restore = StartupQueueRestore::Ready;
+            if let Some(gate) = &self.direct_playback {
+                gate.set_startup(crate::direct_playback::StartupPlayback::Ready);
+            }
+        }
     }
 
     pub(crate) fn validate_device_switch_queue(
@@ -4597,7 +4741,7 @@ impl AudioEngine {
         // Compare ordered media identities, including duplicate occurrences.
         // Presentation metadata and transient Plex routes are not identities.
         let tracks = &resolved.snapshot.tracks;
-        if self.startup_restore != StartupQueueRestore::Ready
+        if !matches!(self.startup_restore, StartupQueueRestore::Ready | StartupQueueRestore::EngineUnavailable)
             || self.queue.len() != tracks.len()
             || resolved.playback_uris.len() != tracks.len()
             || !self.queue.iter().zip(tracks).all(|(current, captured)| {
@@ -4805,6 +4949,14 @@ impl AudioEngine {
         Ok(())
     }
 
+    /// Startup could not confirm any owned engine. A coherent logical queue
+    /// stays recoverable through a route change; otherwise it fails closed.
+    pub fn fail_startup_queue_restore_engine_absent(&mut self) {
+        if !self.declare_engine_unavailable() {
+            self.fail_startup_queue_restore();
+        }
+    }
+
     pub fn fail_startup_queue_restore(&mut self) {
         if self.startup_restore == StartupQueueRestore::Pending {
             self.startup_restore = StartupQueueRestore::Failed;
@@ -4816,7 +4968,13 @@ impl AudioEngine {
     }
 
     pub(crate) fn retry_startup_queue_restore(&mut self) {
-        if self.startup_restore == StartupQueueRestore::Failed {
+        if self.startup_restore == StartupQueueRestore::CacheUnreadable {
+            // Re-read the evidence; a still-unproven cache stays protected.
+            let load = Self::load_queue_cache_state();
+            self.adopt_queue_cache(load);
+            return;
+        }
+        if matches!(self.startup_restore, StartupQueueRestore::Failed | StartupQueueRestore::EngineUnavailable) {
             self.startup_restore = StartupQueueRestore::Pending;
         }
     }
@@ -5203,6 +5361,15 @@ impl AudioEngine {
             suspend_attempted: false,
         };
         self.ensure_logical_resume_available().map_err(before_stop)?;
+        if self.startup_restore == StartupQueueRestore::EngineUnavailable {
+            // No engine to ask: the logical cursor (if any) is applied by the callers.
+            return Ok((!self.queue.is_empty()).then_some(DeviceSwitchSnapshot {
+                queue_index: 0,
+                elapsed: 0.0,
+                state: PlaybackState::Stopped,
+                selected_track: false,
+            }));
+        }
         let status_lines = self.send_command("status").map_err(before_stop)?;
         let mut state = None;
         let mut elapsed = 0.0;
@@ -5270,7 +5437,9 @@ impl AudioEngine {
             elapsed: s.elapsed,
             state: PlaybackState::Paused,
         });
-        self.restore_route_save_queue(resolved, logical_cursor)
+        let restored = self.restore_route_save_queue(resolved, logical_cursor)?;
+        self.confirm_engine_recovered();
+        Ok(restored)
     }
 
     pub(crate) fn restore_for_coordinated_mode(&mut self,saved:Option<DeviceSwitchSnapshot>,resolved:&ResolvedDeviceSwitchQueue)->Result<DeviceSwitchRestoreOutcome,String>{
@@ -6859,6 +7028,8 @@ impl AudioEngine {
             StartupQueueRestore::Ready => Ok(()),
             StartupQueueRestore::Pending | StartupQueueRestore::Indeterminate { .. } => Err("A fila ainda está sendo restaurada no MPD.".to_string()),
             StartupQueueRestore::Failed => Err("A fila não pôde ser restaurada no MPD; selecione uma faixa novamente.".to_string()),
+            StartupQueueRestore::EngineUnavailable => Err("AUDIO_ENGINE_UNAVAILABLE: O motor de áudio não está disponível; escolha uma saída funcional.".to_string()),
+            StartupQueueRestore::CacheUnreadable => Err("AUDIO_QUEUE_CACHE_UNPROVEN: O cache da fila não pôde ser comprovado e foi preservado.".to_string()),
         }
     }
 
@@ -6896,6 +7067,8 @@ impl AudioEngine {
         let resume_context = self.capture_shared_resume_context();
         let lines = self.send_command("status")?;
         let state = Self::playback_state_from_lines(&lines, "Status MPD sem estado de reprodução.")?;
+        // Nothing is queued and nothing is playing: report it instead of sending `play`.
+        if state == PlaybackState::Stopped && self.queue.is_empty() { return Err("PLAYBACK_QUEUE_EMPTY".into()); }
         if let Some(command) = explicit_playback_command(state, ExplicitPlaybackRequest::Play) {
             let retry_busy = !is_shared && state == PlaybackState::Paused && lines.iter()
                 .filter_map(|line| line.strip_prefix("error: ")).last()
@@ -6979,7 +7152,10 @@ impl AudioEngine {
                 "play" => return self.send_command(if matches!(status.current_media, Some(CurrentMedia::Radio { .. })) { "stop" } else { "pause 1" }).map(|_| ()),
                 "pause" => self.send_explicit_play("pause 0",
                     !is_shared && status.playback_error == Some(PlaybackDiagnostic::OutputBusy))?,
-                _ => self.send_explicit_play("play", false)?,
+                _ => {
+                    if self.queue.is_empty() { return Err("PLAYBACK_QUEUE_EMPTY".into()); }
+                    self.send_explicit_play("play", false)?
+                }
             };
         }
         self.verify_shared_play_resume_progress(is_shared, resume_context)
@@ -8494,6 +8670,20 @@ mod tests {
             let mut engine = engine_with_track("local/faixa.flac");
             engine.socket_path = socket;
             engine.play(false).unwrap();
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn play_and_toggle_with_an_empty_queue_report_it_without_sending_a_transport_command() {
+        // The MPD double accepts only `status`: any `play` would find no listener.
+        for explicit in [true, false] {
+            let (socket, server) = fake_album_mpd(vec![("status", "state: stop\nplaylistlength: 0\nOK\n")]);
+            let mut engine = engine_with_track("local/faixa.flac");
+            engine.socket_path = socket;
+            engine.queue.clear();
+            let result = if explicit { engine.play(true) } else { engine.toggle_play_pause(true) };
+            assert_eq!(result, Err("PLAYBACK_QUEUE_EMPTY".to_string()), "explicit={explicit}");
             server.join().unwrap();
         }
     }
@@ -18379,6 +18569,14 @@ mod tests {
 #[cfg(test)]
 #[path = "audio_reliability_tests.rs"]
 pub(crate) mod reliability_tests;
+
+#[cfg(test)]
+#[path = "audio_engine_recovery_tests.rs"]
+mod engine_recovery_tests;
+
+#[cfg(test)]
+#[path = "audio_queue_cache_tests.rs"]
+mod queue_cache_tests;
 
 #[cfg(test)]
 #[path = "audio_strict_tests.rs"]

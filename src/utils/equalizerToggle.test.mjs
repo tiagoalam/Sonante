@@ -57,7 +57,7 @@ function harness(dependencies) {
     react: { ...hooks, default: hooks, __esModule: true },
     "react/jsx-runtime": jsx,
     "react-i18next": { useTranslation: () => ({ t: i18n.t.bind(i18n) }) },
-    "lucide-react": { SlidersHorizontal: () => null, AlertCircle: () => null },
+    "lucide-react": { SlidersHorizontal: () => null, AlertCircle: () => null, Radio: () => null, Check: () => null },
     "../services/equalizer": { equalizerService: dependencies.equalizerService },
     "../utils/audioExperience": audioExperience,
     "../utils/equalizerError": { equalizerErrorCode, equalizerFailureMessageKey },
@@ -212,4 +212,52 @@ test("backend failure does not confirm a route and a late response after unmount
   late.dispose();
   resolveApply({ runtime: activeRuntime, audioRoute: confirmed }); await flush();
   assert.equal(lateConfirmations, 0, "unmounted preferences cannot apply an obsolete UI response");
+});
+
+// AUDIO-RELIABILITY-03 R3: Shared EQ -> Shared is one click on the Shared card; the level
+// confirmation continues the original intent without a Save, and cancelling keeps Shared EQ.
+const sharedCard = tree => nodes(tree).find(node => node.type === "button" && node.props["data-audio-mode"] === "shared");
+const buttonLabelled = (tree, label) => nodes(tree).find(node => node.type === "button" && [node.props.children].flat(5).join("") === label);
+const eqRoute = { ...transition, operation: "stable", route: { state: "confirmed", requested: sharedEq, confirmed: sharedEq } };
+const eqCatalog = { ...catalog, runtime: activeRuntime };
+const eqProps = { bypassOnly: true, shared: true, available: true, runtime: activeRuntime, audioRoute: eqRoute, activeMode: "equalized" };
+
+test("R3: Shared EQ -> Shared asks the level confirmation, then applies the bypass once", async () => {
+  const calls = [];
+  const fixture = { equalizerService: { get: () => Promise.resolve(eqCatalog),
+    apply: (...args) => { calls.push(args); return Promise.resolve({ runtime: offRuntime, audioRoute: { ...confirmed, route: { state: "confirmed", requested: sharedOff, confirmed: sharedOff } } }); } } };
+  const component = harness(fixture);
+  let tree = component.render(eqProps); await flush(); tree = component.render(eqProps);
+  sharedCard(tree).props.onClick(); tree = component.render(eqProps);
+  assert.equal(calls.length, 0, "nothing is applied before the level confirmation");
+  const confirm = buttonLabelled(tree, i18n.t("equalizer.confirmBypass"));
+  assert.ok(confirm, "the level confirmation is shown");
+  confirm.props.onClick(); await flush();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], false, "the original Shared intent continues after acceptance");
+  assert.ok(calls[0][2], "the accepted level is bound to the bypass request");
+  component.dispose();
+});
+
+test("R3: cancelling the level confirmation keeps Shared EQ and applies nothing", async () => {
+  const calls = [];
+  const component = harness({ equalizerService: { get: () => Promise.resolve(eqCatalog), apply: (...args) => { calls.push(args); return Promise.resolve({}); } } });
+  let tree = component.render(eqProps); await flush(); tree = component.render(eqProps);
+  sharedCard(tree).props.onClick(); tree = component.render(eqProps);
+  buttonLabelled(tree, i18n.t("equalizer.cancel")).props.onClick(); tree = component.render(eqProps);
+  await flush();
+  assert.equal(calls.length, 0);
+  assert.equal(buttonLabelled(tree, i18n.t("equalizer.confirmBypass")), undefined, "the dialog is gone and the controls are released");
+  assert.equal(sharedCard(tree).props.disabled, false);
+  component.dispose();
+});
+
+test("R3: from Direct the Shared card requests the operational switch, not a draft", async () => {
+  let requested = 0;
+  const component = harness({ equalizerService: { get: () => Promise.resolve(catalog), apply: () => assert.fail("no bypass outside Shared EQ") } });
+  const props = { bypassOnly: true, shared: false, available: true, runtime: offRuntime, activeMode: "direct", onRequestShared: () => { requested++; } };
+  let tree = component.render(props); await flush(); tree = component.render(props);
+  sharedCard(tree).props.onClick();
+  assert.equal(requested, 1);
+  component.dispose();
 });

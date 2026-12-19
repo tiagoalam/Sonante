@@ -510,6 +510,9 @@ export interface LocalBrowserViewProps {
   sqliteSourcesLoaded?: boolean;
   sqliteActivityHidden?: boolean;
   onSqliteActivityDismiss?: (operationId: string) => void;
+  onSqliteRetryInitialIndex?: () => void;
+  sqliteInitialIndexRunning?: boolean;
+  sqliteInitialIndexNeedsSelection?: boolean;
   onSqliteAddFolder?: () => void;
   legacySqliteSourcesPending?: number;
   onImportLegacySqliteSources?: () => void;
@@ -530,6 +533,9 @@ export type LocalBrowserCatalogContext = Required<Pick<LocalBrowserViewProps, "s
     | "sqliteSourcesLoaded"
     | "sqliteActivityHidden"
     | "onSqliteActivityDismiss"
+    | "onSqliteRetryInitialIndex"
+    | "sqliteInitialIndexRunning"
+    | "sqliteInitialIndexNeedsSelection"
     | "onSqliteAddFolder"
     | "legacySqliteSourcesPending"
     | "onImportLegacySqliteSources"
@@ -575,6 +581,9 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   sqliteSourcesLoaded = false,
   sqliteActivityHidden = false,
   onSqliteActivityDismiss,
+  onSqliteRetryInitialIndex,
+  sqliteInitialIndexRunning,
+  sqliteInitialIndexNeedsSelection,
   onSqliteAddFolder,
   legacySqliteSourcesPending = 0,
   onImportLegacySqliteSources,
@@ -606,7 +615,8 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   // In SQLite mode, MPD update state belongs to a different catalog. Only the
   // explicit SQLite operation may show Local indexing/organization activity.
   const catalogUpdating = sqliteBacked ? sqliteIndexing : isLibraryUpdating;
-  const emptyCatalogState = emptyLocalAlbumCatalogState(catalog, catalogUpdating);
+  const emptyCatalogState = onSqliteRetryInitialIndex && albums.length === 0
+    ? "error" : emptyLocalAlbumCatalogState(catalog, catalogUpdating);
   const catalogActivity = localCatalogActivity(catalogUpdating, catalog);
   const [albumSearch, setAlbumSearch] = useState("");
   const [selectedGenre, setSelectedGenre] = useState<string | null>(null);
@@ -1431,8 +1441,13 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
         : checkFeedback.kind === "unchanged" ? "localBrowser.checkLibrary.unchanged"
         : checkFeedback.kind === "other-source-unavailable" ? "localBrowser.checkLibrary.otherSourceUnavailable" : "localBrowser.checkLibrary.failed")}</span>}
   </>;
+  const sqliteActivity = <LibraryActivityPanel activity={sqliteProgress} hidden={sqliteActivityHidden}
+    onDismiss={onSqliteActivityDismiss} onRetry={onSqliteRetryInitialIndex}
+    retryNeedsFolder={sqliteInitialIndexNeedsSelection} />;
+  const showArtworkActivity = artworkStatus.active && viewMode === "albums" && !onSqliteRetryInitialIndex
+    && !sqliteInitialIndexRunning;
   const applianceStatus = sqliteBacked ? <div className="flex min-w-0 items-center gap-2 text-xs text-[color:var(--theme-fg-secondary,#bbb)]">
-    {artworkStatus.active && viewMode === "albums" ? artworkProgress : <LibraryActivityPanel activity={sqliteProgress} hidden={sqliteActivityHidden} onDismiss={onSqliteActivityDismiss} />}
+    {showArtworkActivity ? artworkProgress : sqliteActivity}
   </div> : windowsLibraryStatus !== undefined ? <div className="flex min-w-0 items-center gap-3 text-xs text-[color:var(--theme-fg-secondary,#bbb)]">{windowsLibraryStatus}{artworkProgress}</div>
     : artworkProgress;
 
@@ -1490,8 +1505,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
           </div>
         ))}
         {sqliteBacked && <div className="h-14 min-w-0 sm:h-16">
-          {artworkStatus.active && viewMode === "albums" ? artworkProgress
-            : <LibraryActivityPanel activity={sqliteProgress} hidden={sqliteActivityHidden} onDismiss={onSqliteActivityDismiss} />}
+          {showArtworkActivity ? artworkProgress : sqliteActivity}
         </div>}
         {sqliteBacked && <div className="ml-auto flex max-w-full shrink-0 items-center gap-2">
           {legacySqliteSourcesPending > 0 && <button type="button" onClick={onImportLegacySqliteSources} disabled={sqliteIndexing}

@@ -42,7 +42,12 @@ pub(crate) struct Snapshot {
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum SaveResponse {
-    Completed { #[serde(skip_serializing_if = "Option::is_none")] warning: Option<SaveWarning> },
+    Completed {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warning: Option<SaveWarning>,
+        #[serde(rename = "confirmedLocalFolders", skip_serializing_if = "Option::is_none")]
+        confirmed_local_folders: Option<Vec<String>>,
+    },
     Accepted { operation: Snapshot },
 }
 
@@ -52,10 +57,13 @@ pub(crate) enum SaveWarning { PositionNotRestored }
 
 impl SaveResponse {
     pub(crate) fn completed(outcome: crate::audio::DeviceSwitchRestoreOutcome) -> Self {
-        Self::Completed { warning: match outcome {
-            crate::audio::DeviceSwitchRestoreOutcome::Complete => None,
-            crate::audio::DeviceSwitchRestoreOutcome::PositionNotRestored => Some(SaveWarning::PositionNotRestored),
-        }}
+        Self::Completed {
+            warning: match outcome {
+                crate::audio::DeviceSwitchRestoreOutcome::Complete => None,
+                crate::audio::DeviceSwitchRestoreOutcome::PositionNotRestored => Some(SaveWarning::PositionNotRestored),
+            },
+            confirmed_local_folders: None,
+        }
     }
 }
 

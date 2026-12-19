@@ -46,7 +46,9 @@ interface Props {
 
 type SeekInteraction = { kind: "pointer"; pointerId: number } | { kind: "keyboard" };
 type ControlFailure = { kind: "resume-pending"; elapsed: number; mediaKey: string | null }
-  | { kind: "media-unavailable" | "output-unavailable" | "failed" };
+  | { kind: "media-unavailable" | "output-unavailable" | "queue-empty" | "failed" };
+// Transient control failures (everything but resume-pending) hide themselves after this long.
+const CONTROL_FAILURE_TIMEOUT_MS = 6000;
 const SEEK_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]);
 
 export const PlayerBar: React.FC<Props> = ({
@@ -73,6 +75,7 @@ export const PlayerBar: React.FC<Props> = ({
   const [volumePreview, setVolumePreview] = useState<number | null>(null);
   const volumePreviewTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const queueEmptyBaselineRef = useRef<string | null | undefined>(undefined);
   const isSeekingRef = useRef(false);
   const seekInteractionRef = useRef<SeekInteraction | null>(null);
   const seekValueRef = useRef(0);
@@ -100,7 +103,7 @@ export const PlayerBar: React.FC<Props> = ({
     ? t(playbackNoticeView.key, playbackNoticeView.values)
     : "";
   const specificControlFailure = controlFailure?.kind === "media-unavailable"
-    || controlFailure?.kind === "output-unavailable";
+    || controlFailure?.kind === "output-unavailable" || controlFailure?.kind === "queue-empty";
 
   useEffect(() => {
     if (isAvailable && !isSeekingRef.current) {
@@ -108,6 +111,33 @@ export const PlayerBar: React.FC<Props> = ({
       setSeekValue(status.elapsed);
     }
   }, [isAvailable, status.elapsed]);
+
+  useEffect(() => {
+    // The space shortcut has no control of its own: it announces an empty queue here.
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    const announce = () => setControlFailure({ kind: "queue-empty" });
+    window.addEventListener("sonante:queue-empty", announce);
+    return () => window.removeEventListener("sonante:queue-empty", announce);
+  }, []);
+
+  // A transient failure expires on its own; each new message is a new object, so the deadline restarts.
+  // resume-pending is cleared by playback progress, and engine/backend notices are derived from status.
+  useEffect(() => {
+    if (!controlFailure || controlFailure.kind === "resume-pending") return;
+    const timer = setTimeout(() => setControlFailure(null), CONTROL_FAILURE_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [controlFailure]);
+
+  // The empty-queue message is obsolete as soon as a different track is loaded or playback starts.
+  useEffect(() => {
+    if (controlFailure?.kind !== "queue-empty") {
+      queueEmptyBaselineRef.current = undefined;
+      return;
+    }
+    const key = status.current_media ? currentMediaKey(status.current_media) : null;
+    if (queueEmptyBaselineRef.current === undefined) queueEmptyBaselineRef.current = key;
+    if (key !== queueEmptyBaselineRef.current || status.state === "play") setControlFailure(null);
+  }, [controlFailure, status.current_media, status.state]);
 
   useEffect(() => {
     if (controlFailure?.kind === "resume-pending"
@@ -142,7 +172,9 @@ export const PlayerBar: React.FC<Props> = ({
         ? { kind: "media-unavailable" }
         : error === "PLAYBACK_OUTPUT_UNAVAILABLE"
           ? { kind: "output-unavailable" }
-          : { kind: "failed" });
+          : error === "PLAYBACK_QUEUE_EMPTY"
+            ? { kind: "queue-empty" }
+            : { kind: "failed" });
     logError(operation, error);
   };
 
@@ -422,7 +454,9 @@ export const PlayerBar: React.FC<Props> = ({
                 ? t("nowPlaying.mediaUnavailable")
                 : controlFailure.kind === "output-unavailable"
                   ? t("nowPlaying.outputUnavailable")
-                  : t("nowPlaying.controlFailed")}
+                  : controlFailure.kind === "queue-empty"
+                    ? t("nowPlaying.queueEmpty")
+                    : t("nowPlaying.controlFailed")}
           </span>
         )}
         {playbackNotice && !specificControlFailure ? (

@@ -166,6 +166,7 @@ export type MpdHealth =
 
 export interface MpdStatusSnapshot {
   startup_playback?: "ready" | "restoring" | "recovery_required";
+  queue_cache_notice?: "preserved";
   manual_check_playback?: boolean;
   manual_check_artwork?: boolean;
   output_observation?: OutputObservation | null;

@@ -4,6 +4,16 @@ The Linux packaging pipeline builds application inputs for Ubuntu, Fedora and Ar
 
 The assembler checks input commit identity and checksums, compiled runtime descriptors, payload hashes, sizes, modes and metadata. It rejects missing or extra runtime resources, archive traversal, duplicate paths, links, special files, writable payloads, installer scripts and unreviewed application library dependencies. Ubuntu/Fedora objects retain GLIBC 2.35, GLIBCXX 3.4.30 and CXXABI 1.3.13 ceilings. Arch is checked against its GLIBC ceiling and the OpenSSL 3 SONAME and symbol-version contract. Compatibility libraries retain their original SONAMEs; no cross-ABI symlinks are used. Fedora uses its matching runtime descriptor and system Nettle dependency. These checks do not claim byte-reproducible binaries.
 
+## 0.8.6 packages
+
+The 0.8.6 packages (`sonante_0.8.6-1_amd64.deb`, `sonante_0.8.6-1_arm64.deb`,
+`sonante-0.8.6-1.x86_64.rpm` and `sonante-0.8.6-1-x86_64.pkg.tar.zst`) were built and
+qualified through the two-phase workflow. The `distribution-0.8.6` ledger holds the
+approved receipts. The three x86_64 runtime descriptors are byte copies of the 0.8.5
+ones; the ARM64 descriptor is new, derived from the corrected ARM64 manifest (see
+`distribution-0.8.6/ARM64-DERIVATION.md`), and the ARM64 package depends on the system
+`libpipewire`. Receipts and run IDs are in `docs/releases/0.8.6/BUILD-PROVENANCE.md`.
+
 ## Pinned runtime and ABI policy
 
 `packaging/complete-packages.json` records the pinned runtime packages, hashes, descriptors and corresponding-source materials. The Linux profiles reuse the qualified MPD and CamillaDSP engines and their license inventory. Ubuntu and Arch include the checksum-pinned compatibility objects required by those engines, with their original package identity and copyright files. Runtime executables and compatibility libraries are checked against the descriptors during assembly.

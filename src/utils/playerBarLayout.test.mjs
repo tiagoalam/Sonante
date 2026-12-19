@@ -161,6 +161,7 @@ test("PlayerBar distinguishes unavailable media, output and unclassified control
   for (const [error, key] of [
     ["PLAYBACK_MEDIA_UNAVAILABLE", "nowPlaying.mediaUnavailable"],
     ["PLAYBACK_OUTPUT_UNAVAILABLE", "nowPlaying.outputUnavailable"],
+    ["PLAYBACK_QUEUE_EMPTY", "nowPlaying.queueEmpty"],
     ["MPD_IO_FAILURE", "nowPlaying.controlFailed"],
   ]) {
     const f = await fixture("pt-BR", null, error);

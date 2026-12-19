@@ -341,6 +341,31 @@ mod tests {
     }
 
     #[test]
+    fn legacy_coordinated_preference_shapes_load_and_shared_stays_additive() {
+        // 0.8.5 encodings: absent, null, a stale equalizer, and a Direct profile.
+        let legacy: AppConfig = serde_json::from_str(LEGACY_CONFIG).unwrap();
+        let mut value = serde_json::to_value(&legacy).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("coordinated_audio_mode");
+        assert_eq!(serde_json::from_value::<AppConfig>(value.clone()).unwrap().coordinated_audio_mode, None);
+        value["coordinated_audio_mode"] = serde_json::Value::Null;
+        assert_eq!(serde_json::from_value::<AppConfig>(value.clone()).unwrap().coordinated_audio_mode, None);
+        value["coordinated_audio_mode"] = "equalizer".into();
+        value["audio_output_type"] = "pipewire".into();
+        let stale: AppConfig = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(stale.coordinated_audio_mode, Some(CoordinatedAudioMode::Equalizer));
+        value["coordinated_audio_mode"] = "direct".into();
+        value["audio_output_type"] = "alsa".into();
+        assert_eq!(serde_json::from_value::<AppConfig>(value.clone()).unwrap().coordinated_audio_mode, Some(CoordinatedAudioMode::Direct));
+        // Shared is the absence of a preference: clearing it omits the key, so 0.8.5 reads it unchanged.
+        let mut shared = stale; shared.coordinated_audio_mode = None;
+        assert!(!serde_json::to_string(&shared).unwrap().contains("coordinated_audio_mode"));
+        // A future value is not introduced: an unknown mode is rejected, never silently mapped.
+        value["coordinated_audio_mode"] = "shared".into();
+        assert!(serde_json::from_value::<AppConfig>(value).is_err());
+    }
+
+    #[test]
     fn stored_local_roots_exclude_the_legacy_plex_mount_fallback() {
         let path = test_path();
         fs::write(path.as_path(), br#"{"local_mount_path":"/fixture/plex"}"#).unwrap();
