@@ -35,6 +35,7 @@ import { ScrobblingSetting } from "./ScrobblingSetting";
 import { LyricsOnlinePreference } from "./LyricsOnlinePreference";
 import { UpdateCheckPreference } from "./UpdateCheckPreference";
 import { AppearanceSetting } from "./AppearanceSetting";
+import { catalogErrorText } from "../utils/catalogErrorText";
 import type { InterfaceMode } from "../utils/interfaceMode";
 import { EqualizerToggle } from "./EqualizerToggle";
 import { AudioRouteStatus } from "./AudioRouteStatus";
@@ -511,6 +512,10 @@ export const SettingsModal: React.FC<Props> = ({
       if (diagnostic === "LOCAL_FOLDERS_MIXED_CONFIG_CHANGE") { alert(t("settings.separateFolderChanges")); return; }
       if(diagnostic === "DIRECT_CHOICE_CANCELLED") return; // Preserve this complete draft.
       logError("settings.save", err);
+      if (catalogErrorText(diagnostic)?.key === "sqliteLibrary.errors.indexBusy") {
+        alert(t("sqliteLibrary.errors.indexBusy"));
+        return; // Keep this draft; the same change can be saved once indexing ends.
+      }
       if (diagnostic === "LOCAL_SOURCE_NEW_OVERLAP") {
         alert(t("settings.localFolderOverlap"));
         return; // Keep this draft and the confirmed baseline for correction.

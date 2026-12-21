@@ -23,10 +23,10 @@ const operations = [
   "plex.pin-status", "plex.quick-play", "plex.search",
   "plex.servers-discover", "queue.clear", "queue.load",
   "queue.play-index", "settings.load", "settings.local-folders-save", "sqlite-library.add-index",
-  "sqlite-library.initial-index-refresh", "sqlite-library.initial-index-status", "sqlite-library.initial-index-retry",
+  "sqlite-library.initial-index-refresh", "sqlite-library.initial-index-status", "sqlite-library.initial-index-retry", "sqlite-library.migration-backups",
   "sqlite-library.legacy-import", "sqlite-library.legacy-migration-status",
   "settings.pick-folder", "settings.reload", "settings.reload-confirmed",
-  "remote.screen-listener", "remote.screen-publish", "remote.interface-publish",
+  "remote.screen-listener", "remote.screen-publish", "remote.interface-publish", "interface-mode.migrate", "interface-mode.change",
   "settings.save", "settings.save-status", "sqlite-library.progress-listener", "sqlite-library.verify", "sqlite-library.shortcut-refresh", "sqlite-library.trash", "sqlite-library.purge-trash", "sqlite-library.trash-refresh",
   "sqlite-library.reindex", "sqlite-library.remove-source", "wizard.pick-folder", "wizard.save"
 ] as const;
@@ -45,7 +45,7 @@ const safeCodes = new Set([
   "LOCAL_SOURCE_REMOVAL_PREVIOUS_GENERATION_UNCONFIRMED",
   "LOCAL_SOURCE_REMOVAL_QUEUE_COMPLETION_UNCONFIRMED",
   "MANAGED_FOLDERS_SAVE_REMOVAL_UNCONFIRMED",
-  "playlist_name_duplicate", "playlist_no_playable_items", "playlist_selected_item_unavailable",
+  "playlist_name_duplicate", "playlist_no_playable_items", "playlist_selected_item_unavailable", "PLAYBACK_FILES_MISSING", "PLAYBACK_SOURCE_UNAVAILABLE",
   "EACCES", "ENOENT", "ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "EPIPE", "EBUSY",
   "ALSA_AVAILABILITY_UNCONFIRMED", "ALSA_PREFLIGHT_FAILED", "ALSA_PREFLIGHT_OUTPUT_BUSY",
   "ALSA_PREFLIGHT_OUTPUT_UNAVAILABLE", "CONFIG_PERSISTENCE_UNCERTAIN", "CONFIG_SAVE_BUSY", "LOCAL_CHECK_PLAYBACK_UNCONFIRMED", "FIRST_RUN_CATALOG_INDEXING",

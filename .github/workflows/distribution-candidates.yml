@@ -138,6 +138,12 @@ jobs:
           # receipts the maintainer approved. Only the ledger and this workflow may differ.
           elif [[ "$source" == 85be6ab1dc4a417510cb39cfed9635680aea7934 && "$BUILD_RUN" =~ ^(50519474340|50519483815|50519492794|50519501763)$ ]]; then
             git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.6/redistribution.json' ':(exclude).github/workflows/distribution-candidates.yml'
+          # 0.8.7: source commit and the four phase-A build runs (deb-amd64 50699489349,
+          # deb-arm64 50699500126, rpm-x86_64 50699510276, arch-x86_64 50699520432) whose
+          # receipts the maintainer approved. Only the ledger, this workflow and the packaging
+          # gate test (tests/packaging_test.py, never packaged) may differ.
+          elif [[ "$source" == 104eb015a8744a25024c3f9f425a8c0b79e5890b && "$BUILD_RUN" =~ ^(50699489349|50699500126|50699510276|50699520432)$ ]]; then
+            git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.7/redistribution.json' ':(exclude).github/workflows/distribution-candidates.yml' ':(exclude)tests/packaging_test.py'
           else
             git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.3/redistribution.json'
           fi

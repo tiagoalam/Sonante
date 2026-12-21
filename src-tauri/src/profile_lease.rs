@@ -4,7 +4,7 @@ use std::{
     fs::{self, File, OpenOptions},
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::Path,
     time::{Duration, Instant},
@@ -13,6 +13,34 @@ const NAME: &str = ".sonante-profile.lock";
 const STARTUP_LOCK_GRACE: Duration = Duration::from_secs(2);
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 pub(crate) const BUSY: &str = "LIBRARY_RECOVERY_PROFILE_BUSY";
+/// Tightens an EXISTING profile directory that is ours but open to group or
+/// others (for example 775 after `mkdir` under umask 002, or a copied backup) to
+/// 0700, so the strict `Dir::open` check below can admit it. Nothing is loosened.
+/// The directory is opened without following links and as a directory, ownership
+/// is read from the descriptor and the mode is changed through that same
+/// descriptor, so the path cannot be swapped between check and change. Anything
+/// else (absent, a symlink, another owner, not a directory) is left untouched
+/// and the normal admission refuses it. Only this directory: never a parent and
+/// never a file inside it. Returns whether the mode was changed.
+pub(crate) fn tighten_existing_profile_directory(path: &Path) -> Result<bool, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(directory) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    else {
+        return Ok(false);
+    };
+    let metadata = directory.metadata().map_err(|_| UNSAFE)?;
+    if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 == 0 {
+        return Ok(false);
+    }
+    directory
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .map_err(|_| UNSAFE)?;
+    Ok(true)
+}
+
 pub(crate) struct Lease {
     root: Dir,
     file: File,
@@ -44,7 +72,20 @@ impl Lease {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(root.entry(NAME)?)
             .map_err(|_| UNSAFE)?;
-        let m = file.metadata().map_err(|_| UNSAFE)?;
+        let mut m = file.metadata().map_err(|_| UNSAFE)?;
+        // The lock holds no data. One that is ours, a regular file with a single
+        // link, but whose mode was widened (a profile copied without `-p` under
+        // umask 002 is 0664) is set back to 0600 through the descriptor that was
+        // opened with O_NOFOLLOW, so the path cannot be swapped in between. A
+        // link, another owner, a second hard link or any other type still refuse.
+        if m.is_file()
+            && m.nlink() == 1
+            && m.uid() == unsafe { libc::geteuid() }
+            && m.mode() & 0o7777 != 0o600
+        {
+            file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_| UNSAFE)?;
+            m = file.metadata().map_err(|_| UNSAFE)?;
+        }
         if !m.is_file()
             || m.nlink() != 1
             || m.uid() != unsafe { libc::geteuid() }
@@ -228,6 +269,15 @@ pub(crate) struct State {
     error: Option<String>,
     restart: std::sync::atomic::AtomicBool,
 }
+/// Releases the profile owner (if any) and only then runs `show`, so a failure
+/// window never keeps the profile claimed while it waits for a click.
+pub(crate) fn show_failure_after_release(owner: Option<&State>, show: impl FnOnce()) {
+    if let Some(owner) = owner {
+        owner.release();
+    }
+    show();
+}
+
 impl State {
     pub fn new(path: &Path) -> Self {
         let (lease, error) = match Lease::acquire_with_grace(path, STARTUP_LOCK_GRACE) {
@@ -459,7 +509,7 @@ mod tests {
     }
     #[test]
     fn unsafe_lock_file_and_symlink_profile_are_refused() {
-        for mode in ["symlink", "hardlink", "permissions"] {
+        for mode in ["symlink", "hardlink"] {
             let path = fixture(mode);
             let lease = Lease::acquire(&path).unwrap();
             drop(lease);
@@ -468,10 +518,7 @@ mod tests {
                     fs::rename(path.join(NAME), path.join("original")).unwrap();
                     std::os::unix::fs::symlink("original", path.join(NAME)).unwrap();
                 }
-                "hardlink" => fs::hard_link(path.join(NAME), path.join("extra")).unwrap(),
-                _ => {
-                    fs::set_permissions(path.join(NAME), fs::Permissions::from_mode(0o644)).unwrap()
-                }
+                _ => fs::hard_link(path.join(NAME), path.join("extra")).unwrap(),
             };
             assert!(Lease::acquire(&path).is_err());
             fs::remove_dir_all(path).unwrap();
@@ -507,5 +554,222 @@ mod tests {
         );
         assert!(scope_after_reboot(old, "00000000-0000-0000-0000-000000000001:pid:[456]").is_err());
         assert!(scope_after_reboot("unproven", old).is_err());
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    #[test]
+    fn a_775_profile_directory_becomes_0700_and_is_then_admitted() {
+        let base = fixture("tighten-775");
+        let profile = base.join("sonante");
+        fs::create_dir(&profile).unwrap();
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o775)).unwrap();
+        fs::write(profile.join("config.json"), b"{}").unwrap();
+        fs::set_permissions(profile.join("config.json"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(Lease::acquire(&profile).err().as_deref(), Some(UNSAFE), "the strict check still refuses 775");
+        assert_eq!(tighten_existing_profile_directory(&profile), Ok(true));
+        assert_eq!(mode_of(&profile), 0o700);
+        assert_eq!(mode_of(&base), 0o700, "the parent is never touched");
+        assert_eq!(mode_of(&profile.join("config.json")), 0o644, "files inside are never touched");
+        assert!(Lease::acquire(&profile).is_ok());
+    }
+
+    #[test]
+    fn every_open_to_others_mode_is_tightened_and_an_intact_0700_is_left_alone() {
+        let base = fixture("tighten-modes");
+        for mode in [0o750, 0o755, 0o770, 0o777, 0o701] {
+            let dir = base.join(format!("d{mode:o}"));
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(tighten_existing_profile_directory(&dir), Ok(true), "{mode:o}");
+            assert_eq!(mode_of(&dir), 0o700);
+        }
+        let intact = base.join("intact");
+        fs::create_dir(&intact).unwrap();
+        fs::set_permissions(&intact, fs::Permissions::from_mode(0o700)).unwrap();
+        let before = fs::metadata(&intact).unwrap();
+        assert_eq!(tighten_existing_profile_directory(&intact), Ok(false));
+        let after = fs::metadata(&intact).unwrap();
+        assert_eq!((before.mode(), before.ctime(), before.ctime_nsec()), (after.mode(), after.ctime(), after.ctime_nsec()), "no chmod, not even ctime");
+    }
+
+    #[test]
+    fn a_directory_owned_by_someone_else_is_not_changed_and_stays_refused() {
+        // /usr is owned by root (or at least not by the test user) and mode 755.
+        let usr = Path::new("/usr");
+        let owner = fs::metadata(usr).unwrap().uid();
+        if owner == unsafe { libc::geteuid() } { return; }
+        let before = mode_of(usr);
+        assert_eq!(tighten_existing_profile_directory(usr), Ok(false));
+        assert_eq!(mode_of(usr), before);
+        assert_eq!(Lease::acquire(usr).err().as_deref(), Some(UNSAFE));
+    }
+
+    #[test]
+    fn a_symlink_is_never_followed_changed_or_admitted() {
+        let base = fixture("tighten-symlink");
+        let target = base.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o775)).unwrap();
+        let link = base.join("sonante");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(tighten_existing_profile_directory(&link), Ok(false));
+        assert_eq!(mode_of(&target), 0o775, "the link target keeps its mode");
+        assert_eq!(Lease::acquire(&link).err().as_deref(), Some(UNSAFE));
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn a_file_a_missing_path_and_a_dangling_link_are_left_alone() {
+        let base = fixture("tighten-other");
+        let file = base.join("file");
+        fs::write(&file, b"x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(tighten_existing_profile_directory(&file), Ok(false));
+        assert_eq!(mode_of(&file), 0o666);
+        assert_eq!(tighten_existing_profile_directory(&base.join("missing")), Ok(false));
+        assert!(!base.join("missing").exists(), "nothing is created here");
+        let dangling = base.join("dangling");
+        std::os::unix::fs::symlink(base.join("nowhere"), &dangling).unwrap();
+        assert_eq!(tighten_existing_profile_directory(&dangling), Ok(false));
+    }
+
+    #[test]
+    fn the_startup_path_uses_the_tightening_before_the_lease_and_has_no_panic_for_the_profile() {
+        let lib = include_str!("lib.rs");
+        let tighten = lib.find("tighten_existing_profile_directory(&profile_directory)").unwrap();
+        let state = lib.find("profile_lease::State::new(&profile_directory)").unwrap();
+        assert!(tighten < state);
+        assert!(!lib.contains("could not prepare Sonante application profile"));
+    }
+
+    fn lock_of(profile: &Path) -> std::path::PathBuf {
+        profile.join(NAME)
+    }
+
+    #[test]
+    fn a_lock_with_a_widened_mode_is_set_back_to_0600_and_admitted() {
+        for mode in [0o664u32, 0o644, 0o666, 0o640, 0o660, 0o755, 0o4600] {
+            let profile = fixture(&format!("lock-{mode:o}"));
+            drop(Lease::acquire(&profile).unwrap());
+            fs::set_permissions(lock_of(&profile), fs::Permissions::from_mode(mode)).unwrap();
+            let lease = Lease::acquire(&profile).unwrap_or_else(|error| panic!("{mode:o}: {error}"));
+            assert_eq!(mode_of(&lock_of(&profile)), 0o600, "{mode:o}");
+            lease.validate().unwrap();
+            drop(lease);
+            fs::remove_dir_all(profile).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_lock_without_the_owner_write_bit_is_still_refused_as_before() {
+        // It cannot be opened for writing, so there is no descriptor to change: the old refusal stays.
+        for mode in [0o400u32, 0o000] {
+            let profile = fixture(&format!("lock-readonly-{mode:o}"));
+            drop(Lease::acquire(&profile).unwrap());
+            fs::set_permissions(lock_of(&profile), fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(Lease::acquire(&profile).err().as_deref(), Some(UNSAFE), "{mode:o}");
+            assert_eq!(mode_of(&lock_of(&profile)), mode);
+            fs::remove_dir_all(profile).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_lock_that_is_already_0600_is_not_changed() {
+        let profile = fixture("lock-intact");
+        drop(Lease::acquire(&profile).unwrap());
+        let before = fs::symlink_metadata(lock_of(&profile)).unwrap();
+        let lease = Lease::acquire(&profile).unwrap();
+        let after = fs::symlink_metadata(lock_of(&profile)).unwrap();
+        assert_eq!((after.mode() & 0o7777, after.ino(), after.ctime(), after.ctime_nsec()), (0o600, before.ino(), before.ctime(), before.ctime_nsec()));
+        drop(lease);
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn a_widened_lock_that_is_a_link_another_kind_or_has_two_links_stays_refused_and_untouched() {
+        // A symbolic link, even to a file we own with a widened mode: never followed, never changed.
+        let profile = fixture("lock-link");
+        fs::write(profile.join("target"), b"x").unwrap();
+        fs::set_permissions(profile.join("target"), fs::Permissions::from_mode(0o666)).unwrap();
+        std::os::unix::fs::symlink("target", lock_of(&profile)).unwrap();
+        assert!(Lease::acquire(&profile).is_err());
+        assert_eq!(mode_of(&profile.join("target")), 0o666, "the link target was not changed");
+        assert!(fs::symlink_metadata(lock_of(&profile)).unwrap().file_type().is_symlink());
+        fs::remove_dir_all(profile).unwrap();
+        // A second hard link: refused, mode left as found.
+        let profile = fixture("lock-hardlink");
+        drop(Lease::acquire(&profile).unwrap());
+        fs::set_permissions(lock_of(&profile), fs::Permissions::from_mode(0o664)).unwrap();
+        fs::hard_link(lock_of(&profile), profile.join("extra")).unwrap();
+        assert!(Lease::acquire(&profile).is_err());
+        assert_eq!(mode_of(&lock_of(&profile)), 0o664);
+        fs::remove_dir_all(profile).unwrap();
+        // A directory where the lock should be: refused, not changed.
+        let profile = fixture("lock-directory");
+        fs::create_dir(lock_of(&profile)).unwrap();
+        fs::set_permissions(lock_of(&profile), fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(Lease::acquire(&profile).is_err());
+        assert_eq!(mode_of(&lock_of(&profile)), 0o775);
+        fs::remove_dir_all(profile).unwrap();
+        // A named pipe: refused, not changed.
+        let profile = fixture("lock-fifo");
+        let path = std::ffi::CString::new(lock_of(&profile).to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o666) }, 0);
+        fs::set_permissions(lock_of(&profile), fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(Lease::acquire(&profile).is_err());
+        assert_eq!(mode_of(&lock_of(&profile)), 0o666);
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn a_lock_owned_by_someone_else_is_refused_by_the_ownership_test_that_gates_the_change() {
+        // Changing the owner needs root, so the gate is checked on the same expression the code uses:
+        // only `uid == geteuid()` reaches the fchmod. A file of ours qualifies, a foreign uid does not.
+        let profile = fixture("lock-owner");
+        drop(Lease::acquire(&profile).unwrap());
+        let ours = fs::symlink_metadata(lock_of(&profile)).unwrap();
+        assert_eq!(ours.uid(), unsafe { libc::geteuid() });
+        let source = include_str!("profile_lease.rs");
+        let gate = source.find("&& m.uid() == unsafe { libc::geteuid() }\n            && m.mode() & 0o7777 != 0o600").unwrap();
+        assert!(source[gate..].find("set_permissions(fs::Permissions::from_mode(0o600))").unwrap() < 200);
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn a_profile_copied_without_p_under_umask_002_is_admitted_with_both_fixes() {
+        // 775 folder and 664 lock: what `cp -r` or an archive tool leaves under umask 002.
+        let base = fixture("copied-002");
+        let profile = base.join("sonante");
+        fs::create_dir(&profile).unwrap();
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o775)).unwrap();
+        fs::write(lock_of(&profile), b"").unwrap();
+        fs::set_permissions(lock_of(&profile), fs::Permissions::from_mode(0o664)).unwrap();
+        assert_eq!(tighten_existing_profile_directory(&profile), Ok(true));
+        let lease = Lease::acquire(&profile).unwrap();
+        assert_eq!((mode_of(&profile), mode_of(&lock_of(&profile))), (0o700, 0o600));
+        drop(lease);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn releasing_the_lease_lets_a_second_opener_in_before_any_window_is_shown() {
+        let profile = fixture("release-order");
+        let state = State::new(&profile);
+        assert_eq!(Lease::acquire(&profile).err().as_deref(), Some(BUSY), "held while the first one runs");
+        let mut order = Vec::new();
+        show_failure_after_release(Some(&state), || {
+            // This is the moment the window would be on screen: a second Sonante must be admitted now.
+            order.push(if Lease::acquire(&profile).is_ok() { "admitted" } else { "busy" });
+        });
+        assert_eq!(order, ["admitted"]);
+        assert!(state.lease().is_err(), "the first owner no longer holds anything");
+        // Without an owner (the busy case itself) the window is shown as before.
+        let mut shown = false;
+        show_failure_after_release(None, || shown = true);
+        assert!(shown);
+        fs::remove_dir_all(profile).unwrap();
     }
 }

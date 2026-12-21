@@ -24,12 +24,13 @@ fn descriptor(port: u16, instance_id: &str, addresses: &[Ipv4Addr], equipment: &
     {
         return Err(());
     }
+    let advertised_name = equipment.display_name_for(instance_id);
     let name = format!("Sonante Remote {}", &instance_id[..6]);
     let hostname = format!("sonante-{instance_id}.local.");
     let properties = [
         ("protocol", DISCOVERY_PROTOCOL_VERSION),
         ("instance_id", instance_id),
-        ("name", equipment.display_name()),
+        ("name", advertised_name.as_str()),
         ("mode", equipment.mode_key()),
     ];
     let ips = addresses
@@ -156,7 +157,10 @@ mod tests {
         assert_eq!(service.get_port(), 8787);
         assert_eq!(service.get_property_val_str("protocol"), Some("1"));
         assert_eq!(service.get_property_val_str("instance_id"), Some(id));
-        assert_eq!(service.get_property_val_str("name"), Some("Sonante"));
+        // Default name: the computer name depends on the machine running the test.
+        let name = service.get_property_val_str("name").unwrap();
+        assert!(name.starts_with("Sonante \u{b7} ") && name.ends_with("\u{b7} 012345"), "{name}");
+        assert!(name.chars().count() <= 48 && !name.contains('/'));
         assert_eq!(service.get_properties().len(), 4);
         assert!(service.get_hostname().contains(id));
         assert_eq!(service.get_addresses_v4(), [address].iter().collect());

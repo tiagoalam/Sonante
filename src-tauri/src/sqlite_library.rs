@@ -596,6 +596,28 @@ impl SqliteLibraryState {
         }
     }
 
+    /// After a failed playback resolution, tells whether the indexed file of a
+    /// physical track locator is gone from disk (moved, renamed or removed),
+    /// as opposed to present but changed. Read-only; any doubt is `false`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn playback_locator_file_missing(&self, uri: &str) -> bool {
+        let Ok((source_id, relative)) = parse_sqlite_track_locator(uri) else { return false; };
+        self.ensure_source_view(source_id).is_ok_and(|view| view.track_file_missing(&relative))
+    }
+    /// After a failed playback resolution, tells whether the source root of a
+    /// physical track locator looks disconnected (gone, empty mount point, other
+    /// device). Read-only; any doubt is `false`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn playback_locator_source_unavailable(&self, uri: &str) -> bool {
+        let Ok((source_id, _)) = parse_sqlite_track_locator(uri) else { return false; };
+        self.ensure_source_view(source_id).is_ok_and(|view| view.source_root_unavailable())
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn playback_locator_source_unavailable(&self, _uri: &str) -> bool { false }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn playback_locator_file_missing(&self, _uri: &str) -> bool { false }
+
     pub(crate) fn is_sqlite_track_locator(uri: &str) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -3313,6 +3335,15 @@ pub async fn sqlite_library_cancel_folder_selection(
     Ok(())
 }
 
+/// Read-only: how many pre-migration backups exist next to the catalog.
+#[tauri::command]
+pub async fn sqlite_library_migration_backups(
+    state: State<'_, SqliteLibraryState>,
+) -> Result<crate::catalog_backups::MigrationBackups, String> {
+    let database = state.inner.database_path.clone();
+    blocking(move || crate::catalog_backups::list(&database)).await
+}
+
 #[tauri::command]
 pub async fn sqlite_library_sources(
     state: State<'_, SqliteLibraryState>,
@@ -5928,6 +5959,65 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn moved_album_folder_is_reported_as_missing_files_only_when_every_file_is_gone() {
+        let temp = tempdir().unwrap();
+        let root = fixture_root(temp.path());
+        fs::create_dir(root.join("moved-album")).unwrap();
+        fs::write(root.join("moved-album/04-moved.wav"), synthetic_wav("Moved", "Moved Album", "Fixture Artist")).unwrap();
+        fs::write(root.join("moved-album/05-moved.wav"), synthetic_wav("Moved Two", "Moved Album", "Fixture Artist")).unwrap();
+        let state = SqliteLibraryState::open(temp.path().join("db/catalog.sqlite3")).unwrap();
+        state.add_and_index(&root).unwrap();
+        let items = state.search_local_tracks("fixture artist").unwrap().tracks;
+        let track = |needle: &str| {
+            let item = items.iter().find(|item| item.name.contains(needle)).unwrap();
+            audio::TrackMetadata {
+                title: item.name.clone(), artist: "Fixture Artist".into(), album: "Album".into(), thumb: None, plex_image: None,
+                media_locator: Some(audio::MediaLocator::Local { uri: item.path.clone() }), uri: String::new(), duration: None,
+            }
+        };
+        let album = vec![track("04-moved"), track("05-moved")];
+        let plex = crate::plex::PlexClient::from_config(&crate::config::AppConfig::default());
+        let select = |tracks: Vec<audio::TrackMetadata>, start: usize, explicit: bool|
+            tauri::async_runtime::block_on(crate::resolve_playback_selection(tracks, start, explicit, &plex, &state, &[]));
+
+        // The folder is renamed in the file manager; the catalog still lists the album.
+        fs::rename(root.join("moved-album"), root.join("moved-album-renamed")).unwrap();
+        assert_eq!(select(album.clone(), 0, false).err().unwrap(), crate::PLAYBACK_FILES_MISSING);
+        // A single selected track keeps its established code; the album is not declared moved from one file.
+        assert_eq!(select(album.clone(), 1, true).err().unwrap(), "PLAYBACK_SELECTED_TRACK_UNAVAILABLE");
+        // One present file is enough to play: the missing one is skipped as before.
+        let mixed_with_present = vec![album[0].clone(), track("01-first")];
+        assert_eq!(select(mixed_with_present, 0, false).unwrap().skipped_count, 1);
+
+        // The folder returns: the very same locators play again, nothing was rewritten.
+        fs::rename(root.join("moved-album-renamed"), root.join("moved-album")).unwrap();
+        let back = select(album.clone(), 0, false).unwrap();
+        assert_eq!((back.tracks.len(), back.skipped_count), (2, 0));
+
+        // The whole source disappears (disk unplugged, share unmounted): a disconnected source, not "moved".
+        let aside = temp.path().join("aside");
+        fs::rename(&root, &aside).unwrap();
+        assert_eq!(select(album.clone(), 0, false).err().unwrap(), crate::PLAYBACK_SOURCE_UNAVAILABLE, "root gone");
+        fs::create_dir(&root).unwrap();
+        assert_eq!(select(album.clone(), 0, false).err().unwrap(), crate::PLAYBACK_SOURCE_UNAVAILABLE, "empty mount point");
+        fs::remove_dir(&root).unwrap();
+        fs::rename(&aside, &root).unwrap();
+        let reconnected = select(album.clone(), 0, false).unwrap();
+        assert_eq!((reconnected.tracks.len(), reconnected.skipped_count), (2, 0), "nothing was rewritten while it was away");
+
+        // Present but changed since indexing is not "missing": the generic code stays.
+        for name in ["moved-album/04-moved.wav", "moved-album/05-moved.wav"] {
+            use std::io::Write;
+            fs::OpenOptions::new().append(true).open(root.join(name)).unwrap().write_all(b"changed").unwrap();
+        }
+        assert_eq!(select(album.clone(), 0, false).err().unwrap(), crate::NO_PLAYABLE_PLAYLIST_ITEMS);
+        // A mix of one changed and one missing file is not reported as moved either.
+        fs::remove_file(root.join("moved-album/05-moved.wav")).unwrap();
+        assert_eq!(select(album, 0, false).err().unwrap(), crate::NO_PLAYABLE_PLAYLIST_ITEMS);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn baseline_mixed_selection_fails_fast_while_saved_playlist_prepares_99_valid_items() {
         let temp = tempdir().unwrap();
         let root = fixture_root(temp.path());
@@ -5978,7 +6068,7 @@ mod tests {
         }
         let all_unavailable = vec![tracks[99].clone(); 3];
         assert_eq!(tauri::async_runtime::block_on(crate::resolve_playback_selection(all_unavailable,0,false,&plex,&state,&[])).err().unwrap(),
-            crate::NO_PLAYABLE_PLAYLIST_ITEMS);
+            crate::PLAYBACK_FILES_MISSING, "files gone from disk get their own code");
         let mut explicit_first = vec![tracks[99].clone(), tracks[0].clone()];
         let selected_error=tauri::async_runtime::block_on(crate::resolve_playback_selection(explicit_first.clone(),0,true,&plex,&state,&[])).err().unwrap();
         assert_eq!(selected_error,"PLAYBACK_SELECTED_TRACK_UNAVAILABLE");
@@ -6244,6 +6334,59 @@ mod tests {
             root.join("renamed.wav")
         );
         assert!(state.resolve_playback_locator(&unchanged).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn moved_album_favorite_has_no_available_album_and_returns_with_the_file_without_rewriting_it() {
+        use crate::favorites::FavoriteAlbum;
+
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("library");
+        let before = root.join("before");
+        let after = root.join("after");
+        fs::create_dir_all(&before).unwrap();
+        fs::write(before.join("track.wav"), synthetic_wav("Track", "Album", "Artist")).unwrap();
+        let state = SqliteLibraryState::open(temp.path().join("catalog.sqlite")).unwrap();
+        let source = state.add_and_index(&root).unwrap().source;
+        let album = state.local_browser_albums().unwrap().remove(0);
+
+        let favorites_path = temp.path().join("favorites.json");
+        fs::write(
+            &favorites_path,
+            serde_json::to_vec(&[FavoriteAlbum {
+                id: album.id.clone(), source: "local".into(), title: album.title.clone(),
+                artist: album.artist.clone(), year: None, thumb: None, plex_image: None,
+                path_or_key: album.folder_path.clone(), exists: true,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        let stored = fs::read(&favorites_path).unwrap();
+        // The list decides availability from this exact (id, folder_path) pair.
+        let available = |state: &SqliteLibraryState| {
+            state
+                .local_browser_albums()
+                .unwrap()
+                .iter()
+                .any(|visible| visible.id == album.id && visible.folder_path == album.folder_path)
+        };
+        assert!(available(&state));
+
+        fs::rename(&before, &after).unwrap();
+        state.verify(source.id).unwrap();
+        assert!(!available(&state), "a moved album must not satisfy the stored favorite");
+        assert_eq!(fs::read(&favorites_path).unwrap(), stored, "the favorite is not rewritten");
+        assert!(state
+            .local_browser_reference_albums()
+            .unwrap()
+            .iter()
+            .any(|reference| reference.id == album.id && !reference.playback_available));
+
+        fs::rename(&after, &before).unwrap();
+        state.verify(source.id).unwrap();
+        assert!(available(&state), "the same favorite is available again when the file returns");
+        assert_eq!(fs::read(&favorites_path).unwrap(), stored);
     }
 
     #[cfg(target_os = "linux")]

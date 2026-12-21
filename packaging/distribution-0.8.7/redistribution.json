@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "version": "0.8.7",
+  "approved_receipts": {
+    "deb-amd64": "cfdd8dbe6fe3d31ea7435bd805c03fb6804b3101e88a244a279bdfe1912d58d4",
+    "deb-arm64": "b22008bc4cfd78a166ff6e18fdd691e35a0edf09542a25b06aa859d5a1d52392",
+    "rpm-x86_64": "09b9812ef36340e40ca411bb69a7233b8d32ed10e457072674c4c51597370ce4",
+    "arch-x86_64": "d3c9929375ac9db3e1b23f457a685c15599f3c28f9a03899d56bbd7321859395"
+  }
+}

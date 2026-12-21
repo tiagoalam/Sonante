@@ -20,6 +20,8 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { FavoriteAlbum } from "../types/favorite";
+import type { PlaybackIntent } from "../utils/playbackIntent";
+import { guardFavoritePlayback, isFavoriteFilesMissing } from "../utils/favoriteAvailability";
 import { navidromeService } from "../services/navidrome";
 import { NavidromeView } from "./deferredViews";
 import { favoritesService } from "../services/favorites";
@@ -31,7 +33,7 @@ import { LibrarySourceTabs } from "./LibrarySourceTabs";
 import type { NewPlaylistItem } from "../types/playlist";
 import type { LocalAlbum } from "../types/local";
 import { FavoriteLocalArtwork } from "./FavoriteLocalArtwork";
-import { localAlbumForFavorite } from "../utils/favoriteArtwork";
+import { localAlbumForFavorite, sqliteFavoriteUnavailable } from "../utils/favoriteArtwork";
 
 
 interface Props {
@@ -124,11 +126,16 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
     }
   };
 
+  const moved = (fav: FavoriteAlbum) =>
+    sqliteFavoriteUnavailable(fav, localAlbums, sqliteBacked, sqliteArtworkReady);
+  const unavailableMessage = (fav: FavoriteAlbum) =>
+    moved(fav) ? t("favorites.movedAlert") : t("favorites.missingDiskAlert");
+
   const handleOpenAlbum = async (fav: FavoriteAlbum) => {
     if(!alive.current)return;
     if (!sourceEnabled(config, fav.source)) return;
-    if (fav.source === "local" && fav.exists === false) {
-      alert(t("favorites.missingDiskAlert"));
+    if ((fav.source === "local" && fav.exists === false) || moved(fav)) {
+      alert(unavailableMessage(fav));
       return;
     }
 
@@ -141,6 +148,17 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
   };
 
   const request = usePlaybackAttempt(JSON.stringify([selectedIdentity, activeTab, search, isPlaybackAvailable]));
+  const [, setAvailabilityVersion] = useState(0);
+  // A Local album whose files vanished after the last index: say so, remember it for
+  // this session only, and leave the stored favorite untouched. The note is cleared
+  // when the album starts again. Any other failure keeps the generic playback notice.
+  const runFavoritePlayback = (fav: FavoriteAlbum, action: (intent: PlaybackIntent) => Promise<boolean>) =>
+    request.run(async intent => {
+      const outcome = await guardFavoritePlayback(fav, () => action(intent));
+      if (outcome !== "skipped" && alive.current) setAvailabilityVersion(version => version + 1);
+      if (outcome === "missing" && intent.current()) alert(t("favorites.movedAlert"));
+      if (outcome === "source-unavailable" && intent.current()) alert(t("favorites.sourceUnavailableAlert"));
+    });
   const handlePlayAll = (startIndex = 0, explicitSelection = false) => {
     if (!isPlaybackAvailable) return;
     if (loadingTracks || !selectedAlbum || tracks.length === 0) return;
@@ -149,23 +167,24 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
       thumb: selectedAlbum.source === "local" ? selectedAlbum.thumb || null : null,
       plex_image: selectedAlbum.source === "plex" ? selectedAlbum.plex_image || null : null,
     }));
-    void request.run(intent => audioService.playTracks(meta, startIndex, intent, explicitSelection));
+    void runFavoritePlayback(selectedAlbum, async intent => { await audioService.playTracks(meta, startIndex, intent, explicitSelection); return true; });
   };
 
   const handleQuickPlayCard = async (e: React.MouseEvent, fav: FavoriteAlbum) => {
     e.stopPropagation();
     if (!isPlaybackAvailable) return;
     if (!sourceEnabled(config, fav.source)) return;
-    if (fav.source === "local" && fav.exists === false) {
-      alert(t("favorites.missingDiskAlert"));
+    if ((fav.source === "local" && fav.exists === false) || moved(fav)) {
+      alert(unavailableMessage(fav));
       return;
     }
 
-    await request.run(async intent => {
+    await runFavoritePlayback(fav, async intent => {
       const loaded=await loadFavoriteTracks(fav);
-      if(!intent.current())return;
+      if(!intent.current())return false;
       const meta=loaded.map(track=>({...metadata(track,fav),thumb:fav.source==='local'?fav.thumb||null:null,plex_image:fav.source==='plex'?fav.plex_image||null:null}));
-      if(meta.length)await audioService.playTracks(meta,0,intent);
+      if(!meta.length)return false;
+      await audioService.playTracks(meta,0,intent);return true;
     });
   };
 
@@ -405,7 +424,7 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
         ) : (
           <div className="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-6">
             {filtered.map((fav) => {
-              const isMissing = fav.source === "local" && fav.exists === false;
+              const isMissing = (fav.source === "local" && fav.exists === false) || moved(fav) || isFavoriteFilesMissing(fav);
               return (
                 <div
                   key={JSON.stringify([fav.source, fav.id, fav.path_or_key])}

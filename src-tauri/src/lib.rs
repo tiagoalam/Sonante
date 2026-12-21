@@ -108,6 +108,8 @@ mod sqlite_artwork;
 mod sqlite_library;
 mod sqlite_initial_index;
 mod supervisor;
+mod catalog_backups;
+mod startup_failure;
 mod system_tray;
 mod tags;
 mod update_checker;
@@ -4983,6 +4985,8 @@ async fn resolve_playback_selection(
     let mut playback_uris = Vec::with_capacity(tracks.len());
     let mut mapped_start = None;
     let mut skipped_count = 0;
+    let mut files_missing_count = 0;
+    let mut source_unavailable_count = 0;
     for (index, track) in tracks.into_iter().enumerate() {
         let resolved = async {
             if matches!(&track.media_locator, Some(MediaLocator::Plex { .. })) {
@@ -5018,6 +5022,16 @@ async fn resolve_playback_selection(
                     return Err("PLAYBACK_SELECTED_TRACK_UNAVAILABLE".into());
                 }
                 skipped_count += 1;
+                if error == "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED" {
+                    if let Some(MediaLocator::Local { uri }) = &track.media_locator {
+                        // A disconnected source is checked first: its files are not "moved".
+                        if sqlite_library.playback_locator_source_unavailable(uri) {
+                            source_unavailable_count += 1;
+                        } else if sqlite_library.playback_locator_file_missing(uri) {
+                            files_missing_count += 1;
+                        }
+                    }
+                }
                 continue;
             }
             Err(error) => return Err(error),
@@ -5026,7 +5040,14 @@ async fn resolve_playback_selection(
         prepared_tracks.push(track);
         playback_uris.push(uri);
     }
-    if prepared_tracks.is_empty() { return Err(NO_PLAYABLE_PLAYLIST_ITEMS.into()); }
+    if prepared_tracks.is_empty() {
+        // Every item was skipped and every one of them is gone from disk (a moved
+        // or removed album): a distinct code lets the UI say so. Any other mix of
+        // causes keeps the generic code.
+        return Err(if skipped_count > 0 && source_unavailable_count == skipped_count { PLAYBACK_SOURCE_UNAVAILABLE }
+            else if skipped_count > 0 && files_missing_count == skipped_count { PLAYBACK_FILES_MISSING }
+            else { NO_PLAYABLE_PLAYLIST_ITEMS }.into());
+    }
     Ok(PreparedPlaylistPlayback {
         tracks: prepared_tracks,
         playback_uris,
@@ -6450,6 +6471,24 @@ async fn confirm_direct_volume_choice(app:AppHandle,expected_config:AppConfig,in
     }).await.map_err(|_|direct_volume::STALE.to_string())?
 }
 
+// Persists only the interface mode. A save in progress is not waited for: the
+// choice is refused and the caller keeps its current mode.
+#[tauri::command]
+async fn set_interface_mode(app: AppHandle, mode: config::InterfaceMode) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let transactions = app.state::<ConfigTransactionState>();
+        let _transaction = begin_volume_transaction(&transactions)?;
+        let owner = app.state::<profile_lease::State>().lease()?;
+        owner.validate()?;
+        managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
+        let current = app.state::<ConfigState>().0
+            .lock().map_err(|_| "CONFIG_UNAVAILABLE")?.clone();
+        let saved = current.save_interface_mode_to_path(&config::AppConfig::config_path_for_commands(), mode)?;
+        *app.state::<ConfigState>().0.lock().map_err(|_| "CONFIG_UNAVAILABLE")? = saved;
+        Ok(())
+    }).await.map_err(|_| "CONFIG_UNAVAILABLE".to_string())?
+}
+
 #[tauri::command]
 async fn set_direct_mute(app: AppHandle, muted: bool, token: String) -> Result<(), String> {
     app.state::<AudioState>().note_transport_intervention();
@@ -7472,6 +7511,8 @@ async fn resolve_playlist_items(
 }
 
 const NO_PLAYABLE_PLAYLIST_ITEMS: &str = "playlist_no_playable_items";
+const PLAYBACK_FILES_MISSING: &str = "PLAYBACK_FILES_MISSING";
+const PLAYBACK_SOURCE_UNAVAILABLE: &str = "PLAYBACK_SOURCE_UNAVAILABLE";
 const SELECTED_PLAYLIST_ITEM_UNAVAILABLE: &str = "playlist_selected_item_unavailable";
 
 #[derive(Serialize)]
@@ -8482,6 +8523,9 @@ async fn save_config_inner(
         new_config.dsd_to_pcm_authorized = observed_cfg.dsd_to_pcm_authorized;
     }
 
+    // The mode has its own command; an ordinary Save (possibly from a stale
+    // Settings draft) never changes it. Only the first-run wizard carries its choice.
+    new_config.keep_interface_mode_from(&observed_cfg);
     new_config.validate_direct_choice()?;
     new_config.direct_muted=observed_cfg.direct_muted;
     validate_config_save_scope(&observed_cfg, &new_config)?;
@@ -10009,7 +10053,13 @@ fn prepare_application_profile(null_output_test: bool) -> Result<(PathBuf, profi
     let data_home = dirs::data_local_dir().ok_or_else(|| "DATA_DIRECTORY_UNAVAILABLE".to_string())?;
     let (root, isolated_profile) = application_profile_root(&home, &data_home, null_output_test)?;
     let acquire_profile = || -> Result<profile_lease::State, String> {
-        let owner = profile_lease::State::new(&MpdSupervisor::sonante_config_dir());
+        let profile_directory = MpdSupervisor::sonante_config_dir();
+        // A profile folder we own but that is open to group or others (775 from
+        // umask 002, a copied backup) is tightened to 0700 before admission.
+        if profile_lease::tighten_existing_profile_directory(&profile_directory)? {
+            eprintln!("[Startup] The profile folder was open to other users; it was set to owner-only (0700).");
+        }
+        let owner = profile_lease::State::new(&profile_directory);
         owner.lease()?.validate()?;
         Ok(owner)
     };
@@ -10315,6 +10365,28 @@ pub fn initialize_process_diagnostics() {
     local_diagnostics::initialize_process_clock();
 }
 
+/// Shows the failure in a native window (skipped in the automated null-output
+/// mode) and exits with its code. The full text is already on stderr.
+fn exit_startup_failure(
+    failure: startup_failure::StartupFailure,
+    null_output_test: bool,
+    level: rfd::MessageLevel,
+    owner: Option<&profile_lease::State>,
+) -> ! {
+    // The profile is given back first: a window waiting for a click must not make a
+    // second Sonante answer "another instance is using this profile".
+    profile_lease::show_failure_after_release(owner, || {
+        if !null_output_test {
+            rfd::MessageDialog::new()
+                .set_title("Sonante")
+                .set_description(failure.message.as_str())
+                .set_level(level)
+                .show();
+        }
+    });
+    std::process::exit(failure.exit_code)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     local_diagnostics::initialize_process_clock();
@@ -10325,25 +10397,30 @@ pub fn run() {
     linux_webkit_policy::apply_before_webkit_startup();
     let null_output_test = requested_null_output_test_mode()
         .expect("invalid Sonante null-output test mode");
+    // Nothing has been started yet. Without a graphical session no window is
+    // possible, so the reason goes to stderr and the process exits with code 1.
+    #[cfg(target_os = "linux")]
+    if !startup_failure::display_available(|name| std::env::var(name).ok()) {
+        let failure = startup_failure::describe_display_failure(startup_failure::Language::from_environment());
+        std::process::exit(failure.exit_code);
+    }
     let (profile_root, profile_owner) = match local_diagnostics::timed(
         local_diagnostics::Stage::StartupProfilePreparation,
         || prepare_application_profile(null_output_test),
     ) {
         Ok(profile) => profile,
-        Err(error) if error == profile_lease::BUSY => {
-            eprintln!("[Startup] {}", profile_lease::BUSY);
-            if !null_output_test {
-                rfd::MessageDialog::new()
-                    .set_title("Sonante")
-                    .set_description(
-                        "Outra instância do Sonante ainda está usando este perfil. Feche-a antes de abrir o Sonante novamente.\n\nAnother Sonante instance is still using this profile. Close it before opening Sonante again.",
-                    )
-                    .set_level(rfd::MessageLevel::Warning)
-                    .show();
-            }
-            std::process::exit(1);
-        }
-        Err(error) => panic!("could not prepare Sonante application profile: {error}"),
+        Err(error) if error == profile_lease::BUSY => exit_startup_failure(
+            startup_failure::describe_busy_failure(startup_failure::Language::from_environment()),
+            null_output_test,
+            rfd::MessageLevel::Warning,
+            None,
+        ),
+        Err(error) => exit_startup_failure(
+            startup_failure::describe_profile_failure(&error, startup_failure::Language::from_environment()),
+            null_output_test,
+            rfd::MessageLevel::Error,
+            None,
+        ),
     };
     if cfg!(feature = "experimental-package") {
         shared_dsp::diagnostics::set_experimental_profile_root(&profile_root);
@@ -10352,31 +10429,28 @@ pub fn run() {
     // integrations are admitted only after the private MPD and profile
     // configuration are ready; each service still requires an explicit opt-in.
     let sqlite_mode = true;
-    let sqlite_data = profile_root.join("data").join("catalog");
-    match std::fs::symlink_metadata(&sqlite_data) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-        Ok(_) => panic!("isolated SQLite catalog path is unsafe"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(&sqlite_data)
-                .expect("could not create isolated SQLite catalog directory");
-        }
-        Err(_) => panic!("could not inspect isolated SQLite catalog directory"),
-    }
-    std::fs::set_permissions(
-        &sqlite_data,
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )
-    .expect("could not protect isolated SQLite catalog directory");
-    let sqlite_database = sqlite_data.join("catalog.sqlite3");
-    match std::fs::symlink_metadata(&sqlite_database) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
-        Ok(_) => panic!("isolated SQLite database path is unsafe"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => panic!("could not inspect isolated SQLite database path"),
-    }
-    let sqlite_library = local_diagnostics::timed(local_diagnostics::Stage::StartupCatalogOpen,
-        || SqliteLibraryState::open(&sqlite_database))
-        .expect("could not open isolated SQLite catalog");
+    let sqlite_database = match startup_failure::prepare_catalog_storage(&profile_root) {
+        Ok(database) => database,
+        Err(error) => exit_startup_failure(
+            startup_failure::describe_profile_failure(&error, startup_failure::Language::from_environment()),
+            null_output_test,
+            rfd::MessageLevel::Error,
+            Some(&profile_owner),
+        ),
+    };
+    // A catalog that cannot be opened (newer than this app, no room for the
+    // pre-migration backup, unreadable) is reported in a native window and the
+    // process exits with a code; the open itself changed nothing.
+    let sqlite_library = match local_diagnostics::timed(local_diagnostics::Stage::StartupCatalogOpen,
+        || SqliteLibraryState::open(&sqlite_database)) {
+        Ok(library) => library,
+        Err(error) => exit_startup_failure(
+            startup_failure::describe_failure(&error, startup_failure::Language::from_environment()),
+            null_output_test,
+            rfd::MessageLevel::Error,
+            Some(&profile_owner),
+        ),
+    };
     #[cfg(target_os = "linux")]
     let artwork_store_path = profile_root
         .join("data")
@@ -10414,11 +10488,14 @@ pub fn run() {
     );
     let lyrics_store = lyrics_result
         .unwrap_or_else(|_| online_lyrics::LyricsStore::unavailable(lyrics_root));
-    std::fs::set_permissions(
-        &sqlite_database,
-        std::os::unix::fs::PermissionsExt::from_mode(0o600),
-    )
-    .expect("could not protect isolated SQLite database");
+    if let Err(error) = startup_failure::protect_catalog_database(&sqlite_database) {
+        exit_startup_failure(
+            startup_failure::describe_profile_failure(&error, startup_failure::Language::from_environment()),
+            null_output_test,
+            rfd::MessageLevel::Error,
+            Some(&profile_owner),
+        );
+    }
     let startup_clock = std::time::Instant::now();
     let config_clock = std::time::Instant::now();
     let socket_path = MpdSupervisor::socket_path().to_string_lossy().to_string();
@@ -10457,7 +10534,12 @@ pub fn run() {
     if config_valid && !resume_initial {
         match portable_backup::startup_restore(&MpdSupervisor::sonante_config_dir(), &sqlite_library, &mut initial_config) {
             Ok(_) => {}
-            Err(error) if error == "BACKUP_RESTORE_RECOVERY_REQUIRED" => panic!("backup restoration recovery must complete before Sonante can open this profile"),
+            Err(error) if error == "BACKUP_RESTORE_RECOVERY_REQUIRED" => exit_startup_failure(
+                startup_failure::describe_backup_failure(&error, startup_failure::Language::from_environment()),
+                null_output_test,
+                rfd::MessageLevel::Error,
+                Some(&profile_owner),
+            ),
             Err(error) => eprintln!("[Backup] {}", crate::diagnostics::error_summary(&error)),
         }
     }
@@ -10667,6 +10749,7 @@ pub fn run() {
             remote_bridge::get_remote_control,
             remote_bridge::publish_appliance_screen,
             remote_bridge::publish_remote_interface,
+            set_interface_mode,
             remote_bridge::set_remote_control,
             remote_bridge::pair_remote_control,
             remote_bridge::revoke_remote_control,
@@ -10826,6 +10909,7 @@ pub fn run() {
             sqlite_library::sqlite_library_choose_folder,
             sqlite_library::sqlite_library_cancel_folder_selection,
             sqlite_library::sqlite_library_sources,
+            sqlite_library::sqlite_library_migration_backups,
             sqlite_initial_index::sqlite_library_initial_index_status,
             sqlite_initial_index::sqlite_library_retry_initial_index,
             sqlite_initial_index::sqlite_library_reauthorize_initial_index,
@@ -10890,7 +10974,15 @@ pub fn run() {
         })
         .build(tauri::generate_context!());
     tauri_build_span.finish(app_result.as_ref().err().map(|_| "TAURI_BUILD_FAILED"), None);
-    let app = app_result.expect("Erro ao compilar o contexto do Tauri");
+    let app = match app_result {
+        Ok(app) => app,
+        Err(error) => exit_startup_failure(
+            startup_failure::describe_window_failure(&error.to_string(), startup_failure::Language::from_environment()),
+            null_output_test,
+            rfd::MessageLevel::Error,
+            None,
+        ),
+    };
 
     diagnostics::install_main_thread_probe(app.handle().clone());
     let restore_started = AtomicBool::new(false);

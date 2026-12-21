@@ -301,12 +301,84 @@ impl Equipment {
             None => "unknown",
         }
     }
-    pub(crate) fn display_name(&self) -> &str {
-        self.name.as_deref().unwrap_or(match self.mode {
+    /// Name shown to people and advertised on the network. A name configured
+    /// by the user is used as typed. Otherwise the default tells two Sonantes
+    /// apart without any setup: `Sonante · <computer name> · <6 characters of
+    /// the instance id>`.
+    pub(crate) fn display_name_for(&self, instance_id: &str) -> String {
+        self.display_name_for_host(instance_id, local_host_label().as_deref())
+    }
+
+    pub(crate) fn display_name_for_host(&self, instance_id: &str, host: Option<&str>) -> String {
+        match self.name.as_deref() {
+            Some(name) => name.to_owned(),
+            None => default_equipment_name(self.base_name(), host, instance_id),
+        }
+    }
+
+    fn base_name(&self) -> &'static str {
+        match self.mode {
             Some(InterfaceMode::Appliance) => "Sonante Appliance",
             Some(InterfaceMode::Desktop) => "Sonante Desktop",
             None => "Sonante",
-        })
+        }
+    }
+}
+
+const EQUIPMENT_NAME_LIMIT: usize = 48;
+
+/// Computer name made safe to advertise: first DNS label only, ASCII letters,
+/// digits, `-` and `_`. Dropped when it contains the login name of the user
+/// running Sonante, so a name such as `ana-notebook` never leaks it. No user
+/// name and no path is ever added.
+pub(crate) fn sanitize_host_label(raw: &str, login: Option<&str>) -> Option<String> {
+    let first = raw.trim().split('.').next().unwrap_or("");
+    let label: String = first
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if label.is_empty() {
+        return None;
+    }
+    if let Some(login) = login.map(str::trim).filter(|login| login.chars().count() >= 3) {
+        if label.to_lowercase().contains(&login.to_lowercase()) {
+            return None;
+        }
+    }
+    Some(label)
+}
+
+#[cfg(unix)]
+fn local_host_label() -> Option<String> {
+    let mut buffer = [0u8; 256];
+    // SAFETY: the buffer is writable for its whole length.
+    if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } != 0 {
+        return None;
+    }
+    let end = buffer.iter().position(|byte| *byte == 0).unwrap_or(buffer.len());
+    let login = std::env::var("USER").ok().or_else(|| std::env::var("LOGNAME").ok());
+    sanitize_host_label(std::str::from_utf8(&buffer[..end]).ok()?, login.as_deref())
+}
+
+#[cfg(not(unix))]
+fn local_host_label() -> Option<String> {
+    None
+}
+
+/// `<base> · <host> · <id6>` (base: `Sonante`, `Sonante Desktop` or `Sonante
+/// Appliance`), `<base> · <id6>` without a host, and plain `<base>` when the
+/// instance id is not a valid identifier. At most 48
+/// characters; the host is shortened first, the id suffix never is.
+pub(crate) fn default_equipment_name(base: &str, host: Option<&str>, instance_id: &str) -> String {
+    if !valid_id(instance_id) {
+        return base.to_owned();
+    }
+    let suffix = &instance_id[..6];
+    let fixed = base.chars().count() + 3 + suffix.chars().count();
+    let host_room = EQUIPMENT_NAME_LIMIT.saturating_sub(fixed + 3);
+    match host.map(|host| host.chars().take(host_room).collect::<String>()).filter(|host| !host.is_empty()) {
+        Some(host) => format!("{base} \u{b7} {host} \u{b7} {suffix}"),
+        None => format!("{base} \u{b7} {suffix}"),
     }
 }
 
@@ -390,8 +462,19 @@ pub(crate) fn public_error(error: &str) -> String {
 struct Pairing {
     code: String,
     until: Instant,
+    /// Wrong codes in this window, all origins together.
     attempts: u8,
+    /// Wrong codes per origin. An origin that reaches `PAIR_ORIGIN_ATTEMPTS`
+    /// is refused for the rest of the window, even with the right code, and
+    /// the others are not affected.
+    origins: BTreeMap<std::net::IpAddr, u8>,
 }
+/// Wrong codes one origin may try per pairing window.
+const PAIR_ORIGIN_ATTEMPTS: u8 = 5;
+/// Wrong codes from all origins together that close the window. Higher than
+/// the per-origin limit, so one host cannot close it alone, but a spread-out
+/// guess still stops (about 20 tries in 1,000,000).
+const PAIR_GLOBAL_ATTEMPTS: u8 = 20;
 #[derive(Clone)]
 struct Remembered {
     id: String,
@@ -424,20 +507,33 @@ impl Auth {
             code: format!("{value:06}"),
             until: Instant::now() + Duration::from_secs(120),
             attempts: 0,
+            origins: BTreeMap::new(),
         });
         Ok(())
     }
-    pub(crate) fn pair(&mut self, code: &str, name: &str) -> Result<String, String> {
+    pub(crate) fn pair(&mut self, code: &str, name: &str, origin: Option<std::net::IpAddr>) -> Result<String, String> {
         let now = Instant::now();
         self.prune(now);
         let pair = self.pair.as_mut().ok_or("pairing_closed")?;
         if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
             return Err("invalid".into());
         }
-        pair.attempts += 1;
+        // Unknown origin (tests, non-network callers) counts as one origin.
+        let origin = origin.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        if pair.origins.get(&origin).copied().unwrap_or(0) >= PAIR_ORIGIN_ATTEMPTS {
+            return Err("pairing_failed".into());
+        }
         let matches = constant(&pair.code, code);
         if !matches {
-            if pair.attempts >= 5 {
+            pair.attempts = pair.attempts.saturating_add(1);
+            if !pair.origins.contains_key(&origin) && pair.origins.len() >= 64 {
+                // Never grow without bound; a flood of origins ends the window.
+                self.pair = None;
+                return Err("pairing_failed".into());
+            }
+            let count = pair.origins.entry(origin).or_insert(0);
+            *count = count.saturating_add(1);
+            if pair.attempts >= PAIR_GLOBAL_ATTEMPTS {
                 self.pair = None;
             }
             return Err("pairing_failed".into());
@@ -686,12 +782,12 @@ impl Shared {
         }
         Ok(())
     }
-    pub(crate) fn pair(&self, code: &str, name: &str) -> Result<String, String> {
+    pub(crate) fn pair(&self, code: &str, name: &str, origin: Option<std::net::IpAddr>) -> Result<String, String> {
         let _serial = self.auth_write.lock().map_err(|_| "busy")?;
         let (token, hash, client, saved) = {
             let mut auth = self.auth.lock().map_err(|_| "busy")?;
             let mut candidate = auth.clone();
-            let result = candidate.pair(code, name);
+            let result = candidate.pair(code, name, origin);
             // Consume the code/attempt even if persistence fails, but never expose
             // a new credential until its private durable write is confirmed.
             auth.pair = candidate.pair.take();
@@ -778,6 +874,13 @@ impl Shared {
     #[cfg(test)]
     pub(crate) fn has_pending_pairing(&self) -> bool {
         self.auth.lock().is_ok_and(|auth| auth.pair.is_some())
+    }
+    /// Opens a pairing window and returns its code, for tests of the HTTP layer.
+    #[cfg(test)]
+    pub(crate) fn test_open_pairing(&self) -> String {
+        let mut auth = self.auth.lock().unwrap();
+        auth.begin().unwrap();
+        auth.pair.as_ref().unwrap().code.clone()
     }
 }
 struct Worker {
@@ -1117,7 +1220,7 @@ impl Auth {
     pub(crate) fn test_token(&mut self) -> String {
         self.begin().unwrap();
         let code = self.pair.as_ref().unwrap().code.clone();
-        self.pair(&code, "Fixture").unwrap()
+        self.pair(&code, "Fixture", None).unwrap()
     }
 }
 #[cfg(test)]
@@ -1211,16 +1314,99 @@ mod tests {
         let code = auth.pair.as_ref().unwrap().code.clone();
         let wrong = if code == "000000" { "999999" } else { "000000" };
         for _ in 0..5 {
-            assert!(auth.pair(wrong, "Fixture").is_err());
+            assert!(auth.pair(wrong, "Fixture", None).is_err());
         }
-        assert!(auth.pair(&code, "Fixture").is_err());
+        assert!(auth.pair(&code, "Fixture", None).is_err());
         auth.begin().unwrap();
         auth.pair.as_mut().unwrap().until = Instant::now() - Duration::from_secs(1);
-        assert!(auth.pair("123456", "Fixture").is_err());
+        assert!(auth.pair("123456", "Fixture", None).is_err());
         let token = auth.test_token();
         assert!(auth.allowed(&token));
-        assert!(auth.pair("123456", "Fixture").is_err());
+        assert!(auth.pair("123456", "Fixture", None).is_err());
         assert!(!auth.clients.contains_key(&token));
+    }
+    fn origin(last: u8) -> Option<std::net::IpAddr> {
+        Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, last)))
+    }
+    fn wrong_code(code: &str) -> &'static str {
+        if code == "000000" { "999999" } else { "000000" }
+    }
+    #[test]
+    fn pairing_failures_of_one_origin_do_not_close_the_window_for_others() {
+        let mut auth = Auth::default();
+        auth.begin().unwrap();
+        let code = auth.pair.as_ref().unwrap().code.clone();
+        for _ in 0..PAIR_ORIGIN_ATTEMPTS {
+            assert_eq!(auth.pair(wrong_code(&code), "Bad", origin(50)).unwrap_err(), "pairing_failed");
+        }
+        // The noisy origin is locked out, even with the right code.
+        assert_eq!(auth.pair(&code, "Bad", origin(50)).unwrap_err(), "pairing_failed");
+        assert!(auth.pair.is_some(), "one origin must not close the window");
+        // Another origin still pairs with the right code.
+        let token = auth.pair(&code, "Phone", origin(51)).unwrap();
+        assert!(auth.allowed(&token));
+        assert!(auth.pair.is_none(), "the code is single use");
+    }
+    #[test]
+    fn pairing_global_limit_is_higher_than_the_origin_limit_and_closes_the_window() {
+        assert!(PAIR_GLOBAL_ATTEMPTS > PAIR_ORIGIN_ATTEMPTS);
+        let mut auth = Auth::default();
+        auth.begin().unwrap();
+        let code = auth.pair.as_ref().unwrap().code.clone();
+        let wrong = wrong_code(&code);
+        // Spread over many origins, each below its own limit.
+        let mut tries = 0u8;
+        'outer: for host in 10u8.. {
+            for _ in 0..PAIR_ORIGIN_ATTEMPTS {
+                if auth.pair.is_none() {
+                    break 'outer;
+                }
+                assert!(auth.pair(wrong, "Guess", origin(host)).is_err());
+                tries += 1;
+            }
+        }
+        assert_eq!(tries, PAIR_GLOBAL_ATTEMPTS);
+        assert!(auth.pair.is_none());
+        assert_eq!(auth.pair(&code, "Late", origin(200)).unwrap_err(), "pairing_closed");
+    }
+    #[test]
+    fn default_name_tells_two_profiles_apart_without_leaking_user_or_paths() {
+        let first = "0123456789abcdef0123456789abcdef";
+        let second = "fedcba9876543210fedcba9876543210";
+        let equipment = Equipment::default();
+        let a = equipment.display_name_for_host(first, Some("salanuc"));
+        let b = equipment.display_name_for_host(second, Some("salanuc"));
+        assert_ne!(a, b, "same computer name, two profiles");
+        assert_eq!(a, "Sonante \u{b7} salanuc \u{b7} 012345");
+        let desktop = Equipment { name: None, mode: Some(InterfaceMode::Desktop) };
+        assert_eq!(desktop.display_name_for_host(first, Some("salanuc")), "Sonante Desktop \u{b7} salanuc \u{b7} 012345");
+        assert_eq!(equipment.display_name_for_host(first, None), "Sonante \u{b7} 012345");
+        assert_eq!(equipment.display_name_for_host("", Some("salanuc")), "Sonante");
+        assert!(a.chars().count() <= 48);
+        let long = default_equipment_name("Sonante", Some(&"h".repeat(100)), first);
+        assert_eq!(long.chars().count(), 48);
+        assert!(long.ends_with("\u{b7} 012345"));
+        for name in [&a, &b, &long] {
+            assert_eq!(normalize_equipment_name(Some(name)).unwrap().as_deref(), Some(name.as_str()));
+        }
+    }
+    #[test]
+    fn a_configured_name_is_never_replaced_by_the_default() {
+        let equipment = Equipment { name: Some("Sala".into()), mode: None };
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(equipment.display_name_for_host(id, Some("salanuc")), "Sala");
+        assert_eq!(equipment.display_name_for_host("", None), "Sala");
+    }
+    #[test]
+    fn host_label_drops_domain_symbols_and_the_login_name() {
+        assert_eq!(sanitize_host_label("sala.local", Some("tiago")).as_deref(), Some("sala"));
+        assert_eq!(sanitize_host_label("  pc de/casa ", None).as_deref(), Some("pcdecasa"));
+        assert_eq!(sanitize_host_label("tiago-notebook", Some("tiago")), None);
+        assert_eq!(sanitize_host_label("TIAGO-PC", Some("tiago")), None);
+        assert_eq!(sanitize_host_label("/home/x", None).as_deref(), Some("homex"));
+        assert_eq!(sanitize_host_label("..", None), None);
+        // Very short logins are not matched (too many false positives).
+        assert_eq!(sanitize_host_label("ab-pc", Some("ab")).as_deref(), Some("ab-pc"));
     }
     #[test]
     fn remote_expiration_revocation_and_device_limits_are_enforced() {
@@ -1231,7 +1417,7 @@ mod tests {
         }
         auth.begin().unwrap();
         let code = auth.pair.as_ref().unwrap().code.clone();
-        assert!(auth.pair(&code, "Ninth").is_err());
+        assert!(auth.pair(&code, "Ninth", None).is_err());
         auth.clients
             .get_mut(&digest(tokens[0].as_bytes()))
             .unwrap()
@@ -1477,7 +1663,7 @@ mod tests {
             auth.begin().unwrap();
             auth.pair.as_ref().unwrap().code.clone()
         };
-        shared.pair(&code, "Firefox on Linux").unwrap()
+        shared.pair(&code, "Firefox on Linux", None).unwrap()
     }
     #[test]
     fn remote_saved_grant_survives_restart_without_storing_bearer_and_revocation_survives_restart()
@@ -1607,7 +1793,7 @@ mod tests {
             auth.begin().unwrap();
             auth.pair.as_ref().unwrap().code.clone()
         };
-        assert!(shared.pair(&code, "Fixture").is_err());
+        assert!(shared.pair(&code, "Fixture", None).is_err());
         assert!(shared.auth.lock().unwrap().clients.is_empty());
     }
     #[test]

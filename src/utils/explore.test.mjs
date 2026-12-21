@@ -603,18 +603,16 @@ test("first_run alone retains the onboarding wizard and its completion route",()
   assert.ok(!wizards[0].attributes.properties.some(p=>["onCancel","onSaveAccepted"].includes(p.name?.getText(appAst))),"first setup cannot be cancelled into the configured app");
   const finish=wizards[0].attributes.properties.find(p=>p.name?.getText(appAst)==="onFinish").initializer.expression.getText(appAst);
   const events=[];const next={first_run:false,local_folders:["/fixture"]};
-  const handler=new Function("setConfig","setInterfaceMode","mainSectionPreference","saveInterfaceMode","sqliteMode","sourceEnabled","setInitialSqliteIndex","t",`${compile("const extracted = " + finish)}; return extracted;`)(
+  const handler=new Function("setConfig","mainSectionPreference","sqliteMode","sourceEnabled","setInitialSqliteIndex","t",`${compile("const extracted = " + finish)}; return extracted;`)(
     v=>events.push(["config",v]),
-    mode=>events.push(["interface",mode]),
     {finishSetup:v=>events.push(["setup",v])},
-    mode=>events.push(["interface-mode",mode]),
     true,
     sourceEnabled,
     snapshot=>events.push(["initial-index",snapshot.roots.map(root=>[root.sourceName,root.status])]),
     key=>key,
   );
   handler(next,"appliance");assert.deepEqual(events,[
-    ["interface-mode","appliance"],["interface","appliance"],["config",next],["setup",next],
+    ["config",next],["setup",next],
     ["initial-index",[["fixture","pending"]]],
   ]);
 });

@@ -29,3 +29,20 @@ export function localAlbumForFavorite(
   const samePath = albums.filter(album => album.folder_path === favorite.path_or_key);
   return samePath.length === 1 ? samePath[0] : null;
 }
+
+/**
+ * Display-only availability of a SQLite-backed Local favorite. The stored
+ * favorite is never modified. A favorite is unavailable only when the catalog
+ * view is fully loaded and has no available album with its exact identity;
+ * until then it keeps the state it was stored with.
+ */
+export function sqliteFavoriteUnavailable(
+  favorite: Pick<FavoriteAlbum, "id" | "source" | "path_or_key">,
+  albums: readonly LocalAlbum[],
+  sqliteBacked: boolean,
+  catalogReady: boolean,
+): boolean {
+  if (!catalogReady) return false;
+  if (!sqliteFavoriteArtworkIdentity(favorite, sqliteBacked)) return false;
+  return localAlbumForFavorite(favorite, albums, sqliteBacked) === null;
+}

@@ -77,7 +77,7 @@ import { ApplianceMiniPlayer, AppliancePlayer } from "./components/appliance/App
 import { ApplianceHome } from "./components/appliance/ApplianceHome";
 import type { HeardAlbum } from "./utils/applianceHome";
 import { ApplianceLibraryToolbar } from "./components/appliance/ApplianceLibraryToolbar";
-import { readInterfaceMode, saveInterfaceMode, type InterfaceMode } from "./utils/interfaceMode";
+import { readStoredInterfaceMode, resolveInterfaceMode, saveInterfaceMode, type InterfaceMode } from "./utils/interfaceMode";
 import { queuePresentationTargets, readApplianceQueueOpen, saveApplianceQueueOpen } from "./utils/applianceQueue";
 import { SourceHeader } from "./components/SourceHeader";
 import { AlbumView } from "./components/AlbumView";
@@ -465,11 +465,27 @@ export function App() {
   const sqliteMode = isSqliteCatalogEnabled();
   const localCatalog = useSyncExternalStore(localAlbumCatalog.subscribe, localAlbumCatalog.getSnapshot);
   const [config, setConfigState] = useState<AppConfig | null>(null);
-  const [interfaceMode, setInterfaceMode] = useState<InterfaceMode>(() => readInterfaceMode());
+  // The browser-side value is read once, only to migrate it into config.json.
+  const [legacyInterfaceMode] = useState(() => readStoredInterfaceMode());
+  const resolvedInterface = useMemo(() => resolveInterfaceMode(config, legacyInterfaceMode), [config, legacyInterfaceMode]);
+  const interfaceMode: InterfaceMode = resolvedInterface.mode;
+  const configLoaded = config !== null;
   useEffect(() => {
+    if (!configLoaded) return;
     void invoke("publish_remote_interface", { mode: interfaceMode })
       .catch(error => logError("remote.interface-publish", error));
-  }, [interfaceMode]);
+  }, [configLoaded, interfaceMode]);
+  useEffect(() => {
+    if (!resolvedInterface.migrate) return;
+    const mode = resolvedInterface.mode;
+    let active = true;
+    void invoke("set_interface_mode", { mode })
+      .then(() => { if (active) setConfigState(previous => previous && !previous.interface_mode ? { ...previous, interface_mode: mode } : previous); })
+      .catch(error => logError("interface-mode.migrate", error));
+    return () => { active = false; };
+  }, [resolvedInterface.migrate, resolvedInterface.mode]);
+  // Mirror for an older app after a downgrade; never read back once config.json has the mode.
+  useEffect(() => { if (config?.interface_mode) saveInterfaceMode(config.interface_mode); }, [config?.interface_mode]);
   useEffect(() => {
     let active = true;
     const subscription = listen("remote-eq-preset-selected", () => {
@@ -481,7 +497,10 @@ export function App() {
       void subscription.then(unlisten => unlisten()).catch(error => logError("audio.health", error));
     };
   }, []);
-  const [showQueue, setShowQueue] = useState(() => interfaceMode === "appliance" && readApplianceQueueOpen());
+  const [showQueue, setShowQueue] = useState(false);
+  useEffect(() => {
+    if (configLoaded) setShowQueue(interfaceMode === "appliance" && readApplianceQueueOpen());
+  }, [configLoaded]); // eslint-disable-line react-hooks/exhaustive-deps
   const [appliancePage, setAppliancePage] = useState<AppliancePage>("home");
   const [screenLayout, setScreenLayout] = useState(readAppliancePlayerView);
   const [screenRequest, setScreenRequest] = useState(0);
@@ -511,9 +530,13 @@ export function App() {
   const [applianceLocalNavigationRevision, setApplianceLocalNavigationRevision] = useState(0);
   const [applianceLocalViewMode, setApplianceLocalViewMode] = useState<LocalBrowserViewMode>("albums");
   const changeInterfaceMode = (mode: InterfaceMode) => {
-    if (mode !== interfaceMode) setShowQueue(mode === "appliance" && readApplianceQueueOpen());
-    saveInterfaceMode(mode);
-    setInterfaceMode(mode);
+    if (mode === interfaceMode) return;
+    void invoke("set_interface_mode", { mode })
+      .then(() => {
+        setShowQueue(mode === "appliance" && readApplianceQueueOpen());
+        setConfigState(previous => previous ? { ...previous, interface_mode: mode } : previous);
+      })
+      .catch(error => logError("interface-mode.change", error));
   };
   useEffect(() => {
     if (interfaceMode === "appliance") saveApplianceQueueOpen(showQueue);
@@ -2699,9 +2722,7 @@ export function App() {
         <WelcomeWizard
           initialConfig={config}
           devices={devices}
-          onFinish={(newConfig, selectedMode) => {
-            saveInterfaceMode(selectedMode);
-            setInterfaceMode(selectedMode);
+          onFinish={(newConfig) => {
             setConfig(newConfig);
             mainSectionPreference.finishSetup(newConfig);
             if (sqliteMode && sourceEnabled(newConfig, "local") && newConfig.local_folders.length > 0) {

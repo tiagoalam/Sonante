@@ -403,3 +403,19 @@ test("the internal ALSA endpoint is retained in technical details only", () => {
   const summaryDetails = source.indexOf('className={`appliance-immersive-facts${analyzerView');
   assert.ok(technicalDetails >= 0 && endpointDetails > technicalDetails && endpointDetails < summaryDetails);
 });
+
+test("source facts are labelled by provenance and never called the original file", async () => {
+  const expected = { en: { plex: "Declared by Plex", local: "Local file header" }, "pt-BR": { plex: "Declarado pelo Plex", local: "Cabeçalho do arquivo local" } };
+  for (const language of ["en", "pt-BR"]) {
+    const { renderWithView, props } = await fixture(language);
+    const facts = provenance => ({ media: props.status.current_media, info: { provenance, codec: "FLAC", compression: "lossless", sample_type: "integer", sample_rate: 96000, bit_depth: 24, dsd_level: null, revision: "fixture" } });
+    const section = html => /data-audio-format="source"[^>]*>(.*?)<\/div>/su.exec(html)?.[1] ?? "";
+    const plex = section(renderWithView("technical", { sourceInfo: facts("plex") }));
+    const local = section(renderWithView("technical", { sourceInfo: facts("local") }));
+    assert.ok(plex.includes(expected[language].plex) && plex.includes("FLAC · 96 kHz / 24 bit"), `${language} plex: ${plex}`);
+    assert.ok(local.includes(expected[language].local) && local.includes("FLAC · 96 kHz / 24 bit"), `${language} local: ${local}`);
+    assert.ok(!local.includes(expected[language].plex), "a local file is never declared by Plex");
+    assert.ok(!plex.includes(expected[language].local), "a Plex fact is never a local file header");
+    for (const text of [plex, local]) assert.doesNotMatch(text, /Original file|Arquivo original/u);
+  }
+});

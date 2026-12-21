@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { localAlbumForFavorite, localAlbumArtworkIdentity, sqliteFavoriteArtworkIdentity } from "./favoriteArtwork.ts";
+import { sqliteFavoriteUnavailable, localAlbumForFavorite, localAlbumArtworkIdentity, sqliteFavoriteArtworkIdentity } from "./favoriteArtwork.ts";
 
 test("SQLite Local favorite resolves by the same album and opaque locator identity as FavoritesView", () => {
   const album = { id: "sqlite:4:album", folder_path: "sqlite-album://4/album", title: "Updated title" };
@@ -28,4 +28,22 @@ test("ambiguous legacy Local path is omitted instead of choosing a different cat
     { id: "two", folder_path: "Music/Blue", title: "Blue" },
   ];
   assert.equal(localAlbumForFavorite(favorites, albums, false), null);
+});
+
+test("a SQLite favorite whose album left the loaded catalog is shown unavailable, and returns when the album does", () => {
+  const album = { id: "sqlite:4:album", folder_path: "sqlite-album://4/album", title: "A" };
+  const favorite = { id: album.id, source: "local", path_or_key: album.folder_path };
+  const stored = JSON.stringify(favorite);
+  assert.equal(sqliteFavoriteUnavailable(favorite, [album], true, true), false);
+  assert.equal(sqliteFavoriteUnavailable(favorite, [], true, true), true);
+  assert.equal(sqliteFavoriteUnavailable(favorite, [album], true, true), false);
+  assert.equal(JSON.stringify(favorite), stored);
+});
+
+test("availability is never inferred before the catalog is ready or for non-SQLite favorites", () => {
+  const favorite = { id: "sqlite:4:album", source: "local", path_or_key: "sqlite-album://4/album" };
+  assert.equal(sqliteFavoriteUnavailable(favorite, [], true, false), false);
+  assert.equal(sqliteFavoriteUnavailable(favorite, [], false, true), false);
+  assert.equal(sqliteFavoriteUnavailable({ id: "p", source: "plex", path_or_key: "k" }, [], true, true), false);
+  assert.equal(sqliteFavoriteUnavailable({ id: "L", source: "local", path_or_key: "Music/Old" }, [], true, true), false);
 });

@@ -1,4 +1,5 @@
 import test from "node:test";
+import * as catalogErrorText from "./catalogErrorText.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
@@ -31,6 +32,8 @@ function loadComponent(artworkSnapshot = { active: false, outcome: "idle", total
       purgeTrash() { assert.fail("source management and artwork checks must not empty trash"); },
     } },
     "../utils/frontendDiagnostics": { logError: assert.fail },
+    "../utils/catalogErrorText": catalogErrorText,
+    "./MigrationBackupsNotice": { MigrationBackupsNotice: () => null },
     "../utils/localArtworkSession": { localArtworkEnrichment: { subscribe: () => () => {}, getSnapshot: () => artworkSnapshot } },
   };
   const js = ts.transpileModule(source, { compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;

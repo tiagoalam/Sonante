@@ -552,3 +552,57 @@ test("horizontal Shared route puts EQ facts in a full-width compact band and kee
   assert.match(css, /@container signal-strip \(max-width:\s*540px\)[\s\S]*?\.np-signal-path \[data-shared-dsp\]\s*\{\s*grid-column:\s*1/);
   assert.match(css, /\.np-signal-dsp\s*\{[^}]*grid-template-columns:\s*minmax\(0,1fr\) auto/);
 });
+
+test("Direct volume names the MPD software gain and never claims Equipment or the DAC level", async () => {
+  const expected = { en: "MPD software gain: 100%", "pt-BR": "Ganho de software do MPD: 100%" };
+  for (const language of ["en", "pt-BR"]) {
+    const i18n = i18next.createInstance();
+    await i18n.init({ lng: language, resources: { [language]: { translation: resource(language) } }, interpolation: { escapeValue: false } });
+    const t = i18n.t.bind(i18n), SignalPath = signalComponent(t);
+    const route = configuredSignalRoute(config);
+    const playback = { ...status, volume: { backend: "direct_equipment", available: true, value: 100, muted: false, writable: false } };
+    const html = renderToStaticMarkup(React.createElement(SignalPath, { route, status: playback, health }));
+    assert.ok(html.includes(expected[language]), `${language}: ${html}`);
+    // The instruction about where to control volume stays; the number is the MPD gain.
+    assert.ok(html.includes(t("player.volumeOnDevice")));
+    assert.doesNotMatch(html, /100% · |DAC volume|Volume no DAC|volumeBackend/u);
+    assert.ok(html.indexOf(expected[language]) > html.indexOf(t("player.volumeOnDevice")));
+    // Unavailable gain shows only the instruction, never a number.
+    const unavailable = renderToStaticMarkup(React.createElement(SignalPath, { route, status: { ...playback, volume: { ...playback.volume, available: false } }, health }));
+    assert.ok(unavailable.includes(t("player.volumeOnDevice")));
+    assert.ok(!unavailable.includes("data-direct-gain"));
+    // The backend labels can no longer pair a percentage with Equipment or the DAC.
+    const backend = resource(language).player;
+    assert.doesNotMatch(`${backend.volumeBackend.direct_equipment}|${backend.volumeBackendCompact.direct_equipment}`, /Equipment|Equipamento|DAC/u);
+  }
+});
+
+test("labels keep the word 'observed' for ALSA samples and never say confirmed, Equipment or original file", () => {
+  const banned = { en: /confirmed output|Equipment\b|Original file/iu, "pt-BR": /sa[ií]da confirmada|transporte de sa[ií]da confirmado|Equipamento\b|Arquivo original/iu };
+  const forbiddenKeys = [
+    ["player", "volumeBackend", "direct_equipment"], ["player", "volumeBackendCompact", "direct_equipment"],
+    ["appliance", "sourceProvenance", "plex"], ["appliance", "sourceProvenance", "local"], ["signalPath", "directGain"], ["signalPath", "observation", "observedTitle"],
+  ];
+  const pick = (object, path) => path.reduce((value, key) => value?.[key], object);
+  for (const language of ["en", "pt-BR"]) {
+    const locale = resource(language);
+    for (const path of forbiddenKeys) {
+      const text = pick(locale, path);
+      assert.equal(typeof text, "string", `${language}:${path.join(".")}`);
+      assert.doesNotMatch(text, banned[language], `${language}:${path.join(".")}`);
+    }
+  }
+  assert.equal(resource("en").appliance.originalFormat, undefined);
+  assert.equal(resource("pt-BR").appliance.originalFormat, undefined);
+  assert.equal(resource("en").signalPath.directGain, "MPD software gain: {{value}}%");
+  assert.equal(resource("pt-BR").signalPath.directGain, "Ganho de software do MPD: {{value}}%");
+  const app = readFileSync(new URL("../../src-tauri/remote-web-ui/src/App.tsx", import.meta.url), "utf8");
+  assert.match(app, /outputTransport: "Observed output transport"/u);
+  assert.match(app, /outputTransport: "Transporte de saída observado"/u);
+  assert.match(app, /observedOutput: "Observed ALSA output"/u);
+  assert.match(app, /observedOutput: "Saída ALSA observada"/u);
+  assert.doesNotMatch(app, /Confirmed output|Saída confirmada|Transporte de saída confirmado|confirmedOutput/u);
+  // The same words as the Desktop's own observation title.
+  assert.equal(resource("en").signalPath.observation.observedTitle, "Observed ALSA output");
+  assert.equal(resource("pt-BR").signalPath.observation.observedTitle, "Saída ALSA observada");
+});

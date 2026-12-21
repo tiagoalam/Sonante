@@ -15,7 +15,7 @@ VERSION = runtime.VERSION
 # Versions whose ARM64 DEB must declare the system libpipewire, because the MPD
 # engines link libpipewire-0.3.so.0 and no private copy is shipped. Earlier
 # versions shipped a private copy and keep their reviewed dependency lines.
-ARM64_SYSTEM_PIPEWIRE = {'0.8.6': 'libpipewire-0.3-0t64'}
+ARM64_SYSTEM_PIPEWIRE = {'0.8.6': 'libpipewire-0.3-0t64', '0.8.7': 'libpipewire-0.3-0t64'}
 TARGETS = {
     'deb-amd64': ('x86_64', 'linux'),
     'rpm-x86_64': ('x86_64', 'fedora'),

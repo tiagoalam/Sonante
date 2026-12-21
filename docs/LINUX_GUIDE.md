@@ -40,7 +40,7 @@ To inspect it first, download `install.sh` separately and review it before runni
 
 Use `bash install.sh --dry-run` to check compatibility and package integrity without requesting administrator privileges or changing the system. SHA-256 detects file mismatch; it is not an independent cryptographic signature.
 
-The installer supports Ubuntu 22.04 or newer and Linux Mint on Ubuntu 22.04 or 24.04 bases on x86_64, Debian 13 on ARM64, Arch Linux/Manjaro/CachyOS on x86_64, and Fedora 43 or 44 on x86_64. It rejects other distributions and architectures. [Fedora 43 reached end of maintenance on December 2, 2026](https://discussion.fedoraproject.org/t/fedora-linux-43-has-reached-end-of-life/210034); upgrade to a maintained Fedora release when possible. For a manual installation, download the matching package and `SHA256SUMS.txt` from the [latest stable release](https://github.com/tiagoalam/Sonante/releases/latest), verify with `sha256sum -c SHA256SUMS.txt`, then install with APT, Pacman, or DNF as appropriate. The release page retains direct downloads and current filenames.
+The installer supports Ubuntu 22.04 or newer and Linux Mint on Ubuntu 22.04 or 24.04 bases on x86_64, Debian 13 on x86_64 and ARM64, Arch Linux/Manjaro/CachyOS on x86_64, and Fedora 43 or 44 on x86_64. It rejects other distributions and architectures. [Fedora 43 reached end of maintenance on December 2, 2026](https://discussion.fedoraproject.org/t/fedora-linux-43-has-reached-end-of-life/210034); upgrade to a maintained Fedora release when possible. For a manual installation, download the matching package and `SHA256SUMS.txt` from the [latest stable release](https://github.com/tiagoalam/Sonante/releases/latest), verify with `sha256sum -c SHA256SUMS.txt`, then install with APT, Pacman, or DNF as appropriate. The release page retains direct downloads and current filenames.
 
 These are compatibility targets, not a promise that every derivative or device has been tested. Automated package installation/runtime checks and physical hardware homologation are separate evidence; the [0.8.5 public build and package provenance](releases/0.8.5/BUILD-PROVENANCE.md) describes the scope of the automated checks.
 
@@ -50,7 +50,7 @@ Sonante Remote advertises itself using an embedded mDNS/DNS-SD implementation wh
 
 Sonante 0.8.5 offers Direct, Shared and Equalizer. The Equalizer converts native DSD input to PCM for processing. The optional Remote controls the player over a trusted local network while audio stays on the Sonante device. See the [changelog](../CHANGELOG.md).
 
-Close Sonante before upgrading, and install with your distribution's package manager. Packages contain their pinned audio runtimes and do not enable a system MPD service. Corresponding runtime source sidecars accompany the packages; they are not installed into `/usr`.
+Close Sonante before upgrading, and install with your distribution's package manager. Packages contain their pinned audio runtimes and do not enable a system MPD service. Corresponding runtime source sidecars accompany the packages; they are not installed into `/usr`. Sonante 0.8.7 upgrades the library database on first start and keeps a full copy next to it; the [0.8.7 release notes](releases/0.8.7/README.md#going-back-to-086) explain how to go back to 0.8.6.
 
 The DEB, Arch and Fedora packages use target-specific runtime profiles. Use the complete release assets rather than ordinary Tauri bundles.
 
@@ -236,7 +236,7 @@ cargo check --manifest-path src-tauri/Cargo.toml --locked
 python3 -m unittest discover -s tests -p '*packaging_test.py'
 ```
 
-The 0.8.6 package set contains DEB ARM64, DEB amd64, Arch x86_64 and Fedora/RPM x86_64 installers. Each target has an admitted source receipt, package record and independent installation check. These automated checks do not replace physical testing across devices and distributions. See [0.8.5 release provenance](releases/0.8.5/BUILD-PROVENANCE.md) and [complete-package assembly](../packaging/COMPLETE_PACKAGES.md). AppImage is not provided.
+The 0.8.7 package set contains DEB ARM64, DEB amd64, Arch x86_64 and Fedora/RPM x86_64 installers. Each target has an admitted source receipt, package record and independent installation check. These automated checks do not replace physical testing across devices and distributions. See [0.8.5 release provenance](releases/0.8.5/BUILD-PROVENANCE.md) and [complete-package assembly](../packaging/COMPLETE_PACKAGES.md). AppImage is not provided.
 
 ## Project status and scope
 

@@ -19,6 +19,10 @@ mod cue;
 mod sacd;
 mod sacd_index;
 mod sacd_backend;
+#[cfg(test)]
+mod panic_measurement;
+#[cfg(test)]
+mod panic_measurement_formats;
 pub mod collections;
 
 pub use metadata::{AttemptStatus as MetadataStatus, Values as TrackMetadataValues};
@@ -43,7 +47,8 @@ const SCHEMA_V10_VERSION: i64 = 10;
 const SCHEMA_V11_VERSION: i64 = 11;
 const SCHEMA_V12_VERSION: i64 = 12;
 const SCHEMA_V13_VERSION: i64 = 13;
-const CURRENT_SCHEMA_VERSION: i64 = 14;
+const SCHEMA_V14_VERSION: i64 = 14;
+const CURRENT_SCHEMA_VERSION: i64 = 15;
 const TRASH_SCHEMA: &str = "CREATE TABLE trash_origins(
     source_id INTEGER PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
     identity TEXT NOT NULL
@@ -54,6 +59,23 @@ const AVAILABILITY_SCHEMA: &str = "CREATE TABLE unavailable_files(
     relative_path BLOB NOT NULL,
     PRIMARY KEY(source_id, relative_path)
 );";
+/// Observations of physical files (schema 15). Deliberately has no foreign key
+/// to `tracks`: an observation of a file that has since disappeared must
+/// survive the removal of its track row so a later release can compare it
+/// with newly seen files. It is removed only with its source. Nothing writes
+/// or reads this table yet.
+const FILE_OBSERVATIONS_SCHEMA: &str = "CREATE TABLE file_observations(\
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,\
+    relative_path BLOB NOT NULL CHECK(typeof(relative_path)='blob' AND length(relative_path)>0),\
+    occurrence_id BLOB NOT NULL CHECK(typeof(occurrence_id)='blob' AND length(occurrence_id)=16),\
+    device BLOB NOT NULL CHECK(typeof(device)='blob' AND length(device)=8),\
+    inode BLOB NOT NULL CHECK(typeof(inode)='blob' AND length(inode)=8),\
+    size INTEGER NOT NULL CHECK(size >= 0), mtime_ns INTEGER NOT NULL,\
+    birth_time_ns INTEGER CHECK(birth_time_ns IS NULL OR birth_time_ns >= 0),\
+    generation INTEGER NOT NULL CHECK(generation >= 1),\
+    flags INTEGER NOT NULL DEFAULT 0 CHECK(flags >= 0),\
+    PRIMARY KEY(source_id, relative_path));\
+    CREATE UNIQUE INDEX file_observations_occurrence ON file_observations(occurrence_id);";
 const CATALOG_IDENTITY_SCHEMA: &str = "CREATE TABLE catalog_identity(\
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),\
     identity_version INTEGER NOT NULL CHECK(identity_version=1),\
@@ -341,6 +363,11 @@ pub struct Metrics {
     pub extraction_failures: usize,
     pub parsing_duration_us: u128,
     pub metadata_records_written: usize,
+    /// Rows of `file_observations` inserted or changed by this scan.
+    pub observations_written: usize,
+    /// Set when recording observations failed. The scan itself still
+    /// completed; the text starts with a stable code.
+    pub observation_failure: Option<String>,
     pub duration_us: u128,
 }
 
@@ -445,7 +472,22 @@ impl Db {
         connection
             .execute_batch("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;")
             .map_err(|error| format!("sqlite connection pragmas: {error}"))?;
+        let mut migration_lock = None;
+        if schema_version(&connection)? < CURRENT_SCHEMA_VERSION {
+            // Only one opener at a time may back up and migrate: `VACUUM INTO`
+            // copies a consistent snapshot only while no other connection
+            // changes the schema, so the copy and the migration share one lock.
+            migration_lock = Some(MigrationLock::acquire(path)?);
+            // The version that decides is the one read after the lock is held.
+            let existing_version = schema_version(&connection)?;
+            if existing_version > 0 && existing_version < CURRENT_SCHEMA_VERSION {
+                // Mandatory: no migration runs without a verified copy of the
+                // catalog taken first. If the copy cannot be made, nothing changes.
+                backup_before_migration(&connection, path, existing_version)?;
+            }
+        }
         ensure_schema(&mut connection)?;
+        drop(migration_lock);
         connection
             .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(|error| format!("sqlite persistent pragmas: {error}"))?;
@@ -516,14 +558,137 @@ fn validate_sacd_schema(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Refuses a catalog written by a newer Sonante. The text is shown to users:
+/// it says what happened, that nothing was changed, and what to do.
+fn refuse_future_schema(version: i64, supported: i64) -> Result<()> {
+    if version > supported {
+        return Err(format!(
+            "unsupported future catalog schema version {version}: this music catalog was saved by a newer version of Sonante \
+             (this version understands catalog schema up to {supported}). Your catalog was not changed. Update Sonante to open it."
+        ));
+    }
+    Ok(())
+}
+
+/// Copies the catalog with `VACUUM INTO` (a consistent snapshot that includes
+/// WAL content) next to the database, verifies the copy, and only then lets
+/// the migration continue. The backup never includes music files.
+fn backup_before_migration(connection: &Connection, path: &Path, version: i64) -> Result<PathBuf> {
+    backup_before_migration_with_space(connection, path, version, &available_space)
+}
+
+/// Exclusive lock on `<database>.migration.lock`, held while a catalog is
+/// backed up and migrated. It is released when dropped or when the process ends.
+struct MigrationLock(#[allow(dead_code)] std::fs::File);
+
+impl MigrationLock {
+    fn acquire(database: &Path) -> Result<Self> {
+        let mut name = database.as_os_str().to_os_string();
+        name.push(".migration.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(PathBuf::from(name))
+            .map_err(|error| format!("catalog migration lock: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: the descriptor is valid for the lifetime of `file`.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                return Err(format!("catalog migration lock: {}", std::io::Error::last_os_error()));
+            }
+        }
+        Ok(Self(file))
+    }
+}
+
+/// Bytes a backup needs: the database and its write-ahead log, plus a margin.
+fn backup_space_needed(path: &Path) -> u64 {
+    let size = |suffix: &str| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        std::fs::metadata(PathBuf::from(name)).map(|meta| meta.len()).unwrap_or(0)
+    };
+    let used = size("") + size("-wal");
+    used + (used / 10).max(16 * 1024 * 1024)
+}
+
+fn available_space(directory: &Path) -> Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(directory.as_os_str().as_bytes())
+            .map_err(|_| "catalog backup: directory path contains a NUL byte".to_owned())?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_path` is NUL-terminated and `stat` is a valid out pointer.
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+            return Err(format!("catalog backup: cannot read free space: {}", std::io::Error::last_os_error()));
+        }
+        Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = directory;
+        Ok(u64::MAX)
+    }
+}
+
+fn backup_before_migration_with_space(
+    connection: &Connection,
+    path: &Path,
+    version: i64,
+    available: &dyn Fn(&Path) -> Result<u64>,
+) -> Result<PathBuf> {
+    let directory = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let needed = backup_space_needed(path);
+    let free = available(directory)
+        .map_err(|error| format!("{error}; the catalog was not changed"))?;
+    if free < needed {
+        let mib = |bytes: u64| bytes.div_ceil(1024 * 1024);
+        return Err(format!(
+            "not enough free disk space to back up the music catalog before updating it: {} MiB are needed in the catalog folder and {} MiB are free. \
+             Free at least {} MiB there and open Sonante again. Your catalog was not changed.",
+            mib(needed), mib(free), mib(needed - free)
+        ));
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| format!("catalog backup clock: {error}"))?
+        .as_nanos();
+    let mut name = path
+        .file_name()
+        .ok_or_else(|| "catalog backup: database path has no file name".to_owned())?
+        .to_os_string();
+    name.push(format!(".pre-migration-v{version}-{stamp}.bak"));
+    let backup = path.with_file_name(name);
+    let backup_text = backup
+        .to_str()
+        .ok_or_else(|| "catalog backup: path is not valid UTF-8".to_owned())?;
+    connection
+        .execute("VACUUM INTO ?1", [backup_text])
+        .map_err(|error| format!("catalog backup before migration failed; the catalog was not changed: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("catalog backup permissions: {error}"))?;
+    }
+    let verify = Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("catalog backup could not be reopened; the catalog was not changed: {error}"))?;
+    let check: String = verify
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|error| format!("catalog backup check: {error}"))?;
+    if check != "ok" || schema_version(&verify)? != version {
+        return Err("catalog backup did not verify; the catalog was not changed".into());
+    }
+    Ok(backup)
+}
+
 fn ensure_schema(connection: &mut Connection) -> Result<()> {
     let mut version = schema_version(connection)?;
 
-    if version > CURRENT_SCHEMA_VERSION {
-        return Err(format!(
-            "unsupported future catalog schema version {version}; current version is {CURRENT_SCHEMA_VERSION}"
-        ));
-    }
+    refuse_future_schema(version, CURRENT_SCHEMA_VERSION)?;
 
     if version > 0 && version < SCHEMA_V7_VERSION && has_cue_schema_objects(connection)? {
         return Err("catalog contains CUE schema objects before schema version 7".into());
@@ -631,6 +796,11 @@ fn ensure_schema(connection: &mut Connection) -> Result<()> {
 
     if version == SCHEMA_V13_VERSION {
         migrate_v13_to_v14(connection)?;
+        version = SCHEMA_V14_VERSION;
+    }
+
+    if version == SCHEMA_V14_VERSION {
+        migrate_v14_to_v15(connection)?;
         version = CURRENT_SCHEMA_VERSION;
     }
 
@@ -689,7 +859,8 @@ fn initialize_current_schema(connection: &mut Connection) -> Result<()> {
         transaction.execute_batch(collections::EVIDENCE_SCHEMA).map_err(|e| e.to_string())?;
         collections::validate_evidence_schema(transaction)?;
         validate_sacd_schema(transaction)?;
-        create_catalog_identity(transaction)
+        create_catalog_identity(transaction)?;
+        create_file_observations_table(transaction)
     })
     .map_err(|error| format!("sqlite schema initialization: {error}"))
     .and_then(|()| validate_current_schema(connection))
@@ -716,7 +887,7 @@ fn migrate_v13_to_v14_with_hook<F>(connection: &mut Connection, after_identity: 
 where
     F: FnOnce(&Transaction<'_>) -> Result<()>,
 {
-    apply_schema_change(connection, CURRENT_SCHEMA_VERSION, |transaction| {
+    apply_schema_change(connection, SCHEMA_V14_VERSION, |transaction| {
         match schema_version(transaction)? {
             SCHEMA_V13_VERSION => {
                 validate_schema_v13(transaction)?;
@@ -724,13 +895,86 @@ where
                 after_identity(transaction)?;
                 validate_catalog_identity(transaction).map(|_| ())
             }
-            CURRENT_SCHEMA_VERSION => validate_current_schema(transaction),
+            // A concurrent opener may already have finished 14 and even 15.
+            version if version >= SCHEMA_V14_VERSION && version <= CURRENT_SCHEMA_VERSION => {
+                validate_current_schema(transaction)
+            }
             version => Err(format!(
                 "catalog changed during v13-to-v14 migration to unexpected schema version {version}"
             )),
         }
     })
     .map_err(|error| format!("catalog v13 to v14 migration failed: {error}"))
+}
+
+fn migrate_v14_to_v15(connection: &mut Connection) -> Result<()> {
+    migrate_v14_to_v15_with_hook(connection, |_| Ok(()))
+}
+
+#[cfg(test)]
+fn migrate_v14_to_v15_failing(connection: &mut Connection) -> Result<()> {
+    migrate_v14_to_v15_with_hook(connection, |_| Err("injected v14-to-v15 migration failure".into()))
+}
+
+fn migrate_v14_to_v15_with_hook<F>(connection: &mut Connection, after_create: F) -> Result<()>
+where
+    F: FnOnce(&Transaction<'_>) -> Result<()>,
+{
+    apply_schema_change(connection, CURRENT_SCHEMA_VERSION, |transaction| {
+        match schema_version(transaction)? {
+            SCHEMA_V14_VERSION => {
+                validate_current_schema(transaction)?;
+                create_file_observations_table(transaction)?;
+                after_create(transaction)
+            }
+            CURRENT_SCHEMA_VERSION => validate_current_schema(transaction),
+            version => Err(format!(
+                "catalog changed during v14-to-v15 migration to unexpected schema version {version}"
+            )),
+        }
+    })
+    .map_err(|error| format!("catalog v14 to v15 migration failed: {error}"))
+}
+
+fn create_file_observations_table(connection: &Connection) -> Result<()> {
+    connection
+        .execute_batch(FILE_OBSERVATIONS_SCHEMA)
+        .map_err(|error| format!("create file observations table: {error}"))?;
+    validate_file_observations(connection)
+}
+
+fn validate_file_observations(connection: &Connection) -> Result<()> {
+    validate_table_columns(
+        connection,
+        "file_observations",
+        &[
+            ("source_id", "INTEGER", 1, 1),
+            ("relative_path", "BLOB", 1, 2),
+            ("occurrence_id", "BLOB", 1, 0),
+            ("device", "BLOB", 1, 0),
+            ("inode", "BLOB", 1, 0),
+            ("size", "INTEGER", 1, 0),
+            ("mtime_ns", "INTEGER", 1, 0),
+            ("birth_time_ns", "INTEGER", 0, 0),
+            ("generation", "INTEGER", 1, 0),
+            ("flags", "INTEGER", 1, 0),
+        ],
+    )?;
+    let sql = normalize_schema_sql(&schema_table_sql(connection, "file_observations")?);
+    for required in [
+        "referencessources(id)ondeletecascade",
+        "check(typeof(occurrence_id)='blob'andlength(occurrence_id)=16)",
+        "check(typeof(device)='blob'andlength(device)=8)",
+        "check(typeof(inode)='blob'andlength(inode)=8)",
+    ] {
+        if !sql.contains(required) {
+            return Err("file observations table is missing required constraints".into());
+        }
+    }
+    if sql.contains("referencestracks") {
+        return Err("file observations must not reference tracks".into());
+    }
+    Ok(())
 }
 
 fn create_catalog_identity_table(connection: &Connection) -> Result<()> {
@@ -1189,9 +1433,14 @@ where
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| format!("begin schema transaction: {error}"))?;
     change(&transaction)?;
-    transaction
-        .pragma_update(None, "user_version", target_version)
-        .map_err(|error| format!("write schema version: {error}"))?;
+    // The stamp only moves forward. A migration that waited for the write lock
+    // may find that another opener already finished later steps; its arm then
+    // only validates, and must not lower the version those steps wrote.
+    if schema_version(&transaction)? < target_version {
+        transaction
+            .pragma_update(None, "user_version", target_version)
+            .map_err(|error| format!("write schema version: {error}"))?;
+    }
     transaction
         .commit()
         .map_err(|error| format!("commit schema transaction: {error}"))
@@ -1340,13 +1589,18 @@ fn validate_schema_base(
         );
     }
     let version = schema_version(connection)?;
-    if version == SCHEMA_V13_VERSION || version == CURRENT_SCHEMA_VERSION {
+    if version >= SCHEMA_V13_VERSION {
         expected_objects.push(("table".into(), "trash_origins".into()));
         validate_table_columns(connection, "trash_origins", &[
             ("source_id", "INTEGER", 0, 1), ("identity", "TEXT", 1, 0),
         ])?;
     }
-    if version == CURRENT_SCHEMA_VERSION {
+    if version >= CURRENT_SCHEMA_VERSION {
+        validate_file_observations(connection)?;
+        expected_objects.push(("table".into(), "file_observations".into()));
+        expected_objects.push(("index".into(), "file_observations_occurrence".into()));
+    }
+    if version >= SCHEMA_V14_VERSION {
         expected_objects.push(("table".into(), "catalog_identity".into()));
         validate_table_columns(connection, "catalog_identity", &[
             ("singleton", "INTEGER", 0, 1),
@@ -1919,6 +2173,141 @@ fn query(connection: &Connection, sql: &str, args: &[Value]) -> Result<Vec<Vec<V
         .map_err(|error| format!("sqlite query: {error}"))
 }
 
+/// `file_observations.flags` bit 0: the file was present in the latest scan
+/// that recorded observations. Cleared when a later scan no longer sees it;
+/// the row itself is kept.
+const OBSERVATION_SEEN: i64 = 1;
+const OBSERVATION_FAILURE_CODE: &str = "FILE_OBSERVATIONS_WRITE_FAILED";
+
+struct ObservationOutcome {
+    written: usize,
+    failure: Option<String>,
+}
+
+/// Test-only switch used to time scans without observations. It does not
+/// exist in production builds.
+#[cfg(test)]
+static OBSERVATIONS_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn observations_enabled() -> bool {
+    #[cfg(test)]
+    {
+        !OBSERVATIONS_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+/// What a scan asks `write_file_observations` to record.
+enum ObservationWrite<'a> {
+    /// New, modified, renamed or returned files, plus files that vanished.
+    /// Cost is proportional to the number of changes, not to the library.
+    Changes { files: Vec<&'a DiskFile>, vanished: Vec<&'a Path> },
+    /// Every audio file, inserting only the rows that are missing. Used for
+    /// a new source and for the one-time fill after the schema 15 migration.
+    Fill { files: &'a [DiskFile] },
+}
+
+/// Records what the scan already learned about each audio file (device,
+/// inode, size, mtime come from the `stat` the walk performed; no syscall is
+/// added and birth time stays NULL). Runs in the scan's own transaction, in a
+/// savepoint: a failure rolls back only the observations, is reported loudly
+/// and never stops the indexing. Nothing reads the table yet.
+fn write_file_observations(
+    tx: &Tx<'_>,
+    source_id: i64,
+    generation: i64,
+    work: ObservationWrite<'_>,
+) -> ObservationOutcome {
+    if !observations_enabled() {
+        return ObservationOutcome { written: 0, failure: None };
+    }
+    let connection: &Connection = &tx.transaction;
+    let result = (|| -> Result<usize> {
+        connection.execute_batch("SAVEPOINT file_observations_write").map_err(|e| e.to_string())?;
+        let write = || -> Result<usize> {
+            let mut written = 0usize;
+            match &work {
+                ObservationWrite::Changes { files, vanished } => {
+                    let mut upsert = connection
+                        .prepare(
+                            "INSERT INTO file_observations(source_id,relative_path,occurrence_id,device,inode,size,mtime_ns,birth_time_ns,generation,flags) \
+                             VALUES(?1,?2,randomblob(16),?3,?4,?5,?6,NULL,?7,?8) \
+                             ON CONFLICT(source_id,relative_path) DO UPDATE SET \
+                             occurrence_id=CASE WHEN device=excluded.device AND inode=excluded.inode THEN occurrence_id ELSE excluded.occurrence_id END, \
+                             device=excluded.device, inode=excluded.inode, size=excluded.size, mtime_ns=excluded.mtime_ns, \
+                             generation=excluded.generation, flags=flags|?8",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    for file in files {
+                        let path = path_codec::encode_relative(&file.relative)?;
+                        upsert
+                            .execute(rusqlite::params![
+                                source_id, path, file.device.to_be_bytes().to_vec(), file.inode.to_be_bytes().to_vec(),
+                                file.size, file.mtime_ns, generation, OBSERVATION_SEEN
+                            ])
+                            .map_err(|e| e.to_string())?;
+                        written += 1;
+                    }
+                    let mut clear = connection
+                        .prepare("UPDATE file_observations SET flags=flags&~?3, generation=?4 WHERE source_id=?1 AND relative_path=?2 AND flags&?3<>0")
+                        .map_err(|e| e.to_string())?;
+                    for path in vanished {
+                        written += clear
+                            .execute(rusqlite::params![source_id, path_codec::encode_relative(path)?, OBSERVATION_SEEN, generation])
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                ObservationWrite::Fill { files } => {
+                    let mut insert = connection
+                        .prepare(
+                            "INSERT OR IGNORE INTO file_observations(source_id,relative_path,occurrence_id,device,inode,size,mtime_ns,birth_time_ns,generation,flags) \
+                             VALUES(?1,?2,randomblob(16),?3,?4,?5,?6,NULL,?7,?8)",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    for file in *files {
+                        written += insert
+                            .execute(rusqlite::params![
+                                source_id, path_codec::encode_relative(&file.relative)?,
+                                file.device.to_be_bytes().to_vec(), file.inode.to_be_bytes().to_vec(),
+                                file.size, file.mtime_ns, generation, OBSERVATION_SEEN
+                            ])
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            Ok(written)
+        };
+        match write() {
+            Ok(written) => {
+                connection.execute_batch("RELEASE file_observations_write").map_err(|e| e.to_string())?;
+                Ok(written)
+            }
+            Err(error) => {
+                let _ = connection.execute_batch("ROLLBACK TO file_observations_write; RELEASE file_observations_write");
+                Err(error)
+            }
+        }
+    })();
+    match result {
+        Ok(written) => ObservationOutcome { written, failure: None },
+        Err(error) => {
+            let message = format!("{OBSERVATION_FAILURE_CODE}: {error}");
+            eprintln!("[sonante-sqlite-catalog] source {source_id}: {message}; indexing continued without recording file observations");
+            ObservationOutcome { written: 0, failure: Some(message) }
+        }
+    }
+}
+
+/// True when the source has no observation rows at all.
+fn has_no_observations(connection: &Connection, source_id: i64) -> bool {
+    connection
+        .query_row("SELECT NOT EXISTS(SELECT 1 FROM file_observations WHERE source_id=?1)", [source_id], |row| row.get(0))
+        .unwrap_or(false)
+}
+
 struct Tx<'a> {
     transaction: Transaction<'a>,
 }
@@ -2068,20 +2457,26 @@ fn canonical_dir(p: &Path) -> Result<PathBuf> {
     }
     Ok(c)
 }
+/// Stable, short refusal text for a source that overlaps an existing one:
+/// the code and the existing source's display name, never the path bytes.
+/// The user interface recognises the code and shows its own translated text.
+pub const SOURCE_OVERLAP_CODE: &str = "SQLITE_SOURCE_OVERLAP";
+
+fn overlap_error(display_name: &str) -> String {
+    let name: String = display_name.chars().filter(|c| !c.is_control()).take(60).collect();
+    format!("{SOURCE_OVERLAP_CODE}: {}", name.trim())
+}
+
 fn validate_non_overlap(connection: &Connection, path: &Path) -> Result<()> {
-    let candidate = path_codec::encode_root(path)?;
-    let format = path_codec::native_format()?;
     for row in query(
         connection,
-        "SELECT path_format,canonical_path FROM sources",
+        "SELECT path_format,canonical_path,display_name FROM sources",
         &[],
     )? {
         let existing_format = int(&row, 0);
         let existing = path_codec::decode_root(existing_format, &blob(&row, 1))?;
         if existing == path || existing.starts_with(path) || path.starts_with(&existing) {
-            return Err(format!(
-                "overlapping source roots are not supported: {candidate:02x?} (format {format})"
-            ));
+            return Err(overlap_error(&text(&row, 2)));
         }
     }
     Ok(())
@@ -3539,6 +3934,9 @@ pub struct SourceLibraryView {
     source_id: i64,
     generation: i64,
     source_root: PathBuf,
+    /// Device of the source root when this view was built; a later difference
+    /// means something else is mounted there.
+    root_device: Option<u64>,
     unavailable: BTreeSet<PathBuf>,
     tracks: Vec<AlbumTrack>,
     albums: Vec<Album>,
@@ -3642,6 +4040,33 @@ impl SourceLibraryView {
             track.track.mtime_ns,
         )
         .map(Some)
+    }
+
+    /// True when the source root itself cannot vouch for its files: it is gone,
+    /// is not a directory, is an empty directory (an unmounted disk leaves its
+    /// empty mount point behind) or sits on another device than when this view
+    /// was built. A source in that state looks disconnected, never "moved".
+    pub fn source_root_unavailable(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(root) = std::fs::metadata(&self.source_root) else { return true; };
+        if !root.is_dir() || self.root_device.is_some_and(|device| device != root.dev()) {
+            return true;
+        }
+        std::fs::read_dir(&self.source_root).map_or(true, |mut entries| entries.next().is_none())
+    }
+
+    /// True only when the indexed file (or a parent directory) no longer exists
+    /// below an available source root. A file that is present but changed,
+    /// unreadable or replaced is not "missing", and neither is any file of a
+    /// source whose root is unavailable (see `source_root_unavailable`); this is
+    /// used to classify a failed playback start and never authorizes any
+    /// filesystem change.
+    pub fn track_file_missing(&self, relative_path: &Path) -> bool {
+        !self.source_root_unavailable()
+            && matches!(
+                std::fs::symlink_metadata(self.source_root.join(relative_path)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
     }
 
     /// Open a current physical catalog track as a retained descriptor. This
@@ -4285,6 +4710,7 @@ impl Catalog {
         }
         replace_cue_catalog(&tx, id, &cue_work)?;
         sacd::replace_catalog(&tx, id, &sacd_work)?;
+        let observations = write_file_observations(&tx, id, generation, ObservationWrite::Fill { files: &scanned.files });
         let has_catalog_files = !scanned.files.is_empty() || !scanned.cue_files.is_empty() || !scanned.sacd_files.is_empty();
         if let Some(identity) = trash_origin.filter(|identity| has_catalog_files
             && scanner::trash_origin(&root).as_ref() == Ok(identity)) {
@@ -4319,6 +4745,8 @@ impl Catalog {
                     files_examined: scanned.files_examined,
                     files_new: scanned.files.len(),
                     records_written: scanned.files.len() + 1,
+                    observations_written: observations.written,
+                    observation_failure: observations.failure,
                     duration_us: started.elapsed().as_micros(),
                     ..metadata_work.metrics
                 },
@@ -4833,6 +5261,20 @@ impl Catalog {
             let tx = Tx::begin(&mut self.db)?;
             validate_observed_generation(&tx.transaction, id, source.generation)?;
             validate_tag_edit_pending(&tx.transaction, id, reconcile_pending)?;
+            // Nothing changed, so observations are only filled in when some are
+            // missing (the first scan after the schema 15 migration), at the
+            // unchanged source generation.
+            let mut observations = ObservationOutcome { written: 0, failure: None };
+            let seen: i64 = if !observations_enabled() { scanned.files.len() as i64 } else { tx.transaction
+                .query_row(
+                    "SELECT count(*) FROM file_observations WHERE source_id=?1 AND flags&?2<>0",
+                    rusqlite::params![id, OBSERVATION_SEEN],
+                    |row| row.get(0),
+                )
+                .unwrap_or(-1) };
+            if seen != scanned.files.len() as i64 {
+                observations = write_file_observations(&tx, id, source.generation, ObservationWrite::Fill { files: &scanned.files });
+            }
             tx.execute(
                 "UPDATE sources SET last_checked_ns=? WHERE id=? AND generation=?",
                 &[val_i(now_ns()), val_i(id), val_i(source.generation)],
@@ -4856,6 +5298,8 @@ impl Catalog {
                     files_examined: scanned.files_examined,
                     files_unchanged: unchanged,
                     records_written: 1,
+                    observations_written: observations.written,
+                    observation_failure: observations.failure,
                     duration_us: started.elapsed().as_micros(),
                     ..Metrics::default()
                 },
@@ -4897,6 +5341,20 @@ impl Catalog {
         }
         replace_cue_catalog(&tx, id, &cue_work)?;
         sacd::replace_catalog(&tx, id, &sacd_work)?;
+        // Only what this scan found different. A source with no observations
+        // yet (first scan after the schema 15 migration) is filled completely.
+        let observations = write_file_observations(&tx, id, generation, if has_no_observations(&tx.transaction, id) {
+            ObservationWrite::Fill { files: &scanned.files }
+        } else {
+            let returned: BTreeSet<_> = previously_unavailable.difference(&unavailable).collect();
+            ObservationWrite::Changes {
+                files: scanned.files.iter().filter(|f| {
+                    force || returned.contains(&f.relative) || old.get(&f.relative)
+                        .map_or(true, |previous| previous.size != f.size || previous.mtime_ns != f.mtime_ns)
+                }).collect(),
+                vanished: unavailable.difference(&previously_unavailable).map(PathBuf::as_path).collect(),
+            }
+        });
         for path in unavailable.difference(&previously_unavailable) {
             tx.execute("INSERT INTO unavailable_files(source_id,relative_path) VALUES(?,?)",
                 &[val_i(id), val_b(path_codec::encode_relative(path)?)])?;
@@ -4957,6 +5415,8 @@ impl Catalog {
                 files_modified: modified,
                 files_unchanged: unchanged,
                 records_written: writes + unavailable.symmetric_difference(&previously_unavailable).count() + 1,
+                observations_written: observations.written,
+                observation_failure: observations.failure,
                 duration_us: started.elapsed().as_micros(),
                 ..metadata_work.metrics
             },
@@ -5550,6 +6010,7 @@ impl Catalog {
         let view = SourceLibraryView {
             source_id,
             generation,
+            root_device: std::fs::metadata(&source.canonical_path).ok().map(|m| std::os::unix::fs::MetadataExt::dev(&m)),
             source_root: source.canonical_path,
             unavailable: unavailable_files(&self.db.connection, source_id)?,
             tracks: batch.tracks,
@@ -5752,6 +6213,71 @@ mod tests {
             chunk.push(0);
         }
         chunk
+    }
+
+    fn tracks_in(catalog: &Catalog, id: i64) -> String {
+        let rows = query(&catalog.db.connection, "SELECT relative_path,size,mtime_ns,generation,first_seen_ns FROM tracks WHERE source_id=? ORDER BY relative_path", &[val_i(id)]).unwrap();
+        format!("{rows:?}")
+    }
+
+    #[test]
+    fn a_source_whose_root_is_gone_or_empty_is_unavailable_not_moved_and_nothing_is_touched() {
+        let f = Fixture::new();
+        let root = f.dir("Music");
+        Fixture::file(&root.join("album/01.flac"), &metadata::synthetic_flac(&[("TITLE", "One")]));
+        let mut catalog = Catalog::open(f.db()).unwrap();
+        let id = catalog.add_source(&root, "Music").unwrap().source_id;
+        catalog.verify_source(id).unwrap();
+        let before = catalog.source_library_view(id).unwrap();
+        let track = Path::new("album/01.flac");
+        assert!(!before.source_root_unavailable() && !before.track_file_missing(track));
+        // A file really moved inside an available root: still "missing" (unchanged behavior).
+        fs::rename(root.join("album"), root.join("renamed")).unwrap();
+        assert!(!before.source_root_unavailable());
+        assert!(before.track_file_missing(track), "moved inside an available root");
+        fs::rename(root.join("renamed"), root.join("album")).unwrap();
+        let rows_before = tracks_in(&catalog, id);
+        let generation_before = catalog.sources().unwrap()[0].generation;
+        // Disk unplugged: the root vanishes.
+        let aside = f.dir("aside");
+        fs::rename(&root, aside.join("Music")).unwrap();
+        assert!(before.source_root_unavailable());
+        assert!(!before.track_file_missing(track), "root gone is not moved/removed");
+        // An empty mount point is left behind.
+        fs::create_dir(&root).unwrap();
+        assert!(before.source_root_unavailable());
+        assert!(!before.track_file_missing(track), "empty mount point is not moved/removed");
+        // The root is replaced by a plain file.
+        fs::remove_dir(&root).unwrap();
+        fs::write(&root, b"x").unwrap();
+        assert!(before.source_root_unavailable());
+        assert!(!before.track_file_missing(track));
+        // Nothing in the catalog was marked or deleted by any of this.
+        assert_eq!(tracks_in(&catalog, id), rows_before);
+        let count = |catalog: &Catalog| query(&catalog.db.connection, "SELECT 1 FROM tracks WHERE source_id=?", &[val_i(id)]).unwrap().len();
+        assert_eq!(count(&catalog), 1, "the fixture track is indexed and still there");
+        assert_eq!(catalog.sources().unwrap()[0].generation, generation_before);
+    }
+
+    #[test]
+    fn a_source_root_on_another_device_is_unavailable() {
+        use std::os::unix::fs::MetadataExt;
+        // /dev/shm is a different filesystem from the fixture on most systems; the check is skipped otherwise.
+        let shm = Path::new("/dev/shm");
+        let f = Fixture::new();
+        let root = f.dir("Music");
+        if !shm.is_dir() || fs::metadata(shm).unwrap().dev() == fs::metadata(&root).unwrap().dev() {
+            return;
+        }
+        Fixture::file(&root.join("a.flac"), b"x");
+        let mut catalog = Catalog::open(f.db()).unwrap();
+        let id = catalog.add_source(&root, "Music").unwrap().source_id;
+        let mut view = catalog.source_library_view(id).unwrap();
+        assert!(!view.source_root_unavailable() && view.track_file_missing(Path::new("gone.flac")));
+        // The view was built while another device was mounted: the recorded device no longer matches.
+        view.root_device = Some(fs::metadata(shm).unwrap().dev());
+        assert!(view.source_root_unavailable());
+        assert!(!view.track_file_missing(Path::new("gone.flac")));
     }
 
     fn pcm_wav(title: Option<&str>) -> Vec<u8> {
@@ -6028,7 +6554,7 @@ mod tests {
     fn user_table_snapshot(path: &Path) -> Vec<(String, Vec<String>)> {
         let connection = Connection::open(path).unwrap();
         let mut names = connection
-            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='catalog_identity' ORDER BY name")
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('catalog_identity','file_observations') ORDER BY name")
             .unwrap();
         let names = names
             .query_map([], |row| row.get::<_, String>(0))
@@ -6060,7 +6586,7 @@ mod tests {
 
     fn downgrade_fixture_to_v13(path: &Path) {
         let connection = Connection::open(path).unwrap();
-        connection.execute_batch("DROP TABLE catalog_identity; PRAGMA user_version=13;").unwrap();
+        connection.execute_batch("DROP TABLE catalog_identity; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=13;").unwrap();
         drop(connection);
         assert_database_integrity(path);
     }
@@ -6789,7 +7315,7 @@ mod tests {
              ALTER TABLE cue_tracks DROP COLUMN audio_device;\
              ALTER TABLE cue_tracks DROP COLUMN audio_inode;\
              ALTER TABLE cue_tracks DROP COLUMN audio_ctime_ns;\
-             DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=7;",
+             DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=7;",
         ).unwrap();
         drop(connection);
         let schema_v7 = schema_signature(&Connection::open(fixture.db()).unwrap());
@@ -7611,6 +8137,47 @@ mod tests {
             metadata.last_success.unwrap().title.as_deref(),
             Some("Now supported")
         );
+    }
+
+    #[test]
+    fn an_opus_file_declaring_zero_channels_is_skipped_and_the_rest_of_the_folder_is_indexed() {
+        use lofty::tag::ItemKey;
+
+        let f = Fixture::new();
+        let root = f.dir("Zero");
+        let valid_opus = metadata::synthetic_ogg(
+            include_bytes!("fixtures/synthetic-opus.opus"),
+            &[(ItemKey::TrackTitle, "Good Opus")],
+        );
+        let mut zero_channels = include_bytes!("fixtures/synthetic-opus.opus").to_vec();
+        zero_channels[37] = 0;
+        // Zero channels under every suffix an Ogg stream is probed by.
+        Fixture::file(&root.join("a-zero.opus"), &zero_channels);
+        Fixture::file(&root.join("b-zero.ogg"), &zero_channels);
+        Fixture::file(&root.join("c-good.opus"), &valid_opus);
+        Fixture::file(&root.join("d-good.flac"), &metadata::synthetic_flac(&[("TITLE", "Good FLAC")]));
+        Fixture::file(&root.join("e-good.wav"), &pcm_wav(Some("Good WAV")));
+
+        let mut catalog = Catalog::open(f.db()).unwrap();
+        let report = catalog.add_source(&root, "Zero").unwrap();
+        let id = report.source_id;
+        assert_eq!(report.scan.metrics.files_processed_by_parser, 5);
+        assert_eq!(report.scan.metrics.extraction_failures, 2);
+        assert_eq!(report.scan.metrics.successful_extractions, 3);
+        // The unreadable files stay listed, with a failed attempt and no values.
+        assert_eq!(catalog.track_count_for(id).unwrap(), 5);
+        for name in ["a-zero.opus", "b-zero.ogg"] {
+            let bad = catalog.metadata_for_track(id, name).unwrap().unwrap();
+            assert_eq!(bad.status, MetadataStatus::Failed, "{name}");
+            assert!(bad.last_success.is_none(), "{name}");
+        }
+        for (name, title) in [("c-good.opus", "Good Opus"), ("d-good.flac", "Good FLAC"), ("e-good.wav", "Good WAV")] {
+            let good = catalog.metadata_for_track(id, name).unwrap().unwrap();
+            assert_eq!(good.last_success.unwrap().title.as_deref(), Some(title), "{name}");
+        }
+        // A second pass does not reopen the unreadable files and does not panic.
+        let again = catalog.verify_source(id).unwrap();
+        assert_eq!(again.metrics.files_processed_by_parser, 0);
     }
 
     #[test]
@@ -8873,7 +9440,7 @@ mod tests {
         let saved = legacy.collection_member(collection, member).unwrap();
         drop(legacy);
         Connection::open(fixture.db()).unwrap().execute_batch(
-            "DROP TABLE catalog_identity; DROP TABLE trash_origins; DROP TABLE unavailable_files; PRAGMA user_version=11;"
+            "DROP TABLE catalog_identity; DROP TABLE trash_origins; DROP TABLE unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=11;"
         ).unwrap();
         let mut catalog = Catalog::open(fixture.db()).unwrap();
         assert_eq!(schema_version(&catalog.db.connection).unwrap(), CURRENT_SCHEMA_VERSION);
@@ -9347,7 +9914,7 @@ mod tests {
         let connection = Connection::open(path).unwrap();
         connection
             .execute_batch(
-                "DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; DROP TABLE track_metadata; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=2;",
+                "DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; DROP TABLE track_metadata; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=2;",
             )
             .unwrap();
     }
@@ -9355,7 +9922,7 @@ mod tests {
     fn downgrade_fixture_to_v3(path: &Path) {
         let connection = Connection::open(path).unwrap();
         connection
-            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=3;")
+            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=3;")
             .unwrap();
     }
 
@@ -9365,7 +9932,7 @@ mod tests {
         let fixture = Fixture::new();
         drop(Catalog::open(fixture.db()).unwrap());
         let db = Connection::open(fixture.db()).unwrap();
-        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=8;").unwrap();
+        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=8;").unwrap();
         drop(db);
         let mut catalog = Catalog::open(fixture.db()).unwrap();
         let first = catalog.collection_create("Favorites").unwrap();
@@ -9410,7 +9977,7 @@ mod tests {
         }).unwrap();
         drop(catalog);
         let db = Connection::open(fixture.db()).unwrap();
-        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=9;").unwrap();
+        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=9;").unwrap();
         drop(db);
         let catalog = Catalog::open(fixture.db()).unwrap();
         assert_eq!(catalog.collection_members(collection).unwrap().len(), 2);
@@ -9668,7 +10235,7 @@ mod tests {
         let before_tracks = Catalog::open(f.db()).unwrap().tracks(source_id).unwrap();
         {
             let connection = Connection::open(f.db()).unwrap();
-            connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=6;").unwrap();
+            connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=6;").unwrap();
         }
         let before_schema = schema_signature(&Connection::open(f.db()).unwrap());
         let mut connection = Connection::open(f.db()).unwrap();
@@ -9695,7 +10262,7 @@ mod tests {
         assert!(before_tracks.iter().all(|track| track.first_seen_ns.is_some()));
 
         let connection = Connection::open(f.db()).unwrap();
-        connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=5;").unwrap();
+        connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=5;").unwrap();
         drop(connection);
         let before_schema = schema_signature(&Connection::open(f.db()).unwrap());
         let mut connection = Connection::open(f.db()).unwrap();
@@ -9807,7 +10374,7 @@ mod tests {
                 .execute_batch(
                     "CREATE TABLE sentinel(value TEXT NOT NULL);\
                      INSERT INTO sentinel(value) VALUES('preserve');\
-                     DROP TABLE IF EXISTS catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=2;",
+                     DROP TABLE IF EXISTS catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=2;",
                 )
                 .unwrap();
         }
@@ -10097,7 +10664,7 @@ mod tests {
         }
         Connection::open(f.db())
             .unwrap()
-            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; PRAGMA user_version=4;")
+            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=4;")
             .unwrap();
         let before = schema_signature(&Connection::open(f.db()).unwrap());
 
@@ -10870,6 +11437,35 @@ mod tests {
         c.add_source(&p, "parent").unwrap();
         assert!(c.add_source(&child, "child").is_err());
         assert_eq!(c.sources().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_overlap_refusal_is_a_short_code_and_the_existing_name_never_path_bytes() {
+        let f = Fixture::new();
+        let parent = f.dir("parent");
+        let child = parent.join("child");
+        fs::create_dir_all(&child).unwrap();
+        let mut c = Catalog::open(f.db()).unwrap();
+        c.add_source(&child, "Jazz\nAlbums").unwrap();
+        // The new folder contains the existing one, is the same, or is inside it: same refusal, same text.
+        let contains = c.add_source(&parent, "parent").unwrap_err();
+        let same = c.add_source(&child, "again").unwrap_err();
+        assert_eq!(contains, "SQLITE_SOURCE_OVERLAP: JazzAlbums");
+        assert_eq!(same, contains);
+        let inside = child.join("deeper");
+        fs::create_dir_all(&inside).unwrap();
+        assert_eq!(c.add_source(&inside, "deeper").unwrap_err(), contains);
+        for text in [&contains, &same] {
+            assert!(!text.contains('[') && !text.contains("overlapping") && !text.contains(f.dir("x").parent().unwrap().to_str().unwrap()), "{text}");
+        }
+        // A very long name is cut; nothing changed in the catalog.
+        let long = f.dir("long");
+        let mut c2 = Catalog::open(f.path("other.sqlite3")).unwrap();
+        c2.add_source(&long, &"n".repeat(500)).unwrap();
+        let refusal = c2.add_source(&long, "x").unwrap_err();
+        assert_eq!(refusal.len(), "SQLITE_SOURCE_OVERLAP: ".len() + 60);
+        assert_eq!(c.sources().unwrap().len(), 1);
+        assert_eq!(c2.sources().unwrap().len(), 1);
     }
 
     #[test]
@@ -12340,4 +12936,737 @@ mod tests {
             );
         }
     }
+
+    // ---- schema 15: file_observations (table only; nothing reads or writes it) ----
+
+    fn downgrade_fixture_to_v14(path: &Path) {
+        let connection = Connection::open(path).unwrap();
+        connection.execute_batch("DROP TABLE file_observations; PRAGMA user_version=14;").unwrap();
+        drop(connection);
+        assert_database_integrity(path);
+    }
+
+    fn without_observations(rows: Vec<(String, Vec<String>)>) -> Vec<(String, Vec<String>)> {
+        rows.into_iter().filter(|(name, _)| name != "file_observations").collect()
+    }
+
+    fn backups_of(f: &Fixture, version: i64) -> Vec<PathBuf> {
+        let prefix = format!("catalog.sqlite3.pre-migration-v{version}-");
+        let mut found = fs::read_dir(f.path("")).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(&prefix))
+            .collect::<Vec<_>>();
+        found.sort();
+        found
+    }
+
+    fn v14_fixture_with_data(f: &Fixture) -> (PathBuf, i64) {
+        let root = f.dir("source/album");
+        Fixture::file(&root.join("01.wv"), &metadata::synthetic_wavpack());
+        let mut catalog = Catalog::open(f.db()).unwrap();
+        let source_id = catalog.add_source(root.parent().unwrap(), "Source").unwrap().source_id;
+        catalog.collection_create("Personal collection").unwrap();
+        drop(catalog);
+        downgrade_fixture_to_v14(&f.db());
+        (f.path("personal"), source_id)
+    }
+
+    #[test]
+    fn v14_migrates_to_v15_preserving_catalog_collections_and_external_personal_stores_byte_for_byte() {
+        let f = Fixture::new();
+        let (personal, source_id) = v14_fixture_with_data(&f);
+        fs::create_dir_all(&personal).unwrap();
+        let stores = [
+            ("favorites.json", &b"[{\"id\":\"sqlite:1:x\",\"path_or_key\":\"sqlite-album://sqlite:1:x\"}]"[..]),
+            ("queue_cache.json", &b"{\"version\":2,\"tracks\":[{\"uri\":\"\"}]}"[..]),
+            ("playlists.json", &b"[{\"name\":\"P\",\"items\":[]}]"[..]),
+        ];
+        for (name, bytes) in stores { fs::write(personal.join(name), bytes).unwrap(); }
+        let before_rows = user_table_snapshot(&f.db());
+        assert_eq!(schema_version(&Connection::open(f.db()).unwrap()).unwrap(), SCHEMA_V14_VERSION);
+        assert!(before_rows.iter().any(|(name, rows)| name == "personal_collections" && !rows.is_empty()));
+        let identity_before: String = Connection::open(f.db()).unwrap()
+            .query_row("SELECT catalog_id FROM catalog_identity", [], |row| row.get(0)).unwrap();
+
+        let catalog = Catalog::open(f.db()).unwrap();
+        assert_eq!(catalog.catalog_id().unwrap(), identity_before);
+        assert_eq!(catalog.sources().unwrap()[0].id, source_id);
+        drop(catalog);
+
+        let connection = Connection::open(f.db()).unwrap();
+        assert_eq!(schema_version(&connection).unwrap(), CURRENT_SCHEMA_VERSION);
+        let observations: i64 = connection.query_row("SELECT count(*) FROM file_observations", [], |row| row.get(0)).unwrap();
+        assert_eq!(observations, 0, "the scanner does not fill the table in this step");
+        drop(connection);
+        assert_eq!(without_observations(user_table_snapshot(&f.db())), before_rows);
+        for (name, bytes) in stores { assert_eq!(fs::read(personal.join(name)).unwrap(), bytes); }
+        assert_database_integrity(&f.db());
+    }
+
+    #[test]
+    fn migration_takes_a_verified_backup_first_and_it_restores_the_v14_catalog() {
+        let f = Fixture::new();
+        v14_fixture_with_data(&f);
+        let before_rows = user_table_snapshot(&f.db());
+        let before_schema = schema_signature(&Connection::open(f.db()).unwrap());
+        assert!(backups_of(&f, 14).is_empty());
+
+        drop(Catalog::open(f.db()).unwrap());
+        let backups = backups_of(&f, 14);
+        assert_eq!(backups.len(), 1, "exactly one backup for one migration");
+        let backup = Connection::open(&backups[0]).unwrap();
+        assert_eq!(schema_version(&backup).unwrap(), SCHEMA_V14_VERSION);
+        assert_eq!(schema_signature(&backup), before_schema);
+        drop(backup);
+        assert_eq!(user_table_snapshot(&backups[0]), before_rows);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&backups[0]).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // Restoring the backup over the migrated file gives back a v14 catalog
+        // that opens and migrates again.
+        fs::copy(&backups[0], f.db()).unwrap();
+        for suffix in ["-wal", "-shm"] { let _ = fs::remove_file(f.path(&format!("catalog.sqlite3{suffix}"))); }
+        assert_eq!(schema_version(&Connection::open(f.db()).unwrap()).unwrap(), SCHEMA_V14_VERSION);
+        assert_eq!(user_table_snapshot(&f.db()), before_rows);
+        drop(Catalog::open(f.db()).unwrap());
+        assert_eq!(schema_version(&Connection::open(f.db()).unwrap()).unwrap(), CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_0_8_5_profile_takes_one_v13_backup_and_the_backup_keeps_the_original_catalog() {
+        // 0.8.5 wrote catalog schema 13: the chain v13 -> v14 -> v15 must start
+        // from one verified copy of exactly that catalog, taken before any change.
+        let f = Fixture::new();
+        let root = f.dir("source/album");
+        Fixture::file(&root.join("01.wv"), &metadata::synthetic_wavpack());
+        let mut catalog = Catalog::open(f.db()).unwrap();
+        catalog.add_source(root.parent().unwrap(), "Source").unwrap();
+        catalog.collection_create("Personal collection").unwrap();
+        drop(catalog);
+        Fixture::file(&f.path("favorites.json"), b"{\"fixture\":\"favorite\"}");
+        Fixture::file(&f.path("playlists.json"), b"{\"fixture\":\"playlist\"}");
+        downgrade_fixture_to_v13(&f.db());
+        let before_rows = user_table_snapshot(&f.db());
+        let before_schema = schema_signature(&Connection::open(f.db()).unwrap());
+        assert_eq!(schema_version(&Connection::open(f.db()).unwrap()).unwrap(), 13);
+        assert!(backups_of(&f, 13).is_empty());
+        let personal_before = ["favorites.json", "playlists.json"].map(|name| (name, fs::read(f.path(name)).unwrap()));
+
+        drop(Catalog::open(f.db()).unwrap());
+
+        // One backup, named for the version it holds, and no stray v14 copy.
+        let backups = backups_of(&f, 13);
+        assert_eq!(backups.len(), 1, "exactly one backup for the whole v13 -> v15 chain");
+        assert!(backups_of(&f, 14).is_empty(), "the intermediate step takes no backup of its own");
+        assert!(backups[0].file_name().unwrap().to_string_lossy().ends_with(".bak"));
+        // The backup is the original v13 catalog: same version, same schema, same rows.
+        let backup = Connection::open(&backups[0]).unwrap();
+        assert_eq!(schema_version(&backup).unwrap(), 13);
+        assert_eq!(schema_signature(&backup), before_schema);
+        drop(backup);
+        assert_eq!(user_table_snapshot(&backups[0]), before_rows);
+        assert_database_integrity(&backups[0]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&backups[0]).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // The live catalog reached the current schema and kept every original row.
+        assert_eq!(schema_version(&Connection::open(f.db()).unwrap()).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(without_observations(user_table_snapshot(&f.db())).into_iter()
+            .filter(|(name, _)| before_rows.iter().any(|(old, _)| old == name))
+            .collect::<Vec<_>>(), before_rows);
+        // Personal stores outside the catalog are untouched.
+        for (name, bytes) in personal_before {
+            assert_eq!(fs::read(f.path(name)).unwrap(), bytes, "{name}");
+        }
+
+        // Reopening the migrated catalog adds no backup; restoring the backup
+        // gives back the 0.8.5 catalog, which migrates again.
+        drop(Catalog::open(f.db()).unwrap());
+        assert_eq!(backups_of(&f, 13).len(), 1);
+        fs::copy(&backups[0], f.db()).unwrap();
+        for suffix in ["-wal", "-shm"] { let _ = fs::remove_file(f.path(&format!("catalog.sqlite3{suffix}"))); }
+        assert_eq!(schema_version(&Connection::open(f.db()).unwrap()).unwrap(), 13);
+        assert_eq!(user_table_snapshot(&f.db()), before_rows);
+        drop(Catalog::open(f.db()).unwrap());
+        assert_eq!(schema_version(&Connection::open(f.db()).unwrap()).unwrap(), CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn current_catalog_and_new_catalog_take_no_backup() {
+        let f = Fixture::new();
+        drop(Catalog::open(f.db()).unwrap());
+        drop(Catalog::open(f.db()).unwrap());
+        assert!(fs::read_dir(f.path("")).unwrap()
+            .all(|entry| !entry.unwrap().file_name().to_string_lossy().contains(".bak")));
+    }
+
+    #[test]
+    fn failed_backup_stops_the_migration_and_leaves_v14_unchanged() {
+        let f = Fixture::new();
+        v14_fixture_with_data(&f);
+        let before_rows = user_table_snapshot(&f.db());
+        let connection = Connection::open(f.db()).unwrap();
+        let missing_parent = f.path("no-such-dir/catalog.sqlite3");
+        let error = backup_before_migration(&connection, &missing_parent, SCHEMA_V14_VERSION).unwrap_err();
+        assert!(error.contains("the catalog was not changed"), "{error}");
+        drop(connection);
+        assert_eq!(schema_version(&Connection::open(f.db()).unwrap()).unwrap(), SCHEMA_V14_VERSION);
+        assert_eq!(user_table_snapshot(&f.db()), before_rows);
+    }
+
+    #[test]
+    fn injected_failure_inside_the_v14_to_v15_migration_leaves_v14_intact_and_retryable() {
+        let f = Fixture::new();
+        v14_fixture_with_data(&f);
+        let before_rows = user_table_snapshot(&f.db());
+        let before_schema = schema_signature(&Connection::open(f.db()).unwrap());
+
+        let mut connection = Connection::open(f.db()).unwrap();
+        let error = migrate_v14_to_v15_failing(&mut connection).unwrap_err();
+        assert!(error.contains("injected v14-to-v15"));
+        assert_eq!(schema_version(&connection).unwrap(), SCHEMA_V14_VERSION);
+        assert_eq!(schema_signature(&connection), before_schema, "the table creation was rolled back");
+        assert_eq!(user_table_snapshot(&f.db()), before_rows);
+        drop(connection);
+        assert_database_integrity(&f.db());
+
+        drop(Catalog::open(f.db()).unwrap());
+        assert_eq!(schema_version(&Connection::open(f.db()).unwrap()).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(without_observations(user_table_snapshot(&f.db())), before_rows);
+    }
+
+    #[test]
+    fn v15_migration_is_idempotent_and_keeps_observations_across_reopen() {
+        let f = Fixture::new();
+        let (_, source_id) = v14_fixture_with_data(&f);
+        drop(Catalog::open(f.db()).unwrap());
+        let connection = Connection::open(f.db()).unwrap();
+        connection.execute(
+            "INSERT INTO file_observations(source_id,relative_path,occurrence_id,device,inode,size,mtime_ns,birth_time_ns,generation,flags) \
+             VALUES(?1,?2,?3,?4,?5,10,20,NULL,1,0)",
+            rusqlite::params![source_id, b"album/gone.wv".to_vec(), vec![7u8; 16], vec![1u8; 8], vec![2u8; 8]],
+        ).unwrap();
+        drop(connection);
+        let rows = user_table_snapshot(&f.db());
+        let schema = schema_signature(&Connection::open(f.db()).unwrap());
+
+        drop(Catalog::open(f.db()).unwrap());
+        let mut connection = Connection::open(f.db()).unwrap();
+        migrate_v14_to_v15(&mut connection).unwrap();
+        assert_eq!(schema_version(&connection).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(schema_signature(&connection), schema);
+        drop(connection);
+        assert_eq!(user_table_snapshot(&f.db()), rows);
+        assert_eq!(backups_of(&f, 14).len(), 1, "reopening a v15 catalog takes no further backup");
+    }
+
+    #[test]
+    fn newer_schema_is_refused_with_an_update_message_and_not_modified() {
+        let f = Fixture::new();
+        drop(Catalog::open(f.db()).unwrap());
+        // A binary that only understands 14 meets this v15 catalog.
+        let error = refuse_future_schema(CURRENT_SCHEMA_VERSION, SCHEMA_V14_VERSION).unwrap_err();
+        assert!(error.contains("future catalog schema version 15"), "{error}");
+        assert!(error.contains("Update Sonante"), "{error}");
+        assert!(error.contains("not changed"), "{error}");
+        assert!(refuse_future_schema(SCHEMA_V14_VERSION, SCHEMA_V14_VERSION).is_ok());
+
+        // And this binary meets a catalog from an even newer Sonante.
+        Connection::open(f.db()).unwrap().execute_batch("PRAGMA user_version=16;").unwrap();
+        let before = fs::read(f.db()).unwrap();
+        let error = Catalog::open(f.db()).err().unwrap();
+        assert!(error.contains("Update Sonante"), "{error}");
+        assert!(backups_of(&f, 16).is_empty());
+        assert_eq!(fs::read(f.db()).unwrap(), before);
+    }
+
+    #[test]
+    fn file_observations_has_no_track_reference_and_enforces_its_shape() {
+        let f = Fixture::new();
+        let root = f.dir("source/album");
+        Fixture::file(&root.join("01.wv"), &metadata::synthetic_wavpack());
+        let mut catalog = Catalog::open(f.db()).unwrap();
+        let source_id = catalog.add_source(root.parent().unwrap(), "Source").unwrap().source_id;
+        let connection = &catalog.db.connection;
+        let insert = |path: &[u8], occurrence: Vec<u8>, device: Vec<u8>| connection.execute(
+            "INSERT INTO file_observations(source_id,relative_path,occurrence_id,device,inode,size,mtime_ns,generation,flags) \
+             VALUES(?1,?2,?3,?4,?5,1,1,1,0)",
+            rusqlite::params![source_id, path.to_vec(), occurrence, device, vec![0u8; 8]],
+        );
+        // The scan has already recorded the real file; add a hand-made row.
+        let scanned: i64 = connection.query_row("SELECT count(*) FROM file_observations", [], |row| row.get(0)).unwrap();
+        assert_eq!(scanned, 1);
+        insert(b"manual/gone.wv", vec![1; 16], vec![0; 8]).unwrap();
+        assert!(insert(b"x", vec![1; 16], vec![0; 8]).is_err(), "occurrence ids are unique");
+        assert!(insert(b"y", vec![1; 15], vec![0; 8]).is_err(), "occurrence id is 16 bytes");
+        assert!(insert(b"z", vec![2; 16], vec![0; 4]).is_err(), "device is 8 bytes");
+        // An observation outlives the removal of its track row.
+        connection.execute("PRAGMA foreign_keys=ON", []).unwrap();
+        connection.execute("DELETE FROM tracks WHERE source_id=?1", [source_id]).unwrap();
+        let kept: i64 = connection.query_row("SELECT count(*) FROM file_observations", [], |row| row.get(0)).unwrap();
+        assert_eq!(kept, 2);
+        // It is removed with its source.
+        connection.execute("DELETE FROM sources WHERE id=?1", [source_id]).unwrap();
+        let kept: i64 = connection.query_row("SELECT count(*) FROM file_observations", [], |row| row.get(0)).unwrap();
+        assert_eq!(kept, 0);
+    }
+
+    #[test]
+    fn insufficient_free_space_fails_before_any_backup_or_change_and_says_how_much_is_needed() {
+        let f = Fixture::new();
+        v14_fixture_with_data(&f);
+        let before_rows = user_table_snapshot(&f.db());
+        let connection = Connection::open(f.db()).unwrap();
+        let needed = backup_space_needed(&f.db());
+        assert!(needed >= 16 * 1024 * 1024, "the margin is at least 16 MiB");
+
+        let error = backup_before_migration_with_space(&connection, &f.db(), SCHEMA_V14_VERSION, &|_| Ok(1024 * 1024)).unwrap_err();
+        assert!(error.contains("not enough free disk space"), "{error}");
+        assert!(error.contains(&format!("{} MiB are needed", needed.div_ceil(1024 * 1024))), "{error}");
+        assert!(error.contains("1 MiB are free"), "{error}");
+        assert!(error.contains("Your catalog was not changed"), "{error}");
+        assert!(backups_of(&f, 14).is_empty(), "no partial backup is left");
+        drop(connection);
+        assert_eq!(schema_version(&Connection::open(f.db()).unwrap()).unwrap(), SCHEMA_V14_VERSION);
+        assert_eq!(user_table_snapshot(&f.db()), before_rows);
+
+        // Exactly enough is accepted; one byte less is not.
+        let connection = Connection::open(f.db()).unwrap();
+        assert!(backup_before_migration_with_space(&connection, &f.db(), SCHEMA_V14_VERSION, &|_| Ok(needed - 1)).is_err());
+        assert!(backup_before_migration_with_space(&connection, &f.db(), SCHEMA_V14_VERSION, &|_| Ok(needed)).is_ok());
+        // A failing free-space probe also stops the migration.
+        assert!(backup_before_migration_with_space(&connection, &f.db(), SCHEMA_V14_VERSION, &|_| Err("probe failed".into())).is_err());
+    }
+
+    #[test]
+    fn real_free_space_probe_reports_a_value_for_an_existing_directory() {
+        let f = Fixture::new();
+        assert!(available_space(&f.path("")).unwrap() > 0);
+        assert!(available_space(&f.path("no-such-directory")).is_err());
+    }
+
+    #[test]
+    fn a_migration_arm_that_finds_a_newer_catalog_never_lowers_its_version_stamp() {
+        // The interleaving behind the concurrent-opener failure, made
+        // deterministic: opener B waits for the write lock inside its v13 to v14
+        // migration while opener A migrates the catalog all the way to 15.
+        // When B gets the lock it finds 15 and must leave the stamp alone.
+        let f = Fixture::new();
+        v14_fixture_with_data(&f);
+        drop(Catalog::open(f.db()).unwrap());
+        let before_schema = schema_signature(&Connection::open(f.db()).unwrap());
+        let rows = user_table_snapshot(&f.db());
+
+        let mut late = Connection::open(f.db()).unwrap();
+        migrate_v13_to_v14(&mut late).unwrap();
+        assert_eq!(schema_version(&late).unwrap(), CURRENT_SCHEMA_VERSION, "v13-to-v14 lowered the stamp");
+        migrate_v14_to_v15(&mut late).unwrap();
+        assert_eq!(schema_version(&late).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(schema_signature(&late), before_schema);
+        drop(late);
+        assert_eq!(user_table_snapshot(&f.db()), rows);
+        // The catalog still opens normally and takes no further backup.
+        drop(Catalog::open(f.db()).unwrap());
+        assert_eq!(schema_version(&Connection::open(f.db()).unwrap()).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(backups_of(&f, 14).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_opener_waits_for_the_migration_lock_and_then_migrates_with_one_backup() {
+        let f = Fixture::new();
+        v14_fixture_with_data(&f);
+        let held = MigrationLock::acquire(&f.db()).unwrap();
+        let path = f.db();
+        let worker = std::thread::spawn(move || Catalog::open(path).map(|catalog| catalog.catalog_id().unwrap()));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(!worker.is_finished(), "the opener must wait while another holds the migration lock");
+        assert_eq!(schema_version(&Connection::open(f.db()).unwrap()).unwrap(), SCHEMA_V14_VERSION);
+        assert!(backups_of(&f, 14).is_empty());
+        drop(held);
+        worker.join().unwrap().unwrap();
+        assert_eq!(schema_version(&Connection::open(f.db()).unwrap()).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(backups_of(&f, 14).len(), 1);
+    }
+
+    // ---- file_observations written by the scan (step 1c) ----
+
+    type ObservationRow = (Vec<u8>, Vec<u8>, Vec<u8>, i64, i64, Option<i64>, i64, i64, Vec<u8>);
+
+    /// (path, device, inode, size, mtime, birth, generation, flags, occurrence)
+    fn observations(path: &Path) -> Vec<ObservationRow> {
+        let connection = Connection::open(path).unwrap();
+        let mut statement = connection.prepare(
+            "SELECT relative_path,device,inode,size,mtime_ns,birth_time_ns,generation,flags,occurrence_id \
+             FROM file_observations ORDER BY relative_path").unwrap();
+        statement.query_map([], |row| Ok((
+            row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?,
+        ))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    }
+
+    fn observation<'a>(rows: &'a [ObservationRow], relative: &str) -> &'a ObservationRow {
+        rows.iter().find(|row| row.0 == relative.as_bytes()).unwrap_or_else(|| panic!("no observation for {relative}"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_first_scan_records_the_stat_values_it_already_has() {
+        use std::os::unix::fs::MetadataExt;
+        let f = Fixture::new();
+        let root = f.dir("source");
+        make_audio(&root, 3);
+        let mut catalog = Catalog::open(f.db()).unwrap();
+        let report = catalog.add_source(&root, "source").unwrap();
+        assert_eq!(report.scan.metrics.observations_written, 3);
+        assert_eq!(report.scan.metrics.observation_failure, None);
+        let rows = observations(&f.db());
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            let name = String::from_utf8(row.0.clone()).unwrap();
+            let meta = fs::metadata(root.join(&name)).unwrap();
+            assert_eq!(row.1, meta.dev().to_be_bytes().to_vec());
+            assert_eq!(row.2, meta.ino().to_be_bytes().to_vec());
+            assert_eq!(row.3, meta.len() as i64);
+            assert_eq!(row.4, meta.mtime() * 1_000_000_000 + meta.mtime_nsec());
+            assert_eq!(row.5, None, "birth time is not requested: no extra syscall");
+            assert_eq!(row.6, 1);
+            assert_eq!(row.7, OBSERVATION_SEEN);
+            assert_eq!(row.8.len(), 16);
+        }
+        let unique = rows.iter().map(|row| row.8.clone()).collect::<BTreeSet<_>>();
+        assert_eq!(unique.len(), 3, "occurrence ids are distinct");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_adds_an_observation_with_the_same_device_and_inode_and_keeps_the_old_one_unseen() {
+        let f = Fixture::new();
+        let root = f.dir("source");
+        make_audio(&root, 2);
+        let mut catalog = Catalog::open(f.db()).unwrap();
+        let id = catalog.add_source(&root, "source").unwrap().source_id;
+        let before = observations(&f.db());
+        let old = observation(&before, "track-00000.flac").clone();
+
+        fs::rename(root.join("track-00000.flac"), root.join("renamed.flac")).unwrap();
+        let report = catalog.verify_source(id).unwrap();
+        assert_eq!(report.generation, 2);
+        assert_eq!(report.metrics.observation_failure, None);
+        let after = observations(&f.db());
+        assert_eq!(after.len(), 3);
+        let new = observation(&after, "renamed.flac");
+        assert_eq!((&new.1, &new.2), (&old.1, &old.2), "same device and inode as before the rename");
+        assert_eq!(new.7, OBSERVATION_SEEN);
+        assert_eq!(new.6, 2);
+        assert_ne!(new.8, old.8, "the new path is a new occurrence: nothing is reassociated");
+        let gone = observation(&after, "track-00000.flac");
+        assert_eq!(gone.7 & OBSERVATION_SEEN, 0, "no longer seen");
+        assert_eq!(gone.8, old.8, "the old observation is kept as it was");
+        assert_eq!((&gone.1, &gone.2, gone.3, gone.4), (&old.1, &old.2, old.3, old.4));
+        assert_eq!(gone.6, 2, "the scan that noticed the disappearance");
+        assert_eq!(observation(&after, "track-00001.flac"), observation(&before, "track-00001.flac"), "untouched files are not rewritten");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_removed_file_keeps_its_observation_and_a_replacement_gets_a_new_occurrence() {
+        let f = Fixture::new();
+        let root = f.dir("source");
+        make_audio(&root, 1);
+        let mut catalog = Catalog::open(f.db()).unwrap();
+        let id = catalog.add_source(&root, "source").unwrap().source_id;
+        let first = observation(&observations(&f.db()), "track-00000.flac").clone();
+
+        fs::remove_file(root.join("track-00000.flac")).unwrap();
+        catalog.verify_source(id).unwrap();
+        let rows = observations(&f.db());
+        assert_eq!(rows.len(), 1, "the observation of a deleted file stays");
+        assert_eq!(rows[0].7 & OBSERVATION_SEEN, 0);
+
+        Fixture::file(&root.join("track-00000.flac"), b"different synthetic");
+        catalog.verify_source(id).unwrap();
+        let again = observations(&f.db());
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].7, OBSERVATION_SEEN);
+        if again[0].2 != first.2 {
+            assert_ne!(again[0].8, first.8, "another inode is another occurrence");
+        } else {
+            assert_eq!(again[0].8, first.8, "the same inode keeps its occurrence");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_scan_writes_no_observations_and_keeps_the_generation() {
+        let f = Fixture::new();
+        let root = f.dir("source");
+        make_audio(&root, 4);
+        let mut catalog = Catalog::open(f.db()).unwrap();
+        let id = catalog.add_source(&root, "source").unwrap().source_id;
+        let before = observations(&f.db());
+        let report = catalog.verify_source(id).unwrap();
+        assert_eq!(report.generation, 1);
+        assert_eq!(report.metrics.observations_written, 0);
+        assert_eq!(observations(&f.db()), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_first_scan_after_the_v15_migration_fills_observations_without_a_new_generation() {
+        let f = Fixture::new();
+        let (_, source_id) = v14_fixture_with_data(&f);
+        let mut catalog = Catalog::open(f.db()).unwrap();
+        assert!(observations(&f.db()).is_empty(), "the migration itself writes none");
+        let generation = catalog.sources().unwrap()[0].generation;
+        let report = catalog.verify_source(source_id).unwrap();
+        assert_eq!(report.generation, generation, "no new source generation");
+        assert_eq!(report.metrics.observations_written, 1);
+        let rows = observations(&f.db());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].6, generation);
+        assert_eq!(catalog.verify_source(source_id).unwrap().metrics.observations_written, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_recording_observations_is_reported_and_does_not_stop_the_scan() {
+        let f = Fixture::new();
+        let root = f.dir("source");
+        make_audio(&root, 2);
+        let mut catalog = Catalog::open(f.db()).unwrap();
+        let id = catalog.add_source(&root, "source").unwrap().source_id;
+        Connection::open(f.db()).unwrap().execute_batch("DROP TABLE file_observations;").unwrap();
+
+        Fixture::file(&root.join("track-00002.flac"), b"third synthetic");
+        let report = catalog.verify_source(id).unwrap();
+        assert_eq!(report.generation, 2, "the scan committed");
+        assert_eq!(report.metrics.files_new, 1);
+        assert_eq!(report.metrics.observations_written, 0);
+        let failure = report.metrics.observation_failure.expect("the failure is reported, not silent");
+        assert!(failure.starts_with("FILE_OBSERVATIONS_WRITE_FAILED:"), "{failure}");
+        assert_eq!(catalog.tracks(id).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn nothing_but_the_scan_reads_file_observations() {
+        let source = include_str!("lib.rs");
+        let production = &source[..source.find("mod tests {").unwrap()];
+        let reads = production.lines().filter(|line| {
+            let line = line.trim_start();
+            !line.starts_with("//") && (line.contains("FROM file_observations") || line.contains("JOIN file_observations"))
+        }).count();
+        // The scan's own read of known rows and the backfill count: nothing else.
+        assert_eq!(reads, 2, "unexpected readers of file_observations");
+        for other in ["scanner.rs", "sacd.rs", "collections.rs", "path_codec.rs", "cue.rs", "metadata.rs", "trash.rs"] {
+            let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(other)).unwrap();
+            // (sacd.rs only drops the table when a test builds an old schema.)
+            assert!(!text.contains("FROM file_observations") && !text.contains("INTO file_observations"), "{other}");
+        }
+    }
+
+    // ---- migration lock across processes ----
+
+    /// Child half of `two_processes_opening_a_v14_catalog_make_one_backup_and_reach_v15`.
+    #[test]
+    fn migration_child_process_entry() {
+        let Ok(database) = std::env::var("SONANTE_CATALOG_CHILD_DB") else { return };
+        let gate = std::env::var("SONANTE_CATALOG_CHILD_GATE").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !Path::new(&gate).exists() {
+            assert!(std::time::Instant::now() < deadline, "gate never opened");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Catalog::open(database).unwrap().catalog_id().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_processes_opening_a_v14_catalog_make_one_backup_and_reach_v15() {
+        let exe = std::env::current_exe().unwrap();
+        let repetitions = std::env::var("SONANTE_CATALOG_PROCESS_REPEATS").ok().and_then(|v| v.parse().ok()).unwrap_or(50);
+        for round in 0..repetitions {
+            let f = Fixture::new();
+            v14_fixture_with_data(&f);
+            let gate = f.path("go");
+            let children = (0..2).map(|_| {
+                std::process::Command::new(&exe)
+                    .args(["--exact", "tests::migration_child_process_entry", "--test-threads=1"])
+                    .env("SONANTE_CATALOG_CHILD_DB", f.db())
+                    .env("SONANTE_CATALOG_CHILD_GATE", &gate)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn().unwrap()
+            }).collect::<Vec<_>>();
+            fs::write(&gate, b"").unwrap();
+            for child in children {
+                let output = child.wait_with_output().unwrap();
+                assert!(output.status.success(), "round {round}: {}", String::from_utf8_lossy(&output.stderr));
+            }
+            assert_eq!(schema_version(&Connection::open(f.db()).unwrap()).unwrap(), CURRENT_SCHEMA_VERSION, "round {round}");
+            assert_eq!(backups_of(&f, 14).len(), 1, "round {round}: exactly one backup");
+            assert_database_integrity(&f.db());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_migration_lock_cannot_be_taken_in_a_read_only_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 { return; }
+        let f = Fixture::new();
+        let folder = f.dir("readonly");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        let error = MigrationLock::acquire(&folder.join("catalog.sqlite3")).err();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = error.expect("no lock file can be created there");
+        assert!(error.contains("catalog migration lock"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_catalog_folder_stops_the_migration_before_any_change() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 { return; }
+        let f = Fixture::new();
+        v14_fixture_with_data(&f);
+        let rows = user_table_snapshot(&f.db());
+        let folder = f.path("");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        let error = Catalog::open(f.db()).err();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        // A WAL catalog cannot even be read in a read-only folder (SQLite needs
+        // the -shm file), so it fails closed before the lock is reached.
+        let error = error.expect("a read-only folder cannot be migrated");
+        assert!(error.contains("readonly") || error.contains("read-only") || error.contains("unable"), "{error}");
+        assert_eq!(schema_version(&Connection::open(f.db()).unwrap()).unwrap(), SCHEMA_V14_VERSION);
+        assert_eq!(user_table_snapshot(&f.db()), rows);
+        assert!(backups_of(&f, 14).is_empty());
+    }
+
+    /// Timing of scans with and without observations on a synthetic library.
+    /// `cargo test --release -- --ignored --nocapture measure_observation_overhead`
+    #[test]
+    #[ignore]
+    fn measure_observation_overhead() {
+        use std::sync::atomic::Ordering;
+        let tracks: usize = std::env::var("SONANTE_MEASURE_TRACKS").ok().and_then(|v| v.parse().ok()).unwrap_or(5000);
+        let repeats = 5;
+        let median = |mut v: Vec<f64>| { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] };
+        let mut results = std::collections::BTreeMap::<&str, [Vec<f64>; 2]>::new();
+        let mut sizes = [0u64; 2];
+        let mut rows = 0i64;
+        for _ in 0..repeats {
+            for (slot, disabled) in [(0usize, true), (1usize, false)] {
+                OBSERVATIONS_DISABLED.store(disabled, Ordering::Relaxed);
+                let f = Fixture::new();
+                let root = f.dir("source");
+                for dir in 0..(tracks / 20).max(1) {
+                    let d = root.join(format!("album-{dir:04}"));
+                    fs::create_dir_all(&d).unwrap();
+                    make_audio(&d, 20);
+                }
+                let mut catalog = Catalog::open(f.db()).unwrap();
+                let t = std::time::Instant::now();
+                let id = catalog.add_source(&root, "source").unwrap().source_id;
+                results.entry("1 full scan (add source)").or_default()[slot].push(t.elapsed().as_secs_f64());
+                let t = std::time::Instant::now();
+                catalog.verify_source(id).unwrap();
+                results.entry("2 incremental scan, nothing changed").or_default()[slot].push(t.elapsed().as_secs_f64());
+                for n in 0..50 {
+                    let path = root.join(format!("album-{:04}/track-00000.flac", n % ((tracks / 20).max(1))));
+                    Fixture::file(&path, format!("changed {n} {slot}").as_bytes());
+                }
+                let t = std::time::Instant::now();
+                catalog.verify_source(id).unwrap();
+                results.entry("3 incremental scan, 50 files changed").or_default()[slot].push(t.elapsed().as_secs_f64());
+                for n in 0..50 {
+                    let from = root.join(format!("album-{:04}/track-00001.flac", n % ((tracks / 20).max(1))));
+                    let _ = fs::rename(&from, from.with_file_name(format!("moved-{n}.flac")));
+                }
+                let t = std::time::Instant::now();
+                catalog.verify_source(id).unwrap();
+                results.entry("4 incremental scan, 50 files renamed").or_default()[slot].push(t.elapsed().as_secs_f64());
+                drop(catalog);
+                let connection = Connection::open(f.db()).unwrap();
+                connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;").unwrap();
+                drop(connection);
+                sizes[slot] = fs::metadata(f.db()).unwrap().len();
+                if slot == 1 { rows = Connection::open(f.db()).unwrap().query_row("SELECT count(*) FROM file_observations", [], |r| r.get(0)).unwrap(); }
+            }
+        }
+        OBSERVATIONS_DISABLED.store(false, Ordering::Relaxed);
+        println!("MEASURE tracks={tracks} repeats={repeats} (median seconds)");
+        for (name, [without, with]) in &results {
+            let (a, b) = (median(without.clone()), median(with.clone()));
+            println!("MEASURE {name}: without={a:.4}s with={b:.4}s overhead={:+.1}%", (b - a) / a * 100.0);
+        }
+        println!("MEASURE database size: without={} with={} overhead={:+.1}%", sizes[0], sizes[1], (sizes[1] as f64 - sizes[0] as f64) / sizes[0] as f64 * 100.0);
+        println!("MEASURE bytes per observation: {:.1} ({} rows)", (sizes[1] as f64 - sizes[0] as f64) / rows as f64, rows);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_returns_is_seen_again_without_being_rewritten_otherwise() {
+        let f = Fixture::new();
+        let root = f.dir("source");
+        make_audio(&root, 2);
+        let mut catalog = Catalog::open(f.db()).unwrap();
+        let id = catalog.add_source(&root, "source").unwrap().source_id;
+        let before = observations(&f.db());
+        fs::rename(root.join("track-00000.flac"), f.path("away.flac")).unwrap();
+        catalog.verify_source(id).unwrap();
+        assert_eq!(observation(&observations(&f.db()), "track-00000.flac").7 & OBSERVATION_SEEN, 0);
+        fs::rename(f.path("away.flac"), root.join("track-00000.flac")).unwrap();
+        let report = catalog.verify_source(id).unwrap();
+        assert_eq!(report.metrics.observations_written, 1, "only the returned file is written");
+        let after = observations(&f.db());
+        let back = observation(&after, "track-00000.flac");
+        assert_eq!(back.7, OBSERVATION_SEEN);
+        assert_eq!(back.8, observation(&before, "track-00000.flac").8, "same inode, same occurrence");
+        assert_eq!(observation(&after, "track-00001.flac"), observation(&before, "track-00001.flac"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_partial_failure_rolls_back_all_observations_of_that_scan_and_is_reported() {
+        let f = Fixture::new();
+        let root = f.dir("source");
+        make_audio(&root, 1);
+        let mut catalog = Catalog::open(f.db()).unwrap();
+        let id = catalog.add_source(&root, "source").unwrap().source_id;
+        let before = observations(&f.db());
+        Connection::open(f.db()).unwrap().execute_batch(
+            "CREATE TRIGGER fail_second BEFORE INSERT ON file_observations WHEN NEW.relative_path = CAST('zzz-last.flac' AS BLOB) \
+             BEGIN SELECT RAISE(ABORT, 'injected observation failure'); END;").unwrap();
+        Fixture::file(&root.join("aaa-first.flac"), b"first");
+        Fixture::file(&root.join("zzz-last.flac"), b"last");
+        let report = catalog.verify_source(id).unwrap();
+        assert_eq!(report.generation, 2, "the scan committed");
+        assert_eq!(report.metrics.files_new, 2);
+        assert_eq!(report.metrics.observations_written, 0);
+        let failure = report.metrics.observation_failure.expect("reported");
+        assert!(failure.starts_with("FILE_OBSERVATIONS_WRITE_FAILED:") && failure.contains("injected observation failure"), "{failure}");
+        assert_eq!(observations(&f.db()), before, "none of the scan's observations survived the failure");
+        assert_eq!(catalog.tracks(id).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn the_schema_15_table_has_only_the_occurrence_index() {
+        let f = Fixture::new();
+        drop(Catalog::open(f.db()).unwrap());
+        let connection = Connection::open(f.db()).unwrap();
+        let indexes = connection.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='file_observations' AND name NOT LIKE 'sqlite_%'").unwrap()
+            .query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(indexes, ["file_observations_occurrence"]);
+        // A v15 catalog that still carries the removed index is not accepted.
+        connection.execute_batch("CREATE INDEX file_observations_identity ON file_observations(source_id, device, inode);").unwrap();
+        drop(connection);
+        assert!(Catalog::open(f.db()).err().unwrap().contains("incompatible objects"));
+    }
 }
+

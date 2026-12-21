@@ -137,7 +137,10 @@ export type TrashSource = { sourceId: number; originStatus: "confirmed" | "uncon
 export type TrashResult = { total: number; sources: TrashSource[] };
 export type PurgeTrashResult = { eligible: number; removed: number; recovered: number; blocked: number };
 
+export type MigrationBackups = { count: number; totalBytes: number; folder: string; beyondKept: number };
+
 export const sqliteLibrary = {
+  migrationBackups: () => invoke<MigrationBackups>("sqlite_library_migration_backups"),
   chooseFolder: () => invoke<FolderSelection | null>("sqlite_library_choose_folder"),
   cancelFolderSelection: (selectedFolderToken: string) =>
     invoke<void>("sqlite_library_cancel_folder_selection", { selectedFolderToken }),

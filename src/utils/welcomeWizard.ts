@@ -14,7 +14,8 @@ export function wizardPlexConnectionReady(config: AppConfig): boolean {
 export type WizardSaveErrorKey = "settings.localFolderOverlap" | "wizard.configPersistenceUncertain"
   | "wizard.deviceBusy" | "wizard.deviceUnavailable" | "wizard.saveError"
   | "wizard.libraryPreparationError" | "wizard.preparationIncomplete" | "wizard.sqliteFolderSelectionRequired"
-  | "wizard.sqliteSourceDisabled";
+  | "wizard.sqliteSourceDisabled"
+  | "sqliteLibrary.errors.existingLibrary" | "sqliteLibrary.errors.catalogNewer";
 
 export function wizardSaveErrorKey(error: unknown): WizardSaveErrorKey {
   const message = typeof error === "string" ? error : error instanceof Error ? error.message : "";
@@ -26,6 +27,8 @@ export function wizardSaveErrorKey(error: unknown): WizardSaveErrorKey {
     "SQLITE_WIZARD_SOURCE_REQUIRED", "SQLITE_WIZARD_SOURCE_NOT_INDEXED",
     "SQLITE_WIZARD_SOURCE_UNAVAILABLE"].includes(message)) return "wizard.sqliteFolderSelectionRequired";
   if (message === "SQLITE_WIZARD_SOURCE_DISABLED") return "wizard.sqliteSourceDisabled";
+  if (message.startsWith("FIRST_RUN_EXISTING_LIBRARY_REQUIRES_REVIEW")) return "sqliteLibrary.errors.existingLibrary";
+  if (/unsupported future catalog schema version \d+/.test(message)) return "sqliteLibrary.errors.catalogNewer";
   if (message === "ALSA_PREFLIGHT_OUTPUT_BUSY") return "wizard.deviceBusy";
   if (message === "ALSA_PREFLIGHT_OUTPUT_UNAVAILABLE") return "wizard.deviceUnavailable";
   return "wizard.saveError";

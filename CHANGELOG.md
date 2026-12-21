@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.7 — stable release
+
+Sonante 0.8.7 makes startup and library upgrades safer: startup refusals are explained in a window, the catalog is upgraded to version 15 after a full backup, a disconnected source is reported as unavailable, and an invalid pending-index file is set aside instead of blocking source changes. See the [0.8.7 release notes](docs/releases/0.8.7/README.md) for user-facing changes, how to go back to 0.8.6 and the known limitations.
+
 ## 0.8.6 — stable release
 
 Sonante 0.8.6 improves audio-mode reliability and first-run setup, and fixes the ARM64 package to use the system libpipewire. See the [0.8.6 release notes](docs/releases/0.8.6/README.md) for user-facing details, validation and limitations.

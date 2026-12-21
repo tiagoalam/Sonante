@@ -22,6 +22,8 @@ struct Request {
     path: String,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
+    /// Address of the connected peer, set by the connection handler.
+    peer: Option<IpAddr>,
 }
 struct Response {
     status: u16,
@@ -129,6 +131,7 @@ fn read_request(mut read: impl Read) -> Result<Request, ()> {
         path: first[1].into(),
         headers,
         body,
+        peer: None,
     })
 }
 #[cfg(not(target_os = "linux"))]
@@ -303,7 +306,7 @@ fn route(
             return error(400, "invalid");
         }
         return match shared
-            .pair(&pair.code, &pair.name)
+            .pair(&pair.code, &pair.name, req.peer)
             .map_err(|e| match e.as_str() {
                 "invalid" => "invalid",
                 "device_limit" => "device_limit",
@@ -615,6 +618,7 @@ pub(crate) fn test_library_request(
             ("authorization".into(), format!("Bearer {token}")),
         ]),
         body: Vec::new(),
+        peer: None,
     };
     let response = route(
         req,
@@ -653,7 +657,8 @@ fn connection(
     let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let reply = match read_request(&mut stream) {
-        Ok(request) if !stop.load(Ordering::Acquire) => {
+        Ok(mut request) if !stop.load(Ordering::Acquire) => {
+            request.peer = Some(peer.ip());
             route(request, local, stop, shared, backend, Arc::new(|| true))
         }
         _ => error(400, "invalid"),
@@ -699,7 +704,8 @@ fn connection_on_binding(
     let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let reply = match read_request(&mut stream) {
-        Ok(request) if !stop.load(Ordering::Acquire) && network_current() => {
+        Ok(mut request) if !stop.load(Ordering::Acquire) && network_current() => {
+            request.peer = Some(peer.ip());
             route(request, local, stop.clone(), shared, backend, network_current.clone())
         }
         _ => error(503, "network_changed"),
@@ -1077,6 +1083,7 @@ mod tests {
             path: path.into(),
             headers,
             body,
+            peer: None,
         }
     }
     fn run(req: Request, shared: Arc<Shared>, backend: Arc<Fake>) -> Response {
@@ -1181,6 +1188,29 @@ mod tests {
         assert_eq!(response.status, 503);
         assert!(!shared.has_pending_pairing());
         assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    }
+    #[test]
+    fn pairing_failures_are_counted_per_peer_address_through_the_route() {
+        let (shared, backend, _) = scene();
+        let code = shared.test_open_pairing();
+        let wrong = if code == "000000" { "999999" } else { "000000" };
+        let pair = |code: &str, peer: &str| {
+            let mut req = request(
+                "POST",
+                "/api/v1/pair",
+                "",
+                Some(serde_json::json!({"code":code,"name":"Fixture"})),
+            );
+            req.peer = Some(peer.parse().unwrap());
+            run(req, shared.clone(), backend.clone())
+        };
+        for _ in 0..5 {
+            assert_eq!(pair(wrong, "192.168.1.77").status, 403);
+        }
+        // The noisy peer is refused even with the right code; the window stays open.
+        assert_eq!(pair(&code, "192.168.1.77").status, 403);
+        assert!(shared.has_pending_pairing());
+        assert_eq!(pair(&code, "192.168.1.78").status, 200);
     }
     #[cfg(target_os = "linux")]
     #[test]

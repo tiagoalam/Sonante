@@ -20,6 +20,7 @@ const FILE_NAME: &str = "sqlite-initial-index.json";
 const MAX_BYTES: u64 = 256 * 1024;
 const UNAVAILABLE: &str = "SQLITE_WIZARD_SOURCE_UNAVAILABLE";
 const CHANGED: &str = "SQLITE_WIZARD_SOURCE_CHANGED";
+const PENDING_INVALID: &str = "SQLITE_WIZARD_PENDING_INVALID";
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -150,14 +151,51 @@ impl PendingRoots {
             .collect()
     }
 
+    /// Reads the pending file; an invalid one (not JSON, wrong version, relative
+    /// path) is set aside instead of blocking every source change. Its bytes are
+    /// kept under a new name in the same private folder and nothing is deleted.
+    /// Other failures (unsafe folder, too large, unreadable) still propagate.
+    pub(crate) fn read_isolating_invalid(directory: &Dir) -> Result<Option<Self>, String> {
+        match Self::read(directory) {
+            Err(error) if error == PENDING_INVALID => {
+                Self::set_invalid_aside(directory)?;
+                Ok(None)
+            }
+            other => other,
+        }
+    }
+
+    fn set_invalid_aside(directory: &Dir) -> Result<(), String> {
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        for attempt in 0..100 {
+            let name = format!("sqlite-initial-index.invalid-{seconds}-{attempt}.json");
+            if directory.exists(&name)? {
+                continue;
+            }
+            return match directory.rename(FILE_NAME, directory, &name, true) {
+                Ok(()) => {
+                    eprintln!("[Library] An invalid pending index file was set aside as {name}; no data was deleted.");
+                    Ok(())
+                }
+                // Already gone (another caller set it aside first): nothing to block.
+                Err(_) if !directory.exists(FILE_NAME)? => Ok(()),
+                Err(_) => Err(PENDING_INVALID.into()),
+            };
+        }
+        Err(PENDING_INVALID.into())
+    }
+
     pub(crate) fn read(directory: &Dir) -> Result<Option<Self>, String> {
         let Some(bytes) = directory.read(FILE_NAME, MAX_BYTES, &|| false)? else {
             return Ok(None);
         };
         let pending: Self =
-            serde_json::from_slice(&bytes).map_err(|_| "SQLITE_WIZARD_PENDING_INVALID")?;
+            serde_json::from_slice(&bytes).map_err(|_| PENDING_INVALID)?;
         if pending.version != 1 || pending.roots.iter().any(|root| !root.path.is_absolute()) {
-            return Err("SQLITE_WIZARD_PENDING_INVALID".into());
+            return Err(PENDING_INVALID.into());
         }
         Ok(Some(pending))
     }
@@ -204,7 +242,7 @@ impl PendingRoots {
     }
 
     pub(crate) fn retire(directory: &Dir, path: &Path) -> Result<(), String> {
-        let Some(mut pending) = Self::read(directory)? else {
+        let Some(mut pending) = Self::read_isolating_invalid(directory)? else {
             return Ok(());
         };
         if let Some(root) = pending
@@ -222,7 +260,7 @@ impl PendingRoots {
         directory: &Dir,
         mut roots: Vec<String>,
     ) -> Result<Vec<String>, String> {
-        if let Some(pending) = Self::read(directory)? {
+        if let Some(pending) = Self::read_isolating_invalid(directory)? {
             roots.retain(|path| {
                 !pending
                     .roots
@@ -238,7 +276,7 @@ impl PendingRoots {
         path: &Path,
         config: &AppConfig,
     ) -> Result<(), String> {
-        if let Some(pending) = Self::read(directory)? {
+        if let Some(pending) = Self::read_isolating_invalid(directory)? {
             let active = pending
                 .roots
                 .iter()
@@ -363,7 +401,7 @@ pub(crate) async fn sqlite_library_reauthorize_initial_index(
         let _mutation = state.try_source_mutation()?;
         let owner = app.state::<crate::profile_lease::State>().lease()?;
         owner.validate()?;
-        let Some(mut pending) = PendingRoots::read(owner.root())? else {
+        let Some(mut pending) = PendingRoots::read_isolating_invalid(owner.root())? else {
             return Err("SQLITE_WIZARD_SOURCE_SELECTION_STALE".into());
         };
         let config = app
@@ -447,7 +485,7 @@ fn run(app: &AppHandle) -> Result<(), String> {
     if config.first_run || !config.sources.unwrap_or_default().local {
         return Ok(());
     }
-    let Some(mut pending) = PendingRoots::read(owner.root())? else {
+    let Some(mut pending) = PendingRoots::read_isolating_invalid(owner.root())? else {
         return Ok(());
     };
     let mut retired = false;
@@ -830,5 +868,92 @@ mod tests {
         );
         drop(scan);
         assert!(state.try_source_mutation().is_ok());
+    }
+
+    fn invalid_pending_fixtures() -> Vec<(&'static str, Vec<u8>)> {
+        vec![
+            ("not json", b"{ this is not json".to_vec()),
+            ("empty", Vec::new()),
+            ("wrong version", br#"{"version":2,"roots":[]}"#.to_vec()),
+            ("relative path", br#"{"version":1,"roots":[{"path":"relative/music","dev":1,"ino":2}]}"#.to_vec()),
+            ("unknown field", br#"{"version":1,"roots":[],"extra":true}"#.to_vec()),
+        ]
+    }
+
+    fn asides(directory: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut found = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("sqlite-initial-index.invalid-"))
+            .collect::<Vec<_>>();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn an_invalid_pending_file_does_not_block_adding_or_removing_sources_and_keeps_every_byte() {
+        for (label, bytes) in invalid_pending_fixtures() {
+            let fixture = tempfile::tempdir().unwrap();
+            let music = fixture.path().join("music");
+            fs::create_dir(&music).unwrap();
+            fs::write(music.join("track.flac"), b"user audio").unwrap();
+            fs::write(fixture.path().join("config.json"), b"user config").unwrap();
+            fs::write(fixture.path().join(FILE_NAME), &bytes).unwrap();
+            let directory = crate::recovery_fs::Dir::open(fixture.path()).unwrap();
+            let mut config = AppConfig::default();
+            config.first_run = false;
+            config.local_folders = vec![music.to_string_lossy().into_owned()];
+
+            // Strict reading still reports it; the isolating reader does not block.
+            assert_eq!(PendingRoots::read(&directory).unwrap_err(), "SQLITE_WIZARD_PENDING_INVALID", "{label}");
+            PendingRoots::admit_manual_add(&directory, &music, &config).unwrap_or_else(|error| panic!("{label}: add blocked: {error}"));
+            PendingRoots::retire(&directory, &music).unwrap_or_else(|error| panic!("{label}: remove blocked: {error}"));
+            assert_eq!(PendingRoots::exclude_legacy(&directory, vec!["/a".into(), "/b".into()]).unwrap(), vec!["/a".to_string(), "/b".to_string()], "{label}");
+
+            let kept = asides(fixture.path());
+            assert_eq!(kept.len(), 1, "{label}: exactly one set-aside copy");
+            assert_eq!(fs::read(&kept[0]).unwrap(), bytes, "{label}: byte-identical, nothing deleted");
+            assert!(!fixture.path().join(FILE_NAME).exists(), "{label}: the invalid file no longer sits where it is read");
+            assert_eq!(fs::read(fixture.path().join("config.json")).unwrap(), b"user config", "{label}");
+            assert_eq!(fs::read(music.join("track.flac")).unwrap(), b"user audio", "{label}: the user's music is untouched");
+            assert_eq!(PendingRoots::read(&directory).unwrap(), None, "{label}: later calls see no pending state");
+        }
+    }
+
+    #[test]
+    fn a_valid_pending_file_is_never_set_aside_and_repeated_invalid_files_each_keep_their_own_copy() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("source");
+        fs::create_dir(&root).unwrap();
+        let directory = crate::recovery_fs::Dir::open(fixture.path()).unwrap();
+        let pending = PendingRoots::capture(&[root]).unwrap();
+        pending.write(&directory).unwrap();
+        assert_eq!(PendingRoots::read_isolating_invalid(&directory).unwrap(), Some(pending));
+        assert!(asides(fixture.path()).is_empty());
+        for round in 0..3u8 {
+            let bytes = format!("broken {round}").into_bytes();
+            fs::write(fixture.path().join(FILE_NAME), &bytes).unwrap();
+            assert_eq!(PendingRoots::read_isolating_invalid(&directory).unwrap(), None);
+        }
+        let kept = asides(fixture.path());
+        assert_eq!(kept.len(), 3, "an earlier copy is never overwritten");
+        let mut contents = kept.iter().map(|path| fs::read(path).unwrap()).collect::<Vec<_>>();
+        contents.sort();
+        assert_eq!(contents, vec![b"broken 0".to_vec(), b"broken 1".to_vec(), b"broken 2".to_vec()]);
+    }
+
+    #[test]
+    fn other_read_failures_are_not_swallowed_and_production_callers_all_isolate() {
+        // A pending path that is a directory is an unsafe state, not an invalid file.
+        let fixture = tempfile::tempdir().unwrap();
+        fs::create_dir(fixture.path().join(FILE_NAME)).unwrap();
+        let directory = crate::recovery_fs::Dir::open(fixture.path()).unwrap();
+        assert!(PendingRoots::read_isolating_invalid(&directory).is_err());
+        assert!(fixture.path().join(FILE_NAME).is_dir(), "left as it was");
+        assert!(asides(fixture.path()).is_empty());
+        let source = include_str!("sqlite_initial_index.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert!(!production.contains("PendingRoots::read(owner"), "the worker paths isolate too");
+        assert!(!production.contains("Self::read(directory)?"), "retire, exclude and add isolate");
     }
 }

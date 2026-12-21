@@ -1905,8 +1905,16 @@ pub(crate) fn parse_mp4<R: Read + Seek>(reader: R) -> Attempt {
 
 /// Parse supported Ogg codecs by inspecting the stream's identification packet, not its suffix.
 /// The reader comes from the secure scanner and is never reopened by pathname.
-pub(crate) fn parse_ogg<R: Read + Seek>(reader: R) -> Attempt {
+pub(crate) fn parse_ogg<R: Read + Seek>(mut reader: R) -> Attempt {
     let started = Instant::now();
+    // lofty 0.25.4 panics (ogg/opus/properties.rs:132) on an OpusHead that declares
+    // zero channels, which would abort the app. Such a stream is unreadable.
+    if opus_declares_zero_channels(&mut reader) {
+        return Attempt {
+            duration_us: started.elapsed().as_micros(),
+            ..parse_failure("ogg_opus", "invalid Opus stream: the identification header declares zero channels".to_owned())
+        };
+    }
     let options = ParseOptions::new()
         .read_cover_art(false)
         .read_properties(true)
@@ -1942,6 +1950,37 @@ pub(crate) fn parse_ogg<R: Read + Seek>(reader: R) -> Attempt {
         duration_us: started.elapsed().as_micros(),
         ..attempt
     }
+}
+
+/// True only when the first Ogg page (after an optional ID3v2 tag, as the probe
+/// also allows) carries an `OpusHead` whose channel count is zero. Any read or
+/// layout surprise answers false and leaves the decision to the parser. The
+/// reader is always put back at the start.
+fn opus_declares_zero_channels<R: Read + Seek>(reader: &mut R) -> bool {
+    fn peek<R: Read + Seek>(reader: &mut R) -> Option<bool> {
+        reader.seek(SeekFrom::Start(0)).ok()?;
+        let mut head = [0u8; 10];
+        reader.read_exact(&mut head).ok()?;
+        let mut start = 0u64;
+        if &head[..3] == b"ID3" {
+            let size = head[6..10].iter().try_fold(0u64, |total, byte| (byte & 0x80 == 0).then(|| (total << 7) | u64::from(*byte)))?;
+            start = 10 + size;
+        }
+        reader.seek(SeekFrom::Start(start)).ok()?;
+        let mut page = [0u8; 27];
+        reader.read_exact(&mut page).ok()?;
+        if &page[..4] != b"OggS" {
+            return None;
+        }
+        let segments = usize::from(page[26]);
+        reader.seek(SeekFrom::Current(segments as i64)).ok()?;
+        let mut identification = [0u8; 10];
+        reader.read_exact(&mut identification).ok()?;
+        Some(&identification[..8] == b"OpusHead" && identification[9] == 0)
+    }
+    let answer = peek(reader).unwrap_or(false);
+    let _ = reader.seek(SeekFrom::Start(0));
+    answer
 }
 
 fn parse_ogg_tagged(
@@ -3023,6 +3062,62 @@ mod tests {
         assert_eq!(values.sample_rate, Some(44_100));
         assert_eq!(values.channels, Some(2));
         assert!((200..=300).contains(&values.duration_ms.unwrap()));
+    }
+
+    /// The smallest file that used to abort the indexer: the fixture with the
+    /// channel count of its OpusHead (byte 37 of the first page) set to zero.
+    fn opus_with_zero_channels() -> Vec<u8> {
+        let mut bytes = include_bytes!("fixtures/synthetic-opus.opus").to_vec();
+        assert_eq!(&bytes[28..36], b"OpusHead");
+        assert_ne!(bytes[37], 0, "the fixture itself declares channels");
+        bytes[37] = 0;
+        bytes
+    }
+
+    #[test]
+    fn an_opus_stream_declaring_zero_channels_is_a_failed_attempt_not_a_panic() {
+        // Reproduction: lofty 0.25.4 (ogg/opus/properties.rs:132) panics on this
+        // input, which aborts the whole app under panic = "abort".
+        for bytes in [opus_with_zero_channels(), {
+            // Same stream with the tag rewritten, and with a leading ID3v2 header.
+            let mut with_id3 = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
+            with_id3.extend(opus_with_zero_channels());
+            with_id3
+        }] {
+            let attempt = parse_ogg(Cursor::new(bytes));
+            assert_eq!(attempt.status, AttemptStatus::Failed);
+            assert_eq!(attempt.format, "ogg_opus");
+            assert!(attempt.values.is_none());
+            assert!(attempt.error.as_deref().unwrap().contains("zero channels"));
+        }
+    }
+
+    #[test]
+    fn a_valid_opus_stream_is_unchanged_by_the_zero_channel_check() {
+        let valid = include_bytes!("fixtures/synthetic-opus.opus");
+        let mut reader = Cursor::new(valid.to_vec());
+        assert!(!opus_declares_zero_channels(&mut reader));
+        assert_eq!(reader.position(), 0, "the reader is left at the start for lofty");
+        let attempt = parse_ogg(Cursor::new(valid.to_vec()));
+        assert_ne!(attempt.status, AttemptStatus::Failed);
+        assert_eq!(attempt.format, "ogg_opus");
+        assert_eq!(attempt.values.unwrap().channels, Some(2));
+        // Vorbis, Speex and non-Ogg bytes are never touched by the check.
+        for other in [
+            include_bytes!("fixtures/synthetic-vorbis.ogg").to_vec(),
+            include_bytes!("fixtures/synthetic-speex.ogg").to_vec(),
+            synthetic_mp3(&[], false),
+            Vec::new(),
+            b"OggS".to_vec(),
+        ] {
+            assert!(!opus_declares_zero_channels(&mut Cursor::new(other)));
+        }
+        // Mono and multichannel declarations stay valid for the check.
+        for channels in [1u8, 2, 6, 8] {
+            let mut bytes = valid.to_vec();
+            bytes[37] = channels;
+            assert!(!opus_declares_zero_channels(&mut Cursor::new(bytes)));
+        }
     }
 
     #[test]

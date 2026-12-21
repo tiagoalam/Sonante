@@ -1,6 +1,7 @@
 import * as usageMode from "./usageMode.ts";
 import * as musicSources from "./musicSources.ts";
 import * as frontendDiagnostics from "./frontendDiagnostics.ts";
+import * as catalogErrorText from "./catalogErrorText.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -46,6 +47,7 @@ function component(name, dependencies = {}) {
   const defaults = {
     react: { ...hooks, default: hooks, __esModule: true }, "react/jsx-runtime": jsx,
     "../utils/frontendDiagnostics": frontendDiagnostics,
+    "../utils/catalogErrorText": catalogErrorText,
     "../utils/audioDeviceNames": audioDeviceNames,
     "../utils/audioExperience": audioExperience,
     "lucide-react": icons,

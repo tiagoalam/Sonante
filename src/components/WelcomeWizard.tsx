@@ -62,7 +62,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [step, setStep] = useState<number>(() => OPENING_PAGES.indexOf(onCancel ? "sources" : "appearance") + 1);
   const [config, setConfig] = useState<AppConfig>({ ...initialConfig, local_folders: [...initialConfig.local_folders] });
-  const [selectedInterfaceMode, setSelectedInterfaceMode] = useState<InterfaceMode>(() => readInterfaceMode());
+  const [selectedInterfaceMode, setSelectedInterfaceMode] = useState<InterfaceMode>(() => initialConfig.interface_mode ?? readInterfaceMode());
   const [pendingDirect, setPendingDirect] = useState(false);
 
   const [useLocal, setUseLocal] = useState<boolean>(onCancel ? sourceEnabled(initialConfig, "local") : true);
@@ -281,6 +281,8 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
       case "wizard.deviceBusy": return t("wizard.deviceBusy");
       case "wizard.deviceUnavailable": return t("wizard.deviceUnavailable");
       case "wizard.saveError": return t("wizard.saveError");
+      case "sqliteLibrary.errors.existingLibrary": return t("sqliteLibrary.errors.existingLibrary");
+      case "sqliteLibrary.errors.catalogNewer": return t("sqliteLibrary.errors.catalogNewer");
       case "wizard.plexNotReady": return t("wizard.plexNotReady");
       case "wizard.navidromeNotReady": return t("wizard.navidromeNotReady");
       case "wizard.folderError": return t("wizard.folderError");
@@ -306,6 +308,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
       const finalConfig: AppConfig = {
         ...config,
         first_run: false,
+        interface_mode: selectedInterfaceMode,
         sources: !initialConfig.first_run && useLocal === sourceEnabled(initialConfig, 'local') && usePlex === sourceEnabled(initialConfig, 'plex') && useNavidrome === sourceEnabled(initialConfig, 'navidrome')
           ? initialConfig.sources : { local: useLocal, plex: usePlex, navidrome: useNavidrome },
       };

@@ -1867,7 +1867,8 @@ impl Backend for Adapter {
             let source_count = sources.get("items").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
             let equipment = self.equipment();
             return Ok(serde_json::json!({
-                "serverName": equipment.display_name(),
+                "serverName": equipment.display_name_for(
+                    load_preferences().ok().flatten().and_then(|prefs| prefs.instance_id).as_deref().unwrap_or("")),
                 "equipmentMode": equipment.mode_key(),
                 "desktopVersion": env!("CARGO_PKG_VERSION"),
                 "protocolVersion": remote::DISCOVERY_PROTOCOL_VERSION,

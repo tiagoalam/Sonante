@@ -1,6 +1,7 @@
 import React from "react";
 import { Database, FolderOpen, RotateCw, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { localizedSqliteError } from "../utils/catalogErrorText";
 import type { SqliteIndexProgress } from "../services/sqliteLibrary";
 
 type Props = {
@@ -37,7 +38,8 @@ export const LibraryActivityPanel: React.FC<Props> = ({ activity, hidden = false
 
   const retryLabel = t(retryNeedsFolder ? "sqliteLibrary.activity.reselectFolder" : "sqliteLibrary.activity.retry");
   const retryIcon = retryNeedsFolder ? <FolderOpen size={13} /> : <RotateCw size={13} />;
-  const failureMessage = retryNeedsFolder ? t("sqliteLibrary.initialIndexReselect") : activity.errorMessage;
+  const failureMessage = retryNeedsFolder ? t("sqliteLibrary.initialIndexReselect") : localizedSqliteError(t, activity.errorMessage);
+  const failureShort = retryNeedsFolder ? failureMessage : localizedSqliteError(t, activity.errorMessage, true);
 
   return <section aria-labelledby="sqlite-library-activity-title" data-library-activity={activity.phase}
     className="flex h-full min-h-0 min-w-0 flex-col justify-center overflow-hidden rounded-lg border border-[color:var(--theme-border-soft,#303030)] bg-[var(--theme-surface-panel,#181818)] px-2 py-1 sm:px-2.5">
@@ -68,7 +70,7 @@ export const LibraryActivityPanel: React.FC<Props> = ({ activity, hidden = false
     <div className="mt-0.5 flex min-h-0 min-w-0 items-center gap-2 text-[9px] leading-3 text-[color:var(--theme-fg-secondary,#aaaaaa)] sm:text-[10px]">
       <p title={failed ? failureMessage : `${operationLabel} · ${phaseLabel}`}
         className={`min-w-0 flex-1 truncate whitespace-nowrap ${failed ? "text-[color:var(--theme-fg-error,#f87171)]" : ""}`}>
-        {failed ? failureMessage : complete && activity.resultSummary
+        {failed ? failureShort : complete && activity.resultSummary
           ? t(`sqliteLibrary.activity.${activity.resultSummary}`, { tracks: activity.removedTrackCount ?? 0 }) : `${operationLabel} · ${phaseLabel}`}
       </p>
       <div className="flex max-w-[64%] shrink-0 items-center gap-1 whitespace-nowrap overflow-hidden text-ellipsis tabular-nums sm:gap-1.5">

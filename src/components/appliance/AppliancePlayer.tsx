@@ -221,7 +221,7 @@ export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, 
         {optionFailed && <p className="appliance-options-error" role="alert">{t("player.optionsFailed")}</p>}
       </div>
       {immersiveView === "technical" ? <div className="appliance-technical-facts" aria-label={t("signalPath.title")}>
-        {sourceFacts && <div data-audio-format="source"><span>{t("appliance.originalFormat")}</span><strong>{sourceFacts}</strong></div>}
+        {sourceFacts && <div data-audio-format="source"><span>{t(sourceInfo?.info.provenance === "plex" ? "appliance.sourceProvenance.plex" : "appliance.sourceProvenance.local")}</span><strong>{sourceFacts}</strong></div>}
         {engineFacts && <div data-audio-format="engine"><span>{t("appliance.format")}</span><strong>{engineFacts.primary}</strong>{engineFacts.secondary && <small>{engineFacts.secondary}</small>}</div>}
         {observedFacts && <div data-audio-format="observed"><span>{t("signalPath.observation.observedTitle")}</span><strong>{observedFacts.primary}</strong>{observedFacts.secondary && <small>{observedFacts.secondary}</small>}</div>}
         {deviceName && <div><span>{t("appliance.output")}</span><strong>{deviceName}</strong></div>}

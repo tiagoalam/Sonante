@@ -63,54 +63,68 @@ class PackagingTests(unittest.TestCase):
         return done.stdout.strip()
 
     def test_source_gate_086_branch_is_closed_until_exact_inputs_are_filled(self):
-        # Valid both before filling (PLACEHOLDER_* tokens) and after (exact SHA and run IDs):
-        # this test file must not change between the source commit and the package dispatch.
+        # The 0.8.6 branch is filled with the approved source and the four phase-A runs; it is
+        # no longer the last elif (the 0.8.7 branch follows it, see the next test).
         chain = self.source_gate_chain()
         self.assertEqual(subprocess.run(['bash', '-n', '-c', chain]).returncode, 0)
         lines = chain.splitlines()
-        last = max(index for index, line in enumerate(lines) if line.lstrip().startswith('elif '))
-        self.assertIn('else', lines[last + 2], '0.8.6 branch must be the last elif before the default')
+        index = next(i for i, line in enumerate(lines) if line.lstrip().startswith('elif ')
+                     and 'distribution-0.8.6' in lines[i + 1])
         match = re.fullmatch(r'\s*elif \[\[ "\$source" == (\S+) && "\$BUILD_RUN" =~ \^\(([^)]*)\)\$ \]\]; then',
-                             lines[last])
+                             lines[index])
         self.assertIsNotNone(match, '0.8.6 branch must follow the 0.8.5 branch')
-        self.assertEqual(lines[last - 1].lstrip()[:1], '#', 'the 0.8.6 branch is documented')
-        source, runs, body = match.group(1), match.group(2).split('|'), lines[last + 1]
+        self.assertEqual(lines[index - 1].lstrip()[:1], '#', 'the 0.8.6 branch is documented')
+        source, runs, body = match.group(1), match.group(2).split('|'), lines[index + 1]
         self.assertEqual(len(runs), 4)
         self.assertEqual(len(set(runs)), 4)
         self.assertIn("':(exclude)packaging/distribution-0.8.6/redistribution.json'", body)
         self.assertIn("':(exclude).github/workflows/distribution-candidates.yml'", body)
         self.assertEqual(body.count('(exclude)'), 2)
-        # The step validates both inputs before the gate, so a placeholder can never match.
         official = Path('.github/workflows/distribution-candidates.yml').read_text()
         self.assertIn('[[ "$BUILD_RUN" =~ ^[0-9]+$', official)
         self.assertIn('select(test("^[a-f0-9]{40}$"))', official)
-        filled = {'source': re.fullmatch(r'[a-f0-9]{40}', source) is not None,
-                  'runs': [re.fullmatch(r'[0-9]+', run) is not None for run in runs]}
-        if source.startswith('PLACEHOLDER_'):
-            self.assertFalse(filled['source'] or any(filled['runs']), 'partial fill is not allowed')
-            self.assertEqual(source, 'PLACEHOLDER_SOURCE_SHA_0_8_6')
-            self.assertEqual(runs, ['PLACEHOLDER_RUN_DEB_AMD64', 'PLACEHOLDER_RUN_DEB_ARM64',
-                                    'PLACEHOLDER_RUN_RPM_X86_64', 'PLACEHOLDER_RUN_ARCH_X86_64'])
-            # Unfilled: a plausible source and run fall through to the strict default.
-            self.assertEqual(self.run_gate(chain, 'a' * 40, '60000000001'), 'BRANCH4')
-            # Filled copy: only the exact source with one of the four runs selects the branch.
-            sha, numbers = 'a' * 40, ['60000000001', '60000000002', '60000000003', '60000000004']
-            copy = chain.replace(source, sha)
-            for token, number in zip(runs, numbers):
-                copy = copy.replace(token, number)
-        else:
-            self.assertTrue(filled['source'] and all(filled['runs']), 'fill every placeholder or none')
-            sha, numbers, copy = source, runs, chain
-        for number in numbers:
-            self.assertEqual(self.run_gate(copy, sha, number), 'BRANCH3')
-        self.assertEqual(self.run_gate(copy, sha, '60000000009'), 'BRANCH4')
-        self.assertEqual(self.run_gate(copy, 'b' * 40, numbers[0]), 'BRANCH4')
+        self.assertIsNotNone(re.fullmatch(r'[a-f0-9]{40}', source), 'the 0.8.6 branch is filled')
+        self.assertTrue(all(re.fullmatch(r'[0-9]+', run) for run in runs))
+        for number in runs:
+            self.assertEqual(self.run_gate(chain, source, number), 'BRANCH3')
+        self.assertEqual(self.run_gate(chain, source, '60000000009'), 'BRANCH5')
+        self.assertEqual(self.run_gate(chain, 'b' * 40, runs[0]), 'BRANCH5')
+
+    def test_source_gate_087_branch_is_bound_to_the_approved_source_and_runs(self):
+        chain = self.source_gate_chain()
+        self.assertEqual(subprocess.run(['bash', '-n', '-c', chain]).returncode, 0)
+        lines = chain.splitlines()
+        last = max(index for index, line in enumerate(lines) if line.lstrip().startswith('elif '))
+        self.assertIn('else', lines[last + 2], '0.8.7 branch must be the last elif before the default')
+        self.assertEqual(lines[last - 1].lstrip()[:1], '#', 'the 0.8.7 branch is documented')
+        match = re.fullmatch(r'\s*elif \[\[ "\$source" == (\S+) && "\$BUILD_RUN" =~ \^\(([^)]*)\)\$ \]\]; then',
+                             lines[last])
+        self.assertIsNotNone(match, '0.8.7 branch must follow the 0.8.6 branch')
+        source, runs, body = match.group(1), match.group(2).split('|'), lines[last + 1]
+        self.assertEqual(source, '104eb015a8744a25024c3f9f425a8c0b79e5890b')
+        self.assertEqual(runs, ['50699489349', '50699500126', '50699510276', '50699520432'])
+        self.assertIn("':(exclude)packaging/distribution-0.8.7/redistribution.json'", body)
+        self.assertIn("':(exclude).github/workflows/distribution-candidates.yml'", body)
+        # The gate test itself had to change after phase A (placeholders -> exact inputs).
+        self.assertIn("':(exclude)tests/packaging_test.py'", body)
+        self.assertEqual(body.count('(exclude)'), 3)
+        self.assertNotIn('PLACEHOLDER', chain)
+        official = Path('.github/workflows/distribution-candidates.yml').read_text()
+        self.assertIn('[[ "$BUILD_RUN" =~ ^[0-9]+$', official)
+        self.assertIn('select(test("^[a-f0-9]{40}$"))', official)
+        for number in runs:
+            self.assertEqual(self.run_gate(chain, source, number), 'BRANCH4')
+        self.assertEqual(self.run_gate(chain, source, '60000000009'), 'BRANCH5')
+        self.assertEqual(self.run_gate(chain, 'b' * 40, runs[0]), 'BRANCH5')
+        # The 0.8.6 branch still selects only its own source and runs.
+        self.assertEqual(self.run_gate(chain, '85be6ab1dc4a417510cb39cfed9635680aea7934', '50519474340'), 'BRANCH3')
+        self.assertEqual(self.run_gate(chain, '85be6ab1dc4a417510cb39cfed9635680aea7934', runs[0]), 'BRANCH5')
 
     def test_source_gate_keeps_the_published_085_branch(self):
         chain = self.source_gate_chain()
         sha = 'cafed90470c14224085f95d0686ec9b514e7cfc3'
         self.assertEqual(self.run_gate(chain, sha, '50195223266'), 'BRANCH2')
-        self.assertEqual(self.run_gate(chain, sha, '50195223267'), 'BRANCH4')
+        self.assertEqual(self.run_gate(chain, sha, '50195223267'), 'BRANCH5')
         self.assertIn("':(exclude)packaging/distribution-0.8.5/redistribution.json' "
                       "':(exclude)packaging/distribution-0.8.5/deb-runtime-preinst'", chain)
 
@@ -232,7 +246,8 @@ class PackagingTests(unittest.TestCase):
             candidate = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
             config = temporary_root / 'gitconfig'
             config.write_text('')
-            env = {**os.environ, 'GIT_TEST_ASSUME_DIFFERENT_OWNER': '1',
+            # git words "dubious ownership" per locale; the assertions read the English text.
+            env = {**os.environ, 'LC_ALL': 'C', 'LANGUAGE': '', 'GIT_TEST_ASSUME_DIFFERENT_OWNER': '1',
                    'GIT_CONFIG_GLOBAL': str(config), 'GIT_CONFIG_SYSTEM': os.devnull}
             env.pop('GIT_CONFIG_COUNT', None)
             env.pop('GIT_CONFIG_PARAMETERS', None)
@@ -626,7 +641,8 @@ else: raise SystemExit(2)
             script = Path('scripts/prepare-arch-ci.sh').resolve()
             config = root / 'gitconfig'
             config.write_text('')
-            env = {**fixture_env, 'GIT_TEST_ASSUME_DIFFERENT_OWNER': '1',
+            # git words "dubious ownership" per locale; the assertions read the English text.
+            env = {**fixture_env, 'LC_ALL': 'C', 'LANGUAGE': '', 'GIT_TEST_ASSUME_DIFFERENT_OWNER': '1',
                    'GIT_CONFIG_GLOBAL': str(config), 'GIT_CONFIG_SYSTEM': os.devnull,
                    'GIT_CONFIG_COUNT': '0'}
             env.pop('GIT_CONFIG_PARAMETERS', None)

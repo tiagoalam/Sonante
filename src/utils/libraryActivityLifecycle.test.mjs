@@ -5,6 +5,7 @@ import React from "react";
 import * as jsxRuntime from "react/jsx-runtime";
 import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
+import * as catalogErrorText from "./catalogErrorText.ts";
 import { createLibraryActivityVisibility, LIBRARY_ACTIVITY_SUCCESS_HIDE_MS } from "./libraryActivityLifecycle.ts";
 
 function scheduler() {
@@ -109,6 +110,7 @@ new Function("exports", "require", "module", panelJs)(panelModule.exports, name 
   if (name === "react") return { ...React, default: React, __esModule: true };
   if (name === "react/jsx-runtime") return jsxRuntime;
   if (name === "lucide-react") return { Database: Icon, FolderOpen: Icon, RotateCw: Icon, X: Icon };
+  if (name === "../utils/catalogErrorText") return catalogErrorText;
   if (name === "react-i18next") return { useTranslation: () => ({ t: key => key }) };
   throw new Error(`Unexpected module: ${name}`);
 }, panelModule);

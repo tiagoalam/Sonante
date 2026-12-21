@@ -96,6 +96,8 @@ select_compatibility() {
     linuxmint:x86_64)
       case "$base_codename" in jammy) base=22.04 ;; noble) base=24.04 ;; *) return 1 ;; esac
       version_ge "$base" 22.04 || return 1; TARGET=deb-amd64; MANAGER=apt ;;
+    # Debian 13 x86_64 uses the amd64 package; it needs only the distribution libraries the package declares.
+    debian:x86_64) [[ "${version%%.*}" == 13 ]] || return 1; TARGET=deb-amd64; MANAGER=apt ;;
     debian:aarch64|debian:arm64) [[ "${version%%.*}" == 13 ]] || return 1; TARGET=deb-arm64; MANAGER=apt ;;
     arch:x86_64|manjaro:x86_64|cachyos:x86_64) TARGET=arch-x86_64; MANAGER=pacman ;;
     fedora:x86_64) [[ "${version%%.*}" == 43 || "${version%%.*}" == 44 ]] || return 1; TARGET=rpm-x86_64; MANAGER=dnf ;;

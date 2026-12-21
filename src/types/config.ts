@@ -7,6 +7,7 @@ export interface AppConfig {
   coordinated_audio_mode?: CoordinatedAudioMode | null;
   dsd_to_pcm_authorized?: boolean | null;
   equipment_name?: string | null;
+  interface_mode?: import("../utils/interfaceMode").InterfaceMode | null;
   usage_mode?: import("../utils/usageMode").UsageMode;
   experimental_features?: boolean;
   sources?: EnabledSources | null;

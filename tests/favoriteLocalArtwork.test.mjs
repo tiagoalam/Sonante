@@ -7,7 +7,7 @@ import React from "react";
 import * as jsx from "react/jsx-runtime";
 import ts from "typescript";
 import * as icons from "lucide-react";
-import { localAlbumForFavorite, sqliteFavoriteArtworkIdentity, localAlbumArtworkIdentity } from "../src/utils/favoriteArtwork.ts";
+import { sqliteFavoriteUnavailable, localAlbumForFavorite, sqliteFavoriteArtworkIdentity, localAlbumArtworkIdentity } from "../src/utils/favoriteArtwork.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const equalDeps = (left, right) => left && right && left.length === right.length && left.every((value, index) => Object.is(value, right[index]));
@@ -193,7 +193,8 @@ test("FavoritesView passes exact SQLite identity and keeps Plex artwork on its e
     "./TrackSelection": { useTrackSelection: () => ({}) },
     "./QueueInsertionMenu": { useQueueInsertion: () => ({ trigger: () => null }) },
     "../utils/usePlaybackAttempt": { usePlaybackAttempt: () => ({}) },
-    "../utils/favoriteArtwork": { localAlbumForFavorite },
+    "../utils/favoriteArtwork": { localAlbumForFavorite, sqliteFavoriteUnavailable },
+    "../utils/favoriteAvailability": { guardFavoritePlayback: async (_fav, action) => (await action()) ? "played" : "skipped", isFavoriteFilesMissing: () => false },
     "./FavoriteLocalArtwork": { FavoriteLocalArtwork }, "./PlexImage": { PlexImage },
     "./LibrarySourceTabs": { LibrarySourceTabs: () => null },
     "./PlaybackRequestNotice": { PlaybackRequestNotice: () => null },
@@ -221,6 +222,8 @@ test("FavoritesView passes exact SQLite identity and keeps Plex artwork on its e
   tree = render([item]);
   assert.equal(nodes(tree, node => node.type === FavoriteLocalArtwork).length, 0);
   assert.equal(nodes(tree, node => node.type === PlexImage)[0].props.image, plex.plex_image);
+  assert.match(view, /moved\(fav\)\) \{\s+alert\(unavailableMessage\(fav\)\)/);
+  assert.match(view, /const isMissing = .*\|\| moved\(fav\)/);
   assert.match(app, /localAlbums=\{sqliteMode \? localCatalog\.albums : undefined\}/);
   assert.match(app, /sqliteArtworkReady=\{sqliteMode && sqliteSourcesLoaded && localCatalog\.loaded/);
 });

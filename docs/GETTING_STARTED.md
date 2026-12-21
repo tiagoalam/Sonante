@@ -19,7 +19,7 @@ It detects a supported system, selects the matching package from the latest stab
 | Linux distribution | Architecture |
 | --- | --- |
 | Ubuntu 22.04 or newer; Linux Mint on Ubuntu 22.04 or 24.04 bases | x86_64 |
-| Debian 13 | ARM64 |
+| Debian 13 | x86_64 and ARM64 |
 | Arch Linux, Manjaro or CachyOS | x86_64 |
 | Fedora 43 or 44 | x86_64 |
 

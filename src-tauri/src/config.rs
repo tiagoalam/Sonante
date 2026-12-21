@@ -67,10 +67,19 @@ impl Default for EnabledSources {
 pub enum UsageMode { #[default] Full, Simple }
 fn is_full_mode(value: &UsageMode) -> bool { *value == UsageMode::Full }
 
+/// Which layout the user chose. Absent in `config.json` means the historical
+/// default (Desktop) or a profile that has not migrated its old browser-side choice yet.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InterfaceMode { Desktop, Appliance }
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct AppConfig {
     #[serde(default, skip_serializing_if = "is_full_mode")]
     pub usage_mode: UsageMode,
+    // Omitted when absent so legacy recovery fingerprints keep their shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_mode: Option<InterfaceMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub equipment_name: Option<String>,
     // Omission preserves the serialized shape of legacy recovery fingerprints.
@@ -152,6 +161,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             usage_mode: UsageMode::Full,
+            interface_mode: None,
             equipment_name: None,
             first_run: true,
             sources: None,
@@ -193,6 +203,8 @@ impl AppConfig {
             Err("DIRECT_VOLUME_CONTEXT_CHANGED".into())
         } else {Ok(())}
     }
+    pub(crate) fn config_path_for_commands() -> PathBuf { Self::config_path() }
+
     fn config_path() -> PathBuf {
         crate::persistence::sonante_config_dir().join("config.json")
     }
@@ -247,6 +259,30 @@ impl AppConfig {
         Self::load_from_path(path)?;
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         crate::persistence::atomic_write_private_synced(path, json.as_bytes(), "config.json")
+    }
+
+    /// Writes only the interface mode. The file must still equal `self` (nobody
+    /// else saved meanwhile) and the profile must have finished first run: the
+    /// first-run wizard sends its choice inside its own atomic save instead.
+    pub(crate) fn save_interface_mode_to_path(&self, path: &Path, mode: InterfaceMode) -> Result<AppConfig, String> {
+        if self.first_run {
+            return Err("INTERFACE_MODE_FIRST_RUN".into());
+        }
+        if &Self::load_from_path(path)? != self {
+            return Err("INTERFACE_MODE_CONFIG_CHANGED".into());
+        }
+        let mut next = self.clone();
+        next.interface_mode = Some(mode);
+        if next != *self {
+            next.save_to_path(path).map_err(ConfigSaveError::into_cause)?;
+        }
+        Ok(next)
+    }
+
+    pub(crate) fn keep_interface_mode_from(&mut self, observed: &AppConfig) {
+        if !observed.first_run {
+            self.interface_mode = observed.interface_mode;
+        }
     }
 
     pub(crate) fn apply_legacy_migrations(&mut self) {
@@ -536,5 +572,133 @@ mod tests {
         assert_eq!(config.plex_url, original_url);
         assert_eq!(config.plex_token, original_token);
         assert_eq!(config.local_folders, vec!["/media/plex"]);
+    }
+
+    // -- interface mode in config.json ---------------------------------------------------
+
+    fn finished_config() -> AppConfig {
+        let mut config: AppConfig = serde_json::from_str(LEGACY_CONFIG).unwrap();
+        config.first_run = false;
+        config
+    }
+
+    #[test]
+    fn an_absent_interface_mode_keeps_the_legacy_shape_and_fingerprint() {
+        let legacy: AppConfig = serde_json::from_str(LEGACY_CONFIG).unwrap();
+        assert_eq!(legacy.interface_mode, None);
+        let encoded = serde_json::to_vec(&legacy).unwrap();
+        assert!(!String::from_utf8(encoded.clone()).unwrap().contains("interface_mode"));
+        // Writing the same bytes again reproduces the fingerprint of the file as it was.
+        let reread: AppConfig = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(crate::managed_save_intent::recovery_config_hash(&encoded).unwrap(),
+                   crate::managed_save_intent::recovery_config_hash(&serde_json::to_vec(&reread).unwrap()).unwrap());
+        assert_eq!(AppConfig::default().interface_mode, None);
+    }
+
+    #[test]
+    fn a_present_interface_mode_round_trips_in_both_values_and_changes_the_fingerprint() {
+        for (mode, text) in [(InterfaceMode::Desktop, "desktop"), (InterfaceMode::Appliance, "appliance")] {
+            let mut config = finished_config();
+            config.interface_mode = Some(mode);
+            let encoded = serde_json::to_string(&config).unwrap();
+            assert!(encoded.contains(&format!("\"interface_mode\":\"{text}\"")), "{encoded}");
+            assert_eq!(serde_json::from_str::<AppConfig>(&encoded).unwrap().interface_mode, Some(mode));
+        }
+        let without = serde_json::to_vec(&finished_config()).unwrap();
+        let mut with = finished_config();
+        with.interface_mode = Some(InterfaceMode::Appliance);
+        assert_ne!(crate::managed_save_intent::recovery_config_hash(&without).unwrap(),
+                   crate::managed_save_intent::recovery_config_hash(&serde_json::to_vec(&with).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn an_invalid_interface_mode_is_refused_and_the_file_is_preserved() {
+        let path = test_path();
+        let text = LEGACY_CONFIG.replacen('{', "{\"interface_mode\":\"tablet\",", 1);
+        fs::write(&path, &text).unwrap();
+        assert!(AppConfig::load_from_path(&path).unwrap_err().contains("preservado"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn an_unknown_field_is_ignored_on_load_and_the_old_shape_loads_without_the_field() {
+        let future = LEGACY_CONFIG.replacen('{', "{\"field_from_a_newer_app\":42,", 1);
+        let loaded: AppConfig = serde_json::from_str(&future).unwrap();
+        assert_eq!(loaded.interface_mode, None);
+        // An app that does not know the mode simply never writes it: older shapes keep loading.
+        assert_eq!(serde_json::from_str::<AppConfig>(LEGACY_CONFIG).unwrap().interface_mode, None);
+    }
+
+    #[test]
+    fn saving_the_mode_changes_only_that_field_atomically() {
+        let path = test_path();
+        // Already-migrated shape, so the only difference can be the new field.
+        let mut start = finished_config();
+        start.apply_legacy_migrations();
+        start.save_to_path(&path).unwrap();
+        // The in-memory copy is what the app loaded (legacy migrations applied).
+        let config = AppConfig::load_from_path(&path).unwrap();
+        let before: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let saved = config.save_interface_mode_to_path(&path, InterfaceMode::Appliance).unwrap();
+        assert_eq!(saved.interface_mode, Some(InterfaceMode::Appliance));
+        let mut after: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(after.as_object_mut().unwrap().remove("interface_mode"), Some(serde_json::json!("appliance")));
+        assert_eq!(after, before, "every other field is byte-for-value identical");
+        assert_eq!(AppConfig::load_from_path(&path).unwrap(), saved);
+        // Choosing the same mode again writes nothing.
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+        saved.save_interface_mode_to_path(&path, InterfaceMode::Appliance).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+        // Back to Desktop is an explicit value, not an absence.
+        let back = saved.save_interface_mode_to_path(&path, InterfaceMode::Desktop).unwrap();
+        assert_eq!(AppConfig::load_from_path(&path).unwrap().interface_mode, Some(InterfaceMode::Desktop));
+        assert_eq!(back.interface_mode, Some(InterfaceMode::Desktop));
+    }
+
+    #[test]
+    fn an_unreadable_absent_or_changed_config_is_never_written_by_the_mode_command() {
+        // Corrupted: refused, bytes preserved.
+        let path = test_path();
+        fs::write(&path, b"{ this is not json").unwrap();
+        let error = finished_config().save_interface_mode_to_path(&path, InterfaceMode::Appliance).unwrap_err();
+        assert!(error.contains("preservado"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), b"{ this is not json");
+        // Absent file: not created (the wizard owns first-run saves).
+        let absent = test_path();
+        assert!(finished_config().save_interface_mode_to_path(&absent, InterfaceMode::Appliance).is_err() || !absent.exists());
+        assert!(!absent.exists());
+        // First run: refused before touching anything.
+        let first = test_path();
+        let mut wizard = finished_config();
+        wizard.first_run = true;
+        wizard.save_to_path(&first).unwrap();
+        let bytes = fs::read(&first).unwrap();
+        assert_eq!(wizard.save_interface_mode_to_path(&first, InterfaceMode::Appliance).unwrap_err(), "INTERFACE_MODE_FIRST_RUN");
+        assert_eq!(fs::read(&first).unwrap(), bytes);
+        // Someone else saved in the meantime: refused, file kept.
+        let stale = test_path();
+        let current = finished_config();
+        current.save_to_path(&stale).unwrap();
+        let mut other = current.clone();
+        other.replay_gain = "track".into();
+        other.save_to_path(&stale).unwrap();
+        let bytes = fs::read(&stale).unwrap();
+        assert_eq!(current.save_interface_mode_to_path(&stale, InterfaceMode::Appliance).unwrap_err(), "INTERFACE_MODE_CONFIG_CHANGED");
+        assert_eq!(fs::read(&stale).unwrap(), bytes);
+    }
+
+    #[test]
+    fn an_ordinary_save_keeps_the_mode_and_only_the_wizard_may_choose_it() {
+        let mut observed = finished_config();
+        observed.interface_mode = Some(InterfaceMode::Appliance);
+        let mut stale_draft = finished_config(); // draft opened before the mode was chosen
+        stale_draft.keep_interface_mode_from(&observed);
+        assert_eq!(stale_draft.interface_mode, Some(InterfaceMode::Appliance));
+        let mut wizard_start = finished_config();
+        wizard_start.first_run = true;
+        let mut wizard_end = finished_config();
+        wizard_end.interface_mode = Some(InterfaceMode::Appliance);
+        wizard_end.keep_interface_mode_from(&wizard_start);
+        assert_eq!(wizard_end.interface_mode, Some(InterfaceMode::Appliance));
     }
 }

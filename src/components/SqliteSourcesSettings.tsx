@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState, useSyncExternalStore } from "r
 import { HardDrive, Search, RefreshCw, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { sqliteLibrary, type Source, type SqliteIndexProgress, type TrashResult, type TrashSource } from "../services/sqliteLibrary";
+import { localizedSqliteError } from "../utils/catalogErrorText";
+import { MigrationBackupsNotice } from "./MigrationBackupsNotice";
 import { logError } from "../utils/frontendDiagnostics";
 import { localArtworkEnrichment } from "../utils/localArtworkSession";
 
@@ -34,7 +36,7 @@ export const SqliteSourcesSettings: React.FC<Props> = ({
   const [trashError, setTrashError] = useState<string | null>(null);
   const [trashFeedback, setTrashFeedback] = useState<string | null>(null);
   const [purgingSource, setPurgingSource] = useState<number | null>(null);
-  const operationError = progress?.phase === "failed" ? progress.errorMessage : null;
+  const operationError = progress?.phase === "failed" ? localizedSqliteError(t, progress.errorMessage) : null;
   const sourceIds = sources.map(source => source.id).join(",");
 
   const reloadTrash = useCallback(async () => {
@@ -87,6 +89,7 @@ export const SqliteSourcesSettings: React.FC<Props> = ({
       </button>
     </div>
 
+    <MigrationBackupsNotice />
     {operationError && <p role="alert" className="text-[11px] text-[color:var(--theme-fg-error,var(--color-red-400))]">{operationError}</p>}
     {progress && progress.phase !== "failed" && progress.phase !== "completed" &&
       <p role="status" className="text-[11px] text-[color:var(--theme-fg-secondary,#999)]">
