@@ -5,7 +5,7 @@ import { listeningSessionStore } from './listeningSessionStore';
 import { sessionKeys, sessionTrackKey } from './listeningSessions';
 // Dormant until an explicit session play. Draft progress lives only in memory;
 // persistence can update an existing explicit save, but cannot create one.
-let binding: { session: ListeningSession; revision: string; tracks: TrackMetadata[]; cursor: number; generation: number } | null = null;
+let binding: { session: ListeningSession; revision: string; tracks: TrackMetadata[]; unavailable: number[]; cursor: number; generation: number } | null = null;
 let playback: ListeningSession | null = null;
 const listeners = new Set<() => void>();
 export const subscribeSessionPlayback = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };
@@ -19,7 +19,7 @@ export async function bindSessionProgress(session: ListeningSession, current: ()
   if (!current() || own !== generation) return;
   const keys = sessionKeys(session);
   if (JSON.stringify(snapshot.tracks.map(track => sessionTrackKey(track.media_locator))) !== JSON.stringify(keys)) throw 'SESSION_CHANGED';
-  binding = { session, revision: snapshot.revision, tracks: snapshot.tracks, cursor: -1, generation: own };
+  binding = { session, revision: snapshot.revision, tracks: snapshot.tracks, unavailable: snapshot.unavailable ?? [], cursor: -1, generation: own };
   publish(session);
   listeningSessionStore.updateProgress(session, true);
 }
@@ -31,9 +31,11 @@ function observedMatches(status: PlaybackStatus, track: TrackMetadata | undefine
     : sessionTrackKey(media) === sessionTrackKey(locator);
 }
 export async function observeSessionProgress(status: PlaybackStatus, now = Date.now()): Promise<void> {
-  const own = binding, index = status.current_media?.queue_index;
-  if (!own || pending || now < retryAt || index === undefined || status.snapshot_consistent === false
+  const own = binding, playable = status.current_media?.queue_index;
+  if (!own || pending || now < retryAt || playable === undefined || status.snapshot_consistent === false
     || !['play', 'pause'].includes(status.state)) return;
+  // MPD does not hold the unavailable items; count them back into the visible position.
+  const index = own.unavailable.reduce((at, mark) => mark <= at ? at + 1 : at, playable);
   if (index === own.cursor && observedMatches(status, own.tracks[index])) return;
   pending = true;
   try {

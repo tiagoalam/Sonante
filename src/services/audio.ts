@@ -147,7 +147,7 @@ export const audioService = {
   },
   setSharedMute: (request: {muted:boolean;token:string}): Promise<void> => invoke<void>("set_shared_mute", request),
   setVolume: (volume: number): Promise<void> => invoke<void>("set_volume", { volume }),
-  getQueueEditSnapshot: () => runLocalSourceRead.control(() => invoke<{ tracks: TrackMetadata[]; revision: string }>("get_queue_edit_snapshot")),
+  getQueueEditSnapshot: () => runLocalSourceRead.control(() => invoke<{ tracks: TrackMetadata[]; revision: string; unavailable?: number[] }>("get_queue_edit_snapshot")),
   editQueue: async (revision: string, action: { kind: "move"; from: number; to: number } | { kind: "next" | "remove"; index: number }, intent: PlaybackIntent): Promise<void> => {
     const token = await playbackIntentToken(intent);
     return runLocalSourceRead.control(() => { if (!intent.current()) throw "PLAYBACK_SUPERSEDED"; return invoke<void>("edit_queue", { revision, action, intent: token }); });
@@ -205,8 +205,8 @@ export const audioService = {
     );
     return isSqliteCatalogEnabled() ? read() : runLocalSourceRead(read);
   },
-  getLocalAlbumTracks: (albumId: string, favoriteProof?: string): Promise<LocalAlbumDiscTracks[]> =>
-    invoke<LocalAlbumDiscTracks[]>(isSqliteCatalogEnabled() ? "sqlite_library_local_album_tracks" : "get_local_album_tracks", { albumId, ...(favoriteProof ? { favoriteProof } : {}) }),
+  getLocalAlbumTracks: (albumId: string): Promise<LocalAlbumDiscTracks[]> =>
+    invoke<LocalAlbumDiscTracks[]>(isSqliteCatalogEnabled() ? "sqlite_library_local_album_tracks" : "get_local_album_tracks", { albumId }),
   resolveLocalLibraryPath: (path: string): Promise<string> =>
     invoke<string>("resolve_local_library_path", { path }),
   pickDirectory: (): Promise<string | null> => invoke<string | null>("pick_directory"),

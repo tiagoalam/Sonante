@@ -71,6 +71,16 @@ test('progress is bound to the committed queue revision, survives leaving the vi
   const before = reads; await progress.observeSessionProgress(status(1)); assert.equal(reads, before, 'no per-second queue polling');
   revision = 'different-queue'; await progress.observeSessionProgress(status(0)); assert.equal(saved.cursor, 1);
 });
+test('progress follows the right track when an unavailable one is kept in the queue', async () => {
+  // Simulated layer: the progress module with a fake queue snapshot and store.
+  let saved = scene();
+  const tracks = [track('x'), track('a'), track('b')];
+  const progress = compile('utils/listeningSessionProgress.ts', { './listeningSessions': { ...helpers, sessionKeys: () => tracks.map(item => helpers.sessionTrackKey(item.media_locator)) }, '../services/audio': { audioService: { getQueueEditSnapshot: async () => ({ revision: 'q1', tracks, unavailable: [0] }) } }, './listeningSessionStore': { listeningSessionStore: { list: () => [saved], updateProgress: value => { saved = value; } } } });
+  await progress.bindSessionProgress(saved, () => true);
+  // MPD only holds "a" and "b", so "b" plays at its position 1.
+  await progress.observeSessionProgress({ state: 'play', current_media: { kind: 'local', uri: tracks[2].media_locator.uri, queue_index: 1 } });
+  assert.equal(saved.cursor, 2);
+});
 test('late bind from a superseded play cannot capture a newer queue', async () => {
   let release, calls = 0;
   const progress = compile('utils/listeningSessionProgress.ts', { './listeningSessions': helpers, '../services/audio': { audioService: { getQueueEditSnapshot: async () => { calls++; await new Promise(r => { release = r; }); return { revision: 'q', tracks: [track('a'), track('b')] }; } } }, './listeningSessionStore': { listeningSessionStore: { updateProgress: () => { throw Error('not bound'); } } } });

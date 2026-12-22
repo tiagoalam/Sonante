@@ -23,8 +23,8 @@ export function DirectVolumeChoiceDialog() {
     onCancel={event => { event.preventDefault(); respondToDirectVolumeChoice(false); }}
     className="m-auto w-[min(92vw,28rem)] rounded-2xl border border-[color:var(--theme-border-soft,#333333)] bg-[var(--theme-surface-panel,#1B1C1F)] p-5 text-[color:var(--theme-fg-primary,#ffffff)] shadow-2xl backdrop:bg-black/65">
     {state.open && <>
-      <h2 id={`${id}-title`} className="text-base font-bold">{t("player.directVolumeChoiceTitle")}</h2>
-      <p id={`${id}-description`} className="mt-3 text-sm leading-relaxed text-[color:var(--theme-fg-secondary,#BBBBBB)]">{t("player.directVolumeChoiceDescription")}</p>
+      <h2 id={`${id}-title`} className="text-base font-bold">{t(state.consent ? "player.directVolumeChoiceTitle" : "player.directVolumeResumeTitle")}</h2>
+      <p id={`${id}-description`} className="mt-3 text-sm leading-relaxed text-[color:var(--theme-fg-secondary,#BBBBBB)]">{t(!state.resume ? "player.directVolumeChoiceDescription" : state.consent ? "player.directVolumeChoiceResumeDescription" : "player.directVolumeResumeDescription")}</p>
       <p role="note" className="mt-3 rounded-lg border border-[color:var(--theme-border-accent,#6E5422)] bg-[var(--theme-surface-base,#121212)] p-3 text-xs leading-relaxed text-[color:var(--theme-fg-accent,#C9A45D)]">{t("player.directVolumeChoiceSafety")}</p>
       <div className="mt-5 flex justify-end gap-2">
         <button type="button" autoFocus onClick={() => respondToDirectVolumeChoice(false)}

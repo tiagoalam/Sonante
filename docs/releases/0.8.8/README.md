@@ -2,7 +2,7 @@
 
 **Sonante 0.8.8 is about music that lives on network drives: Sonante no longer freezes at startup when a folder does not answer, and your saved queue is treated more carefully.**
 
-These notes say what was tested on real hardware, what was only installed in automated package checks, and what was not validated.
+These notes say what was tested on real hardware, what was tested in virtual machines, and what was not validated.
 
 ## Music folders on network drives
 
@@ -28,7 +28,7 @@ These notes say what was tested on real hardware, what was only installed in aut
 ## Known limitations
 
 - **A folder left out of a session only comes back after you reopen Sonante.**
-- **amd64 `.deb` and `.rpm` were only installed in automated package checks,** not tried on physical machines.
+- **The amd64 `.deb` and the `.rpm` were tested in virtual machines, not on physical machines.** Fedora 44 was not tested by the maintainer.
 - **First-run indexing and restarts.** If you restart the computer before the first indexing of your first folder finishes (and, on Linux kernels older than 6.8, also if you close and reopen Sonante), Sonante may ask you to choose the folder again. Nothing is deleted; pick the same folder and it continues.
 - The Plex album count was not checked against a real Plex server.
 - The audio engines are the same as in 0.8.7.
@@ -56,5 +56,6 @@ Or use the guided installer: `curl -fsSLO https://tiagoalam.github.io/Sonante/in
 ## What was validated, and how
 
 - **Tested by the maintainer on hardware:** the ARM64 `.deb` on an Orange Pi and the Arch package on CachyOS.
-- **Only installed in automated package checks:** the amd64 `.deb` and the `.rpm`.
+- **Tested by the maintainer in virtual machines:** the amd64 `.deb` on Debian 13 and Ubuntu 22.04, and the `.rpm` on Fedora 43.
+- **Not tested by the maintainer:** Fedora 44.
 - **Not validated:** audio quality or bit-perfect output (no claim is made); Windows.

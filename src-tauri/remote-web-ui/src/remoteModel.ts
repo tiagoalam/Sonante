@@ -179,6 +179,11 @@ export function queuePresentation(
   return total === 0 ? "empty" : "ready";
 }
 
+/** Whether the end-of-list sentinel of an artist page may ask for more by itself. */
+export function mayAutoLoadMore(loading: boolean, error: string | null, loaded: number, total: number): boolean {
+  return !loading && !error && loaded < total;
+}
+
 export function queueRemovalProtected(index: number, pageIndex: number | null | undefined,
   playback: Pick<RemoteSnapshot, "state" | "index"> | null): boolean {
   return index === pageIndex || (playback?.index === index &&

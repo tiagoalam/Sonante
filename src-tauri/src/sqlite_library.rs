@@ -499,80 +499,6 @@ impl SqliteLibraryState {
         Ok(report)
     }
 
-    pub(crate) fn local_favorite_proof(&self, album_id: &str) -> Result<Option<String>, String> {
-        if !album_id.starts_with("sqlite:") && !album_id.starts_with("sqlite-cue-album:") {
-            return Ok(None);
-        }
-        let catalog = Catalog::open(&self.inner.database_path)?;
-        let (snapshot, _, _) = collection_local_snapshot(&catalog, album_id)?;
-        collection_snapshot_reference("favorite", &snapshot).map(Some)
-    }
-
-    fn validate_favorite_proof(&self, album_id: &str, proof: Option<&str>) -> Result<(), String> {
-        if let Some(expected) = proof {
-            if self.local_favorite_proof(album_id).ok().flatten().as_deref() != Some(expected) {
-                return Err("SQLITE_FAVORITE_REFERENCE_UNAVAILABLE".into());
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn saved_track_proof(&self, locator: &MediaLocator) -> Result<Option<String>, String> {
-        use std::io::{Read, Seek, SeekFrom};
-        let MediaLocator::Local { uri } = locator else { return Ok(None) };
-        #[cfg(not(target_os = "linux"))]
-        { let _ = uri; return Ok(None); }
-        #[cfg(target_os = "linux")]
-        {
-            let error = || "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED".to_owned();
-            let (source_id, file, bounds) = if uri.starts_with("sqlite-track://") {
-                let (source_id, path) = parse_sqlite_track_locator(uri)?;
-                let view = self.ensure_source_view(source_id)?;
-                let file = view.open_verified_track_file(&path).map_err(|_| error())?.ok_or_else(error)?;
-                (source_id, file, None)
-            } else if uri.starts_with("sqlite-cue://") {
-                let (source_id, path, number) = parse_sqlite_cue_locator(uri)?;
-                let view = self.ensure_source_view(source_id)?;
-                let (track, file) = view.open_verified_cue_audio_file(&path, number)
-                    .map_err(|_| error())?.ok_or_else(error)?;
-                (source_id, file, Some((track.start_frame, track.end_frame)))
-            } else {
-                return Ok(None);
-            };
-            let mut reader = file.try_clone_file().map_err(|_| error())?;
-            let length = reader.metadata().map_err(|_| error())?.len();
-            let mut hash = Sha256::new();
-            hash.update(b"sonante-saved-track-v1");
-            hash.update(uri.as_bytes());
-            hash.update(length.to_le_bytes());
-            if let Some((start, end)) = bounds {
-                hash.update(start.to_le_bytes());
-                hash.update(end.unwrap_or(u64::MAX).to_le_bytes());
-            }
-            let mut sample = vec![0; length.min(16 * 1024) as usize];
-            for offset in [0, length.saturating_sub(sample.len() as u64)] {
-                reader.seek(SeekFrom::Start(offset)).map_err(|_| error())?;
-                reader.read_exact(&mut sample).map_err(|_| error())?;
-                hash.update(&sample);
-            }
-            if !file.identity_is_current() || self.ensure_source_view(source_id)?.source_root_unavailable() {
-                return Err(error());
-            }
-            Ok(Some(format!("{:x}", hash.finalize())))
-        }
-    }
-
-    pub(crate) fn validate_saved_track_proof(
-        &self, locator: &MediaLocator, proof: Option<&str>,
-    ) -> Result<(), String> {
-        if let Some(expected) = proof {
-            if self.saved_track_proof(locator).ok().flatten().as_deref() != Some(expected) {
-                return Err("SQLITE_TRACK_UNAVAILABLE_OR_CHANGED".into());
-            }
-        }
-        Ok(())
-    }
-
     fn check_playback_source(&self, source_id: i64) -> Result<(), String> {
         if crate::source_quarantine::catalog_check_active()? {
             let source = self.catalog()?.sources()?.into_iter().find(|source| source.id == source_id)
@@ -3521,13 +3447,11 @@ pub async fn sqlite_library_local_albums(
 pub async fn sqlite_library_local_album_tracks(
     state: State<'_, SqliteLibraryState>,
     album_id: String,
-    favorite_proof: Option<String>,
 ) -> Result<Vec<audio::LocalAlbumDiscTracks>, String> {
     let state = SqliteLibraryState {
         inner: state.inner.clone(),
     };
     blocking(move || {
-        state.validate_favorite_proof(&album_id, favorite_proof.as_deref())?;
         state.local_browser_album_tracks(&album_id)
     }).await
 }
@@ -4327,7 +4251,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn new_saved_references_refuse_a_reused_album_id_and_track_locator() {
+    fn saved_references_stay_usable_after_the_file_is_edited() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("music");
         fs::create_dir(&root).unwrap();
@@ -4335,19 +4259,17 @@ mod tests {
         fs::write(&track, synthetic_wav("Old track", "Album", "Artist")).unwrap();
         let state = SqliteLibraryState::open(temp.path().join("catalog.sqlite3")).unwrap();
         let source = state.add_and_index(&root).unwrap().source;
+        // Simulated layer: temporary folder and catalog with a synthetic WAV; no MPD or audio.
         let album_id = state.local_browser_albums().unwrap().remove(0).id;
         let locator = MediaLocator::Local { uri: sqlite_track_locator(source.id, Path::new("track.wav")).unwrap() };
-        let album_proof = state.local_favorite_proof(&album_id).unwrap().unwrap();
-        let track_proof = state.saved_track_proof(&locator).unwrap().unwrap();
-        state.validate_favorite_proof(&album_id, Some(&album_proof)).unwrap();
-        state.validate_saved_track_proof(&locator, Some(&track_proof)).unwrap();
-
         fs::write(&track, synthetic_wav("A different recording", "Album", "Artist")).unwrap();
         state.verify(source.id).unwrap();
 
+        // What an 0.8.8 favorite or playlist item points to, proof or not, is what 0.8.7 resolved.
         assert_eq!(state.local_browser_albums().unwrap().remove(0).id, album_id);
-        assert!(state.validate_favorite_proof(&album_id, Some(&album_proof)).is_err());
-        assert!(state.validate_saved_track_proof(&locator, Some(&track_proof)).is_err());
+        assert!(!state.local_browser_album_tracks(&album_id).unwrap().is_empty());
+        let MediaLocator::Local { uri } = &locator else { unreachable!() };
+        state.resolve_playback_locator(uri).expect("saved track after an edit");
     }
 
     fn synthetic_wavpack() -> Vec<u8> {

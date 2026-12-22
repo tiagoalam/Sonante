@@ -3,6 +3,9 @@ use serde_json::{json, Value};
 
 type Categories = Vec<(String, String, Option<u32>)>;
 
+/// Room for every artist of a large library (about 200 bytes each).
+const ARTIST_INDEX_LIMIT: usize = 65_536;
+
 #[derive(Default)]
 pub(super) struct CategoryIndex(Mutex<HashMap<String, String>>);
 
@@ -19,7 +22,7 @@ impl CategoryIndex {
         let value = if kind == "genre" { label } else { id };
         let key = Self::key(scope, kind, value);
         let mut map = self.0.lock().map_err(|_| "REMOTE_BUSY")?;
-        if map.len() >= 4096 && !map.contains_key(&key) {
+        if map.len() >= ARTIST_INDEX_LIMIT && !map.contains_key(&key) {
             if let Some(old) = map.keys().next().cloned() {
                 map.remove(&old);
             }
@@ -85,11 +88,41 @@ pub(super) fn artist_hit(
 pub(super) fn remember_artist(media: &MediaState, scope: &str, id: &str, name: &str) -> Result<String, String> {
     let key = media.categories.remember(scope, "artist", id, name)?;
     let mut refs = media.artist_refs.lock().map_err(|_| "REMOTE_BUSY")?;
-    if refs.len() >= 4096 && !refs.contains_key(&key) {
+    if refs.len() >= ARTIST_INDEX_LIMIT && !refs.contains_key(&key) {
         if let Some(old) = refs.keys().next().cloned() { refs.remove(&old); }
     }
     refs.insert(key.clone(), (scope.to_owned(), id.to_owned()));
     Ok(key)
+}
+
+/// Local artists of the given albums, one row per source and artist identity.
+pub(super) fn local_artist_page(
+    media: &MediaState,
+    albums: &[&crate::sqlite_library::LocalBrowserAlbumDto],
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<Value>, usize), String> {
+    let mut artists = std::collections::BTreeMap::<(String, String), (usize, usize, String)>::new();
+    for album in albums {
+        let Some(source) = album.source_id.as_ref() else { continue; };
+        let mut album_artists = std::collections::HashSet::new();
+        for name in &album.artist_names {
+            let normalized = local_artist_identity(name);
+            if normalized.is_empty() || !album_artists.insert(normalized.clone()) { continue; }
+            let entry = artists.entry((source.clone(), normalized)).or_insert_with(|| (0, 0, name.clone()));
+            entry.0 = entry.0.saturating_add(album.track_count);
+            entry.1 = entry.1.saturating_add(1);
+            if name > &entry.2 { entry.2 = name.clone(); }
+        }
+    }
+    let total = artists.len();
+    // Only the rows sent to the Remote are registered: registering the whole library
+    // pushed earlier rows out of the index and they could no longer be opened.
+    let items = artists.into_iter().skip(offset).take(limit).map(|((source, normalized), (track_count, album_count, name))| {
+        let hit = artist_hit(media, &source, &format!("{source}|{normalized}"), &name, Some(album_count as u32))?;
+        Ok(json!({"id":hit["id"],"name":hit["name"],"trackCount":track_count,"albumCount":album_count}))
+    }).collect::<Result<Vec<_>, String>>()?;
+    Ok((items, total))
 }
 
 fn categories(
@@ -200,7 +233,7 @@ impl Adapter {
                 return categories(&media, &connection, artists, page, offset, limit);
             }
             let Some((kind, value)) = filter else {
-                return navidrome_album_page(&self.0, &media, &connection, &account, offset, limit);
+                return navidrome_album_page(&self.0, &media, &connection, &account, offset, limit, sort);
             };
             let id = media.categories.resolve(&connection, kind, value)?;
             let (albums, total) =
@@ -374,6 +407,29 @@ pub(super) fn signal_path(snapshot: &MpdStatusSnapshot) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_listed_local_artist_can_still_be_opened_after_paging_a_large_library() {
+        // Simulated layer: synthetic album rows and the in-memory Remote index; no catalog or server.
+        let media = MediaState::default();
+        let albums = (0..6000).map(|i| {
+            let mut album = crate::remote_bridge::tests::private_album_fixture();
+            album.id = format!("sqlite:1:{i}");
+            album.artist_names = vec![format!("Artist {i:05}")];
+            album.source_id = Some("sqlite-1".into());
+            album.track_count = 1;
+            album
+        }).collect::<Vec<_>>();
+        let albums = albums.iter().collect::<Vec<_>>();
+        let mut shown = Vec::new();
+        for offset in (0..6000).step_by(36) {
+            let (items, total) = local_artist_page(&media, &albums, offset, 36).unwrap();
+            assert_eq!(total, 6000);
+            shown.extend(items.into_iter().map(|item| item["id"].as_str().unwrap().to_owned()));
+        }
+        let lost = shown.iter().filter(|id| media.categories.resolve_local_artist(id, None).is_err()).count();
+        assert_eq!((shown.len(), lost), (6000, 0));
+    }
 
     #[test]
     fn local_artist_tokens_bind_catalog_identity_and_source_scope() {

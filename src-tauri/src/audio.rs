@@ -19,6 +19,9 @@ pub enum QueueInsertPlacement { Next, End }
 pub struct QueueEditSnapshot {
     pub tracks: Vec<TrackMetadata>,
     pub revision: String,
+    /// Visible positions of the items MPD does not hold.
+    #[serde(default)]
+    pub unavailable: Vec<usize>,
     #[serde(skip)]
     pub protected_index: Option<usize>,
 }
@@ -1114,6 +1117,14 @@ pub fn list_audio_devices() -> Vec<AudioDevice> {
 
 fn queue_item_available(unavailable: &bool) -> bool { !unavailable }
 
+/// `marks` are the sorted visible positions of the items MPD does not hold.
+pub(crate) fn visible_position(marks: &[usize], playable: usize) -> usize {
+    marks.iter().fold(playable, |at, mark| if *mark <= at { at + 1 } else { at })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueSlot { Playable(usize), Unavailable(usize) }
+
 #[derive(Serialize)]
 pub(crate) struct QueuePreviewTrack {
     #[serde(flatten)]
@@ -1315,16 +1326,29 @@ impl AudioTransitionPlayback {
         result
     }
 
-    #[cfg(test)]
+    pub(crate) fn resume_eq(&mut self, audio: &mut AudioEngine) -> Result<&'static str, String> {
+        let watch = self.watch.as_ref().ok_or("EQ_RESUME_WATCH_UNAVAILABLE")?;
+        audio.resume_eq_switch(self.saved, &self.queue, watch)
+    }
+
+    pub(crate) fn resume_saved_route(
+        &mut self,
+        audio: &mut AudioEngine,
+        owner: &crate::config_save_operation::Transaction<'_>,
+        verify_mute: impl FnOnce(&AudioEngine) -> Result<(), String>,
+    ) -> Result<&'static str, String> {
+        let watch = self.watch.as_ref().ok_or("OUTPUT_SAVE_RESUME_WATCH_UNAVAILABLE")?;
+        audio.resume_saved_route(self.saved, &self.queue, watch, owner, verify_mute)
+    }
+
     pub(crate) fn resume_coordinated_route(
         &mut self,
         audio: &mut AudioEngine,
-        route: &crate::config_save_operation::AudioTransitionHandle,
+        owner: &crate::config_save_operation::AudioTransitionHandle,
     ) -> Result<&'static str, String> {
-        let watch = self.watch.as_ref().ok_or("AUDIO_TRANSITION_WATCH_UNAVAILABLE")?;
-        audio.resume_coordinated_route(self.saved, &self.queue, watch, route)
+        let watch = self.watch.as_ref().ok_or("AUDIO_TRANSITION_RESUME_WATCH_UNAVAILABLE")?;
+        audio.resume_coordinated_route(self.saved, &self.queue, watch, owner)
     }
-
 }
 
 impl DeviceSwitchQueueSnapshot {
@@ -3777,7 +3801,20 @@ impl AudioEngine {
         resolved: &ResolvedDeviceSwitchQueue,
         watch: &EqTransitionWatch,
     ) -> Result<&'static str, String> {
-        self.resume_checked_output_switch(saved,resolved,watch,false,|audio,_|audio.send_command("pause 0"))
+        // The EQ restore leaves MPD stopped, so only an origin that was playing
+        // (checked by the caller below) is selected, positioned and unpaused.
+        let result = self.resume_checked_output_switch(saved, resolved, watch, true, |audio, _| {
+            let snapshot = saved.ok_or("EQ_RESUME_INVALID")?;
+            audio.send_command(&format!("command_list_begin\nplay {}\npause 1\ncommand_list_end", snapshot.queue_index))?;
+            if snapshot.elapsed > 0.0 {
+                Self::restore_position(snapshot.elapsed, &mut |command| audio.send_command(command), &mut std::thread::sleep)?;
+            }
+            audio.send_command("pause 0")
+        });
+        if matches!(result, Ok("resumed")) {
+            self.restored_resume = None;
+        }
+        result
     }
     pub(crate) fn resume_saved_route(
         &mut self,
@@ -4991,6 +5028,21 @@ impl AudioEngine {
         self.queue_preview().into_iter().map(|entry| entry.track).collect()
     }
 
+    /// Position in the visible queue of the entry MPD knows as `playable`.
+    pub(crate) fn visible_queue_position(&self, playable: usize) -> usize {
+        visible_position(&self.unavailable_positions(), playable)
+    }
+
+    pub(crate) fn unavailable_positions(&self) -> Vec<usize> {
+        self.queue_layout().iter().enumerate()
+            .filter_map(|(at, slot)| matches!(slot, QueueSlot::Unavailable(_)).then_some(at)).collect()
+    }
+
+    /// MPD position of a visible queue entry; `None` for an unavailable mark.
+    pub(crate) fn playable_queue_position(&self, visible: usize) -> Option<usize> {
+        match self.queue_layout().get(visible) { Some(QueueSlot::Playable(index)) => Some(*index), _ => None }
+    }
+
     pub(crate) fn queue_preview(&self) -> Vec<QueuePreviewTrack> {
         let mut playable = self.queue.iter().enumerate().peekable();
         let mut unavailable = self.unavailable_occurrences.iter().peekable();
@@ -6159,6 +6211,7 @@ impl AudioEngine {
         };
         // The complete staged structure and ranges are now proven. Update the
         // logical queue and durable cache before resuming a playback we paused.
+        self.shift_marks_for_insert(position, count);
         self.queue.splice(position..position, tracks);
         self.prune_queue_media_resources();
         if let Some(saved) = &mut self.restored_resume { if saved.queue_index >= position { saved.queue_index += count; } }
@@ -6184,18 +6237,46 @@ impl AudioEngine {
         Ok(count)
     }
 
-    fn queue_edit_guard(&self) -> Result<(), String> {
-        if !self.unavailable_occurrences.is_empty() {
-            return Err("QUEUE_EDIT_UNAVAILABLE".into());
+    /// The visible queue in order: MPD entries and the unavailable marks kept outside MPD.
+    fn queue_layout(&self) -> Vec<QueueSlot> {
+        let total = self.queue.len() + self.unavailable_occurrences.len();
+        let (mut playable, mut mark) = (0, 0);
+        let mut layout = Vec::with_capacity(total);
+        while layout.len() < total {
+            let marked = self.unavailable_occurrences.get(mark).is_some_and(|(position, _)| *position <= layout.len());
+            if marked || playable == self.queue.len() { layout.push(QueueSlot::Unavailable(mark)); mark += 1; }
+            else { layout.push(QueueSlot::Playable(playable)); playable += 1; }
         }
+        layout
+    }
+
+    fn marks_in_layout(&self, layout: &[QueueSlot]) -> Vec<(usize, TrackMetadata)> {
+        layout.iter().enumerate().filter_map(|(position, slot)| match slot {
+            QueueSlot::Unavailable(mark) => Some((position, self.unavailable_occurrences[*mark].1.clone())),
+            QueueSlot::Playable(_) => None,
+        }).collect()
+    }
+
+    /// Tracks inserted at MPD position `position` go right after the playable
+    /// entry before them (or at the very end); later marks move with their neighbours.
+    fn shift_marks_for_insert(&mut self, position: usize, count: usize) {
+        let layout = self.queue_layout();
+        let logical = if position >= self.queue.len() { layout.len() }
+            else if position == 0 { 0 }
+            else { layout.iter().position(|slot| *slot == QueueSlot::Playable(position - 1)).map_or(layout.len(), |at| at + 1) };
+        for (mark, _) in &mut self.unavailable_occurrences { if *mark >= logical { *mark += count; } }
+    }
+
+    fn queue_edit_guard(&self) -> Result<(), String> {
         self.ensure_queue_structure_available()?; self.ensure_startup_queue_ready()?; self.ensure_queue_persisted()?;
         if self.queue.iter().any(|track| matches!(track.media_locator, Some(MediaLocator::Upnp { .. } | MediaLocator::Radio { .. }))) { return Err("QUEUE_INSERT_UPNP_ACTIVE".into()); }
         Ok(())
     }
-    fn queue_revision(status: &MpdQueueStatus, entries: &[MpdQueueEntry]) -> String {
+    fn queue_revision(status: &MpdQueueStatus, entries: &[MpdQueueEntry], marks: &[(usize, TrackMetadata)]) -> String {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new(); hash.update(status.playlist_version.to_le_bytes());
         for entry in entries { hash.update(entry.id.to_le_bytes()); hash.update((entry.uri.len() as u64).to_le_bytes()); hash.update(entry.uri.as_bytes()); if let Some(range) = &entry.range { hash.update(range.as_bytes()); } }
+        for (position, _) in marks { hash.update(b"unavailable"); hash.update((*position as u64).to_le_bytes()); }
         format!("q2:{:x}", hash.finalize())
     }
     fn queue_edit_alignment(&mut self, entries: &[MpdQueueEntry]) -> Result<(), String> {
@@ -6211,10 +6292,13 @@ impl AudioEngine {
         let socket = self.socket_path.clone(); let gate = self.direct_playback.clone();
         let (status, entries) = Self::queue_insert_snapshot(&mut |cmd| Self::send_with_gate(&socket, gate.as_deref(), cmd))?;
         self.queue_edit_alignment(&entries)?;
+        let layout = self.queue_layout();
         Ok(QueueEditSnapshot {
-            tracks: self.queue.clone(),
-            revision: Self::queue_revision(&status, &entries),
-            protected_index: status.current_index.filter(|_| status.state != PlaybackState::Stopped),
+            tracks: self.queue_preview().into_iter().map(|entry| entry.track).collect(),
+            revision: Self::queue_revision(&status, &entries, &self.unavailable_occurrences),
+            unavailable: self.unavailable_positions(),
+            protected_index: status.current_index.filter(|_| status.state != PlaybackState::Stopped)
+                .and_then(|current| layout.iter().position(|slot| *slot == QueueSlot::Playable(current))),
         })
     }
     pub(crate) fn edit_queue(&mut self, revision: &str, action: QueueEditAction) -> Result<(), String> {
@@ -6328,6 +6412,9 @@ impl AudioEngine {
         }
 
         let prior_resume_id = self.restored_resume.and_then(|resume| entries.get(resume.queue_index).map(|entry| entry.id));
+        let mut layout = self.queue_layout();
+        layout.retain(|slot| !matches!(slot, QueueSlot::Playable(index) if entries.get(*index).is_some_and(|entry| removed_ids.contains(&entry.id))));
+        self.unavailable_occurrences = self.marks_in_layout(&layout);
         let retained_tracks = self.queue.iter().zip(&entries)
             .filter(|(_, entry)| !removed_ids.contains(&entry.id))
             .map(|(track, _)| track.clone()).collect::<Vec<_>>();
@@ -6389,9 +6476,12 @@ impl AudioEngine {
         self.queue_edit_guard()?;
         let (mut before, entries) = Self::queue_insert_snapshot(&mut send)?;
         self.queue_edit_alignment(&entries)?;
-        if Self::queue_revision(&before, &entries) != revision { return Err("QUEUE_EDIT_CHANGED".into()); }
-        let cursor = before.current_index.or_else(|| self.restored_resume.as_ref().map(|s| s.queue_index));
-        let (index, destination) = match action {
+        if Self::queue_revision(&before, &entries, &self.unavailable_occurrences) != revision { return Err("QUEUE_EDIT_CHANGED".into()); }
+        // Actions speak in visible positions, which include the unavailable marks.
+        let layout = self.queue_layout();
+        let logical = |playable: usize| layout.iter().position(|slot| *slot == QueueSlot::Playable(playable));
+        let cursor = before.current_index.or_else(|| self.restored_resume.as_ref().map(|s| s.queue_index)).and_then(logical);
+        let (from, to) = match action {
             QueueEditAction::Move { from, to } => (from, Some(to)),
             QueueEditAction::Next { index } => (index, Some(match cursor {
                 Some(current) if current == index => index,
@@ -6399,10 +6489,26 @@ impl AudioEngine {
             })),
             QueueEditAction::Remove { index } => (index, None),
         };
+        let slot = *layout.get(from).ok_or("QUEUE_EDIT_CHANGED")?;
+        if to.is_some_and(|to| to >= layout.len()) { return Err("QUEUE_EDIT_CHANGED".into()); }
+        if to == Some(from) { return Ok(()); }
+        let mut edited = layout.clone();
+        edited.remove(from);
+        if let Some(to) = to { edited.insert(to, slot); }
+        let marks = self.marks_in_layout(&edited);
+        let index = match slot { QueueSlot::Playable(index) => Some(index), QueueSlot::Unavailable(_) => None };
+        if to.is_none() && index.is_some() && before.current_index == index && before.state != PlaybackState::Stopped { return Err("QUEUE_EDIT_CURRENT".into()); }
+        let destination = to.and_then(|_| index.map(|_| edited.iter().take_while(|other| **other != slot)
+            .filter(|other| matches!(other, QueueSlot::Playable(_))).count()));
+        // A change that leaves the MPD order alone only moves marks.
+        let Some(index) = index.filter(|index| destination != Some(*index)) else {
+            self.unavailable_occurrences = marks;
+            self.cache_persistence_pending = true;
+            persist(self).map_err(|_| "PLAYBACK_PERSISTENCE_FAILED".to_owned())?;
+            self.cache_persistence_pending = false;
+            return Ok(());
+        };
         let selected = entries.get(index).ok_or("QUEUE_EDIT_CHANGED")?;
-        if destination.is_some_and(|to| to >= entries.len()) { return Err("QUEUE_EDIT_CHANGED".into()); }
-        if destination.is_none() && before.current_index == Some(index) && before.state != PlaybackState::Stopped { return Err("QUEUE_EDIT_CURRENT".into()); }
-        if destination == Some(index) { return Ok(()); }
         let resume_id = self.restored_resume.as_ref().and_then(|s| entries.get(s.queue_index)).map(|entry| entry.id);
         let mut expected = entries.clone(); let removed = expected.remove(index);
         let mut queue = self.queue.clone(); let track = queue.remove(index);
@@ -6446,6 +6552,7 @@ impl AudioEngine {
         })();
         if proof.is_err() { self.mark_queue_uncertain(); return Err("PLAYBACK_QUEUE_UNCERTAIN".into()); }
         self.queue = queue;
+        self.unavailable_occurrences = marks;
         self.prune_queue_media_resources();
         if let Some(saved) = &mut self.restored_resume {
             if let Some(pos) = resume_id.and_then(|id| expected.iter().position(|entry| entry.id == id)) { saved.queue_index = pos; }
@@ -13892,12 +13999,74 @@ mod tests {
     }
 
     #[test]
+    fn positions_between_mpd_and_the_visible_queue_skip_unavailable_marks() {
+        // Simulated layer: queue state in memory; no MPD.
+        let mut audio = engine_with_track("Source/a.flac");
+        audio.queue = vec![qi_track("Source/a.flac"), qi_track("Source/b.flac"), qi_track("Source/c.flac")];
+        audio.unavailable_occurrences = vec![(0, qi_track("Source/x.flac")), (2, qi_track("Source/y.flac")), (5, qi_track("Source/z.flac"))];
+        assert_eq!((0..3).map(|i| audio.visible_queue_position(i)).collect::<Vec<_>>(), [1, 3, 4]);
+        assert_eq!((0..7).map(|i| audio.playable_queue_position(i)).collect::<Vec<_>>(),
+            [None, Some(0), None, Some(1), Some(2), None, None]);
+    }
+
+    #[test]
+    fn queue_edits_and_inserts_keep_unavailable_marks_out_of_mpd_and_next_to_their_neighbours() {
+        // Simulated layer: the MPD protocol as a scripted closure; no daemon or files.
+        fn titles(audio: &AudioEngine) -> Vec<String> {
+            audio.queue_preview().into_iter().map(|e| format!("{}{}", e.track.title, if e.unavailable { "!" } else { "" })).collect()
+        }
+        let named = |name: &str| { let mut track = qi_track(&format!("Source/{name}.flac")); track.title = name.into(); track };
+        let setup = || {
+            let mut audio = engine_with_track("Source/a.flac");
+            audio.queue = vec![named("a"), named("b")];
+            audio.unavailable_occurrences = vec![(1, named("u"))];
+            audio
+        };
+        let entries = qi_entries(&[("Source/a.flac", 10), ("Source/b.flac", 11)]);
+        let status = qi_status(3, 2, "play", Some(0), 5.);
+        let revision = |audio: &AudioEngine| AudioEngine::queue_revision(&AudioEngine::parse_mpd_queue_status(&status).unwrap(),
+            &AudioEngine::parse_mpd_queue_entries(&entries).unwrap(), &audio.unavailable_occurrences);
+
+        // Moving a playable entry across the mark: one moveid in MPD positions.
+        let mut audio = setup();
+        let mut script = qi_script(status.clone(), entries.clone(), Ok(vec![]), qi_status(4, 2, "play", Some(1), 5.),
+            qi_entries(&[("Source/b.flac", 11), ("Source/a.flac", 10)]));
+        let mut commands = vec![];
+        let token = revision(&audio);
+        audio.edit_queue_with_io(&token, QueueEditAction::Move { from: 2, to: 0 },
+            |cmd| { commands.push(cmd.to_owned()); script.pop_front().unwrap() }, |_| Ok(())).unwrap();
+        assert!(commands.contains(&"moveid 11 0".to_owned()));
+        assert_eq!(titles(&audio), ["b", "a", "u!"]);
+
+        // Removing or moving the mark itself never reaches MPD.
+        for (action, expected) in [(QueueEditAction::Remove { index: 1 }, vec!["a", "b"]),
+            (QueueEditAction::Move { from: 1, to: 2 }, vec!["a", "b", "u!"])] {
+            let mut audio = setup();
+            let token = revision(&audio);
+            let mut reads: std::collections::VecDeque<_> = vec![Ok(status.clone()), Ok(entries.clone()), Ok(status.clone())].into();
+            audio.edit_queue_with_io(&token, action, |_| reads.pop_front().expect("no MPD command"), |_| Ok(())).unwrap();
+            assert_eq!(titles(&audio), expected);
+            assert_ne!(revision(&audio), token, "a marks-only change also changes the revision");
+        }
+
+        // Insert after the current entry goes before the mark; append goes after it.
+        let mut audio = setup();
+        audio.shift_marks_for_insert(1, 1);
+        audio.queue.insert(1, named("n"));
+        assert_eq!(titles(&audio), ["a", "n", "u!", "b"]);
+        audio.unavailable_occurrences = vec![(3, named("t"))];
+        audio.shift_marks_for_insert(3, 1);
+        audio.queue.push(named("z"));
+        assert_eq!(titles(&audio), ["a", "n", "b", "t!", "z"]);
+    }
+
+    #[test]
     fn queue_edit_moves_exact_duplicate_ids_and_preserves_playing_paused_and_stopped_cursor() {
         for state in ["play","pause","stop"] {
             let mut audio=engine_with_track("Source/a.flac");audio.queue=vec![qi_track("Source/a.flac"),qi_track("Source/a.flac"),qi_track("Source/b.flac")];
             let old=qi_entries(&[("Source/a.flac",10),("Source/a.flac",11),("Source/b.flac",12)]);
             let before=qi_status(3,3,state,Some(0),13.);
-            let revision=AudioEngine::queue_revision(&AudioEngine::parse_mpd_queue_status(&before).unwrap(),&AudioEngine::parse_mpd_queue_entries(&old).unwrap());
+            let revision=AudioEngine::queue_revision(&AudioEngine::parse_mpd_queue_status(&before).unwrap(),&AudioEngine::parse_mpd_queue_entries(&old).unwrap(), &[]);
             let after=qi_status(4,3,state,Some(2),13.);
             let mut script=qi_script(before,old,Ok(vec![]),after,qi_entries(&[("Source/a.flac",11),("Source/b.flac",12),("Source/a.flac",10)]));let mut commands=vec![];
             audio.edit_queue_with_io(&revision,QueueEditAction::Move{from:0,to:2},|cmd|{commands.push(cmd.to_owned());script.pop_front().unwrap()},|_|Ok(())).unwrap();
@@ -13909,7 +14078,7 @@ mod tests {
     fn queue_edit_stale_revision_and_current_removal_refuse_without_effect() {
         for mode in 0..3 {
             let mut audio=engine_with_track("Source/a.flac");let status=qi_status(1,1,if mode==2{"play"}else{"pause"},Some(0),3.);let entries=qi_entries(&[("Source/a.flac",50)]);
-            let revision=if mode==0{"obsolete".into()}else{AudioEngine::queue_revision(&AudioEngine::parse_mpd_queue_status(&status).unwrap(),&AudioEngine::parse_mpd_queue_entries(&entries).unwrap())};
+            let revision=if mode==0{"obsolete".into()}else{AudioEngine::queue_revision(&AudioEngine::parse_mpd_queue_status(&status).unwrap(),&AudioEngine::parse_mpd_queue_entries(&entries).unwrap(), &[])};
             let mut script:std::collections::VecDeque<_>=vec![Ok(status.clone()),Ok(entries),Ok(status)].into();
             let error=audio.edit_queue_with_io(&revision,QueueEditAction::Remove{index:0},|_|script.pop_front().expect("no effect"),|_|panic!("no cache change")).unwrap_err();
             assert_eq!(error,if mode==0{"QUEUE_EDIT_CHANGED"}else{"QUEUE_EDIT_CURRENT"}); assert!(audio.queue_coherent);assert!(script.is_empty());
@@ -13921,7 +14090,7 @@ mod tests {
             let mut audio=engine_with_track("Source/a.flac");audio.queue=vec![qi_track("Source/a.flac"),qi_track("Source/b.flac"),qi_track("Source/c.flac")];
             audio.restored_resume=Some(PlaybackResumeSnapshot{queue_index:1,elapsed:32.,state:PlaybackState::Paused});
             let before=qi_status(1,3,"stop",None,0.);let old=qi_entries(&[("Source/a.flac",10),("Source/b.flac",11),("Source/c.flac",12)]);
-            let revision=AudioEngine::queue_revision(&AudioEngine::parse_mpd_queue_status(&before).unwrap(),&AudioEngine::parse_mpd_queue_entries(&old).unwrap());
+            let revision=AudioEngine::queue_revision(&AudioEngine::parse_mpd_queue_status(&before).unwrap(),&AudioEngine::parse_mpd_queue_entries(&old).unwrap(), &[]);
             let expected=if next{vec![("Source/b.flac",11),("Source/a.flac",10),("Source/c.flac",12)]}else{vec![("Source/b.flac",11),("Source/c.flac",12)]};
             let mut script=qi_script(before,old,Ok(vec![]),qi_status(2,expected.len(),"stop",None,0.),qi_entries(&expected));
             if !next { script.insert(3, Ok(qi_status(1,3,"stop",None,0.))); }
@@ -13935,7 +14104,7 @@ mod tests {
         for ack in [false,true] {
             let mut audio=engine_with_track("Source/a.flac");audio.queue.push(qi_track("Source/b.flac"));let original=audio.queue.clone();
             let before=qi_status(1,2,"pause",Some(0),4.);let old=qi_entries(&[("Source/a.flac",10),("Source/b.flac",11)]);
-            let revision=AudioEngine::queue_revision(&AudioEngine::parse_mpd_queue_status(&before).unwrap(),&AudioEngine::parse_mpd_queue_entries(&old).unwrap());
+            let revision=AudioEngine::queue_revision(&AudioEngine::parse_mpd_queue_status(&before).unwrap(),&AudioEngine::parse_mpd_queue_entries(&old).unwrap(), &[]);
             let mut script=qi_script(before,old,if ack{Err("ACK private".into())}else{Ok(vec![])},qi_status(2,1,"play",Some(0),0.),qi_entries(&[("Source/a.flac",10)]));
             script.insert(3, Ok(qi_status(1,2,"pause",Some(0),4.)));
             assert_eq!(audio.edit_queue_with_io(&revision,QueueEditAction::Remove{index:1},|_|script.pop_front().unwrap(),|_|panic!("retain cache")).unwrap_err(),"PLAYBACK_QUEUE_UNCERTAIN");
@@ -13952,8 +14121,7 @@ mod tests {
             let entries = qi_entries(&[("Source/a.flac", 10), ("Source/b.flac", 11)]);
             let revision = AudioEngine::queue_revision(
                 &AudioEngine::parse_mpd_queue_status(&before).unwrap(),
-                &AudioEngine::parse_mpd_queue_entries(&entries).unwrap(),
-            );
+                &AudioEngine::parse_mpd_queue_entries(&entries).unwrap(), &[]);
             let mut observations = [before.clone(), entries, before,
                 qi_status(version, 2, "play", Some(1), 0.)].into_iter();
             let result = audio.edit_queue_with_io(&revision, QueueEditAction::Remove { index: 1 },
@@ -13982,8 +14150,7 @@ mod tests {
             let old = qi_entries(&[("Source/a.flac", 10), ("Source/b.flac", 11)]);
             let revision = AudioEngine::queue_revision(
                 &AudioEngine::parse_mpd_queue_status(&before).unwrap(),
-                &AudioEngine::parse_mpd_queue_entries(&old).unwrap(),
-            );
+                &AudioEngine::parse_mpd_queue_entries(&old).unwrap(), &[]);
             let mut script = qi_script(before.clone(), old, Ok(vec![]),
                 qi_status(2, 1, "play", Some(0), 5.), qi_entries(&[("Source/a.flac", 10)]));
             script.insert(3, Ok(before));
@@ -14004,8 +14171,7 @@ mod tests {
         let old = qi_entries(&[("Source/a.flac", 10)]);
         let revision = AudioEngine::queue_revision(
             &AudioEngine::parse_mpd_queue_status(&status).unwrap(),
-            &AudioEngine::parse_mpd_queue_entries(&old).unwrap(),
-        );
+            &AudioEngine::parse_mpd_queue_entries(&old).unwrap(), &[]);
         let mut replies = [status.clone(), qi_entries(&[("Source/a.flac", 11)]), status].into_iter();
         assert_eq!(audio.edit_queue_with_io(&revision, QueueEditAction::Remove { index: 0 },
             |_| Ok(replies.next().expect("no delete for replaced occurrence")), |_| panic!("no persistence")),
@@ -14026,8 +14192,7 @@ mod tests {
         let old = qi_entries(&[("Source/a.flac", 10), ("Source/b.flac", 11), ("Source/c.flac", 12)]);
         let revision = AudioEngine::queue_revision(
             &AudioEngine::parse_mpd_queue_status(&before).unwrap(),
-            &AudioEngine::parse_mpd_queue_entries(&old).unwrap(),
-        );
+            &AudioEngine::parse_mpd_queue_entries(&old).unwrap(), &[]);
         // At deleteid, MPD has advanced to ID 11. Deletion advances it again to ID 12.
         let mut script = qi_script(before, old, Ok(vec![]), qi_status(2, 2, "play", Some(1), 0.),
             qi_entries(&[("Source/a.flac", 10), ("Source/c.flac", 12)]));
@@ -14044,7 +14209,7 @@ mod tests {
     fn queue_edit_persistence_failure_keeps_proved_live_order_and_pending_guard() {
         let mut audio=engine_with_track("Source/a.flac");audio.queue.push(qi_track("Source/b.flac"));
         let before=qi_status(1,2,"play",Some(0),4.);let old=qi_entries(&[("Source/a.flac",10),("Source/b.flac",11)]);
-        let revision=AudioEngine::queue_revision(&AudioEngine::parse_mpd_queue_status(&before).unwrap(),&AudioEngine::parse_mpd_queue_entries(&old).unwrap());
+        let revision=AudioEngine::queue_revision(&AudioEngine::parse_mpd_queue_status(&before).unwrap(),&AudioEngine::parse_mpd_queue_entries(&old).unwrap(), &[]);
         let mut script=qi_script(before,old,Ok(vec![]),qi_status(2,1,"play",Some(0),5.),qi_entries(&[("Source/a.flac",10)]));
         script.insert(3, Ok(qi_status(1,2,"play",Some(0),4.1)));
         assert_eq!(audio.edit_queue_with_io(&revision,QueueEditAction::Remove{index:1},|_|script.pop_front().unwrap(),|_|Err("disk full".into())).unwrap_err(),"PLAYBACK_PERSISTENCE_FAILED");
@@ -17741,13 +17906,17 @@ mod tests {
 
     #[test]
     fn eq_resume_actual_caller_requires_confirmed_cursor_queue_and_playing_origin(){
-        let pause="playlist: 9\nplaylistlength: 1\nsong: 0\nelapsed: 17.000\nstate: pause\nOK\n";
+        // Simulated layer: MPD protocol over a fake socket; the EQ restore left it stopped.
+        let stop="playlist: 9\nplaylistlength: 1\nstate: stop\nOK\n";
         let play="playlist: 9\nplaylistlength: 1\nsong: 0\nelapsed: 17.001\nstate: play\nOK\n";
-        let (path,server)=fake_album_mpd(vec![("status",pause),("status",pause),("playlistinfo","file: fixture.wav\nPos: 0\nId: 7\nOK\n"),("status",pause),("pause 0","OK\n"),("status",play)]);
+        let (path,server)=fake_album_mpd(vec![("status",stop),("status",stop),("playlistinfo","file: fixture.wav\nPos: 0\nId: 7\nOK\n"),("status",stop),
+            ("command_list_begin","OK\n"),("seekcur 17.0","OK\n"),("pause 0","OK\n"),("status",play)]);
         let mut engine=engine_with_track("fixture.wav");engine.socket_path=path;
+        engine.restored_resume=Some(PlaybackResumeSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Paused});
         let resolved=engine.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into()]).unwrap();
         let watch=engine.watch_eq_transition();let saved=Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Playing,selected_track:true});
         assert_eq!(engine.resume_eq_switch(saved,&resolved,&watch).unwrap(),"resumed");server.join().unwrap();
+        assert_eq!(engine.restored_resume,None);
         for origin in [PlaybackState::Paused,PlaybackState::Stopped]{let mut e=engine_with_track("fixture.wav");let r=e.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into()]).unwrap();let w=e.watch_eq_transition();assert_eq!(e.resume_eq_switch(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:origin,selected_track:true}),&r,&w).unwrap(),if origin==PlaybackState::Paused{"paused"}else{"stopped"});}
     }
     #[test]
@@ -18116,7 +18285,7 @@ mod tests {
     }
     #[test]
     fn eq_resume_position_change_refuses_before_pause_zero(){
-        let (path,server)=fake_album_mpd(vec![("status","playlist: 9\nplaylistlength: 1\nsong: 0\nelapsed: 40\nstate: pause\nOK\n")]);let mut e=engine_with_track("fixture.wav");e.socket_path=path;let r=e.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into()]).unwrap();assert_eq!(e.resume_eq_switch(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Playing,selected_track:true}),&r,&e.watch_eq_transition()).unwrap_err(),"EQ_RESUME_CONTEXT_CHANGED");server.join().unwrap();
+        let (path,server)=fake_album_mpd(vec![("status","playlist: 9\nplaylistlength: 1\nsong: 0\nelapsed: 40\nstate: pause\nOK\n")]);let mut e=engine_with_track("fixture.wav");e.socket_path=path;e.restored_resume=Some(PlaybackResumeSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Paused});let r=e.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into()]).unwrap();assert_eq!(e.resume_eq_switch(Some(DeviceSwitchSnapshot{queue_index:0,elapsed:17.,state:PlaybackState::Playing,selected_track:true}),&r,&e.watch_eq_transition()).unwrap_err(),"EQ_RESUME_CONTEXT_CHANGED");server.join().unwrap();
     }
 
     #[test]

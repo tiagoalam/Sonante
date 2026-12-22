@@ -22,12 +22,12 @@ mod tests {
             let mut next=current.clone();match kind {
                 "buffer"=>next.audio_buffer_size_kb+=1,"gain"=>next.replay_gain="album".into(),"dop"=>next.dop_enabled=!next.dop_enabled,"folders"=>next.local_folders.push("/fixture".into()),_=>next.audio_output_type="shared".into()
             }
-            assert!(!is_explicit_output_switch(&current,&next),"{kind}");
+            assert!(!route_save_resume_requested(&current,&next),"{kind}");
         }
         let mut direct=current.clone();direct.audio_output_type="alsa".into();direct.alsa_device="hw:CARD=A,DEV=0".into();
-        assert!(is_explicit_output_switch(&current,&direct));assert!(is_explicit_output_switch(&direct,&current));
-        let mut other=direct.clone();other.alsa_device="hw:CARD=B,DEV=0".into();assert!(is_explicit_output_switch(&direct,&other));
-        current.first_run=true;assert!(!is_explicit_output_switch(&current,&direct));direct.first_run=true;assert!(!is_explicit_output_switch(&other,&direct));
+        assert!(route_save_resume_requested(&current,&direct));assert!(route_save_resume_requested(&direct,&current));
+        let mut other=direct.clone();other.alsa_device="hw:CARD=B,DEV=0".into();assert!(route_save_resume_requested(&direct,&other));
+        current.first_run=true;assert!(!route_save_resume_requested(&current,&direct));direct.first_run=true;assert!(!route_save_resume_requested(&other,&direct));
     }
 
     #[test]

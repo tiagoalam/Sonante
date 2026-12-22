@@ -37,6 +37,13 @@ fn response(status: u16, value: serde_json::Value) -> Response {
         body: serde_json::to_vec(&value).unwrap_or_default(),
     }
 }
+/// Requests one address may make per minute. A library page with its covers is
+/// 37 requests and state polling about 40 a minute; the listener itself accepts
+/// at most 40 a second. Wrong pairing codes are limited separately.
+const REQUESTS_PER_MINUTE: u32 = 1_800;
+/// Requests served at once. Further connections wait in the listen queue.
+const REQUEST_SLOTS: usize = 4;
+
 fn error(status: u16, code: &str) -> Response {
     response(status, serde_json::json!({"error":code}))
 }
@@ -46,6 +53,22 @@ fn artwork_http_diag(outcome: &str, status: u16, mime: Option<&str>, bytes: Opti
     eprintln!("[RemoteArtwork] source=remote stage=http outcome={outcome} status={status} mime={} bytes={}", mime.unwrap_or("-"),
         bytes.map_or_else(|| "-".to_string(), |value| value.to_string()));
 }
+/// One diagnostic line for a refused library request: endpoint, offset, status and
+/// public code. Never the query values, keys, addresses or tokens.
+fn refusal_line(path: &str, reply: &Response) -> Option<String> {
+    let rest = path.strip_prefix("/api/v1/library/")?;
+    if reply.status < 400 { return None; }
+    let (endpoint, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let endpoint = endpoint.split('/').next().unwrap_or_default();
+    let endpoint = ["albums", "album-artwork", "artists", "genres", "years", "folders", "search", "favorites", "sources", "capabilities", "playlists"]
+        .into_iter().find(|known| *known == endpoint).unwrap_or("other");
+    let offset = query.split('&').find_map(|pair| pair.strip_prefix("offset="))
+        .and_then(|value| value.parse::<u32>().ok()).map_or_else(|| "-".to_owned(), |value| value.to_string());
+    let code = serde_json::from_slice::<serde_json::Value>(&reply.body).ok()
+        .and_then(|body| body["error"].as_str().map(str::to_owned)).unwrap_or_else(|| "-".to_owned());
+    Some(format!("[Remote] request_refused endpoint={endpoint} offset={offset} status={} code={code}", reply.status))
+}
+
 fn read_request(mut read: impl Read) -> Result<Request, ()> {
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut header = Vec::new();
@@ -706,7 +729,10 @@ fn connection_on_binding(
     let reply = match read_request(&mut stream) {
         Ok(mut request) if !stop.load(Ordering::Acquire) && network_current() => {
             request.peer = Some(peer.ip());
-            route(request, local, stop.clone(), shared, backend, network_current.clone())
+            let path = request.path.clone();
+            let reply = route(request, local, stop.clone(), shared, backend, network_current.clone());
+            if let Some(line) = refusal_line(&path, &reply) { eprintln!("{line}"); }
+            reply
         }
         _ => error(503, "network_changed"),
     };
@@ -733,9 +759,13 @@ pub(crate) fn serve(
                 index += 1;
             }
         }
+        if tasks.len() >= REQUEST_SLOTS {
+            thread::sleep(Duration::from_millis(25));
+            continue;
+        }
         match listener.accept() {
             Ok((stream, peer)) => {
-                if !lan(peer.ip()) || tasks.len() >= 4 {
+                if !lan(peer.ip()) {
                     continue;
                 }
                 let now = Instant::now();
@@ -744,7 +774,7 @@ pub(crate) fn serve(
                     continue;
                 }
                 let budget = budgets.entry(peer.ip()).or_insert((now, 0));
-                if budget.1 >= 180 {
+                if budget.1 >= REQUESTS_PER_MINUTE {
                     continue;
                 }
                 budget.1 += 1;
@@ -858,9 +888,10 @@ pub(crate) fn serve_network(
         debug_assert_eq!(snapshot.generation(), active_generation);
         let mut listener_failed = false;
         for binding in &active.listeners {
+            if tasks.len() >= REQUEST_SLOTS { break; }
             match binding.listener.accept() {
                 Ok((stream, peer)) => {
-                    if !network_peer_prefilter(peer.ip()) || tasks.len() >= 4 {
+                    if !network_peer_prefilter(peer.ip()) {
                         continue;
                     }
                     let now = Instant::now();
@@ -869,7 +900,11 @@ pub(crate) fn serve_network(
                         continue;
                     }
                     let budget = budgets.entry(peer.ip()).or_insert((now, 0));
-                    if budget.1 >= 180 {
+                    if budget.1 >= REQUESTS_PER_MINUTE {
+                        if budget.1 == REQUESTS_PER_MINUTE {
+                            eprintln!("[Remote] request_refused reason=per_minute_limit");
+                            budget.1 += 1;
+                        }
                         continue;
                     }
                     budget.1 += 1;
@@ -1188,6 +1223,55 @@ mod tests {
         assert_eq!(response.status, 503);
         assert!(!shared.has_pending_pairing());
         assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_phone_scrolling_the_library_is_not_cut_off() {
+        // Simulated layer: the real listener on loopback with a fake backend; static asset
+        // requests stand for pages and covers. No network, browser or catalog.
+        use std::{io::{Read, Write}, net::TcpStream};
+        let generation_value = crate::remote_network_runtime::next_generation();
+        let bindings = crate::remote_network_runtime::Bindings::loopback_fixture(0, generation_value).unwrap();
+        let address = bindings.listeners[0].listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let monitor = crate::remote_network_runtime::NetworkMonitor::idle_for_test(stop.clone());
+        let (shared, backend, _) = scene();
+        let server_stop = stop.clone();
+        let server = thread::spawn(move || serve_network(
+            bindings, monitor, address.port(), "0123456789abcdef0123456789abcdef".into(), server_stop, shared, backend,
+            Arc::new(AtomicU64::new(generation_value)), Arc::new(RwLock::new(vec![std::net::Ipv4Addr::LOCALHOST])),
+            Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)),
+        ));
+        let open = || {
+            let mut client = TcpStream::connect(address).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client.write_all(format!("GET /style.css HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes()).unwrap();
+            client
+        };
+        let answered = |mut client: TcpStream| {
+            let mut head = [0; 12];
+            client.read_exact(&mut head).is_ok() && &head == b"HTTP/1.1 200"
+        };
+        // Ten pages of 36 albums with their covers, within one minute.
+        let scrolled = (0..370).filter(|_| answered(open())).count();
+        // All request slots held by slow requests: the next one waits its turn.
+        let slow = (0..REQUEST_SLOTS).map(|_| TcpStream::connect(address).unwrap()).collect::<Vec<_>>();
+        thread::sleep(Duration::from_millis(200));
+        let queued = answered(open());
+        drop(slow);
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert_eq!((scrolled, queued), (370, true));
+    }
+    #[test]
+    fn a_refused_library_request_is_logged_without_query_values_or_keys() {
+        let reply = error(409, "unavailable");
+        let line = refusal_line("/api/v1/library/albums?source=local&offset=144&artist=secret", &reply).unwrap();
+        assert_eq!(line, "[Remote] request_refused endpoint=albums offset=144 status=409 code=unavailable");
+        let key = "a".repeat(64);
+        let line = refusal_line(&format!("/api/v1/library/album-artwork/{key}"), &reply).unwrap();
+        assert!(!line.contains(&key) && line.contains("endpoint=album-artwork"));
+        assert!(refusal_line("/api/v1/library/albums", &response(200, serde_json::json!({}))).is_none());
     }
     #[test]
     fn pairing_failures_are_counted_per_peer_address_through_the_route() {

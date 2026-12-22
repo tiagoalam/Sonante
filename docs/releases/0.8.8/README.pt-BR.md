@@ -2,7 +2,7 @@
 
 **O Sonante 0.8.8 cuida de quem tem música em discos de rede: o Sonante não trava mais na abertura quando uma pasta não responde, e a fila salva é tratada com mais cuidado.**
 
-Estas notas dizem o que foi testado em equipamento real, o que só foi instalado em verificações automáticas de pacote e o que não foi validado.
+Estas notas dizem o que foi testado em equipamento real, o que foi testado em máquinas virtuais e o que não foi validado.
 
 ## Pastas de música em discos de rede
 
@@ -28,7 +28,7 @@ Estas notas dizem o que foi testado em equipamento real, o que só foi instalado
 ## Limitações conhecidas
 
 - **Uma pasta deixada de fora de uma sessão só volta depois que você reabre o Sonante.**
-- **O `.deb` amd64 e o `.rpm` só foram instalados em verificações automáticas de pacote,** sem teste em máquina física.
+- **O `.deb` amd64 e o `.rpm` foram testados em máquina virtual, não em máquina física.** O Fedora 44 não foi testado pelo mantenedor.
 - **Primeira indexação e reinício.** Se você reiniciar o computador antes de terminar a primeira indexação da primeira pasta (e, em kernels Linux anteriores à 6.8, também se fechar e reabrir o Sonante), o Sonante pode pedir que você escolha a pasta de novo. Nada é apagado; escolha a mesma pasta e a indexação continua.
 - A contagem de álbuns do Plex não foi conferida num servidor Plex real.
 - Os motores de áudio são os mesmos da 0.8.7.
@@ -56,5 +56,6 @@ Ou use o instalador guiado: `curl -fsSLO https://tiagoalam.github.io/Sonante/ins
 ## O que foi validado, e como
 
 - **Testado pelo mantenedor em equipamento:** o `.deb` ARM64 numa Orange Pi e o pacote Arch no CachyOS.
-- **Só instalado em verificações automáticas de pacote:** o `.deb` amd64 e o `.rpm`.
+- **Testado pelo mantenedor em máquinas virtuais:** o `.deb` amd64 no Debian 13 e no Ubuntu 22.04, e o `.rpm` no Fedora 43.
+- **Não testado pelo mantenedor:** o Fedora 44.
 - **Não validado:** qualidade de áudio ou saída bit-perfect (nada é afirmado); Windows.

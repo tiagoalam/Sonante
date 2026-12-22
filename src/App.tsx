@@ -24,6 +24,7 @@ import { LocalWatchNotice } from "./components/LocalWatchNotice";
 import { getRememberedAudioDeviceName, rememberAudioDeviceName } from "./utils/audioDeviceNames";
 import { routeSaveFailureMessage, switchToDirectOperationally } from "./utils/operationalRoute";
 import { requestDirectVolumeChoice } from "./utils/directVolumeChoicePrompt";
+import { setPlaybackResumeProbe } from "./utils/routeResumeWarning";
 import { requestDirectDevice } from "./utils/directDevicePrompt";
 import { usePlaybackAttempt } from "./utils/usePlaybackAttempt";
 import { playbackNoticePresentation } from "./utils/playbackNoticePresentation";
@@ -2032,6 +2033,15 @@ export function App() {
   };
 
   useAppWindowTitle(isPlaybackAvailable, playbackStatus);
+
+  // A route change while music plays warns that it will resume (check the equipment volume).
+  const playingRef = useRef(false);
+  playingRef.current = playbackStatus.state === "play";
+  useEffect(() => {
+    setPlaybackResumeProbe(async () => ({ playing: playingRef.current,
+      confirmed: await configService.getConfig().catch(() => null) }));
+    return () => setPlaybackResumeProbe(null);
+  }, []);
 
   // Atalhos de Teclado Globais
   useEffect(() => {

@@ -12,10 +12,26 @@ test("Remote offers the main app's full sort lists for Local and Plex, with the 
   assert.equal(plex.length, 7);
   for (const mode of local) assert.ok(main.includes(`value: "${mode}"`), `main app Local option ${mode}`);
   for (const mode of plex) assert.ok(app.includes(`value: "${mode}"`), `main app Plex option ${mode}`);
-  assert.deepEqual(albumSortModesFor("navidrome"), []);
   assert.equal(defaultAlbumSort("sqlite-1"), "album-asc");
   assert.equal(defaultAlbumSort("plex-abc"), "added_recent");
   assert.equal(validAlbumSort("plex-abc", "year-newest"), "added_recent");
   assert.equal(validAlbumSort("sqlite-1", "year-oldest"), "year-oldest");
   for (const mode of [...local, ...plex]) assert.ok(albumSortLabelKey[mode], mode);
+});
+
+test("Local 'all libraries' (no source id) offers the same sorts as one library", () => {
+  assert.deepEqual(albumSortModesFor(null), albumSortModesFor("sqlite-1"));
+  assert.equal(validAlbumSort(null, "year-oldest"), "year-oldest");
+  assert.equal(validAlbumSort(null, "title"), "album-asc");
+  assert.deepEqual(albumSortModesFor(undefined), []);
+});
+
+test("Subsonic offers the desktop's two server-side sorts, newest first by default", () => {
+  const view = readFileSync(new URL("../../../src/components/NavidromeView.tsx", import.meta.url), "utf8");
+  assert.deepEqual(albumSortModesFor("navidrome"), ["recent", "name"]);
+  for (const mode of albumSortModesFor("navidrome")) assert.ok(view.includes(`value:'${mode}'`), mode);
+  assert.ok(view.includes("useState<NavidromeSort>('recent')"));
+  assert.equal(validAlbumSort("navidrome", "album-asc"), "recent");
+  assert.equal(albumSortLabelKey.recent, "sortAddedRecent");
+  assert.equal(albumSortLabelKey.name, "sortAlbumAsc");
 });

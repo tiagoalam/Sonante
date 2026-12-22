@@ -31,18 +31,11 @@ fn route_save_real_mpd_directions_states_duplicates_mute_and_release(){
   let mut audio=AudioEngine::new(sock,music.to_str().unwrap());audio.attach_direct_playback(gate.clone());
   let t=TrackMetadata{title:"Fixture".into(),artist:"QA".into(),album:"QA".into(),thumb:None,plex_image:None,media_locator:None,uri:"fixture.wav".into(),duration:Some(4.)};audio.play_tracks(vec![t.clone(),t.clone(),t],vec!["fixture.wav".into();3],1).unwrap();
   if origin=="paused"{audio.pause().unwrap();}if origin=="stopped"{io("stop").unwrap();}
-  let owner=operations.begin().unwrap();let resolved=audio.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into();3]).unwrap();let saved=audio.prepare_reserved_route_save(&resolved).unwrap();
+  let owner=operations.begin().unwrap();let resolved=audio.capture_device_switch_queue().unwrap().bind_resolved_uris(vec!["fixture.wav".into();3]).unwrap();let watch=audio.watch_eq_transition();let saved=audio.prepare_reserved_route_save(&resolved).unwrap();
   supervisor.stop().unwrap();assert!(!Path::new(&format!("/proc/{oldpid}")).exists());let newpid=spawn("new",&next,&mut supervisor);
   assert_eq!(audio.restore_for_route_save(saved,&resolved).unwrap(),DeviceSwitchRestoreOutcome::Complete);let before=io("status").unwrap();assert!(before.contains(&"state: stop".into()));gate.commit_choice(&next);
-  assert!(io("status").unwrap().contains(&"state: stop".into()), "saving the route does not start playback");
-  drop(owner);
-  if origin=="playing"||muted {
-   audio.toggle_play_pause(next.direct_context().is_none()).unwrap();
-   let after=io("status").unwrap();
-   assert!(after.contains(&"state: play".into()));
-   assert!(after.contains(&"song: 1".into()));
-   assert!(after.contains(&format!("volume: {}",if muted{0}else if next.direct_context().is_some(){100}else{80})));
-  }
+  let result=audio.resume_saved_route(saved,&resolved,&watch,&owner,|audio|{if muted{assert_eq!(audio.observed_software_volume().unwrap(),0);}Ok(())}).unwrap();assert_eq!(result,if origin=="paused"{"paused"}else if origin=="stopped"{"stopped"}else{"resumed"});
+  let after=io("status").unwrap();if origin=="playing"||muted{assert!(after.contains(&"state: play".into()));assert!(after.contains(&"song: 1".into()));assert!(after.contains(&format!("volume: {}",if muted{0}else if next.direct_context().is_some(){100}else{80})));}
   assert_eq!(io("playlistinfo").unwrap().iter().filter(|s|s.starts_with("file:")).count(),3);
   supervisor.stop().unwrap();assert!(!Path::new(&format!("/proc/{newpid}")).exists());stop.store(true,Ordering::Release);drain.join().unwrap();drop(anchor);
   println!("[RouteSaveQA] direction={direction} origin={origin} actual_AudioEngine_Gate_Session=true duplicate_index_1=true old_new_childs_reaped=true");

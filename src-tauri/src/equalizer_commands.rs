@@ -1070,9 +1070,9 @@ async fn set_route(
         }
     };
     let generation = route.generation();
-    // Track intervening playback requests for a healthy route change.
-    let guard_playback_intent = preset.is_some() || (current.verified && (current.applied.is_some()||current.comparison.is_some()));
-    let result = set_route_admitted(app, preset, guard_playback_intent, route.clone()).await;
+    // A failed DSP cleanup is not a healthy transition eligible for autoplay.
+    let may_resume = preset.is_some() || (current.verified && (current.applied.is_some()||current.comparison.is_some()));
+    let result = set_route_admitted(app, preset, may_resume, route.clone()).await;
     if let Err(error) = result {
         // Preflight failures are known failures. Once output mutation begins,
         // switch_output marks the operation uncertain and resolves it only
@@ -1319,9 +1319,13 @@ trait CoordinatedFlowDriver {
     fn confirm_destination(&mut self) -> Result<(), String>;
     fn restore_destination_paused(&mut self) -> Result<(), String>;
     fn persist_targets(&mut self) -> Result<(), String>;
+    fn should_resume(&self) -> bool;
+    fn resume_if_playing(&mut self) -> Result<(), String>;
     fn finish_pending(&mut self) -> Result<(), String>;
     fn route_may_have_changed(&self) -> bool;
     fn playback_was_suspended(&self) -> bool;
+    fn resume_was_attempted(&self) -> bool;
+    fn pause_after_failed_resume(&mut self) -> Result<(), String>;
     fn stop_partial_destination(&mut self) -> Result<(), String>;
     fn preserve_pending_for_recovery(&mut self) -> Result<(), String>;
     fn rollback_configuration(&mut self) -> Result<(), String>;
@@ -1352,6 +1356,9 @@ fn execute_coordinated_flow(
         coordinated_flow_step("audio_mode.confirm_destination", || driver.confirm_destination())?;
         coordinated_flow_step("audio_mode.restore_destination_paused", || driver.restore_destination_paused())?;
         coordinated_flow_step("audio_mode.persist_targets", || driver.persist_targets())?;
+        if driver.should_resume() {
+            coordinated_flow_step("audio_mode.resume_playback", || driver.resume_if_playing())?;
+        }
         coordinated_flow_step("audio_mode.finish_pending", || driver.finish_pending())?;
         Ok(())
     })();
@@ -1382,6 +1389,12 @@ fn execute_coordinated_flow(
         }),
     );
     let mut recovery_errors = Vec::new();
+    let pause_error = if driver.resume_was_attempted() {
+        coordinated_flow_step(
+            "audio_mode.rollback.pause_after_failed_resume",
+            || driver.pause_after_failed_resume(),
+        ).err()
+    } else { None };
     let destination_stopped = if driver.route_may_have_changed() {
         match coordinated_flow_step(
             "audio_mode.rollback.stop_destination",
@@ -1401,6 +1414,9 @@ fn execute_coordinated_flow(
         ) {
             recovery_errors.push(error);
         }
+        if let Some(error) = pause_error {
+            recovery_errors.push(error);
+        }
         coordinated_rollback_result(
             &primary,
             &recovery_errors,
@@ -1408,6 +1424,9 @@ fn execute_coordinated_flow(
             driver.playback_was_suspended(),
         );
         return (CoordinatedFlowOutcome::Uncertain, Some(primary));
+    }
+    if let Some(error) = pause_error.filter(|_| !destination_stopped) {
+        recovery_errors.push(error);
     }
     if let Err(error) = coordinated_flow_step(
         "audio_mode.rollback.configuration",
@@ -2266,6 +2285,7 @@ async fn coordinate_audio_mode_inner(
             analyzer_capture: None,
             route_changed: false,
             playback_suspended: false,
+            resume_attempted: false,
         };
         let (outcome, primary_error) = execute_coordinated_flow(&mut driver);
         let capture = driver.analyzer_capture.take();
@@ -2398,6 +2418,7 @@ async fn recover_equalizer_without_origin(
             analyzer_capture: None,
             route_changed: false,
             playback_suspended: false,
+            resume_attempted: false,
         };
         let mut flow = AbsentOriginFlow::new(driver);
         let (outcome, error) = execute_coordinated_flow(&mut flow);
@@ -2539,9 +2560,13 @@ impl<E: AbsentOriginEffects> CoordinatedFlowDriver for AbsentOriginFlow<E> {
     fn confirm_destination(&mut self) -> Result<(), String> { self.effects.confirm_destination() }
     fn restore_destination_paused(&mut self) -> Result<(), String> { self.effects.restore_destination_paused() }
     fn persist_targets(&mut self) -> Result<(), String> { self.effects.persist_targets() }
+    fn should_resume(&self) -> bool { false }
+    fn resume_if_playing(&mut self) -> Result<(), String> { Ok(()) }
     fn finish_pending(&mut self) -> Result<(), String> { self.effects.finish_pending() }
     fn route_may_have_changed(&self) -> bool { self.route_changed }
     fn playback_was_suspended(&self) -> bool { false }
+    fn resume_was_attempted(&self) -> bool { false }
+    fn pause_after_failed_resume(&mut self) -> Result<(), String> { Ok(()) }
     fn stop_partial_destination(&mut self) -> Result<(), String> { self.effects.stop_partial_destination() }
     fn preserve_pending_for_recovery(&mut self) -> Result<(), String> { self.effects.preserve_pending_for_recovery() }
     fn rollback_configuration(&mut self) -> Result<(), String> { self.effects.rollback_configuration() }
@@ -2612,6 +2637,7 @@ struct CoordinatedAudioModeDriver {
     analyzer_capture: Option<analyzer::AnalyzerOwner>,
     route_changed: bool,
     playback_suspended: bool,
+    resume_attempted: bool,
 }
 
 impl CoordinatedAudioModeDriver {
@@ -2959,6 +2985,32 @@ impl CoordinatedFlowDriver for CoordinatedAudioModeDriver {
         self.publish_target_configuration()
     }
 
+    fn should_resume(&self) -> bool {
+        self.playback.saved().is_some_and(|saved| saved.state == audio::PlaybackState::Playing)
+    }
+
+    fn resume_if_playing(&mut self) -> Result<(), String> {
+        self.check_current()?;
+        self.resume_attempted = true;
+        let result = {
+            let audio_state = self.app.state::<AudioState>();
+            let mut audio = audio_state.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+            self.playback.resume_coordinated_route(&mut audio, &self.route)?
+        };
+        if result != "resumed" { return Err("AUDIO_TRANSITION_RESUME_NOT_CONFIRMED".into()); }
+        match self.mode {
+            CoordinatedAudioMode::Direct => {
+                crate::verify_direct_pcm_owned(
+                    &self.app.state::<SupervisorState>().0,
+                    &self.target_config,
+                    self.destination_identity.as_ref().ok_or("ALSA_DIRECT_ENDPOINT_IDENTITY_MISSING")?,
+                )?;
+            }
+            CoordinatedAudioMode::Equalizer => self.confirm_route(&self.destination)?,
+        }
+        self.check_current()
+    }
+
     fn finish_pending(&mut self) -> Result<(), String> {
         self.check_current()?;
         self.journal.as_mut().ok_or("AUDIO_TRANSITION_JOURNAL_UNAVAILABLE")?.finish()?;
@@ -2968,6 +3020,14 @@ impl CoordinatedFlowDriver for CoordinatedAudioModeDriver {
 
     fn route_may_have_changed(&self) -> bool { self.route_changed }
     fn playback_was_suspended(&self) -> bool { self.playback_suspended }
+    fn resume_was_attempted(&self) -> bool { self.resume_attempted }
+
+    fn pause_after_failed_resume(&mut self) -> Result<(), String> {
+        let audio_state = self.app.state::<AudioState>();
+        let mut audio = audio_state.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+        audio.pause_coordinated_route(&self.route)
+    }
+
     fn stop_partial_destination(&mut self) -> Result<(), String> {
         self.stop_supervisor_and_dsp()?;
         let identity = if self.destination.access == crate::audio_route::AudioAccess::Exclusive {
@@ -3038,11 +3098,11 @@ impl CoordinatedFlowDriver for CoordinatedAudioModeDriver {
 async fn set_route_admitted(
     app: &AppHandle,
     preset: Option<EqPreset>,
-    guard_playback_intent: bool,
+    resume_requested: bool,
     route: config_save_operation::AudioTransitionHandle,
 ) -> Result<(), String> {
     let preflight_started = std::time::Instant::now();
-    let watch = if guard_playback_intent {
+    let watch = if resume_requested {
         Some(
             app.state::<AudioState>()
                 .0
@@ -3389,6 +3449,27 @@ fn switch_output(
                 failure_stage.set("dsp_commit");
                 dsp.for_route(route).commit().map_err(|e| e.to_string())?;
                 shared_dsp::diagnostics::event("dsp.route_committed", "ok", Some(switch_started.elapsed().as_millis()), serde_json::json!({}));
+            }
+            if playback.watch().is_some() {
+                failure_stage.set("playback_resume");
+                if tx.shutdown_requested() {
+                    return Err("EQ_CANCELLED".into());
+                }
+                let result = {
+                    let mut audio = audio.0.lock().map_err(|_| "EQ_AUDIO_UNAVAILABLE")?;
+                    playback.resume_eq(&mut audio)
+                };
+                match result {
+                    Ok(outcome) => {
+                        dsp.record_transition(outcome);
+                        shared_dsp::diagnostics::event("playback.resumed", "ok", Some(switch_started.elapsed().as_millis()), serde_json::json!({"transition": outcome}));
+                    },
+                    Err(e) => {
+                        dsp.record_transition("unconfirmed");
+                        shared_dsp::diagnostics::event("playback.resumed", "error", Some(switch_started.elapsed().as_millis()), serde_json::json!({"code": "transition_unconfirmed"}));
+                        return Err(e);
+                    }
+                }
             }
             Ok(())
         })();
@@ -3753,7 +3834,7 @@ mod tests {
         assert_eq!(events, ["capture_logical", "pending", "verify_absent", "start_destination", "confirm_destination", "restore_queue", "persist", "finish"]);
         // Nothing is resumed (no autoplay) and nothing is "restored" on success.
         let flow = AbsentOriginFlow::new(FakeEffects::default());
-        assert!(!flow.playback_was_suspended());
+        assert!(!flow.should_resume() && !flow.playback_was_suspended() && !flow.resume_was_attempted());
     }
 
     #[test]
@@ -3806,9 +3887,11 @@ mod tests {
         fail_at: Option<&'static str>,
         fail_recovery: bool,
         fail_recovery_at: Option<&'static str>,
+        fail_pause: bool,
         state: audio::PlaybackState,
         route_changed: bool,
         playback_suspended: bool,
+        resume_attempted: bool,
     }
 
     impl Default for FakeCoordinatedFlow {
@@ -3818,9 +3901,11 @@ mod tests {
                 fail_at: None,
                 fail_recovery: false,
                 fail_recovery_at: None,
+                fail_pause: false,
                 state: audio::PlaybackState::Stopped,
                 route_changed: false,
                 playback_suspended: false,
+                resume_attempted: false,
             }
         }
     }
@@ -3853,9 +3938,19 @@ mod tests {
         fn confirm_destination(&mut self) -> Result<(), String> { self.phase("confirm_destination") }
         fn restore_destination_paused(&mut self) -> Result<(), String> { self.phase("restore_queue") }
         fn persist_targets(&mut self) -> Result<(), String> { self.phase("persist") }
+        fn should_resume(&self) -> bool { self.state == audio::PlaybackState::Playing }
+        fn resume_if_playing(&mut self) -> Result<(), String> {
+            self.resume_attempted = true;
+            self.phase("resume")
+        }
         fn finish_pending(&mut self) -> Result<(), String> { self.phase("finish") }
         fn route_may_have_changed(&self) -> bool { self.route_changed }
         fn playback_was_suspended(&self) -> bool { self.playback_suspended }
+        fn resume_was_attempted(&self) -> bool { self.resume_attempted }
+        fn pause_after_failed_resume(&mut self) -> Result<(), String> {
+            self.events.push("pause_after_resume_error");
+            if self.fail_pause { Err("injected pause_after_resume_error".into()) } else { Ok(()) }
+        }
         fn stop_partial_destination(&mut self) -> Result<(), String> { self.recovery("stop_partial_destination") }
         fn preserve_pending_for_recovery(&mut self) -> Result<(), String> { self.recovery("preserve_pending") }
         fn rollback_configuration(&mut self) -> Result<(), String> { self.recovery("rollback_config") }
@@ -3988,14 +4083,14 @@ mod tests {
     }
 
     #[test]
-    fn coordinated_flow_keeps_a_playing_origin_paused_after_commit() {
+    fn coordinated_flow_orders_play_after_confirmed_route_and_persisted_context() {
         let mut driver = FakeCoordinatedFlow { state: audio::PlaybackState::Playing, ..Default::default() };
         let (outcome, error) = execute_coordinated_flow(&mut driver);
         assert_eq!(outcome, CoordinatedFlowOutcome::DestinationConfirmed);
         assert!(error.is_none());
         assert_eq!(driver.events, [
             "capture", "pending", "suspend", "stop_origin", "start_destination", "confirm_destination",
-            "restore_queue", "persist", "finish",
+            "restore_queue", "persist", "resume", "finish",
         ]);
     }
 
@@ -4040,7 +4135,7 @@ mod tests {
 
     #[test]
     fn coordinated_flow_faults_restore_the_origin_without_replaying_it() {
-        for phase in ["suspend", "stop_origin", "start_destination", "confirm_destination", "restore_queue", "persist", "finish"] {
+        for phase in ["suspend", "stop_origin", "start_destination", "confirm_destination", "restore_queue", "persist", "resume", "finish"] {
             let mut driver = FakeCoordinatedFlow { state: audio::PlaybackState::Playing, fail_at: Some(phase), ..Default::default() };
             let (outcome, error) = execute_coordinated_flow(&mut driver);
             assert_eq!(outcome, CoordinatedFlowOutcome::OriginRestored, "failed at {phase}: {error:?}");
@@ -4048,7 +4143,10 @@ mod tests {
             assert!(driver.events.contains(&"rollback_config"), "failed at {phase}: {:?}", driver.events);
             assert!(driver.events.contains(&"restore_origin_queue"), "failed at {phase}: {:?}", driver.events);
             assert_eq!(driver.events.last(), Some(&"confirm_origin"));
-
+            if phase == "resume" || phase == "finish" {
+                assert!(driver.events.contains(&"pause_after_resume_error"));
+            }
+            assert_eq!(driver.events.iter().filter(|event| **event == "resume").count(), usize::from(phase == "resume" || phase == "finish"));
         }
     }
 
@@ -4115,6 +4213,21 @@ mod tests {
             assert!(!driver.events.contains(&"resume"));
             assert_eq!(driver.events.last(), Some(&phase));
         }
+    }
+
+    #[test]
+    fn confirmed_destination_shutdown_allows_origin_recovery_after_pause_command_failure() {
+        let mut driver = FakeCoordinatedFlow {
+            state: audio::PlaybackState::Playing,
+            fail_at: Some("resume"),
+            fail_pause: true,
+            ..Default::default()
+        };
+        let (outcome, error) = execute_coordinated_flow(&mut driver);
+        assert_eq!(outcome, CoordinatedFlowOutcome::OriginRestored, "{error:?}");
+        assert_eq!(error.unwrap().stage, "audio_mode.resume_playback");
+        assert!(driver.events.contains(&"stop_partial_destination"));
+        assert!(driver.events.contains(&"restore_origin"));
     }
 
     #[test]

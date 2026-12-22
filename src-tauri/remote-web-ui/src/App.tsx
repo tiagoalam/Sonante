@@ -110,6 +110,7 @@ import {
   formatTime,
   makePlaybackCommand,
   makeQueuePlayCommand,
+  mayAutoLoadMore,
   queueRemovalProtected,
   makeSeekCommand,
   makeVolumeCommand,
@@ -2096,7 +2097,7 @@ function CollectionPanel({
       formatName={(item) => item.name.replace(/^Plex\s*[·:]\s*/u, "")}
       onChange={(value) => { if (value) { onSourceChange(value); setSection("albums"); setFilter(null); } }}
     /> : null}
-    {activeSection === "albums" && !searchView && activeSource?.capabilities.includes("sort") ? <label className="catalog-sort">
+    {activeSection === "albums" && !searchView && !(activeSource?.id === "navidrome" && filter) && activeSource?.capabilities.includes("sort") ? <label className="catalog-sort">
       <span>{t.sortBy}</span><select value={validAlbumSort(activeSource.id, sort)} onChange={(event) => setSort(event.currentTarget.value)}>
         {albumSortModesFor(activeSource.id).map((mode) => <option key={mode} value={mode}>{t[albumSortLabelKey[mode]]}</option>)}
       </select>
@@ -2193,8 +2194,8 @@ function ArtistPage({
   }, [artist.id, artist.sourceId, load]);
 
   const loadMore = useCallback(() => {
-    if (!loading && !activeRequest.current && albums.length < total) void load(albums.length);
-  }, [albums.length, load, loading, total]);
+    if (mayAutoLoadMore(loading, error, albums.length, total) && !activeRequest.current) void load(albums.length);
+  }, [albums.length, error, load, loading, total]);
   useEffect(() => {
     const target = sentinel.current;
     if (!target) return;

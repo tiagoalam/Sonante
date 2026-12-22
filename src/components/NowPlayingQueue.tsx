@@ -31,8 +31,8 @@ export const NowPlayingQueue: React.FC<{ open: boolean; available: boolean; stat
   const entries = useMemo(() => queueUncertain ? [] : presentation.filter(filter), [presentation, filter, queueUncertain]);
   const ready = queueAvailable && state.phase === "ready";
   const queueContext = useMemo(() => ({}), [presentation.identity, open, queueAvailable]);
-  const hasUnavailable = state.items.some(item => (item as QueuePreviewTrack).unavailable);
-  const canEdit = ready && !hasUnavailable;
+  // Unavailable items stay where they are in the list; the backend keeps them out of MPD.
+  const canEdit = ready;
   const queueActions = useQueueInsertion(queueContext, open && canEdit);
   const selection = useTrackSelection(queueContext, state.items, open && ready, false);
   const queueRequest = (track: TrackMetadata, index: number) => ({ track: track.media_locator ? track : { ...track, media_locator: { kind: "local" as const, uri: track.uri || "" } },
@@ -42,7 +42,7 @@ export const NowPlayingQueue: React.FC<{ open: boolean; available: boolean; stat
       { id: "move-next", label: t("queueEdit.next"), run: (intent: import("../utils/playbackIntent").PlaybackIntent) => edit({ kind: "next", index }, intent) },
       { id: "move-up", label: t("queueEdit.up"), disabled: index === 0, run: (intent: import("../utils/playbackIntent").PlaybackIntent) => edit({ kind: "move", from: index, to: index - 1 }, intent) },
       { id: "move-down", label: t("queueEdit.down"), disabled: index === state.items.length - 1, run: (intent: import("../utils/playbackIntent").PlaybackIntent) => edit({ kind: "move", from: index, to: index + 1 }, intent) },
-      { id: "remove", label: t("queueEdit.remove"), disabled: queueItemIsCurrent(track, index, status?.current_media ?? null) && status?.state !== "stop", run: (intent: import("../utils/playbackIntent").PlaybackIntent) => edit({ kind: "remove", index }, intent) },
+      { id: "remove", label: t("queueEdit.remove"), disabled: !(track as QueuePreviewTrack).unavailable && queueItemIsCurrent(track, (track as QueuePreviewTrack).playback_index ?? index, status?.current_media ?? null) && status?.state !== "stop", run: (intent: import("../utils/playbackIntent").PlaybackIntent) => edit({ kind: "remove", index }, intent) },
     ] });
   const currentIndex = ready && status?.snapshot_consistent !== false ? confirmedQueueIndex(state.items, status?.current_media) : null;
   const remaining = presentation.remaining(status, ready);

@@ -13,8 +13,9 @@ export const queueItemIsCurrent = (item: TrackMetadata, index: number, current: 
 
 // Decorate only the exact current Local/Navidrome row; other identities and queue data stay intact.
 export function queueItemArtwork(item: TrackMetadata, index: number, status?: PlaybackStatus): TrackMetadata {
-  return (status?.current_media?.kind === "local" || status?.current_media?.kind === "navidrome") && item.media_locator?.kind !== "plex"
-    && !item.thumb && !item.plex_image && status.thumb && queueItemIsCurrent(item, index, status.current_media)
+  const { playback_index, unavailable } = item as Partial<QueuePreviewTrack>;
+  return !unavailable && (status?.current_media?.kind === "local" || status?.current_media?.kind === "navidrome") && item.media_locator?.kind !== "plex"
+    && !item.thumb && !item.plex_image && status.thumb && queueItemIsCurrent(item, playback_index ?? index, status.current_media)
     ? { ...item, thumb: status.thumb } : item;
 }
 

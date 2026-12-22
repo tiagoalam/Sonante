@@ -468,6 +468,20 @@ fn start_direct_after_shared_release<T>(
     start_direct()
 }
 
+fn confirm_playing_direct_route_before_commit(
+    required: bool,
+    resume_and_confirm_mpd: impl FnOnce() -> Result<(), String>,
+    verify_owned_pcm: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    if !required { return Ok(false); }
+    // MPD is the sole PCM acquisition owner. A successful protocol state alone
+    // is insufficient; the read-only procfs observation must attribute the
+    // selected PCM stream to that exact child before config is persisted.
+    resume_and_confirm_mpd()?;
+    verify_owned_pcm()?;
+    Ok(true)
+}
+
 fn verify_direct_pcm_owned(
     supervisor: &Mutex<MpdSupervisor>,
     config: &AppConfig,
@@ -503,6 +517,27 @@ fn verify_direct_pcm_owned(
         );
     }
     Ok(())
+}
+
+struct ProvisionalDirectChoice {
+    gate: Arc<direct_playback::Gate>,
+    previous: AppConfig,
+    finalized: bool,
+}
+
+impl ProvisionalDirectChoice {
+    fn stage(gate: Arc<direct_playback::Gate>, previous: &AppConfig, next: &AppConfig) -> Self {
+        gate.commit_choice(next);
+        Self { gate, previous: previous.clone(), finalized: false ,
+        }
+    }
+    fn finalize(&mut self) { self.finalized = true; }
+}
+
+impl Drop for ProvisionalDirectChoice {
+    fn drop(&mut self) {
+        if !self.finalized { self.gate.commit_choice(&self.previous); }
+    }
 }
 
 #[cfg(test)]
@@ -577,7 +612,29 @@ mod direct_route_release_tests {
         assert_eq!(*steps.borrow(), ["stop-owned"]);
     }
 
+    #[test]
+    fn direct_playback_is_confirmed_only_after_mpd_and_pcm_ownership_both_succeed() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        assert!(confirm_playing_direct_route_before_commit(true,
+            || { steps.borrow_mut().push("mpd-playing"); Ok(()) },
+            || { steps.borrow_mut().push("owned-pcm"); Ok(()) },
+        ).unwrap());
+        assert_eq!(*steps.borrow(), ["mpd-playing", "owned-pcm"]);
 
+        let steps = std::cell::RefCell::new(Vec::new());
+        assert_eq!(confirm_playing_direct_route_before_commit(false,
+            || { steps.borrow_mut().push("unexpected-resume"); Ok(()) },
+            || { steps.borrow_mut().push("unexpected-pcm-check"); Ok(()) },
+        ), Ok(false));
+        assert!(steps.borrow().is_empty(), "paused and stopped route saves must not auto-resume to prove acquisition");
+
+        let steps = std::cell::RefCell::new(Vec::new());
+        assert_eq!(confirm_playing_direct_route_before_commit(true,
+            || { steps.borrow_mut().push("mpd-playing"); Ok(()) },
+            || { steps.borrow_mut().push("owned-pcm"); Err("not owned".into()) },
+        ), Err("not owned".into()));
+        assert_eq!(*steps.borrow(), ["mpd-playing", "owned-pcm"]);
+    }
 }
 
 fn should_rescan_library_on_startup(
@@ -1292,7 +1349,7 @@ where
     }
 }
 
-fn is_explicit_output_switch(current:&AppConfig,next:&AppConfig)->bool {
+fn route_save_resume_requested(current:&AppConfig,next:&AppConfig)->bool {
     !current.first_run && !next.first_run
         && (current.alsa_device!=next.alsa_device || is_shared_output(current)!=is_shared_output(next))
 }
@@ -7578,11 +7635,11 @@ fn load_favorites() -> Result<Vec<FavoriteAlbum>, String> {
 }
 
 #[tauri::command]
-async fn toggle_favorite(album: FavoriteAlbum, diagnostic_id: Option<u64>, app: AppHandle) -> Result<bool, String> {
+async fn toggle_favorite(album: FavoriteAlbum, diagnostic_id: Option<u64>) -> Result<bool, String> {
     run_favorites_io(&FAVORITES_READS, "favorites.toggle", diagnostic_id, move || {
         let config = AppConfig::load()?;
         if (album.source == "local" && !music_sources::local()) || (album.source == "plex" && !music_sources::plex()) { return Err("SOURCE_DISABLED".into()); }
-        FavoriteAlbum::toggle(album, &config, &app.state::<SqliteLibraryState>())
+        FavoriteAlbum::toggle(album, &config)
     },
     ).await
 }
@@ -7786,9 +7843,7 @@ async fn resolve_playlist_items(
             ),
             MediaLocator::Local { uri } => {
                 let result = if SqliteLibraryState::is_sqlite_track_locator(uri) {
-                    sqlite_library.validate_saved_track_proof(&item.media_locator, item.local_proof.as_deref())
-                        .and_then(|_| sqlite_library.resolve_playback_locator_with_roots(uri, &configured_roots))
-                        .map(|_| true)
+                    sqlite_library.resolve_playback_locator_with_roots(uri, &configured_roots).map(|_| true)
                 } else {
                     audio_state
                         .0
@@ -7998,9 +8053,7 @@ async fn play_saved_playlist(
                         }
                     }
                 } else if SqliteLibraryState::is_sqlite_track_locator(uri) {
-                    match sqlite_library.validate_saved_track_proof(&item.media_locator, item.local_proof.as_deref())
-                        .and_then(|_| sqlite_library.resolve_playback_locator_with_roots(uri, &configured_roots))
-                    {
+                    match sqlite_library.resolve_playback_locator_with_roots(uri, &configured_roots) {
                         Ok(path) => Some((path, None)),
                         Err(error) if is_individual_media_unavailable(&error) => {
                             eprintln!("[Playlist] SQLite item {} is unavailable or no longer current.", item.id);
@@ -8964,9 +9017,9 @@ async fn save_config_inner(
             || observed_cfg.dop_enabled != new_config.dop_enabled
             || observed_cfg.audio_buffer_size_kb != new_config.audio_buffer_size_kb
             || observed_cfg.replay_gain != new_config.replay_gain);
-    // Explicit device/mode changes preserve silence and release the prior PCM.
-    // Hardware acquisition is observed after an explicit Play.
-    let explicit_output_switch = is_explicit_output_switch(&observed_cfg,&new_config);
+    // Only explicit device/mode Save may resume; buffer/ReplayGain/DoP-only,
+    // folders and startup retain their existing contract.
+    let route_save_resume = route_save_resume_requested(&observed_cfg,&new_config);
     let route_save_watch = audio_state.0
         .lock().map_err(|_|"Playback unavailable")?.watch_eq_transition();
     let switch_queue = if output_change_expected {
@@ -9009,7 +9062,7 @@ async fn save_config_inner(
 
     // Capture the selected physical identity before pausing playback. This is
     // read-only procfs/sysfs validation; it does not compete with MPD for ALSA.
-    let direct_device_identity = if explicit_output_switch
+    let direct_device_identity = if route_save_resume
         && new_config.audio_output_type == "alsa"
         && !is_shared_output(&new_config)
     {
@@ -9044,7 +9097,8 @@ async fn save_config_inner(
     let mut library_changed_during_start = false;
     let mut restore_outcome = audio::DeviceSwitchRestoreOutcome::Complete;
     let mut playback_snapshot = None;
-    let source_muted = if explicit_output_switch {
+    let mut provisional_direct_choice: Option<ProvisionalDirectChoice> = None;
+    let source_muted = if route_save_resume {
         if is_shared_output(&current_cfg) {
             let backend=sup_state.0
                 .lock().map_err(|_|"OUTPUT_SAVE_VOLUME_UNAVAILABLE")?.shared_volume_backend();
@@ -9061,7 +9115,7 @@ async fn save_config_inner(
         } else { current_cfg.direct_muted }
     } else { false };
     // Carry intentional silence into a new Direct process before it can start.
-    if explicit_output_switch && new_config.direct_context().is_some() && source_muted {
+    if route_save_resume && new_config.direct_context().is_some() && source_muted {
         new_config.direct_muted=true;
     }
     let mut resume_analyzer = AnalyzerSwitchResume::new(|capture| {
@@ -9209,6 +9263,53 @@ async fn save_config_inner(
         })?;
     }
 
+    let verify_direct_before_commit = direct_device_identity.is_some()
+        && route_save_resume
+        && restore_outcome == audio::DeviceSwitchRestoreOutcome::Complete
+        && playback_snapshot.is_some_and(|snapshot| snapshot.state == audio::PlaybackState::Playing);
+    let direct_result = confirm_playing_direct_route_before_commit(
+        verify_direct_before_commit,
+        || {
+            let gate = Arc::clone(app.state::<Arc<direct_playback::Gate>>().inner());
+            provisional_direct_choice = Some(ProvisionalDirectChoice::stage(gate, &current_cfg, &new_config,
+            ));
+            let _restart = transaction_state.try_begin_restart().ok_or("ALSA_DIRECT_TRANSITION_CANCELLED")?;
+            let mut audio = audio_state.0
+                .lock().map_err(|_| "ALSA_DIRECT_PLAYBACK_UNAVAILABLE")?;
+            let playback = switch_playback.as_mut().ok_or("OUTPUT_SAVE_QUEUE_UNAVAILABLE")?;
+            match playback.resume_saved_route(&mut audio, &_transaction_guard, |_| Ok(()))? {
+                "resumed" => Ok(()),
+                _ => Err("ALSA_DIRECT_PLAYBACK_NOT_RESUMED".into()),
+            }
+        },
+        || {
+            verify_direct_pcm_owned(
+            &sup_state.0,
+            &new_config,
+            direct_device_identity.as_ref().ok_or("ALSA_DIRECT_ENDPOINT_IDENTITY_MISSING")?,
+        )},
+    );
+    let direct_acquisition_confirmed = match direct_result {
+        Ok(confirmed) => confirmed,
+        Err(error) => {
+            let rollback = resume_analyzer.after_rollback(rollback_applied_config_change(
+                finishing_first_run,
+                audio_hw_changed,
+                folders_changed,
+                &current_cfg,
+                playback_snapshot,
+                switch_playback.as_ref().map(|playback| playback.queue()),
+                &sup_state,
+                &audio_state,
+                &_transaction_guard,
+            ));
+            return Err(error_with_rollback(
+                format!("Falha ao confirmar a aquisição Direct antes de salvar a configuração: {error}"),
+                rollback,
+            ));
+        }
+    };
+
     if folders_changed
         || library_changed_during_start
         || (finishing_first_run && !new_config.local_folders.is_empty())
@@ -9253,7 +9354,7 @@ async fn save_config_inner(
         }
     }
 
-    if explicit_output_switch && source_muted && is_shared_output(&new_config) {
+    if route_save_resume && source_muted && is_shared_output(&new_config) {
         // Never mute the system sink as an incidental effect of route Save.
         // An owned software mixer can preserve silence; a PW sink must already
         // be observed muted, otherwise refuse and roll back without any Play.
@@ -9341,9 +9442,11 @@ async fn save_config_inner(
     }
 
     app.state::<Arc<direct_playback::Gate>>().commit_choice(&new_config);
+    if let Some(choice) = provisional_direct_choice.as_mut() { choice.finalize(); }
     plex_guard.update_config(&new_config);
     music_sources::install(&new_config);
     if !music_sources::navidrome() { navidrome::suspend(); }
+    let target_shared=is_shared_output(&new_config);
     *config_guard = new_config;
     drop(plex_guard);
     drop(config_guard);
@@ -9355,6 +9458,27 @@ async fn save_config_inner(
         // published. This confirms software route application only; the
         // snapshot still requires independent PCM/DSP evidence for hardware.
         _transaction_guard.confirm_audio_transition();
+    }
+    if route_save_resume && restore_outcome==audio::DeviceSwitchRestoreOutcome::Complete
+        && !direct_acquisition_confirmed
+    {
+        if let Some(_restart)=transaction_state.try_begin_restart() {
+            let backend=sup_state.0
+                .lock().map_err(|_|"OUTPUT_SAVE_COMMITTED_PLAYBACK_UNAVAILABLE")?.shared_volume_backend();
+            let mut audio=audio_state.0
+                .lock().map_err(|_|"OUTPUT_SAVE_COMMITTED_PLAYBACK_UNAVAILABLE")?;
+            switch_playback.as_mut().ok_or("OUTPUT_SAVE_QUEUE_UNAVAILABLE")?
+                .resume_saved_route(&mut audio,&_transaction_guard,|audio|{
+                if source_muted&&target_shared {
+                    if backend==Some(shared_volume::SharedVolumeBackend::PipeWire) {
+                        let value=shared_volume::read_pipewire_volume()?;
+                        if !value.muted&&value.value!=0{return Err("OUTPUT_SAVE_MUTE_UNCONFIRMED".into());}
+                    } else if audio.observed_software_volume()?!=0{return Err("OUTPUT_SAVE_MUTE_UNCONFIRMED".into());}
+                }
+                Ok(())
+            })
+                .map_err(|error|format!("OUTPUT_SAVE_COMMITTED_RESUME_FAILED: saída salva; reprodução não confirmada. {error}"))?;
+        }
     }
     Ok(config_save_operation::SaveResponse::completed(restore_outcome,
     ))
@@ -11016,7 +11140,7 @@ pub fn run() {
         .manage(sleep_timer::State::default())
         .manage(scrobbling::State::default())
         .manage(smart_playlists::State::default())
-        .manage(PlaylistState(Mutex::new(PlaylistStore::default().with_catalog(sqlite_library.clone()))))
+        .manage(PlaylistState(Mutex::new(PlaylistStore::default())))
         .manage(mpris::MprisState::default())
         .manage(upnp::State::default())
         .manage(remote_state)

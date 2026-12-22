@@ -16,7 +16,7 @@ import unittest
 
 SCRIPT = Path('install.sh').resolve()
 BASH = shutil.which('bash')
-VERSION, REVISION = '0.8.8', '1'
+VERSION, REVISION = '0.8.9', '1'
 PACKAGES = {
     'deb-amd64': f'sonante_{VERSION}-{REVISION}_amd64.deb',
     'deb-arm64': f'sonante_{VERSION}-{REVISION}_arm64.deb',

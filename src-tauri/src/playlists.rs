@@ -36,6 +36,7 @@ pub struct PlaylistItem {
     pub media_locator: MediaLocator,
     pub metadata: PlaylistItemMetadata,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Written by 0.8.8 only; kept so those files load. Never used to block an item.
     pub local_proof: Option<String>,
 }
 
@@ -63,7 +64,6 @@ struct PlaylistFile {
 
 pub struct PlaylistStore {
     path: PathBuf,
-    catalog: Option<crate::SqliteLibraryState>,
 }
 
 pub struct PlaylistState(pub Mutex<PlaylistStore>);
@@ -76,12 +76,7 @@ impl Default for PlaylistStore {
 
 impl PlaylistStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, catalog: None }
-    }
-
-    pub(crate) fn with_catalog(mut self, catalog: crate::SqliteLibraryState) -> Self {
-        self.catalog = Some(catalog);
-        self
+        Self { path }
     }
 
     pub fn list(&self) -> Result<Vec<Playlist>, String> {
@@ -148,7 +143,7 @@ impl PlaylistStore {
         let name = validate_name(name)?;
         let mut playlists = self.load()?;
         ensure_unique_name(&playlists, &name, None)?;
-        let items = prepare_new_items(items, self.catalog.as_ref())?;
+        let items = prepare_new_items(items)?;
         let timestamp = now_millis()?;
         let mut id = generate_id(timestamp);
         while playlists.iter().any(|playlist| playlist.id == id) {
@@ -211,7 +206,7 @@ impl PlaylistStore {
             return Err("Informe ao menos uma faixa para adicionar.".to_string());
         }
         // O lote inteiro é validado e materializado antes de qualquer mutação ou escrita.
-        let items = prepare_new_items(items, self.catalog.as_ref())?;
+        let items = prepare_new_items(items)?;
         let mut playlists = self.load()?;
         let playlist = playlists
             .iter_mut()
@@ -342,22 +337,18 @@ fn ensure_unique_name(
     Ok(())
 }
 
-fn prepare_new_items(items: Vec<NewPlaylistItem>, catalog: Option<&crate::SqliteLibraryState>) -> Result<Vec<PlaylistItem>, String> {
+fn prepare_new_items(items: Vec<NewPlaylistItem>) -> Result<Vec<PlaylistItem>, String> {
     let timestamp = now_millis()?;
     items
         .into_iter()
         .map(|mut item| {
             if matches!(item.media_locator, MediaLocator::Navidrome { .. }) { item.media_locator = crate::navidrome::storage_locator(&item.media_locator).ok_or("NAVIDROME_INVALID")?; }
             validate_new_item(&item)?;
-            let local_proof = match catalog {
-                Some(catalog) => catalog.saved_track_proof(&item.media_locator)?,
-                None => None,
-            };
             Ok(PlaylistItem {
                 id: generate_item_id(timestamp),
                 media_locator: item.media_locator,
                 metadata: item.metadata,
-                local_proof,
+                local_proof: None,
             })
         })
         .collect()

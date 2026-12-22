@@ -47,6 +47,7 @@ pub(crate) struct MediaState {
     current: Mutex<Option<Media>>,
     art: Mutex<Option<(String, String, Vec<u8>)>>,
     queue_art: Mutex<QueueArtworkIndex>,
+    queue_marks: Mutex<Vec<usize>>,
     categories: browse::CategoryIndex,
     artist_refs: Mutex<HashMap<String, (String, String)>>,
     local_folders: Mutex<HashMap<String, (String, Vec<String>)>>,
@@ -245,7 +246,17 @@ pub(crate) fn publish(app: &AppHandle, status: &PlaybackStatus) {
     if !state.enabled.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
-    let frame = public(status);
+    let mut frame = public(status);
+    // The Remote lists unavailable items too, so its position counts them.
+    if let (Some(index), Some(media)) = (frame.index, app.try_state::<MediaState>()) {
+        if let Ok(mut marks) = media.queue_marks.lock() {
+            // Never wait for the engine here; a busy engine keeps the last known marks.
+            if let Some(audio) = app.try_state::<crate::AudioState>() {
+                if let Ok(audio) = audio.0.try_lock() { *marks = audio.unavailable_positions(); }
+            }
+            frame.index = Some(crate::audio::visible_position(&marks, index));
+        }
+    }
     if let Some(media) = app.try_state::<MediaState>() {
         if let Ok(mut stored) = media.current.lock() {
             *stored = Some(Media::from_playback(status, frame.media.clone()));
@@ -485,6 +496,10 @@ fn known_plex_source(state: &MediaState, key: &str) -> Result<PlexSourceRef, Str
     state.plex_sources.lock().map_err(|_| "REMOTE_BUSY")?.get(key).cloned().ok_or_else(|| "REMOTE_CHANGED".into())
 }
 
+/// An evicted album can no longer be opened. Heap per local entry: about 2 KB with
+/// ordinary tags, 8.6 KB with long ones (34 MB and 141 MB when full).
+const ALBUM_INDEX_LIMIT: usize = 16_384;
+
 fn remember_plex_album(state: &MediaState, album: &plex::PlexAlbum) -> Result<RemoteLibraryAlbum, String> {
     let server_id = album.server_id.as_deref().filter(|value| safe_plex_key(value)).ok_or("REMOTE_CHANGED")?;
     let library_id = album.library_id.as_deref().filter(|value| safe_plex_key(value));
@@ -501,7 +516,7 @@ fn remember_plex_album(state: &MediaState, album: &plex::PlexAlbum) -> Result<Re
     let library_identity = library_id.unwrap_or("favorites");
     let key = remote::digest(format!("sonante-remote-plex-album-v1:{server_id}:{library_identity}:{}", album.rating_key).as_bytes());
     let mut index = state.library_albums.lock().map_err(|_| "REMOTE_BUSY")?;
-    if index.len() >= 2048 && !index.contains_key(&key) {
+    if index.len() >= ALBUM_INDEX_LIMIT && !index.contains_key(&key) {
         if let Some(oldest) = index.keys().next().cloned() { index.remove(&oldest); }
     }
     index.insert(key.clone(), RemoteAlbumRef::Plex(album.clone()));
@@ -518,7 +533,7 @@ fn remember_plex_album(state: &MediaState, album: &plex::PlexAlbum) -> Result<Re
 fn remember_album(state: &MediaState, album: &sqlite_library::LocalBrowserAlbumDto) -> Result<String, String> {
     let key = album_key(&album.id);
     let mut index = state.library_albums.lock().map_err(|_| "REMOTE_BUSY")?;
-    if index.len() >= 2048 && !index.contains_key(&key) {
+    if index.len() >= ALBUM_INDEX_LIMIT && !index.contains_key(&key) {
         if let Some(oldest) = index.keys().next().cloned() { index.remove(&oldest); }
     }
     index.insert(key.clone(), RemoteAlbumRef::Local(album.clone()));
@@ -536,7 +551,7 @@ fn remember_navidrome_album(state: &MediaState, connection_id: &str, account_id:
             .map(|id| vec![RemoteArtistReference { id, name: clean(artist_name, 256) }]))
         .transpose()?.unwrap_or_default();
     let mut index = state.library_albums.lock().map_err(|_| "REMOTE_BUSY")?;
-    if index.len() >= 2048 && !index.contains_key(&key) {
+    if index.len() >= ALBUM_INDEX_LIMIT && !index.contains_key(&key) {
         if let Some(oldest) = index.keys().next().cloned() { index.remove(&oldest); }
     }
     index.insert(key.clone(), RemoteAlbumRef::Navidrome {
@@ -700,15 +715,19 @@ fn validate_local_source_available(library: &SqliteLibraryState, source: Option<
 }
 
 fn validate_provider_album_options(params: &HashMap<&str, String>, year: Option<&str>, source: &str) -> Result<Option<&'static str>, String> {
-    // Plex pages take the main app's sort modes; Subsonic keeps its fixed title order.
+    // Plex and Subsonic pages take the main app's sort modes for each.
     // Unsupported provider filters and sorts are still rejected.
     if year.is_some() { return Err("REMOTE_INVALID".into()); }
     let requested = params.get("sort").map(String::as_str);
     if source.starts_with("plex-") {
         return requested.map_or(Ok(None), |sort| album_sort::plex_mode(sort).map(Some).ok_or_else(|| "REMOTE_INVALID".to_string()));
     }
-    if requested.is_some_and(|sort| sort != "title") { return Err("REMOTE_INVALID".into()); }
-    Ok(None)
+    match requested {
+        None | Some("title") => Ok(None),
+        Some("recent") => Ok(Some("recent")),
+        Some("name") => Ok(Some("name")),
+        Some(_) => Err("REMOTE_INVALID".into()),
+    }
 }
 
 fn decode_query(value: &str) -> Result<String, String> {
@@ -747,6 +766,49 @@ fn navidrome_context(app: &AppHandle) -> Result<Option<(String, String)>, String
     Ok(Some((connection_id, account_id)))
 }
 
+enum FavoriteCandidate<'a> {
+    Local { album: &'a sqlite_library::LocalBrowserAlbumDto, exists: bool },
+    Plex { album: plex::PlexAlbum },
+    Navidrome { connection_id: String, account_id: String, value: serde_json::Value },
+}
+
+fn favorite_album(state: &MediaState, candidate: FavoriteCandidate) -> Result<RemoteLibraryAlbum, String> {
+    let mut projected = match candidate {
+        FavoriteCandidate::Local { album, exists } => {
+            let mut projected = project_album(state, album)?;
+            projected.playable &= exists || remote_sacd_stereo_playable(album);
+            projected
+        }
+        FavoriteCandidate::Plex { album } => remember_plex_album(state, &album)?,
+        FavoriteCandidate::Navidrome { connection_id, account_id, value } =>
+            remember_navidrome_album(state, &connection_id, &account_id, &value)?,
+    };
+    projected.favorite = true;
+    Ok(projected)
+}
+
+type PlexFavorites = HashMap<String, (String, String, Option<plex::PlexImageRef>)>;
+
+/// The requested page of favorites and their total. Only that page enters the
+/// Remote index.
+fn shown_favorites(state: &MediaState, candidates: Vec<FavoriteCandidate>, offset: usize, limit: usize)
+    -> Result<(Vec<RemoteLibraryAlbum>, usize, PlexFavorites), String> {
+    let total = candidates.len();
+    let mut page = Vec::new();
+    let mut plex_favorites = PlexFavorites::new();
+    for candidate in candidates.into_iter().skip(offset).take(limit) {
+        let plex = match &candidate {
+            FavoriteCandidate::Plex { album } => album.server_id.clone()
+                .map(|server| (server, album.rating_key.clone(), album.thumb.clone())),
+            _ => None,
+        };
+        let projected = favorite_album(state, candidate)?;
+        if let Some(reference) = plex { plex_favorites.insert(projected.id.clone(), reference); }
+        page.push(projected);
+    }
+    Ok((page, total, plex_favorites))
+}
+
 fn remote_favorites_page(
     app: &AppHandle,
     state: &MediaState,
@@ -757,15 +819,15 @@ fn remote_favorites_page(
     if !matches!(source, "all" | "local" | "plex" | "navidrome") || limit != 36 {
         return Err("REMOTE_INVALID".into());
     }
-    let mut items = Vec::<RemoteLibraryAlbum>::new();
-    let mut plex_favorites = HashMap::<String, (String, String, Option<plex::PlexImageRef>)>::new();
+    let mut candidates = Vec::new();
+    let mut local_albums = None;
     let mut plex_library_names = HashMap::<String, String>::new();
     let mut plex_libraries_loaded = false;
     if source == "all" || source == "local" || source == "plex" {
         let favorites = tauri::async_runtime::block_on(crate::get_favorites(None))?;
-        let local_albums = if source == "all" || source == "local" {
-            Some(local_album_reference_snapshot(app)?)
-        } else { None };
+        if source == "all" || source == "local" {
+            local_albums = Some(local_album_reference_snapshot(app)?);
+        }
         for favorite in favorites {
             if favorite.source == "local" && (source == "all" || source == "local") && music_sources::local() {
                 if let Some(albums) = &local_albums {
@@ -774,10 +836,7 @@ fn remote_favorites_page(
                         album.id == favorite.id || album.folder_path == favorite.path_or_key
                             || sqlite_id.is_some_and(|id| album.id == id)
                     }) {
-                    let mut projected = project_album(state, album)?;
-                        projected.favorite = true;
-                        projected.playable &= favorite.exists || remote_sacd_stereo_playable(album);
-                        items.push(projected);
+                        candidates.push(FavoriteCandidate::Local { album, exists: favorite.exists });
                     }
                 }
             } else if favorite.source == "plex" && (source == "all" || source == "plex") && music_sources::plex() {
@@ -808,10 +867,9 @@ fn remote_favorites_page(
                     genres: Vec::new(),
                     thumb,
                 };
-                if let Ok(mut projected) = remember_plex_album(state, &album) {
-                    projected.favorite = true;
-                    plex_favorites.insert(projected.id.clone(), (server_id.to_owned(), album.rating_key.clone(), album.thumb.clone()));
-                    items.push(projected);
+                // The same keys `remember_plex_album` requires, so the total stays exact.
+                if album.server_id.as_deref().is_some_and(safe_plex_key) && safe_plex_key(&album.rating_key) {
+                    candidates.push(FavoriteCandidate::Plex { album });
                 }
             }
         }
@@ -821,14 +879,11 @@ fn remote_favorites_page(
             let albums = tauri::async_runtime::block_on(navidrome::navidrome_favorites(app.clone(), connection_id.clone()))?;
             for album in albums {
                 let value = navidrome::remote_data(&connection_id, album)?;
-                let mut projected = remember_navidrome_album(state, &connection_id, &account_id, &value)?;
-                projected.favorite = true;
-                items.push(projected);
+                candidates.push(FavoriteCandidate::Navidrome { connection_id: connection_id.clone(), account_id: account_id.clone(), value });
             }
         }
     }
-    let total = items.len();
-    let mut page = items.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+    let (mut page, total, plex_favorites) = shown_favorites(state, candidates, offset, limit)?;
     if !page.is_empty() && !plex_favorites.is_empty() {
         let client = app.state::<PlexState>().0.lock().map_err(|_| "REMOTE_BUSY")?.clone();
         let lookups = page.iter().filter_map(|item| {
@@ -925,7 +980,8 @@ fn project_album(state: &MediaState, album: &sqlite_library::LocalBrowserAlbumDt
     let playable = remote_local_album_playable(album);
     let artist_refs = album.source_id.as_deref().map(|source| {
         let mut seen = std::collections::HashSet::new();
-        album.artist_names.iter().filter_map(|name| {
+        // The Remote refuses a whole page if one album lists more than 32.
+        album.artist_names.iter().take(32).filter_map(|name| {
             let normalized = browse::local_artist_identity(name);
             if normalized.is_empty() || !seen.insert(normalized.clone()) { return None; }
             let native_id = format!("{source}|{normalized}");
@@ -1172,10 +1228,12 @@ fn navidrome_album_page(
     account_id: &str,
     offset: usize,
     limit: usize,
+    sort: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     if limit != 36 { return Err("REMOTE_INVALID".into()); }
     let page = tauri::async_runtime::block_on(navidrome::navidrome_albums(
-        connection_id.to_owned(), String::new(), navidrome::Sort::Name, offset, Some(36),
+        connection_id.to_owned(), String::new(),
+        if sort == Some("recent") { navidrome::Sort::Recent } else { navidrome::Sort::Name }, offset, Some(36),
     ))?;
     let value = navidrome::remote_data(&connection_id, page)?;
     let albums = value.get("albums").and_then(serde_json::Value::as_array).ok_or("REMOTE_UNAVAILABLE")?;
@@ -1618,7 +1676,8 @@ impl Backend for Adapter {
                             if !current() {
                                 return Err("REMOTE_CHANGED".into());
                             }
-                            engine.play_index(index, shared)
+                            let playable = engine.playable_queue_position(index).ok_or("REMOTE_UNAVAILABLE")?;
+                            engine.play_index(playable, shared)
                         }
                         _ => Err("REMOTE_INVALID".into()),
                     }
@@ -1679,7 +1738,8 @@ impl Backend for Adapter {
                 // A saved playlist carries the track locator, but no image reference.
                 // Resolve only the current occurrence so artwork cannot delay playback.
                 let queue = tauri::async_runtime::block_on(crate::get_queue_edit_snapshot(self.0.clone()))?;
-                let locator = current_plex_locator(&queue.tracks, *queue_index, server_id, part_key)
+                let visible = crate::audio::visible_position(&queue.unavailable, *queue_index);
+                let locator = current_plex_locator(&queue.tracks, visible, server_id, part_key)
                     .ok_or("REMOTE_CHANGED")?;
                 let (availability, artwork) = tauri::async_runtime::block_on(client.media_availability_with_artwork(locator));
                 if !matches!(availability, crate::plex::PlexMediaAvailability::Available) { return Ok(None); }
@@ -1840,7 +1900,7 @@ impl Backend for Adapter {
                 })).collect::<Vec<_>>()
             } else { Vec::new() };
             if let Ok(Some((_connection_id, _account_id))) = navidrome_context(&self.0) {
-                items.push(serde_json::json!({"id":"navidrome","name":"Subsonic","trackCount":null,"capabilities":["albums","artists","genres","search","favorites","explore","playlists"]}));
+                items.push(serde_json::json!({"id":"navidrome","name":"Subsonic","trackCount":null,"capabilities":["albums","artists","genres","sort","search","favorites","explore","playlists"]}));
             }
             if music_sources::plex() {
                 let client = self.0.state::<PlexState>().0.lock().ok().map(|client| client.clone());
@@ -2202,7 +2262,7 @@ impl Backend for Adapter {
             if artist.as_ref().is_some_and(|value| value.trim().is_empty() || value.len() > 240)
                 || genre.as_ref().is_some_and(|value| value.trim().is_empty() || value.len() > 240)
                 || year.is_some_and(|value| value != "unknown" && (value.len() != 4 || !value.bytes().all(|byte| byte.is_ascii_digit()) || value.parse::<u32>().map_or(true, |year| !(1000..=9999).contains(&year))))
-                || (!matches!(sort, "title" | "artist" | "year") && album_sort::local_mode(sort).is_none() && album_sort::plex_mode(sort).is_none())
+                || (!matches!(sort, "title" | "artist" | "year" | "recent" | "name") && album_sort::local_mode(sort).is_none() && album_sort::plex_mode(sort).is_none())
             { return Err("REMOTE_INVALID".into()); }
             if let Some(source) = source_key.as_deref().filter(|key| *key == "navidrome" || key.starts_with("plex-")) {
                 let provider_sort = validate_provider_album_options(&params, year, source)?;
@@ -2234,25 +2294,7 @@ impl Backend for Adapter {
                 return Ok(serde_json::to_value(RemotePage { items, offset, limit, total }).unwrap_or_default());
             }
             if endpoint == "/api/v1/library/artists" {
-                let mut artists = std::collections::BTreeMap::<(String, String), (usize, usize, String)>::new();
-                for album in &filtered {
-                    let Some(source) = album.source_id.as_ref() else { continue; };
-                    let mut album_artists = std::collections::HashSet::new();
-                    for name in &album.artist_names {
-                        let normalized = browse::local_artist_identity(name);
-                        if normalized.is_empty() || !album_artists.insert(normalized.clone()) { continue; }
-                        let entry = artists.entry((source.clone(), normalized)).or_insert_with(|| (0, 0, name.clone()));
-                        entry.0 = entry.0.saturating_add(album.track_count);
-                        entry.1 = entry.1.saturating_add(1);
-                        if name > &entry.2 { entry.2 = name.clone(); }
-                    }
-                }
-                let mut values = artists.into_iter().map(|((source, normalized), (track_count, album_count, name))| {
-                    let hit = browse::artist_hit(media.inner(), &source, &format!("{source}|{normalized}"), &name, Some(album_count as u32))?;
-                    Ok(serde_json::json!({"id":hit["id"],"name":hit["name"],"trackCount":track_count,"albumCount":album_count}))
-                }).collect::<Result<Vec<_>, String>>()?;
-                let total = values.len();
-                let items = values.drain(..).skip(offset).take(limit).collect::<Vec<_>>();
+                let (items, total) = browse::local_artist_page(media.inner(), &filtered, offset, limit)?;
                 if !current() { return Err("REMOTE_CHANGED".into()); }
                 return Ok(serde_json::json!({"items": items, "offset": offset, "limit": limit, "total": total}));
             }
@@ -2578,14 +2620,13 @@ impl Backend for Adapter {
                     }
                 };
                 let guard = current.clone();
-                let catalog = self.0.state::<SqliteLibraryState>().inner().clone();
                 let favorite = tauri::async_runtime::block_on(crate::run_favorites_io(
                     &crate::FAVORITES_READS,
                     "favorites.remote_toggle",
                     None,
                     move || {
                         let config = AppConfig::load()?;
-                        FavoriteAlbum::set_guarded(favorite, request.enabled, &config, &catalog, move || guard())
+                        FavoriteAlbum::set_guarded(favorite, request.enabled, &config, move || guard())
                     },
                 ))?;
                 Ok(serde_json::json!({"accepted":true,"favorite":favorite}))
@@ -2849,6 +2890,57 @@ mod tests {
             channel_count: None,
             playback_available: true,
         }
+    }
+
+    #[test]
+    fn every_shown_album_can_still_be_opened_after_scrolling_a_large_library() {
+        // Simulated layer: synthetic album rows and the in-memory Remote index; no catalog or server.
+        let state = MediaState::default();
+        let shown = (0..16_000).map(|i| {
+            let mut album = private_album_fixture();
+            album.id = format!("sqlite:3:{i}");
+            project_album(&state, &album).unwrap().id
+        }).collect::<Vec<_>>();
+        let lost = shown.iter().filter(|id| known_album(&state, id).is_err()).count();
+        assert_eq!((shown.len(), lost), (16_000, 0));
+        assert!(state.library_albums.lock().unwrap().len() <= ALBUM_INDEX_LIMIT);
+    }
+
+    #[test]
+    fn favorites_register_only_the_albums_of_the_requested_page() {
+        // Simulated layer: synthetic favorite albums and the in-memory Remote index; no catalog or server.
+        let state = MediaState::default();
+        let albums = (0..100).map(|i| {
+            let mut album = private_album_fixture();
+            album.id = format!("sqlite:3:{i}");
+            album
+        }).collect::<Vec<_>>();
+        let candidates = albums.iter().map(|album| FavoriteCandidate::Local { album, exists: true }).collect();
+        let (page, total, _) = shown_favorites(&state, candidates, 36, 36).unwrap();
+        assert_eq!((page.len(), total), (36, 100));
+        assert_eq!(state.library_albums.lock().unwrap().len(), 36);
+        assert!(page.iter().all(|album| album.favorite && known_album(&state, &album.id).is_ok()));
+    }
+
+    #[test]
+    fn an_album_with_many_artists_stays_within_what_the_remote_accepts() {
+        // Simulated layer: one synthetic album row; the limit is the Remote page parser's.
+        let web = include_str!("../remote-web-ui/src/remoteApi.ts");
+        assert!(web.contains("album.artistRefs.length > 32"));
+        let mut album = private_album_fixture();
+        album.artist_names = (0..40).map(|i| format!("Artist {i}")).collect();
+        let wire = project_album(&MediaState::default(), &album).unwrap();
+        assert_eq!((wire.artist_refs.len(), wire.artists.len()), (32, 32));
+    }
+
+    #[test]
+    fn subsonic_pages_accept_the_desktop_sorts_and_nothing_else() {
+        // Simulated layer: the request option validator only; no server.
+        let option = |sort: &'static str| validate_provider_album_options(&HashMap::from([("sort", sort.to_owned())]), None, "navidrome");
+        assert_eq!(option("recent"), Ok(Some("recent")));
+        assert_eq!(option("name"), Ok(Some("name")));
+        assert_eq!(option("title"), Ok(None), "older clients keep the title order");
+        assert!(option("year-newest").is_err());
     }
 
     #[test]
@@ -3521,7 +3613,7 @@ mod tests {
                 media_locator: Some(media_locator), uri: format!("/private/audio/{index}.flac"), duration: Some(90.),
             }
         }).collect();
-        let snapshot = audio::QueueEditSnapshot { tracks, revision: format!("q2:{}", "c".repeat(64)), protected_index: None };
+        let snapshot = audio::QueueEditSnapshot { tracks, revision: format!("q2:{}", "c".repeat(64)), unavailable: Vec::new(), protected_index: None };
         let mut index = QueueArtworkIndex::default();
         let page = project_queue_page(snapshot, 0, &mut index).unwrap();
         assert_eq!(page.total, 12);

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.9 — stable release
+
+Sonante 0.8.9 resumes the music after an audio mode, DAC or equalizer change, lets you edit a queue that has unavailable items, keeps local favorites and playlists available after a file is edited, and makes the Remote more reliable with large libraries. See the [release notes](docs/releases/0.8.9/README.md).
+
 ## 0.8.8 — stable release
 
 Sonante 0.8.8 no longer freezes at startup when a music folder on a network drive does not answer, keeps unavailable items in the saved queue, starts with the folders that are available, offers the main app's album sort modes in the Remote and names an unreadable `config.json` on the startup screen. See the [release notes](docs/releases/0.8.8/README.md).
