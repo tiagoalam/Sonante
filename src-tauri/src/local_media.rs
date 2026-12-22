@@ -1050,6 +1050,44 @@ pub(crate) mod mirror {
         fn from(_: ()) -> Self { Self::Unconfirmed }
     }
     impl ReadonlyMirrorSnapshot {
+        /// Populate a new MPD-only view from the pinned inventory. No physical
+        /// source is traversed and the managed library is never edited.
+        pub(crate) fn populate_mpd_projection(
+            &self,
+            destination: &Path,
+            confirmed: &BTreeSet<String>,
+            cancelled: impl Fn() -> bool,
+        ) -> Result<(), String> {
+            const ERROR: &str = "SOURCE_STARTUP_UNCONFIRMED";
+            self.revalidate().map_err(|_| ERROR)?;
+            for (relative, (_, target)) in &self.topology {
+                if cancelled() { return Err(ERROR.into()); }
+                let mut components = relative.components();
+                let Some(Component::Normal(alias)) = components.next() else { return Err(ERROR.into()) };
+                let alias = alias.to_str().ok_or(ERROR)?;
+                if !confirmed.contains(alias) { continue; }
+                let root = self.manifest.sources.get(alias).ok_or(ERROR)?;
+                let path = destination.join(relative);
+                if let Some(target) = target {
+                    // Do not feed a control file that can itself refer to
+                    // another origin to the independent MPD indexer.
+                    if classify_path(relative) != LocalMediaClass::PlayableAudio { continue; }
+                    // A confirmed alias can never contribute a link into a
+                    // different origin, even if the inventory was corrupted.
+                    if root.join(components.as_path()) != *target
+                        || self.manifest.sources.iter().any(|(other, blocked)|
+                            !confirmed.contains(other) && target.starts_with(blocked))
+                    {
+                        return Err(ERROR.into());
+                    }
+                    symlink(target, path).map_err(|_| ERROR)?;
+                } else {
+                    fs::create_dir(path).map_err(|_| ERROR)?;
+                }
+            }
+            self.revalidate().map_err(|_| ERROR.into())
+        }
+
         pub(crate) fn topology_hash(&self) -> Result<String, String> {
             use sha2::{Digest, Sha256};
             use std::os::unix::ffi::OsStrExt;
@@ -2924,30 +2962,70 @@ pub(crate) mod mirror {
         root.remove()
     }
 
+    // A hard-mounted NFS root that stops answering blocks canonicalize/stat/
+    // read_dir in uninterruptible sleep. Every root is probed in its own worker
+    // against one shared deadline; a root that misses it is reported as
+    // unavailable and the caller never waits for the kernel.
+    const ROOT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+    const MAX_INFLIGHT_ROOT_PROBES: usize = 16;
+    static INFLIGHT_ROOT_PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    struct InflightProbe;
+    impl Drop for InflightProbe {
+        fn drop(&mut self) { INFLIGHT_ROOT_PROBES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel); }
+    }
+
+    fn probe_root_blocking(configured: &Path) -> Result<PathBuf, String> {
+        let root = fs::canonicalize(configured).map_err(|error| {
+            format!("Falha ao resolver root local ({}): {error}", configured.display())
+        })?;
+        let metadata = fs::symlink_metadata(&root)
+            .map_err(|error| format!("Falha ao examinar root local: {error}"))?;
+        if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+            return Err(format!("A root local não é um diretório real: {}", root.display()));
+        }
+        fs::read_dir(&root).map_err(|error| {
+            format!("A root local não está acessível ({}): {error}", root.display())
+        })?;
+        Ok(root)
+    }
+
     pub(crate) fn canonical_configured_roots(configured_roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+        canonical_configured_roots_with(configured_roots, ROOT_PROBE_TIMEOUT, probe_root_blocking)
+    }
+
+    pub(crate) fn canonical_configured_roots_with(
+        configured_roots: &[PathBuf],
+        timeout: Duration,
+        probe: fn(&Path) -> Result<PathBuf, String>,
+    ) -> Result<Vec<PathBuf>, String> {
+        use std::sync::atomic::Ordering;
+        let deadline = Instant::now() + timeout;
+        let mut pending = Vec::new();
+        for configured in configured_roots {
+            let busy = format!("A root local não respondeu a tempo ({})", configured.display());
+            if INFLIGHT_ROOT_PROBES.fetch_add(1, Ordering::AcqRel) >= MAX_INFLIGHT_ROOT_PROBES {
+                INFLIGHT_ROOT_PROBES.fetch_sub(1, Ordering::AcqRel);
+                return Err(busy);
+            }
+            let (reply, receiver) = std::sync::mpsc::sync_channel(1);
+            let path = configured.clone();
+            let spawned = std::thread::Builder::new().name("sonante-root-probe".into()).spawn(move || {
+                let _slot = InflightProbe;
+                let _ = reply.send(probe(&path));
+            });
+            if spawned.is_err() {
+                INFLIGHT_ROOT_PROBES.fetch_sub(1, Ordering::AcqRel);
+                return Err(busy);
+            }
+            pending.push((busy, receiver));
+        }
         let mut roots = Vec::new();
         let mut seen = HashSet::new();
-        for configured in configured_roots {
-            let root = fs::canonicalize(configured).map_err(|error| {
-                format!(
-                    "Falha ao resolver root local ({}): {error}",
-                    configured.display()
-                )
-            })?;
-            let metadata = fs::symlink_metadata(&root)
-                .map_err(|error| format!("Falha ao examinar root local: {error}"))?;
-            if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
-                return Err(format!(
-                    "A root local não é um diretório real: {}",
-                    root.display()
-                ));
-            }
-            fs::read_dir(&root).map_err(|error| {
-                format!(
-                    "A root local não está acessível ({}): {error}",
-                    root.display()
-                )
-            })?;
+        for (busy, receiver) in pending {
+            let root = receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| busy)??;
             if seen.insert(root.clone()) {
                 roots.push(root);
             }
@@ -7828,5 +7906,38 @@ mod tests {
         ] {
             assert!(!is_catalog_track_uri(uri), "{uri}");
         }
+    }
+}
+
+#[cfg(test)]
+mod hung_root_tests {
+    use super::mirror::canonical_configured_roots_with;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+
+    // Simulated layer: a probe function stands in for a hard-mounted NFS root
+    // whose syscalls never return. No kernel hang, NFS or MPD is involved.
+    fn probe(path: &Path) -> Result<PathBuf, String> {
+        if path.ends_with("hung-nfs") {
+            while !RELEASE.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(10)); }
+            return Err("released".into());
+        }
+        Ok(path.to_path_buf())
+    }
+
+    #[test]
+    fn a_root_that_never_answers_is_reported_within_the_deadline() {
+        RELEASE.store(false, Ordering::Release);
+        let roots = [PathBuf::from("/ok/local"), PathBuf::from("/mnt/hung-nfs")];
+        let started = Instant::now();
+        let error = canonical_configured_roots_with(&roots, Duration::from_millis(300), probe).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "caller waited for the stuck root");
+        assert!(error.contains("não respondeu a tempo") && error.contains("hung-nfs"), "{error}");
+        // The answering roots alone still resolve, so the stuck one is isolated.
+        assert_eq!(canonical_configured_roots_with(&roots[..1], Duration::from_millis(300), probe).unwrap(), vec![roots[0].clone()]);
+        RELEASE.store(true, Ordering::Release);
     }
 }

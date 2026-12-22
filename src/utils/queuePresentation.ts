@@ -1,3 +1,4 @@
+import type { QueuePreviewTrack } from "../services/audio";
 import type { CurrentMedia, PlaybackStatus, TrackMetadata } from "../types/audio";
 import { normalizeLocalNavigationText } from "./localAlbumNavigation.ts";
 import { queueItemIsCurrent } from "./nowPlayingPresentation.ts";
@@ -8,8 +9,12 @@ const duration = (value: number | undefined) => Number.isFinite(value) && value!
 
 export function confirmedQueueIndex(items: readonly TrackMetadata[], current: CurrentMedia | null | undefined): number | null {
   const index = current?.queue_index;
-  return index !== undefined && Number.isInteger(index) && index >= 0 && index < items.length
-    && queueItemIsCurrent(items[index], index, current ?? null) ? index : null;
+  if (index === undefined || !Number.isInteger(index) || index < 0) return null;
+  const logicalIndex = items.findIndex((item, position) => {
+    const entry = item as QueuePreviewTrack;
+    return !entry.unavailable && (entry.playback_index ?? position) === index;
+  });
+  return logicalIndex >= 0 && queueItemIsCurrent(items[logicalIndex], index, current ?? null) ? logicalIndex : null;
 }
 
 // Index metadata once per queue snapshot. Filtering never changes occurrence
@@ -19,7 +24,7 @@ export function queuePresentation(items: readonly TrackMetadata[]) {
   const text = items.map(item => normalizeLocalNavigationText([item.title, item.artist, item.album].filter(Boolean).join(" ")));
   const seconds = new Float64Array(items.length + 1), unknown = new Uint32Array(items.length + 1);
   for (let index = items.length - 1; index >= 0; index--) {
-    const value = duration(items[index].duration);
+    const value = (items[index] as QueuePreviewTrack).unavailable ? 0 : duration(items[index].duration);
     seconds[index] = seconds[index + 1] + (value ?? 0);
     unknown[index] = unknown[index + 1] + (value === null ? 1 : 0);
   }

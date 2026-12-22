@@ -1,6 +1,7 @@
 //! LAN commands share native playback admission, queue revisions and volume policy.
 mod edits;
 mod browse;
+mod album_sort;
 mod collection_suggestions;
 mod personal_collections;
 pub(crate) use edits::{PlaylistEdit,TrackFavorite};
@@ -698,14 +699,16 @@ fn validate_local_source_available(library: &SqliteLibraryState, source: Option<
     validate_local_source_id(source, &available_ids)
 }
 
-fn validate_provider_album_options(params: &HashMap<&str, String>, year: Option<&str>) -> Result<(), String> {
-    // Provider album pages currently have a fixed title order. The Remote UI
-    // sends sort=title for every artist page, so accept that explicit default
-    // while continuing to reject unsupported provider filters and sorts.
-    if year.is_some() || params.get("sort").is_some_and(|sort| sort != "title") {
-        return Err("REMOTE_INVALID".into());
+fn validate_provider_album_options(params: &HashMap<&str, String>, year: Option<&str>, source: &str) -> Result<Option<&'static str>, String> {
+    // Plex pages take the main app's sort modes; Subsonic keeps its fixed title order.
+    // Unsupported provider filters and sorts are still rejected.
+    if year.is_some() { return Err("REMOTE_INVALID".into()); }
+    let requested = params.get("sort").map(String::as_str);
+    if source.starts_with("plex-") {
+        return requested.map_or(Ok(None), |sort| album_sort::plex_mode(sort).map(Some).ok_or_else(|| "REMOTE_INVALID".to_string()));
     }
-    Ok(())
+    if requested.is_some_and(|sort| sort != "title") { return Err("REMOTE_INVALID".into()); }
+    Ok(None)
 }
 
 fn decode_query(value: &str) -> Result<String, String> {
@@ -923,7 +926,7 @@ fn project_album(state: &MediaState, album: &sqlite_library::LocalBrowserAlbumDt
     let artist_refs = album.source_id.as_deref().map(|source| {
         let mut seen = std::collections::HashSet::new();
         album.artist_names.iter().filter_map(|name| {
-            let normalized = name.trim().to_lowercase();
+            let normalized = browse::local_artist_identity(name);
             if normalized.is_empty() || !seen.insert(normalized.clone()) { return None; }
             let native_id = format!("{source}|{normalized}");
             Some(browse::remember_artist(state, source, &native_id, name).map(|id| RemoteArtistReference {
@@ -1851,7 +1854,7 @@ impl Backend for Adapter {
                                         "id": source_id,
                                         "name": format!("Plex · {}", clean(&library.title, 112)),
                                         "trackCount": null,
-                                        "capabilities": ["albums", "artists", "genres", "search", "favorites", "playlists", "explore"],
+                                        "capabilities": ["albums", "artists", "genres", "sort", "search", "favorites", "playlists", "explore"],
                                     }));
                                 }
                             }
@@ -2097,8 +2100,8 @@ impl Backend for Adapter {
                     let Some(source) = album.source_id.as_ref() else { continue; };
                     let mut album_artists = std::collections::HashSet::new();
                     for artist in &album.artist_names {
-                        let normalized = artist.trim().to_lowercase();
-                        if !normalized.is_empty() && album_artists.insert(normalized.clone()) && normalized.contains(&q) {
+                        let normalized = browse::local_artist_identity(artist);
+                        if !normalized.is_empty() && album_artists.insert(normalized.clone()) && normalized.contains(&browse::local_artist_identity(&q)) {
                             let entry = artist_hits.entry((source.clone(), normalized)).or_insert_with(|| (artist.clone(), 0));
                             entry.1 = entry.1.saturating_add(1);
                         }
@@ -2199,12 +2202,13 @@ impl Backend for Adapter {
             if artist.as_ref().is_some_and(|value| value.trim().is_empty() || value.len() > 240)
                 || genre.as_ref().is_some_and(|value| value.trim().is_empty() || value.len() > 240)
                 || year.is_some_and(|value| value != "unknown" && (value.len() != 4 || !value.bytes().all(|byte| byte.is_ascii_digit()) || value.parse::<u32>().map_or(true, |year| !(1000..=9999).contains(&year))))
-                || !matches!(sort, "title" | "artist" | "year")
+                || (!matches!(sort, "title" | "artist" | "year") && album_sort::local_mode(sort).is_none() && album_sort::plex_mode(sort).is_none())
             { return Err("REMOTE_INVALID".into()); }
             if let Some(source) = source_key.as_deref().filter(|key| *key == "navidrome" || key.starts_with("plex-")) {
-                validate_provider_album_options(&params, year)?;
-                return self.provider_browse(source, endpoint, offset, limit, artist.as_deref(), genre.as_deref(), &current);
+                let provider_sort = validate_provider_album_options(&params, year, source)?;
+                return self.provider_browse(source, endpoint, offset, limit, artist.as_deref(), genre.as_deref(), provider_sort, &current);
             }
+            let Some(sort) = album_sort::local_mode(sort) else { return Err("REMOTE_INVALID".into()); };
             let artist = artist.as_deref().map(|selection| media.inner().categories.resolve_local_artist(selection, source_key.as_deref())).transpose()?;
             let genre = genre.map(|s| s.to_lowercase());
             if !music_sources::local() { return Err("REMOTE_SOURCE_DISABLED".into()); }
@@ -2217,15 +2221,11 @@ impl Backend for Adapter {
                     && folder_ref.as_ref().is_none_or(|(source, parts)| album.source_id.as_ref() == Some(source)
                         && album.folder_segments.starts_with(parts))
                     && artist.as_ref().is_none_or(|(artist_source, normalized)| album.source_id.as_ref() == Some(artist_source)
-                        && album.artist_names.iter().any(|name| name.trim().to_lowercase() == *normalized))
+                        && album.artist_names.iter().any(|name| browse::local_artist_identity(name) == *normalized))
                     && genre.as_ref().is_none_or(|genre| album.genres.iter().any(|name| name.to_lowercase() == *genre))
                     && year.is_none_or(|year| if year == "unknown" { local_album_year(album).is_none() } else { album.year.as_deref() == Some(year) })
             }).collect::<Vec<_>>();
-            match sort {
-                "artist" => filtered.sort_by(|left,right| left.artist.cmp(&right.artist).then_with(|| left.title.cmp(&right.title)).then_with(|| left.id.cmp(&right.id))),
-                "year" => filtered.sort_by(|left,right| local_album_year(right).cmp(&local_album_year(left)).then_with(|| left.title.cmp(&right.title)).then_with(|| left.id.cmp(&right.id))),
-                _ => filtered.sort_by(|left,right| left.title.cmp(&right.title).then_with(|| left.id.cmp(&right.id))),
-            }
+            album_sort::sort_local(&mut filtered, sort);
             if endpoint_albums {
                 let total = filtered.len();
                 let mut items = filtered.into_iter().skip(offset).take(limit).map(|album| project_album(media.inner(), album)).collect::<Result<Vec<_>, _>>()?;
@@ -2239,7 +2239,7 @@ impl Backend for Adapter {
                     let Some(source) = album.source_id.as_ref() else { continue; };
                     let mut album_artists = std::collections::HashSet::new();
                     for name in &album.artist_names {
-                        let normalized = name.trim().to_lowercase();
+                        let normalized = browse::local_artist_identity(name);
                         if normalized.is_empty() || !album_artists.insert(normalized.clone()) { continue; }
                         let entry = artists.entry((source.clone(), normalized)).or_insert_with(|| (0, 0, name.clone()));
                         entry.0 = entry.0.saturating_add(album.track_count);
@@ -2553,7 +2553,7 @@ impl Backend for Adapter {
                         FavoriteAlbum {
                             id: album.id.clone(), source: "local".into(), title: clean(&album.title, 512),
                             artist: clean(&album.artist, 512), year: album.year.clone(), thumb: None,
-                            plex_image: None, path_or_key: format!("sqlite-album://{}", album.id),
+                            plex_image: None, path_or_key: format!("sqlite-album://{}", album.id), local_proof: None,
                             exists: remote_local_album_playable(&album),
                         }
                     }
@@ -2567,7 +2567,7 @@ impl Backend for Adapter {
                         FavoriteAlbum {
                             id: album.rating_key.clone(), source: "plex".into(), title: clean(&album.title, 512),
                             artist: clean(&album.artist, 512), year: album.year.map(|year| year.to_string()),
-                            thumb: None, plex_image: album.thumb.clone(), path_or_key: album.rating_key.clone(), exists: true,
+                            thumb: None, plex_image: album.thumb.clone(), path_or_key: album.rating_key.clone(), local_proof: None, exists: true,
                         }
                     }
                     RemoteAlbumRef::Navidrome { connection_id, id, .. } => {
@@ -2578,13 +2578,14 @@ impl Backend for Adapter {
                     }
                 };
                 let guard = current.clone();
+                let catalog = self.0.state::<SqliteLibraryState>().inner().clone();
                 let favorite = tauri::async_runtime::block_on(crate::run_favorites_io(
                     &crate::FAVORITES_READS,
                     "favorites.remote_toggle",
                     None,
                     move || {
                         let config = AppConfig::load()?;
-                        FavoriteAlbum::set_guarded(favorite, request.enabled, &config, move || guard())
+                        FavoriteAlbum::set_guarded(favorite, request.enabled, &config, &catalog, move || guard())
                     },
                 ))?;
                 Ok(serde_json::json!({"accepted":true,"favorite":favorite}))
@@ -3244,11 +3245,11 @@ mod tests {
                 let year = params.get("year").map(String::as_str);
                 let source = source.ok_or("REMOTE_INVALID")?;
                 if source.starts_with("plex-") {
-                    validate_provider_album_options(&params, year)?;
+                    let sort = validate_provider_album_options(&params, year, &source)?;
                     let section = selected_plex_source(&self.media, &source, &self.client)?;
                     let page = browse::plex_album_page(
                         &self.media, &self.client, &section.server_id, &section.section_id,
-                        &source, offset, limit, artist.as_deref(), genre.as_deref(),
+                        &source, offset, limit, artist.as_deref(), genre.as_deref(), sort,
                     )?;
                     if !current() { return Err("REMOTE_CHANGED".into()); }
                     return serde_json::to_value(page).map_err(|_| "REMOTE_UNAVAILABLE".into());

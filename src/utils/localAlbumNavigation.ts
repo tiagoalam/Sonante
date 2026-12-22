@@ -1,14 +1,7 @@
 import type { LocalAlbum } from "../types/local";
 
-export type LocalAlbumSortMode =
-  | "album-asc"
-  | "album-desc"
-  | "artist-asc"
-  | "artist-desc"
-  | "year-newest"
-  | "year-oldest"
-  | "added-newest"
-  | "added-oldest";
+import type { LocalAlbumSortMode } from "./albumSortOptions.ts";
+export type { LocalAlbumSortMode };
 
 export const LOCAL_ALBUM_INDEX_BUCKETS = [
   "#", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",

@@ -1,3 +1,4 @@
+import type { QueuePreviewTrack } from "../services/audio";
 import type { CurrentMedia, TrackMetadata, PlaybackStatus } from "../types/audio";
 
 export const queueItemIsCurrent = (item: TrackMetadata, index: number, current: CurrentMedia | null): boolean => {
@@ -124,12 +125,14 @@ const trackIdentity = (item: TrackMetadata) => item.media_locator?.kind === "nav
   : item.media_locator?.kind === "local" ? JSON.stringify(["local", item.media_locator.uri])
     : item.uri ? JSON.stringify(["local", item.uri]) : null;
 
-export const playConfirmedQueuePosition = async (preview: TrackMetadata[], index: number,
-  load: () => Promise<TrackMetadata[]>, play: (index: number) => Promise<void>, available: () => boolean) => {
+export const playConfirmedQueuePosition = async (preview: QueuePreviewTrack[], index: number,
+  load: () => Promise<QueuePreviewTrack[]>, play: (index: number) => Promise<void>, available: () => boolean) => {
   if (!available() || !preview[index] || !trackIdentity(preview[index])) throw new Error("Queue unavailable");
   const current = await load();
   // Titles are not identity; preserve real duplicates and their exact positions.
-  if (!available() || current.length !== preview.length || current.some((item, i) => trackIdentity(item) !== trackIdentity(preview[i])))
+  if (!available() || current.length !== preview.length || current.some((item, i) => trackIdentity(item) !== trackIdentity(preview[i])
+    || item.unavailable !== preview[i].unavailable || item.playback_index !== preview[i].playback_index))
     throw new Error("Queue changed");
-  await play(index);
+  if (current[index].unavailable) throw new Error("Track unavailable");
+  await play(current[index].playback_index ?? index);
 };

@@ -36,6 +36,7 @@ mod platform {
     const EEXIST: i32 = 17;
     pub(super) const CIFS_SUPER_MAGIC: u32 = 0xFF53_4D42;
     pub(super) const FUSE_SUPER_MAGIC: u32 = 0x6573_5546;
+    pub(super) const NFS_SUPER_MAGIC: u32 = 0x0000_6969;
     const AT_SYMLINK_NOFOLLOW: i32 = 0x0100;
     const AT_EMPTY_PATH: i32 = 0x1000;
     const AT_STATX_FORCE_SYNC: i32 = 0x2000;
@@ -434,6 +435,28 @@ mod platform {
         ))
     }
 
+    /// NFS reports an anonymous `st_dev` that can differ between mounts or
+    /// automounter instances even though the server file is the same object.
+    /// The device is therefore not part of the identity here: inode, size,
+    /// mtime and ctime must all still match the enumerated values. The
+    /// observed stamp becomes the baseline for the rest of the extraction.
+    pub(super) fn resolve_nfs_enumerated_stamp(
+        expected: FileStamp,
+        observed: FileStamp,
+    ) -> Result<FileStamp> {
+        if expected.1 == observed.1
+            && expected.2 == observed.2
+            && expected.3 == observed.3
+            && expected.4 == observed.4
+        {
+            return Ok(observed);
+        }
+        Err(format!(
+            "audio file changed after filesystem enumeration (NFS): {}; device_only_difference_not_present",
+            stamp_mismatch("path_handle_fstat", expected, observed)
+        ))
+    }
+
     pub(super) fn stamp_matches_after_extraction(expected: FileStamp, observed: FileStamp) -> bool {
         expected == observed
     }
@@ -489,6 +512,7 @@ mod platform {
     pub(super) enum FileSystemIdentity {
         Cifs,
         KioFuse,
+        Nfs,
         Other { magic: u32, detail: String },
     }
 
@@ -504,6 +528,9 @@ mod platform {
         };
         if magic == CIFS_SUPER_MAGIC {
             return FileSystemIdentity::Cifs;
+        }
+        if magic == NFS_SUPER_MAGIC {
+            return FileSystemIdentity::Nfs;
         }
         if magic != FUSE_SUPER_MAGIC {
             return FileSystemIdentity::Other {
@@ -544,6 +571,7 @@ mod platform {
         match identity {
             FileSystemIdentity::Cifs => "filesystem_type=cifs".to_owned(),
             FileSystemIdentity::KioFuse => "filesystem_type=fuse.kio-fuse".to_owned(),
+            FileSystemIdentity::Nfs => "filesystem_type=nfs".to_owned(),
             FileSystemIdentity::Other { magic, detail } => {
                 format!("filesystem_magic=0x{magic:08x}; {detail}")
             }
@@ -956,6 +984,15 @@ mod platform {
                         )));
                     }
                 }
+                FileSystemIdentity::Nfs => {
+                    resolve_nfs_enumerated_stamp(expected_stamp, first_stamp).map_err(|error| {
+                        log_identity_diagnostic(format!(
+                            "{error} (relative_path={}; {})",
+                            expected.relative.display(),
+                            filesystem_description(&filesystem)
+                        ))
+                    })?
+                }
                 FileSystemIdentity::KioFuse => {
                     let baseline = resolve_kio_fuse_enumerated_stamp(expected_stamp, first_stamp)
                         .map_err(|error| {
@@ -1233,6 +1270,12 @@ mod platform {
                 Ok((file, identity))
             },
         )?
+    }
+
+    /// True when the filesystem under `file` reports a device number that
+    /// is not stable across mounts (NFS), so it cannot be part of an identity.
+    pub(crate) fn device_number_is_unstable(file: &File) -> bool {
+        filesystem_identity(file) == FileSystemIdentity::Nfs
     }
 
     pub(crate) fn identity_matches(file: &File, expected: (u64, u64, i64, i64, i64)) -> bool {
@@ -1850,6 +1893,10 @@ mod platform {
         false
     }
 
+    pub(crate) fn device_number_is_unstable(_file: &File) -> bool {
+        false
+    }
+
     pub(crate) fn verify_relative_file(
         _root: &Path,
         _relative: &Path,
@@ -1928,7 +1975,7 @@ pub(crate) fn trash_file_absent(_: &Path, _: &Path) -> Result<bool> {
 
 pub(crate) use platform::walk_with_progress;
 pub(crate) use platform::{
-    directory_has_cue, identity_matches, open_verified_file, read_relative_file,
+    device_number_is_unstable, directory_has_cue, identity_matches, open_verified_file, read_relative_file,
     replace_verified_file, verify_relative_file, walk, with_open_file, with_verified_file,
 };
 
@@ -1943,8 +1990,8 @@ mod tests {
     use super::platform::{
         catalog_stamp, fd_mount_id, filesystem_identity, filesystem_magic, force_sync_named_entry,
         force_sync_stamp, mount_type_for_id, resolve_cifs_enumerated_stamp,
-        resolve_kio_fuse_enumerated_stamp, stamp, stamp_matches_after_extraction, stamp_mismatch,
-        verify_enumerated_stamp, FileSystemIdentity, CIFS_SUPER_MAGIC, FUSE_SUPER_MAGIC,
+        resolve_kio_fuse_enumerated_stamp, resolve_nfs_enumerated_stamp, stamp, stamp_matches_after_extraction, stamp_mismatch,
+        verify_enumerated_stamp, FileSystemIdentity, CIFS_SUPER_MAGIC, FUSE_SUPER_MAGIC, NFS_SUPER_MAGIC,
     };
     use super::*;
     use crate::DiskFile;
@@ -2402,6 +2449,38 @@ mod tests {
             .unwrap_err()
             .contains("inode=2865→2866"));
         assert!(!stamp_matches_after_extraction(pre_extraction, replacement));
+    }
+
+    #[test]
+    fn nfs_magic_has_its_own_filesystem_identity_constant() {
+        assert_eq!(NFS_SUPER_MAGIC, 0x6969);
+        assert_ne!(NFS_SUPER_MAGIC, CIFS_SUPER_MAGIC);
+        assert_ne!(NFS_SUPER_MAGIC, FUSE_SUPER_MAGIC);
+        assert_ne!(FileSystemIdentity::Nfs, FileSystemIdentity::Cifs);
+    }
+
+    #[test]
+    fn nfs_accepts_a_device_only_difference_and_adopts_the_observed_stamp() {
+        let enumerated = (59, 4242, 8192, 1_700_000_000_123_456_700, 1_700_000_000_223_456_700);
+        let remounted = (61, 4242, 8192, 1_700_000_000_123_456_700, 1_700_000_000_223_456_700);
+        assert_eq!(resolve_nfs_enumerated_stamp(enumerated, enumerated).unwrap(), enumerated);
+        assert_eq!(resolve_nfs_enumerated_stamp(enumerated, remounted).unwrap(), remounted);
+    }
+
+    #[test]
+    fn nfs_still_refuses_any_other_identity_difference() {
+        let enumerated = (59, 4242, 8192, 1_700_000_000_123_456_700, 1_700_000_000_223_456_700);
+        let cases = [
+            ("inode", (61, 4243, 8192, enumerated.3, enumerated.4)),
+            ("size", (61, 4242, 8193, enumerated.3, enumerated.4)),
+            ("mtime", (61, 4242, 8192, enumerated.3 + 1, enumerated.4)),
+            ("ctime", (61, 4242, 8192, enumerated.3, enumerated.4 + 1)),
+        ];
+        for (field, observed) in cases {
+            let error = resolve_nfs_enumerated_stamp(enumerated, observed).unwrap_err();
+            assert!(error.contains("audio file changed after filesystem enumeration (NFS)"), "{field}: {error}");
+            assert!(error.contains(field), "{field}: {error}");
+        }
     }
 
     #[test]

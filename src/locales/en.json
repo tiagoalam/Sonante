@@ -608,6 +608,8 @@
   },
   "app": {
     "bootstrapError": "Could not load initial settings.",
+    "bootstrapCauseInvalid": "The settings file (config.json) is not valid. It was kept unchanged and nothing was deleted. Fix it or restore a backup, then reopen Sonante.",
+    "bootstrapCauseUnreadable": "The settings file (config.json) could not be read. It was kept unchanged. Check its permissions, then reopen Sonante.",
     "managedSavePending": "A library change was not completed. Check recovery to use Sonante again.",
     "loadingView": "Loading…",
     "retryView": "Try loading this view again"
@@ -744,7 +746,9 @@
   },
   "player": {
     "startupRestoring": "Restoring the queue and audio output…",
-    "startupRecoveryRequired": "The queue or audio output could not be confirmed. The saved queue was preserved.",
+    "savedQueueRestoreFailed": "The saved queue could not be restored.",
+    "savedQueuePartiallyRestored": "Some items in the saved queue are unavailable.",
+    "audioOutputUnconfirmed": "The audio output could not be confirmed.",
     "startupRetry": "Retry playback setup",
     "queueCachePreserved": "The previous queue could not be restored. A copy of its data was preserved.",
     "queueCacheDismiss": "Got it",
@@ -825,6 +829,7 @@
     "pause": "Pause",
     "previous": "Previous",
     "next": "Next",
+    "engineWaitingForSource": "Waiting for source",
     "engineUnavailable": "Audio engine unavailable",
     "engineTransitioning": "Audio engine is changing state",
     "lastKnown": "Last known playback",
@@ -996,6 +1001,7 @@
     "coverFullscreen": "Double-click the cover to enter or exit fullscreen"
   },
   "queue": {
+    "itemUnavailable": "Track unavailable",
     "filterLabel": "Filter the current queue",
     "filterPlaceholder": "Track, artist or album…",
     "clearFilter": "Clear queue filter",

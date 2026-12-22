@@ -207,7 +207,13 @@ impl PreliminaryInventory {
     fn observe_one(&self,id:&str)->Result<PreliminarySourceRow,InspectionError> {
         let root=self.mirror.manifest.sources.get(id).ok_or(InspectionError::UnknownSource)?;
         use {AvailabilityStatus::*,AvailabilityReason::*,ReadonlyOriginObservation as O};
-        let (status,reason)=match self.identity.observe(id).map_err(|_|InspectionError::SnapshotChanged)? {
+        let held = crate::source_quarantine::observation(&self.library, id)
+            .filter(|observation| *observation != O::Available);
+        let observation = match held {
+            Some(observation) => observation,
+            None => self.identity.observe(id).map_err(|_| InspectionError::SnapshotChanged)?,
+        };
+        let (status,reason)=match observation {
             // D03 alone does not reject an ancestor symlink to the same inode.
             // Keep the observation consistent with target probing: inspect only
             // this ID's canonical root spelling before reporting Available.

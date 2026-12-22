@@ -152,7 +152,7 @@ export const NowPlayingPresentation: React.FC<NowPlayingPresentationProps> = pro
                 {layout === "audiophile" && hasTrack && available && props.snapshot?.sourceInfo && currentMediaKey(props.snapshot.sourceInfo.media) === currentMediaKey(status.current_media) && <SourceAudioBadges info={props.snapshot.sourceInfo.info} />}
               </div>
               {layout === "lyrics" && <TrackLyrics track={status} />}
-              {!available && <p role="status" className="np-notice">{t(health?.state === "unavailable" ? "player.engineUnavailable" : "player.engineTransitioning")}{hasTrack && ` · ${t("player.lastKnown")}`}</p>}
+              {!available && <p role="status" className="np-notice">{t(health?.state === "unavailable" ? (health.reason === "waiting_for_source" ? "player.engineWaitingForSource" : "player.engineUnavailable") : "player.engineTransitioning")}{hasTrack && ` · ${t("player.lastKnown")}`}</p>}
               {playbackNotice && playbackNoticeView && <div role="alert" className="np-error">
                 <p>{t(playbackNoticeView.key, playbackNoticeView.values)}</p>
                 {playbackNoticeView.openAudioSettings && props.onOpenAudioSettings && <button type="button" onClick={props.onOpenAudioSettings}>{t("player.openAudioSettings")}</button>}

@@ -1,3 +1,4 @@
+import { configBootstrapCause, type ConfigBootstrapCause } from "./utils/configBootstrapCause.ts";
 import { SourceStatus } from './components/SourceStatus';
 import { useSourceReadiness } from './utils/useSourceReadiness';
 import {useNavidromeConfiguration} from "./utils/useNavidromeConfiguration";
@@ -642,6 +643,7 @@ export function App() {
   const mainSectionPreference = mainSectionPreferenceRef.current;
   const [editionAnchor, setEditionAnchor] = useState<EditionAnchor | null>(null);
   const [bootstrapError, setBootstrapError] = useState(false);
+  const [bootstrapCause, setBootstrapCause] = useState<ConfigBootstrapCause | null>(null);
   const [managedSavePending, setManagedSavePending] = useState(false);
   const [playlistItems, setPlaylistItems] = useState<NewPlaylistItem[] | null>(null);
   const [localSelectedArtist, setLocalSelectedArtist] = useState<string | null>(null);
@@ -839,6 +841,7 @@ export function App() {
   });
   const [mpdHealth, setMpdHealth] = useState<MpdHealth>({ state: "starting" });
   const [startupPlayback, setStartupPlayback] = useState<"ready" | "restoring" | "recovery_required">("ready");
+  const [startupQueue, setStartupQueue] = useState<"ready" | "restoring" | "partial" | "failed">("ready");
   const [queueCachePreserved, setQueueCachePreserved] = useState(false);
   const [queueCacheNoticeDismissed, setQueueCacheNoticeDismissed] = useState(false);
   const startupRetryRef = useRef(false);
@@ -1769,6 +1772,7 @@ export function App() {
         if (!disposed) {
           logError("app.bootstrap", error);
           setManagedSavePending(formatConfigError(error).includes("MANAGED_FOLDERS_SAVE_PENDING"));
+          setBootstrapCause(configBootstrapCause(error));
           setBootstrapError(true);
         }
       });
@@ -1861,6 +1865,7 @@ export function App() {
           && !acceptsAudioRouteGeneration(route.generation, audioRouteGenerationRef.current)) return;
 
         setStartupPlayback(snapshot.startup_playback ?? "ready");
+        setStartupQueue(snapshot.startup_queue ?? "ready");
         setQueueCachePreserved(snapshot.queue_cache_notice === "preserved");
         if (!route || !Number.isSafeInteger(route.generation)) {
           audioRouteSnapshotRef.current = null;
@@ -2709,6 +2714,7 @@ export function App() {
           <p className="mt-3 text-sm text-[color:var(--theme-fg-muted,#888888)]">
             {t(managedSavePending ? "app.managedSavePending" : bootstrapError ? "app.bootstrapError" : "wizard.starting")}
           </p>
+          {bootstrapError && bootstrapCause && <p role="status" className="mt-2 text-sm">{t(bootstrapCause === "invalid" ? "app.bootstrapCauseInvalid" : "app.bootstrapCauseUnreadable")}</p>}
           {bootstrapError && <LibraryRecoveryPanel />}
           {bootstrapError && <div className="mt-5 text-left"><LocalDiagnostics /></div>}
         </div>
@@ -3992,10 +3998,16 @@ export function App() {
           </button>
         </div>
       )}
-      {startupPlayback !== "ready" && (
+      {(startupQueue === "partial" || startupQueue === "failed") && (
+        <p role={startupQueue === "failed" ? "alert" : "status"} className="border-t px-4 py-2 text-xs">
+          {t(startupQueue === "failed" ? "player.savedQueueRestoreFailed" : "player.savedQueuePartiallyRestored")}
+        </p>
+      )}
+      {(startupPlayback !== "ready" || (mpdHealth.state === "unavailable" && config && !config.first_run)) && (
         <div className="flex items-center justify-between gap-3 border-t border-[color:var(--theme-border-soft,#383838)] px-4 py-2 text-xs">
           <span role={startupPlayback === "restoring" ? "status" : "alert"}>
-            {t(startupPlayback === "restoring" ? "player.startupRestoring" : "player.startupRecoveryRequired")}
+            {t(startupPlayback === "restoring" ? "player.startupRestoring"
+              : mpdHealth.state === "unavailable" ? "player.engineUnavailable" : "player.audioOutputUnconfirmed")}
           </span>
           {startupPlayback === "recovery_required" && (
             <button type="button" className="rounded border px-3 py-1" onClick={() => void retryAudioStartup()}>
@@ -4145,6 +4157,7 @@ export function App() {
           initialFolderOverlap={Boolean(localFoldersDraft)}
           equalizerAvailable={mpdHealth.state === "starting" ? null : mpdHealth.state === "available"}
           equalizerShared={equalizerShared}
+          onRequestEqualizerRecovery={routeRecoveryOpen && !operationalModeBusy ? () => void requestAudioMode("equalizer") : undefined}
           coordinatedAudio={coordinatedAudio ? {
             confirmed: coordinatedAudio.confirmed,
             busy: audioModeBusy,

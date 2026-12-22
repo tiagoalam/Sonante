@@ -98,6 +98,7 @@ import {
   type QueueViewState,
 } from "./remoteAsync.ts";
 import { albumCardOpenHandler, artistNavigationDetail, beginAlbumNavigation, libraryDetailSurface, returnFromAlbum, type RemoteView } from "./remoteNavigation.ts";
+import { albumSortLabelKey, albumSortModesFor, validAlbumSort } from "./remoteSort.ts";
 import { defaultRemoteHomeShortcuts, homeSuggestions, parseRemoteHomeShortcuts, reorderRemoteHomeShortcut, updateRemoteHomeShortcut, type RemoteHomeShortcut } from "./remoteHome.ts";
 import { EqNumberInput } from "../../../src/components/EqNumberInput.tsx";
 import type { EqFilterType, EqPreset } from "../../../src/types/equalizer";
@@ -156,6 +157,15 @@ const copy = {
     sortTitle: "Album title",
     sortArtist: "Artist",
     sortYear: "Year",
+    sortAlbumAsc: "Album A–Z",
+    sortAlbumDesc: "Album Z–A",
+    sortArtistAsc: "Artist A–Z",
+    sortArtistDesc: "Artist Z–A",
+    sortYearNewest: "Year — newest",
+    sortYearOldest: "Year — oldest",
+    sortAddedNewest: "Added — newest",
+    sortAddedOldest: "Added — oldest",
+    sortAddedRecent: "Recently added",
     unknownYear: "Unknown year",
     matches: "Tracks",
     noAlbums: "No albums are available in this source.",
@@ -519,6 +529,15 @@ const copy = {
     sortTitle: "Título do álbum",
     sortArtist: "Artista",
     sortYear: "Ano",
+    sortAlbumAsc: "Álbum A–Z",
+    sortAlbumDesc: "Álbum Z–A",
+    sortArtistAsc: "Artista A–Z",
+    sortArtistDesc: "Artista Z–A",
+    sortYearNewest: "Ano — mais recente",
+    sortYearOldest: "Ano — mais antigo",
+    sortAddedNewest: "Adicionados — mais recentes",
+    sortAddedOldest: "Adicionados — mais antigos",
+    sortAddedRecent: "Adicionados recentemente",
     unknownYear: "Ano desconhecido",
     matches: "Faixas",
     noAlbums: "Não há álbuns disponíveis nesta fonte.",
@@ -1616,7 +1635,7 @@ function AlbumArtwork({
 
 type CatalogSection = "albums" | "artists" | "genres" | "folders" | "years";
 type CatalogItem = { album: LibraryAlbum } | { folder: LibraryFolder } | { label: string; id?: string; count?: number };
-type CollectionNavigationMemory = { section: CatalogSection; filter: { kind: "artist" | "genre" | "year"; value: string; label: string } | null; folderTrail: LibraryFolder[]; sort: "title" | "artist" | "year" };
+type CollectionNavigationMemory = { section: CatalogSection; filter: { kind: "artist" | "genre" | "year"; value: string; label: string } | null; folderTrail: LibraryFolder[]; sort: string };
 type ArtistSelection = LibraryArtistReference & { sourceId: string | null; sourceName?: string; albumCount?: number };
 
 function requestArtistNavigation(artist: LibraryArtistReference, sourceId: string | null, sourceName?: string, albumCount?: number): void {
@@ -1682,7 +1701,7 @@ function CollectionPanel({
       : sourceChoices.find((item) => item.id === source) ?? sourceChoices[0];
   }, [source, sourceChoices, sources]);
   const [section, setSection] = useState<CatalogSection>(() => navigationMemory.current.section);
-  const [sort, setSort] = useState<"title" | "artist" | "year">(() => navigationMemory.current.sort);
+  const [sort, setSort] = useState<string>(() => navigationMemory.current.sort);
   const [folderTrail, setFolderTrail] = useState<LibraryFolder[]>(() => navigationMemory.current.folderTrail);
   const folderCount = useRef(0);
   const [filter, setFilter] = useState<CollectionNavigationMemory["filter"]>(() => navigationMemory.current.filter);
@@ -1775,14 +1794,14 @@ function CollectionPanel({
         }
         if (activeSection === "artists") {
           const page = await client.getLibraryArtists(id, offset, signal);
-          return { ...page, items: page.items.map(({ name, id, albumCount }) => ({ label: name, id, count: albumCount })) };
+          return { ...page, items: page.items.map(({ name, id, albumCount }) => ({ label: name, id, count: albumCount ?? undefined })) };
         }
         if (activeSection === "genres") {
           const page = await client.getLibraryGenres(id, offset, signal);
           return { ...page, items: page.items.map((label) => ({ label })) };
         }
-        const filters: { artist?: string; genre?: string; year?: string; sort?: "title" | "artist" | "year" } = {
-          ...(filter ? { [filter.kind]: filter.value } : {}), ...(activeSource.capabilities.includes("sort") ? { sort } : {}),
+        const filters: { artist?: string; genre?: string; year?: string; sort?: string } = {
+          ...(filter ? { [filter.kind]: filter.value } : {}), ...(activeSource.capabilities.includes("sort") ? { sort: validAlbumSort(activeSource.id, sort) ?? sort } : {}),
         };
         const page = await client.getLibraryAlbums(id, offset, signal, filters);
         return { ...page, items: page.items.map((album) => ({ album })) };
@@ -2078,8 +2097,8 @@ function CollectionPanel({
       onChange={(value) => { if (value) { onSourceChange(value); setSection("albums"); setFilter(null); } }}
     /> : null}
     {activeSection === "albums" && !searchView && activeSource?.capabilities.includes("sort") ? <label className="catalog-sort">
-      <span>{t.sortBy}</span><select value={sort} onChange={(event) => setSort(event.currentTarget.value as "title" | "artist" | "year")}>
-        <option value="title">{t.sortTitle}</option><option value="artist">{t.sortArtist}</option><option value="year">{t.sortYear}</option>
+      <span>{t.sortBy}</span><select value={validAlbumSort(activeSource.id, sort)} onChange={(event) => setSort(event.currentTarget.value)}>
+        {albumSortModesFor(activeSource.id).map((mode) => <option key={mode} value={mode}>{t[albumSortLabelKey[mode]]}</option>)}
       </select>
     </label> : null}
     {availableSections.length > 1 && activeSource ? <div className="collection-mode-switch catalog-tabs" role="group" aria-label={t.collection}>

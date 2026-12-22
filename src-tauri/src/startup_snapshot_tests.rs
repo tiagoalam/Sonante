@@ -148,3 +148,26 @@ fn startup_proof_refuses_later_mutation_and_watch_loss_at_every_admission() {
     let scene=Scene::new();let snapshot=ReadonlyMirrorSnapshot::open_for_startup(&scene.library).unwrap();
     if snapshot.has_change_watch() {snapshot.remove_change_watch();assert!(snapshot.revalidate().is_err());}
 }
+
+#[test]
+fn partial_mpd_projection_keeps_only_confirmed_paths_without_editing_the_mirror() {
+    let scene = Scene::new();
+    let marker = scene.library.join(MANIFEST_NAME);
+    let mut manifest: MirrorManifest = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    let other = scene.root.join("unreadable-origin");
+    fs::create_dir(scene.library.join("Other")).unwrap();
+    symlink(other.join("track.flac"), scene.library.join("Other/track.flac")).unwrap();
+    manifest.sources.insert("Other".into(), other.clone());
+    let original = serde_json::to_vec(&manifest).unwrap();
+    fs::write(&marker, &original).unwrap();
+
+    let snapshot = ReadonlyMirrorSnapshot::open_for_startup(&scene.library).unwrap();
+    let projection = scene.root.join("filtered-mpd");
+    fs::create_dir(&projection).unwrap();
+    snapshot.populate_mpd_projection(&projection, &BTreeSet::from(["Music".into()]), || false).unwrap();
+    assert_eq!(fs::read_link(projection.join("Music/Album/track.flac")).unwrap(),
+        scene.root.join("absent-origin/Album/track.flac"));
+    assert!(fs::symlink_metadata(projection.join("Other")).is_err());
+    assert_eq!(fs::read_link(scene.library.join("Other/track.flac")).unwrap(), other.join("track.flac"));
+    assert_eq!(fs::read(marker).unwrap(), original);
+}

@@ -608,6 +608,8 @@
   },
   "app": {
     "bootstrapError": "Não foi possível carregar as configurações iniciais.",
+    "bootstrapCauseInvalid": "O arquivo de configurações (config.json) não é válido. Ele foi mantido sem alteração e nada foi apagado. Corrija-o ou restaure um backup e abra o Sonante de novo.",
+    "bootstrapCauseUnreadable": "Não foi possível ler o arquivo de configurações (config.json). Ele foi mantido sem alteração. Verifique as permissões e abra o Sonante de novo.",
     "managedSavePending": "Uma alteração na biblioteca não foi concluída. Verifique a recuperação para voltar a usar o Sonante.",
     "loadingView": "Carregando…",
     "retryView": "Tentar carregar esta tela novamente"
@@ -744,7 +746,9 @@
   },
   "player": {
     "startupRestoring": "Restaurando a fila e a saída de áudio…",
-    "startupRecoveryRequired": "Não foi possível confirmar a fila ou a saída de áudio. A fila salva foi preservada.",
+    "savedQueueRestoreFailed": "A fila salva não pôde ser restaurada.",
+    "savedQueuePartiallyRestored": "Alguns itens da fila salva estão indisponíveis.",
+    "audioOutputUnconfirmed": "A saída de áudio não pôde ser confirmada.",
     "startupRetry": "Tentar restaurar a reprodução",
     "queueCachePreserved": "A fila anterior não pôde ser restaurada. Uma cópia dos dados foi preservada.",
     "queueCacheDismiss": "Entendi",
@@ -825,6 +829,7 @@
     "pause": "Pausar",
     "previous": "Anterior",
     "next": "Seguinte",
+    "engineWaitingForSource": "Aguardando fonte",
     "engineUnavailable": "Motor de áudio indisponível",
     "engineTransitioning": "Motor de áudio em transição",
     "lastKnown": "Último estado conhecido",
@@ -996,6 +1001,7 @@
     "coverFullscreen": "Duplo clique na capa para entrar ou sair da tela cheia"
   },
   "queue": {
+    "itemUnavailable": "Faixa indisponível",
     "filterLabel": "Filtrar a fila atual",
     "filterPlaceholder": "Música, artista ou álbum…",
     "clearFilter": "Limpar filtro da fila",

@@ -454,7 +454,7 @@ test("actual App polling carries route evidence and clears it when a newer snaps
   const audioRoute = { generation: 7, operationId: "mpd:3", operation: "stable", route: null, applied: null, evidence: [], diagnostic: null, pcmAcquired: null, exclusiveAccessConfirmed: null, legacyIssues: [] };
   for (const terminal of ["missing-route", "unavailable", "missing-playback", "rejected", "restoring", "recovery_required", "stale-route"]) {
     let requests = 0, current = status;
-    const values = [], updates = [], timerCallbacks = [], healthStates = [], diagnostics = [], startupStates = [];
+    const values = [], updates = [], timerCallbacks = [], healthStates = [], diagnostics = [], startupStates = [], startupQueueStates = [];
     const dsp = { phase: "active", verified: true, in_path: true };
     const vars = {
       audioService: { async getMpdStatusSnapshot() {
@@ -466,7 +466,7 @@ test("actual App polling carries route evidence and clears it when a newer snaps
         if (terminal === "rejected") throw new Error("Fixture MPD disconnected");
         if (terminal === "unavailable") return { health: { state: "unavailable", reason: "socket_unavailable" }, playback: null };
         if (terminal === "restoring") return { startup_playback: terminal, health: { state: "starting" }, playback: null };
-        if (terminal === "recovery_required") return { startup_playback: terminal, health: { state: "unavailable", reason: "startup_failed" }, playback: null };
+        if (terminal === "recovery_required") return { startup_playback: terminal, startup_queue: "failed", health: { state: "unavailable", reason: "startup_failed" }, playback: null };
         if (terminal === "missing-playback") return { health, playback: null };
         return { health, playback: status };
       } },
@@ -475,6 +475,7 @@ test("actual App polling carries route evidence and clears it when a newer snaps
       localAlbumCatalog: { onMpdStatus: value => updates.push(value) },
       setMpdHealth: value => healthStates.push(value),
       setStartupPlayback: value => startupStates.push(value),
+      setStartupQueue: value => startupQueueStates.push(value),
       setQueueCachePreserved: () => {},
       setPlaybackStatus: value => { current = typeof value === "function" ? value(current) : value; values.push(current); },
       logError: (...args) => diagnostics.push(args),
@@ -494,6 +495,7 @@ test("actual App polling carries route evidence and clears it when a newer snaps
       assert.equal(values.length, 1);
       assert.deepEqual(healthStates, [health]);
       assert.deepEqual(startupStates, ["ready"]);
+      assert.deepEqual(startupQueueStates, ["ready"]);
       assert.equal(vars.audioRouteSnapshotRef.current, audioRoute);
       cleanup();
       continue;
@@ -502,6 +504,7 @@ test("actual App polling carries route evidence and clears it when a newer snaps
     assert.equal(vars.audioRouteSnapshotRef.current, null);
     assert.equal(healthStates.at(-1).state, terminal === "missing-route" ? "available" : terminal === "restoring" ? "starting" : "unavailable");
     assert.equal(startupStates.at(-1), ["restoring", "recovery_required"].includes(terminal) ? terminal : "ready");
+    assert.equal(startupQueueStates.at(-1), terminal === "recovery_required" ? "failed" : "ready");
     assert.equal(diagnostics.length, terminal === "rejected" ? 1 : 0);
     assert.equal(updates.length, terminal === "missing-route" ? 2 : 1);
     cleanup();

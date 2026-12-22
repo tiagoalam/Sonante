@@ -54,7 +54,7 @@ export function playbackFailure(error: unknown): PlaybackFailure {
   return error === "PLAYBACK_QUEUE_UNCERTAIN" ? "uncertain"
     : error === "PLAYBACK_PERSISTENCE_FAILED" ? "persistence"
     : error === "MPD_QUEUE_OBSERVATION_UNAVAILABLE" ? "temporarilyUnavailable"
-    : (error === "PLAYBACK_TRACK_UNAVAILABLE" || error === "PLAYBACK_SELECTED_TRACK_UNAVAILABLE") ? "unavailable"
+    : (error === "PLAYBACK_TRACK_UNAVAILABLE" || error === "PLAYBACK_SELECTED_TRACK_UNAVAILABLE" || error === "SOURCE_PLAYBACK_QUARANTINED") ? "unavailable"
     : (error === "SQLITE_LEGACY_FAVORITE_REQUIRES_RESOLUTION" || error === "SQLITE_FAVORITE_REFERENCE_UNAVAILABLE") ? "legacyFavorite"
     : (error === "FIRST_RUN_CATALOG_INDEXING" || error === "LOCAL_ADDITION_INDEXING") ? "initialIndexing" : "failed";
 }

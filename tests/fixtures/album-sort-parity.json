@@ -1,0 +1,111 @@
+{
+ "albums": [
+  {
+   "id": "a",
+   "title": "Zebra",
+   "artist": "Ana",
+   "year": "2001",
+   "added_at": "2020-01-01T00:00:00Z"
+  },
+  {
+   "id": "b",
+   "title": "álbum 10",
+   "artist": "Bia",
+   "year": "1999",
+   "added_at": "2021-01-01T00:00:00Z"
+  },
+  {
+   "id": "c",
+   "title": "Album 2",
+   "artist": "antônio",
+   "year": "abcd"
+  },
+  {
+   "id": "d",
+   "title": "album 2",
+   "artist": "Antonio",
+   "year": "2001",
+   "added_at": "2019-06-01T00:00:00Z"
+  },
+  {
+   "id": "e",
+   "title": "Beta",
+   "artist": "Caio",
+   "year": "",
+   "added_at": "bad"
+  },
+  {
+   "id": "f",
+   "title": "Beta",
+   "artist": "Caio",
+   "year": "1980",
+   "added_at": "2021-01-01T00:00:00Z"
+  }
+ ],
+ "expected": {
+  "album-asc": [
+   "d",
+   "c",
+   "b",
+   "e",
+   "f",
+   "a"
+  ],
+  "album-desc": [
+   "a",
+   "f",
+   "e",
+   "b",
+   "c",
+   "d"
+  ],
+  "artist-asc": [
+   "a",
+   "d",
+   "c",
+   "b",
+   "e",
+   "f"
+  ],
+  "artist-desc": [
+   "f",
+   "e",
+   "b",
+   "c",
+   "d",
+   "a"
+  ],
+  "year-newest": [
+   "d",
+   "a",
+   "b",
+   "f",
+   "c",
+   "e"
+  ],
+  "year-oldest": [
+   "f",
+   "b",
+   "d",
+   "a",
+   "c",
+   "e"
+  ],
+  "added-newest": [
+   "b",
+   "f",
+   "a",
+   "d",
+   "c",
+   "e"
+  ],
+  "added-oldest": [
+   "d",
+   "a",
+   "b",
+   "f",
+   "c",
+   "e"
+  ]
+ }
+}

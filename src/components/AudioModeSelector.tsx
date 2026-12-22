@@ -10,6 +10,7 @@ export function AudioModeSelector({
   disabled = false,
   pendingSave = false,
   availableModes,
+  disabledModes,
   presentation = "desktop",
   layout = "grid",
 }: {
@@ -18,6 +19,7 @@ export function AudioModeSelector({
   disabled?: boolean;
   pendingSave?: boolean;
   availableModes?: AudioOutputMode[];
+  disabledModes?: readonly AudioOutputMode[];
   presentation?: "desktop" | "appliance";
   layout?: "grid" | "contents";
 }) {
@@ -37,7 +39,7 @@ export function AudioModeSelector({
         return (
           <button key={mode} type="button" data-audio-mode={mode} aria-pressed={active}
             data-pending-save={active && pendingSave ? "true" : undefined}
-            disabled={disabled} onClick={() => onSelect(mode)}
+            disabled={disabled || disabledModes?.includes(mode)} onClick={() => onSelect(mode)}
             className={`group flex h-full min-h-[76px] w-full items-start gap-3 rounded-xl border px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-not-allowed disabled:opacity-55 ${active
               ? "border-[color:var(--theme-border-accent,#E5A00D)] bg-[var(--theme-surface-accent,#221B0E)] text-[color:var(--theme-fg-primary,#ffffff)]"
               : "border-[color:var(--theme-border-soft,#2A2A2A)] bg-[var(--theme-surface-base,#141414)] text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:border-[color:var(--theme-border-soft,#444444)] hover:text-[color:var(--theme-fg-primary,#ffffff)]"}`}>

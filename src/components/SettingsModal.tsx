@@ -65,6 +65,7 @@ interface Props {
   initialFolderOverlap?: boolean;
   equalizerAvailable?: boolean | null;
   equalizerShared?: boolean;
+  onRequestEqualizerRecovery?: () => void;
   coordinatedAudio?: {
     confirmed: CoordinatedAudioMode | "shared" | null;
     busy: boolean;
@@ -128,6 +129,7 @@ export const SettingsModal: React.FC<Props> = ({
   equalizerAvailable = null,
   equalizerShared = false,
   coordinatedAudio,
+  onRequestEqualizerRecovery,
   equalizerRuntime = null,
   audioRoute = null,
   onAudioRouteConfirmed,
@@ -156,6 +158,7 @@ export const SettingsModal: React.FC<Props> = ({
 }) => {
   const { t, i18n } = useTranslation();
   const windowsPreview = isWindowsPreview();
+  const showUnifiedAudioModes = Boolean(coordinatedAudio) || (!windowsPreview && interfaceMode === "desktop");
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -770,25 +773,35 @@ export const SettingsModal: React.FC<Props> = ({
                 {t("settings.audioGroups.output")}
               </h3>
 
-              {coordinatedAudio ? <>
+              {showUnifiedAudioModes ? <>
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3" data-coordinated-audio-modes>
                   <AudioModeSelector selected={selectedAudioMode} pendingSave={routeDraftChanged}
                     availableModes={["direct", "equalized"]} layout="contents"
                     onSelect={mode => {
-                      if (mode === "direct") void switchOperationalMode("direct");
-                      else if (mode === "equalized") { if (routeDraftChanged || pendingDirect) discardRouteDraft(); coordinatedAudio.request("equalizer"); }
+                      if (mode === "direct") {
+                        if (coordinatedAudio) void switchOperationalMode("direct");
+                        else requestOutputMode("direct");
+                      } else if (mode === "equalized") {
+                        if (routeDraftChanged || pendingDirect) discardRouteDraft();
+                        if (coordinatedAudio) coordinatedAudio.request("equalizer");
+                        else onRequestEqualizerRecovery?.();
+                      }
                     }}
-                    disabled={readOnly || saving || nullOutputTestMode || coordinatedAudio.busy} />
+                    disabledModes={coordinatedAudio || onRequestEqualizerRecovery ? undefined : ["equalized"]}
+                    disabled={readOnly || saving || nullOutputTestMode || coordinatedAudio?.busy} />
                   <EqualizerToggle bypassOnly shared={equalizerShared && !isDirect} available={equalizerAvailable}
                     runtime={equalizerRuntime} audioRoute={audioRoute}
-                    activeMode={selectedAudioMode} onRequestShared={() => void switchOperationalMode("shared")}
-                    disabled={readOnly || saving || nullOutputTestMode || coordinatedAudio.busy}
+                    activeMode={selectedAudioMode} onRequestShared={() => {
+                      if (coordinatedAudio) void switchOperationalMode("shared");
+                      else requestOutputMode("shared");
+                    }}
+                    disabled={readOnly || saving || nullOutputTestMode || coordinatedAudio?.busy}
                     onAudioRouteConfirmed={onAudioRouteConfirmed} />
                 </div>
-                {coordinatedAudio.error && <p role="alert" className="mt-2 text-xs text-[color:var(--theme-fg-error,#FF8686)]">{t(coordinatedAudio.error)}</p>}
-                {coordinatedAudio.busy
+                {coordinatedAudio?.error && <p role="alert" className="mt-2 text-xs text-[color:var(--theme-fg-error,#FF8686)]">{t(coordinatedAudio.error)}</p>}
+                {coordinatedAudio?.busy
                   ? <p role="status" className="mt-2 text-xs">{t("audioExperience.status.changing")}</p>
-                  : coordinatedAudio.confirmed === "shared" && <p role="status" className="mt-2 text-xs">{t("audioExperience.appliance.sharedActive")}</p>}
+                  : coordinatedAudio?.confirmed === "shared" && <p role="status" className="mt-2 text-xs">{t("audioExperience.appliance.sharedActive")}</p>}
               </> : interfaceMode === "appliance" ? <>
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2" data-appliance-audio-mode-cards>
                   <AudioModeSelector selected={selectedAudioMode} pendingSave={routeDraftChanged}
@@ -902,7 +915,7 @@ export const SettingsModal: React.FC<Props> = ({
               {isDirect && !pendingDirect && <p className="text-xs text-[color:var(--theme-fg-muted,#888888)]">{t("audioExperience.directAvailabilityNotice")}</p>}
             <AudioRouteStatus projection={audioRoute} selectedMode={selectedAudioMode} pendingSave={routeDraftChanged}
               playing={isPlaying} outputObservation={outputObservation} />
-            {!coordinatedAudio && interfaceMode !== "appliance" && <EqualizerToggle shared={equalizerShared && !isDirect} available={equalizerAvailable}
+            {!showUnifiedAudioModes && interfaceMode !== "appliance" && <EqualizerToggle shared={equalizerShared && !isDirect} available={equalizerAvailable}
               runtime={equalizerRuntime} audioRoute={audioRoute} disabled={readOnly || saving || nullOutputTestMode}
               onAudioRouteConfirmed={onAudioRouteConfirmed} />}
 

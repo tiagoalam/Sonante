@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.8 — stable release
+
+Sonante 0.8.8 no longer freezes at startup when a music folder on a network drive does not answer, keeps unavailable items in the saved queue, starts with the folders that are available, offers the main app's album sort modes in the Remote and names an unreadable `config.json` on the startup screen. See the [release notes](docs/releases/0.8.8/README.md).
+
 ## 0.8.7 — stable release
 
 Sonante 0.8.7 makes startup and library upgrades safer: startup refusals are explained in a window, the catalog is upgraded to version 15 after a full backup, a disconnected source is reported as unavailable, and an invalid pending-index file is set aside instead of blocking source changes. See the [0.8.7 release notes](docs/releases/0.8.7/README.md) for user-facing changes, how to go back to 0.8.6 and the known limitations.

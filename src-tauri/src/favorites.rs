@@ -19,6 +19,8 @@ pub struct FavoriteAlbum {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plex_image: Option<PlexImageRef>,
     pub path_or_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_proof: Option<String>,
     #[serde(default = "default_exists")]
     pub exists: bool,
 }
@@ -219,20 +221,33 @@ impl FavoriteAlbum {
         crate::persistence::atomic_write_private(path, json.as_bytes(), "favorites.json")
     }
 
+    fn capture_local_proof(album: &Self, catalog: Option<&crate::SqliteLibraryState>) -> Result<Option<String>, String> {
+        if !is_sqlite_local_favorite(album) { return Ok(None); }
+        if album.path_or_key.strip_prefix("sqlite-album://") != Some(album.id.as_str()) {
+            return Err("SQLITE_FAVORITE_REFERENCE_UNAVAILABLE".into());
+        }
+        match catalog {
+            Some(catalog) => catalog.local_favorite_proof(&album.id),
+            None => Ok(None),
+        }
+    }
+
     pub fn toggle(
         album: FavoriteAlbum,
         config: &AppConfig,
+        catalog: &crate::SqliteLibraryState,
     ) -> Result<bool, String> {
-        Self::toggle_at_path_guarded(&Self::favorites_file_path(), album, config, || true)
+        Self::toggle_at_path_guarded(&Self::favorites_file_path(), album, config, Some(catalog), || true)
     }
 
     pub(crate) fn set_guarded(
         album: FavoriteAlbum,
         enabled: bool,
         config: &AppConfig,
+        catalog: &crate::SqliteLibraryState,
         current: impl Fn() -> bool,
     ) -> Result<bool, String> {
-        Self::set_at_path_guarded(&Self::favorites_file_path(), album, enabled, config, current)
+        Self::set_at_path_guarded(&Self::favorites_file_path(), album, enabled, config, Some(catalog), current)
     }
 
     fn set_at_path_guarded(
@@ -240,6 +255,7 @@ impl FavoriteAlbum {
         mut album: FavoriteAlbum,
         enabled: bool,
         config: &AppConfig,
+        catalog: Option<&crate::SqliteLibraryState>,
         current: impl Fn() -> bool,
     ) -> Result<bool, String> {
         let clean_id = album.id.trim().to_string();
@@ -257,6 +273,7 @@ impl FavoriteAlbum {
             if album.source == "local" {
                 album.exists = local_favorite_exists(&album, config)?;
             }
+            album.local_proof = Self::capture_local_proof(&album, catalog)?;
             list.push(album);
         } else if let Some(index) = existing {
             list.remove(index);
@@ -274,13 +291,14 @@ impl FavoriteAlbum {
         album: FavoriteAlbum,
         config: &AppConfig,
     ) -> Result<bool, String> {
-        Self::toggle_at_path_guarded(path, album, config, || true)
+        Self::toggle_at_path_guarded(path, album, config, None, || true)
     }
 
     fn toggle_at_path_guarded(
         path: &Path,
         mut album: FavoriteAlbum,
         config: &AppConfig,
+        catalog: Option<&crate::SqliteLibraryState>,
         current: impl Fn() -> bool,
     ) -> Result<bool, String> {
         let clean_id = album.id.trim().to_string();
@@ -303,6 +321,7 @@ impl FavoriteAlbum {
             if new_fav.source == "local" {
                 new_fav.exists = local_favorite_exists(&new_fav, config)?;
             }
+            new_fav.local_proof = Self::capture_local_proof(&new_fav, catalog)?;
             list.push(new_fav);
             if !current() { return Err("REMOTE_CHANGED".into()); }
             Self::save_all_to_path(path, &list)?;
@@ -386,13 +405,13 @@ mod tests {
         let path = test_path();
         let config = config_with_server();
         let favorite = plain_favorite();
-        assert!(FavoriteAlbum::set_at_path_guarded(&path, favorite.clone(), true, &config, || true).unwrap());
+        assert!(FavoriteAlbum::set_at_path_guarded(&path, favorite.clone(), true, &config, None, || true).unwrap());
         let after_add = fs::read(&path).unwrap();
-        assert!(FavoriteAlbum::set_at_path_guarded(&path, favorite.clone(), true, &config, || true).unwrap());
+        assert!(FavoriteAlbum::set_at_path_guarded(&path, favorite.clone(), true, &config, None, || true).unwrap());
         assert_eq!(fs::read(&path).unwrap(), after_add);
-        assert!(!FavoriteAlbum::set_at_path_guarded(&path, favorite.clone(), false, &config, || true).unwrap());
+        assert!(!FavoriteAlbum::set_at_path_guarded(&path, favorite.clone(), false, &config, None, || true).unwrap());
         let empty = fs::read(&path).unwrap();
-        assert!(FavoriteAlbum::set_at_path_guarded(&path, favorite, true, &config, || false).is_err());
+        assert!(FavoriteAlbum::set_at_path_guarded(&path, favorite, true, &config, None, || false).is_err());
         assert_eq!(fs::read(&path).unwrap(), empty);
         remove_test_path(&path);
     }
@@ -456,7 +475,7 @@ mod tests {
             year: None,
             thumb: None,
             plex_image: None,
-            path_or_key: "sqlite-album://sqlite:42:YWxidW0".into(),
+            path_or_key: "sqlite-album://sqlite:42:YWxidW0".into(), local_proof: None,
             exists: false,
         };
 
@@ -613,7 +632,7 @@ mod tests {
             year: None,
             thumb: None,
             plex_image: None,
-            path_or_key: "Music/Album".to_string(),
+            path_or_key: "Music/Album".to_string(), local_proof: None,
             exists: true,
         };
         let original = serde_json::to_vec(&vec![favorite]).unwrap();
@@ -658,7 +677,7 @@ mod tests {
                     .to_string(),
             ),
             plex_image: None,
-            path_or_key: "42".to_string(),
+            path_or_key: "42".to_string(), local_proof: None,
             exists: true,
         }
     }

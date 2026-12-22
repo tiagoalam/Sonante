@@ -144,6 +144,12 @@ jobs:
           # gate test (tests/packaging_test.py, never packaged) may differ.
           elif [[ "$source" == 104eb015a8744a25024c3f9f425a8c0b79e5890b && "$BUILD_RUN" =~ ^(50699489349|50699500126|50699510276|50699520432)$ ]]; then
             git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.7/redistribution.json' ':(exclude).github/workflows/distribution-candidates.yml' ':(exclude)tests/packaging_test.py'
+          # 0.8.8: source commit and the four phase-A build runs (deb-amd64 50935008602,
+          # deb-arm64 50935034161, rpm-x86_64 50935059406, arch-x86_64 50935085755) whose
+          # receipts the maintainer approved. Only the ledger, this workflow and the packaging
+          # gate test (tests/packaging_test.py, never packaged) may differ.
+          elif [[ "$source" == 0d175e973bd01e8697608a98b26b74d41c3374d2 && "$BUILD_RUN" =~ ^(50935008602|50935034161|50935059406|50935085755)$ ]]; then
+            git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.8/redistribution.json' ':(exclude).github/workflows/distribution-candidates.yml' ':(exclude)tests/packaging_test.py'
           else
             git diff --exit-code "$source" HEAD -- . ':(exclude)packaging/distribution-0.8.3/redistribution.json'
           fi

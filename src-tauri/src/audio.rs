@@ -378,6 +378,8 @@ struct PersistedTrackRef<'a> {
     #[serde(skip_serializing_if = "str::is_empty")]
     uri: &'a str,
     duration: Option<f64>,
+    #[serde(skip_serializing_if = "queue_item_available")]
+    unavailable: bool,
 }
 
 #[derive(Deserialize)]
@@ -1110,10 +1112,24 @@ pub fn list_audio_devices() -> Vec<AudioDevice> {
     devices
 }
 
+fn queue_item_available(unavailable: &bool) -> bool { !unavailable }
+
+#[derive(Serialize)]
+pub(crate) struct QueuePreviewTrack {
+    #[serde(flatten)]
+    pub(crate) track: TrackMetadata,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    playback_index: Option<usize>,
+    #[serde(skip_serializing_if = "queue_item_available")]
+    unavailable: bool,
+}
+
 pub struct AudioEngine {
     socket_path: String,
     music_dir: String,
     queue: Vec<TrackMetadata>,
+    unavailable_occurrences: Vec<(usize, TrackMetadata)>,
+    cache_write_protected: bool,
     queue_media_resources: Vec<Arc<dyn QueueMediaResource>>,
     restored_resume: Option<PlaybackResumeSnapshot>,
     startup_restore: StartupQueueRestore,
@@ -1215,7 +1231,7 @@ impl AudioTransitionPlayback {
         self.captured = true;
         let result = match self.contract {
             TransitionPlaybackContract::ConfigurationSave => audio.prepare_reserved_route_save(&self.queue),
-            TransitionPlaybackContract::Equalizer => audio.prepare_reserved_device_switch(&self.queue),
+            TransitionPlaybackContract::Equalizer => audio.prepare_reserved_route_save(&self.queue),
             TransitionPlaybackContract::CoordinatedMode => audio.capture_reserved_coordinated_mode(&self.queue),
         };
         match result {
@@ -1299,29 +1315,16 @@ impl AudioTransitionPlayback {
         result
     }
 
-    pub(crate) fn resume_eq(&mut self, audio: &mut AudioEngine) -> Result<&'static str, String> {
-        let watch = self.watch.as_ref().ok_or("EQ_RESUME_WATCH_UNAVAILABLE")?;
-        audio.resume_eq_switch(self.saved, &self.queue, watch)
-    }
-
-    pub(crate) fn resume_saved_route(
-        &mut self,
-        audio: &mut AudioEngine,
-        owner: &crate::config_save_operation::Transaction<'_>,
-        verify_mute: impl FnOnce(&AudioEngine) -> Result<(), String>,
-    ) -> Result<&'static str, String> {
-        let watch = self.watch.as_ref().ok_or("OUTPUT_SAVE_RESUME_WATCH_UNAVAILABLE")?;
-        audio.resume_saved_route(self.saved, &self.queue, watch, owner, verify_mute)
-    }
-
+    #[cfg(test)]
     pub(crate) fn resume_coordinated_route(
         &mut self,
         audio: &mut AudioEngine,
-        owner: &crate::config_save_operation::AudioTransitionHandle,
+        route: &crate::config_save_operation::AudioTransitionHandle,
     ) -> Result<&'static str, String> {
-        let watch = self.watch.as_ref().ok_or("AUDIO_TRANSITION_RESUME_WATCH_UNAVAILABLE")?;
-        audio.resume_coordinated_route(self.saved, &self.queue, watch, owner)
+        let watch = self.watch.as_ref().ok_or("AUDIO_TRANSITION_WATCH_UNAVAILABLE")?;
+        audio.resume_coordinated_route(self.saved, &self.queue, watch, route)
     }
+
 }
 
 impl DeviceSwitchQueueSnapshot {
@@ -3190,6 +3193,14 @@ impl AudioEngine {
         queue: &[TrackMetadata],
         resume: Option<&PlaybackResumeSnapshot>,
     ) -> Result<Vec<u8>, String> {
+        Self::encode_queue_cache_with_availability(queue, resume, &[])
+    }
+
+    fn encode_queue_cache_with_availability(
+        queue: &[TrackMetadata],
+        resume: Option<&PlaybackResumeSnapshot>,
+        unavailable: &[usize],
+    ) -> Result<Vec<u8>, String> {
         if queue.iter().any(|track| match &track.media_locator {
             Some(MediaLocator::Plex { .. } | MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. }) => false,
             Some(MediaLocator::Local { uri }) => {
@@ -3202,7 +3213,11 @@ impl AudioEngine {
         // Keep occurrence indices, rather than comparing song IDs: a queue can
         // contain the same song more than once and can interleave live streams.
         let retained: Vec<_> = queue.iter().enumerate()
-            .filter_map(|(index, track)| Self::durable_queue_entry(track).map(|entry| (index, entry)))
+            .filter_map(|(index, track)| {
+                let mut entry = Self::durable_queue_entry(track)?;
+                entry.unavailable = unavailable.binary_search(&index).is_ok();
+                Some((index, entry))
+            })
             .collect();
         let durable_resume = resume.filter(|cursor| cursor.valid_selection_for(queue.len()))
             .and_then(|cursor| retained.iter().position(|(index, _)| *index == cursor.queue_index)
@@ -3231,16 +3246,26 @@ impl AudioEngine {
             // Persist the opaque catalog identity, not its current absolute path.
             // On restart the URI is resolved again against the indexed generation.
             media_locator, uri: if remote || sqlite_local { "" } else { &track.uri }, duration: track.duration,
+            unavailable: false,
         })
     }
 
     fn save_queue_cache(&self) -> Result<(), String> {
-        if self.startup_restore == StartupQueueRestore::CacheUnreadable {
+        if self.cache_write_protected || self.startup_restore == StartupQueueRestore::CacheUnreadable {
             return Err("PLAYBACK_QUEUE_CACHE_UNPROVEN".into());
         }
         let path = get_queue_cache_path()
             .ok_or_else(|| "Não foi possível determinar o caminho do cache da fila.".to_string())?;
-        let json = Self::encode_queue_cache_with_resume(&self.queue, self.restored_resume.as_ref())?;
+        let preview = self.queue_preview();
+        let resume = self.restored_resume.and_then(|resume| {
+            preview.iter().position(|entry| entry.playback_index == Some(resume.queue_index))
+                .map(|queue_index| PlaybackResumeSnapshot { queue_index, ..resume })
+        });
+        let unavailable: Vec<_> = preview.iter().enumerate()
+            .filter_map(|(index, entry)| entry.unavailable.then_some(index))
+            .collect();
+        let tracks: Vec<_> = preview.into_iter().map(|entry| entry.track).collect();
+        let json = Self::encode_queue_cache_with_availability(&tracks, resume.as_ref(), &unavailable)?;
         crate::persistence::atomic_write_private(&path, &json, "queue_cache.json")
     }
 
@@ -3603,6 +3628,7 @@ impl AudioEngine {
 
     /// Adopt a (re)classified cache. Only a proven cache can leave the protected state.
     fn adopt_queue_cache(&mut self, load: QueueCacheLoad) {
+        self.cache_write_protected = matches!(&load, QueueCacheLoad::Unproven);
         match load {
             QueueCacheLoad::Loaded(queue, resume) => {
                 self.startup_restore = if queue.is_empty() { StartupQueueRestore::Ready } else { StartupQueueRestore::Pending };
@@ -3639,6 +3665,8 @@ impl AudioEngine {
             socket_path: socket_path.to_string(),
             music_dir: music_dir.to_string(),
             queue,
+            unavailable_occurrences: Vec::new(),
+            cache_write_protected: startup_restore == StartupQueueRestore::CacheUnreadable,
             queue_media_resources: Vec::new(),
             restored_resume,
             startup_restore,
@@ -3706,52 +3734,41 @@ impl AudioEngine {
         self.eq_intervention.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// EQ-only restoration: select paused in the command batch, then seek;
-    /// unrelated output switches retain their accepted paused contract.
+    /// Restore the EQ queue with MPD stopped and remember the cursor for explicit Play.
     pub(crate) fn restore_eq_switch(
         &mut self,
         saved: Option<DeviceSwitchSnapshot>,
         resolved: &ResolvedDeviceSwitchQueue,
     ) -> Result<DeviceSwitchRestoreOutcome, String> {
-        if saved.is_some_and(|s| !s.elapsed.is_finite() || s.elapsed < 0.) {
+        let socket = self.socket_path.clone();
+        let gate = self.direct_playback.clone();
+        self.restore_eq_switch_with(saved, resolved,
+            |command| Self::send_with_gate(&socket, gate.as_deref(), command))
+    }
+
+    fn restore_eq_switch_with(
+        &mut self,
+        saved: Option<DeviceSwitchSnapshot>,
+        resolved: &ResolvedDeviceSwitchQueue,
+        send: impl FnMut(&str) -> Result<Vec<String>, String>,
+    ) -> Result<DeviceSwitchRestoreOutcome, String> {
+        self.validate_device_switch_queue(resolved)?;
+        if saved.is_some_and(|snapshot| !snapshot.elapsed.is_finite()
+            || snapshot.elapsed < 0.0 || snapshot.queue_index >= self.queue.len()) {
             return Err("EQ_RESUME_INVALID_POSITION".into());
         }
-        self.validate_device_switch_queue(resolved)?;
-        if resolved.playback_uris.iter().any(|uri| parse_cue_range_uri(uri).is_some()) {
-            let index = saved.filter(|snapshot| snapshot.state != PlaybackState::Stopped).map(|snapshot| snapshot.queue_index);
-            let socket = self.socket_path.clone();
-            let gate = self.direct_playback.clone();
-            let mut send = |command: &str| Self::send_with_gate(&socket, gate.as_deref(), command);
-            if let Err(error) = self.restore_queue_with_ranges_io(&resolved.playback_uris, index, index.is_some(), &mut send) {
-                if error == "PLAYBACK_QUEUE_UNCERTAIN" { self.mark_queue_uncertain(); }
-                return Err(error);
-            }
-            if let Some(snapshot) = saved.filter(|snapshot| snapshot.state != PlaybackState::Stopped) {
-                if snapshot.elapsed > 0.0 {
-                    return Self::restore_position(snapshot.elapsed, &mut |command| self.send_command(command), &mut std::thread::sleep);
-                }
-            }
-            return Ok(DeviceSwitchRestoreOutcome::Complete);
-        }
-        let mut batch =
-            self.device_switch_queue_restore_commands(saved, &resolved.playback_uris)?;
-        if saved.is_some_and(|s| s.state != PlaybackState::Stopped) {
-            batch = batch.replace("command_list_end", "pause 1\ncommand_list_end");
-        }
-        if self.send_command(&batch).is_err(){
-            self.mark_queue_uncertain();return Err("PLAYBACK_QUEUE_UNCERTAIN".into());
-        }
-        if let Some(s) = saved {
-            if s.state != PlaybackState::Stopped && s.elapsed > 0.0 {
-                return Self::restore_position(
-                    s.elapsed,
-                    &mut |cmd| self.send_command(cmd),
-                    &mut std::thread::sleep,
-                );
-            }
-        }
-        Ok(DeviceSwitchRestoreOutcome::Complete)
+        let logical_cursor = saved.filter(|snapshot| snapshot.selected_track).map(|snapshot| PlaybackResumeSnapshot {
+            queue_index: snapshot.queue_index,
+            elapsed: snapshot.elapsed,
+            state: if snapshot.state == PlaybackState::Stopped {
+                PlaybackState::Stopped
+            } else {
+                PlaybackState::Paused
+            },
+        });
+        self.restore_stopped_switch_queue_with(resolved, logical_cursor, send)
     }
+
     /// Linearized with human transport by AudioState's mutex. Recheck the watch
     /// AFTER observation I/O, immediately before the single resume effect.
     pub(crate) fn resume_eq_switch(
@@ -4032,6 +4049,7 @@ impl AudioEngine {
         command: &str,
         deadline: Option<Instant>,
     ) -> Result<Vec<String>, String> {
+        crate::source_quarantine::check_command(socket_path, command, deadline)?;
         mpd_deadline_timeout(deadline)?;
         if let Some(pid) = crate::initial_plex_playback::command_peer(socket_path)? {
             let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(500));
@@ -4056,6 +4074,7 @@ impl AudioEngine {
                 None => Self::send_command_to_socket(socket_path, command),
             };
         };
+        crate::source_quarantine::check_command(socket_path, command, deadline)?;
         if crate::initial_plex_playback::command_peer(socket_path)?.is_some_and(|expected| expected != pid) {
             return Err("PLAYBACK_SUPERSEDED".into());
         }
@@ -4071,6 +4090,7 @@ impl AudioEngine {
         command: &str,
         deadline: Instant,
     ) -> Result<Vec<String>, String> {
+        crate::source_quarantine::check_command(socket_path, command, Some(deadline))?;
         mpd_deadline_timeout(Some(deadline))?;
         if let Some(pid) = crate::initial_plex_playback::command_peer(socket_path)? {
             let stream = crate::signal_processing::connect(Path::new(socket_path), pid, deadline)
@@ -4095,6 +4115,8 @@ impl AudioEngine {
         command: &str,
         deadline: Instant,
     ) -> Result<Vec<String>, StartupMpdCommandFailure> {
+        crate::source_quarantine::check_command(socket_path, command, Some(deadline))
+            .map_err(StartupMpdCommandFailure::Fatal)?;
         if crate::initial_plex_playback::command_peer(socket_path)
             .map_err(|_| StartupMpdCommandFailure::Fatal(crate::direct_volume::STALE.into()))?
             .is_some_and(|expected| expected != pid)
@@ -4375,6 +4397,8 @@ impl AudioEngine {
         uri: &str,
         offset: usize,
     ) -> Result<PictureResponse, String> {
+        let command = format!("readpicture {} {offset}", Self::quote_mpd_argument(uri)?);
+        crate::source_quarantine::check_command(socket_path, &command, None)?;
         let stream = UnixStream::connect(socket_path)
             .map_err(|e| format!("Falha ao conectar para readpicture: {e}"))?;
         stream
@@ -4388,7 +4412,7 @@ impl AudioEngine {
         if !welcome.starts_with("OK MPD ") {
             return Err("Handshake inválido de readpicture".into());
         }
-        let command = format!("readpicture {} {offset}\n", Self::quote_mpd_argument(uri)?);
+        let command = format!("{command}\n");
         reader
             .get_mut()
             .write_all(command.as_bytes())
@@ -4964,7 +4988,147 @@ impl AudioEngine {
     }
 
     pub(crate) fn startup_queue_references(&self) -> Vec<TrackMetadata> {
-        self.queue.clone()
+        self.queue_preview().into_iter().map(|entry| entry.track).collect()
+    }
+
+    pub(crate) fn queue_preview(&self) -> Vec<QueuePreviewTrack> {
+        let mut playable = self.queue.iter().enumerate().peekable();
+        let mut unavailable = self.unavailable_occurrences.iter().peekable();
+        let mut preview = Vec::with_capacity(self.queue.len() + unavailable.len());
+        while playable.peek().is_some() || unavailable.peek().is_some() {
+            let entry = if unavailable.peek().is_some_and(|(position, _)| *position <= preview.len())
+                || playable.peek().is_none()
+            {
+                let (_, track) = unavailable.next().expect("unavailable occurrence");
+                QueuePreviewTrack { track: track.clone(), playback_index: None, unavailable: true }
+            } else {
+                let (index, track) = playable.next().expect("playable occurrence");
+                QueuePreviewTrack { track: track.clone(), playback_index: Some(index), unavailable: false }
+            };
+            preview.push(entry);
+        }
+        preview
+    }
+
+    pub(crate) fn unavailable_sqlite_occurrence_after(
+        &self,
+        after: Option<usize>,
+    ) -> Option<(usize, TrackMetadata)> {
+        if self.ensure_queue_structure_available().is_err() || self.cache_write_protected {
+            return None;
+        }
+        let eligible = |(_, track): &&(usize, TrackMetadata)| {
+            matches!(&track.media_locator, Some(MediaLocator::Local { uri })
+                if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri))
+        };
+        self.unavailable_occurrences.iter()
+            .filter(eligible)
+            .find(|(position, _)| after.is_none_or(|after| *position > after))
+            .or_else(|| self.unavailable_occurrences.iter().find(eligible))
+            .cloned()
+    }
+
+    pub(crate) fn reinsert_unavailable_sqlite_occurrence(
+        &mut self, position: usize, track: &TrackMetadata, uri: &str, pid: u32,
+    ) -> Result<bool, String> {
+        let socket = self.socket_path.clone();
+        self.reinsert_unavailable_sqlite_occurrence_with(
+            position, track, uri, |command| Self::send_owned_command_to_socket(&socket, pid, command),
+            Self::save_queue_cache,
+        )
+    }
+
+    fn reinsert_unavailable_sqlite_occurrence_with(
+        &mut self,
+        position: usize,
+        track: &TrackMetadata,
+        uri: &str,
+        mut send: impl FnMut(&str) -> Result<Vec<String>, String>,
+        persist: impl FnOnce(&Self) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        self.ensure_queue_structure_available()?;
+        self.ensure_startup_queue_ready()?;
+        self.ensure_queue_persisted()?;
+        if self.cache_write_protected || self.pending_queue_recovery.is_some()
+            || self.queue.iter().any(|track| !matches!(track.media_locator, Some(MediaLocator::Local { .. }) | None))
+        {
+            return Ok(false);
+        }
+        let Some(mark) = self.unavailable_occurrences.iter().position(|(at, previous)| {
+            *at == position && previous.media_locator == track.media_locator && previous.uri == track.uri
+        }) else { return Ok(false) };
+        if !matches!(&track.media_locator, Some(MediaLocator::Local { uri: locator })
+            if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(locator)
+                && is_sqlite_mpd_uri_for_locator(locator, uri))
+        {
+            return Err("QUEUE_RETURN_INVALID_LOCATOR".into());
+        }
+        let index = position.checked_sub(mark).filter(|index| *index <= self.queue.len())
+            .ok_or("QUEUE_RETURN_INVALID_POSITION")?;
+        let (before, original) = Self::queue_insert_snapshot(&mut send)?;
+        if before.state != PlaybackState::Stopped { return Ok(false); }
+        if original.len() != self.queue.len() || !self.queue.iter().zip(&original)
+            .all(|(track, entry)| queue_entry_matches_track(entry, track))
+        {
+            self.mark_queue_uncertain();
+            return Err("PLAYBACK_QUEUE_UNCERTAIN".into());
+        }
+        let (path, _) = expected_mpd_range(uri)?;
+        let command = format!("addid {} {index}", Self::quote_mpd_argument(&path)?);
+        let apply = (|| {
+            let id = Self::parse_added_id(&send(&command)?)?;
+            if original.iter().any(|entry| entry.id == id) {
+                return Err("PLAYBACK_QUEUE_UNCERTAIN".into());
+            }
+            if let Some(command) = parse_cue_range_uri(uri).and_then(|cue| cue_range_command(id, &cue)) {
+                send(&command)?;
+            }
+            let mut expected = original.clone();
+            expected.insert(index, expected_queue_entry(uri, id, index)?);
+            for (index, entry) in expected.iter_mut().enumerate() { entry.pos = index; }
+            let (after, actual) = Self::queue_insert_snapshot(&mut send)?;
+            if after.state != PlaybackState::Stopped || !queue_entries_match(&actual, &expected) {
+                return Err("PLAYBACK_QUEUE_UNCERTAIN".into());
+            }
+            // Retain the original selected occurrence, including duplicates.
+            let selected_id = |status: &MpdQueueStatus, entries: &[MpdQueueEntry]| {
+                status.current_index.and_then(|index| entries.get(index)).map(|entry| entry.id)
+            };
+            if selected_id(&before, &original) != selected_id(&after, &actual) {
+                return Err("PLAYBACK_QUEUE_UNCERTAIN".into());
+            }
+            Ok::<(), String>(())
+        })();
+        if apply.is_err() {
+            self.mark_queue_uncertain();
+            return Err("PLAYBACK_QUEUE_UNCERTAIN".into());
+        }
+        let (_, mut restored) = self.unavailable_occurrences.remove(mark);
+        restored.uri = uri.to_owned();
+        self.queue.insert(index, restored);
+        if let Some(cursor) = &mut self.restored_resume {
+            if index <= cursor.queue_index { cursor.queue_index += 1; }
+        }
+        self.cache_persistence_pending = true;
+        persist(self).map_err(|_| "PLAYBACK_PERSISTENCE_FAILED".to_owned())?;
+        self.cache_persistence_pending = false;
+        Ok(true)
+    }
+
+    pub(crate) fn persist_unavailable_queue_occurrences(&self) -> Result<(), String> {
+        if self.unavailable_occurrences.is_empty() {
+            return Ok(());
+        }
+        self.save_queue_cache()
+    }
+
+    pub(crate) fn startup_queue_status(&self) -> &'static str {
+        match self.startup_restore {
+            StartupQueueRestore::Ready if !self.unavailable_occurrences.is_empty() => "partial",
+            StartupQueueRestore::Ready => "ready",
+            StartupQueueRestore::Pending | StartupQueueRestore::Indeterminate { .. } => "restoring",
+            _ => "failed",
+        }
     }
 
     pub(crate) fn retry_startup_queue_restore(&mut self) {
@@ -5014,6 +5178,7 @@ impl AudioEngine {
     /// Startup-only queue restore with bounded MPD I/O and explicit handling
     /// of uncertain mutations. Failed attempts stay Pending/Indeterminate so
     /// the UI does not announce a recoverable startup delay as a final error.
+    #[cfg(test)]
     pub(crate) fn restore_startup_queue_references_with_recovery(
         &mut self,
         captured: &[TrackMetadata],
@@ -5023,14 +5188,72 @@ impl AudioEngine {
         total_deadline: Instant,
         allow_mutation: bool,
     ) -> Result<(), StartupQueueRestoreFailure> {
+        let kept: Vec<usize> = (0..captured.len()).collect();
+        self.restore_startup_queue_subset_with_recovery(
+            captured, &kept, rebound, playback_uris, pid, total_deadline, allow_mutation,
+        )
+    }
+
+    /// Like the full-queue restore, but `kept` lists the indexes of `captured`
+    /// (strictly increasing) that resolved; `rebound` and `playback_uris`
+    /// describe exactly those items. Items left out were individually
+    /// unavailable and remain visible outside the MPD queue. The playback
+    /// cursor follows its item, or is cleared if the item cannot play.
+    pub(crate) fn restore_startup_queue_subset_with_recovery(
+        &mut self,
+        captured: &[TrackMetadata],
+        kept: &[usize],
+        rebound: Vec<TrackMetadata>,
+        playback_uris: &[String],
+        pid: u32,
+        total_deadline: Instant,
+        allow_mutation: bool,
+    ) -> Result<(), StartupQueueRestoreFailure> {
+        let socket = self.socket_path.clone();
+        self.restore_startup_queue_subset_with_io(
+            captured, kept, rebound, playback_uris, pid, allow_mutation,
+            |command| {
+                let command = command.trim();
+                let budget = if matches!(command, "status" | "playlistinfo") {
+                    STARTUP_QUEUE_RECONCILE_COMMAND_BUDGET
+                } else {
+                    STARTUP_QUEUE_APPLY_BUDGET
+                };
+                let deadline = (Instant::now() + budget).min(total_deadline);
+                if Instant::now() >= deadline {
+                    return Err(StartupMpdCommandFailure::NotSent("STARTUP_RECOVERY_DEADLINE".into()));
+                }
+                Self::send_owned_startup_command_to_socket(&socket, pid, command, deadline)
+            },
+        )
+    }
+
+    fn restore_startup_queue_subset_with_io(
+        &mut self,
+        captured: &[TrackMetadata],
+        kept: &[usize],
+        rebound: Vec<TrackMetadata>,
+        playback_uris: &[String],
+        pid: u32,
+        allow_mutation: bool,
+        send: impl FnMut(&str) -> Result<Vec<String>, StartupMpdCommandFailure>,
+    ) -> Result<(), StartupQueueRestoreFailure> {
         if !self.startup_queue_pending() {
             return Ok(());
         }
-        let matches = self.queue.len() == captured.len() && captured.len() == rebound.len()
+        let kept_is_valid = kept.len() == rebound.len()
+            && kept.windows(2).all(|pair| pair[0] < pair[1])
+            && kept.last().is_none_or(|last| *last < captured.len());
+        let kept_captured: Vec<&TrackMetadata> = if kept_is_valid {
+            kept.iter().map(|index| &captured[*index]).collect()
+        } else {
+            Vec::new()
+        };
+        let matches = kept_is_valid && self.queue.len() == captured.len()
             && self.queue.iter().zip(captured).all(|(current, before)| {
                 current.media_locator == before.media_locator && current.uri == before.uri
             })
-            && captured.iter().zip(&rebound).all(|(before, after)| match &before.media_locator {
+            && kept_captured.iter().copied().zip(&rebound).all(|(before, after)| match &before.media_locator {
                 Some(locator @ MediaLocator::Navidrome { .. }) => crate::navidrome::storage_locator(locator)
                     .is_some_and(|saved| after.media_locator.as_ref().and_then(crate::navidrome::storage_locator) == Some(saved)),
                 Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri) =>
@@ -5058,27 +5281,27 @@ impl AudioEngine {
             }
         }
 
-        let socket = self.socket_path.clone();
-        let result = self.restore_startup_queue_with_recovery_io(
-            playback_uris,
-            may_mutate,
-            |command| {
-                let command = command.trim();
-                let budget = if matches!(command, "status" | "playlistinfo") {
-                    STARTUP_QUEUE_RECONCILE_COMMAND_BUDGET
-                } else {
-                    STARTUP_QUEUE_APPLY_BUDGET
-                };
-                let deadline = (Instant::now() + budget).min(total_deadline);
-                if Instant::now() >= deadline {
-                    return Err(StartupMpdCommandFailure::NotSent("STARTUP_RECOVERY_DEADLINE".into()));
-                }
-                Self::send_owned_startup_command_to_socket(&socket, pid, command, deadline)
-            },
-        );
+        // The apply step pairs each URI with a logical queue entry, so it must
+        // see the reduced queue; the full one is put back unless it succeeds.
+        let full_queue = (kept.len() != captured.len())
+            .then(|| std::mem::replace(&mut self.queue, rebound.clone()));
+        let result = self.restore_startup_queue_with_recovery_io(playback_uris, may_mutate, send);
 
         match result {
             Ok(()) => {
+                if kept.len() != captured.len() {
+                    self.restored_resume = self.restored_resume.and_then(|resume| {
+                        kept.iter().position(|index| *index == resume.queue_index)
+                            .map(|queue_index| PlaybackResumeSnapshot { queue_index, ..resume })
+                    });
+                }
+                self.unavailable_occurrences = captured.iter().enumerate()
+                    .filter(|(position, _)| kept.binary_search(position).is_err())
+                    .map(|(position, track)| (position, track.clone()))
+                    .collect();
+                for (position, _) in &self.unavailable_occurrences {
+                    eprintln!("[Audio] startup_queue_item_unavailable position={}", position + 1);
+                }
                 self.queue = rebound;
                 self.prune_queue_media_resources();
                 self.queue_coherent = true;
@@ -5086,6 +5309,7 @@ impl AudioEngine {
                 Ok(())
             }
             Err(failure) => {
+                if let Some(full_queue) = full_queue { self.queue = full_queue; }
                 if failure.disposition == StartupQueueRetryDisposition::ReconcileOnly {
                     self.startup_restore = StartupQueueRestore::Indeterminate { pid };
                 }
@@ -5472,20 +5696,36 @@ impl AudioEngine {
         Ok(restored)
     }
 
-    fn restore_route_save_queue(&mut self,resolved:&ResolvedDeviceSwitchQueue,logical_cursor:Option<PlaybackResumeSnapshot>)->Result<DeviceSwitchRestoreOutcome,String>{
-        if resolved.playback_uris.iter().any(|uri| parse_cue_range_uri(uri).is_some()) {
-            let socket = self.socket_path.clone();
-            let mut send = |command: &str| Self::send_command_to_socket(&socket, command);
-            if let Err(error) = self.restore_queue_with_ranges_io(&resolved.playback_uris, None, false, &mut send) {
+    fn restore_route_save_queue(
+        &mut self,
+        resolved: &ResolvedDeviceSwitchQueue,
+        logical_cursor: Option<PlaybackResumeSnapshot>,
+    ) -> Result<DeviceSwitchRestoreOutcome, String> {
+        let socket = self.socket_path.clone();
+        self.restore_stopped_switch_queue_with(resolved, logical_cursor,
+            |command| Self::send_command_to_socket(&socket, command))
+    }
+
+    fn restore_stopped_switch_queue_with(
+        &mut self,
+        resolved: &ResolvedDeviceSwitchQueue,
+        logical_cursor: Option<PlaybackResumeSnapshot>,
+        mut send: impl FnMut(&str) -> Result<Vec<String>, String>,
+    ) -> Result<DeviceSwitchRestoreOutcome, String> {
+        let uris = &resolved.playback_uris;
+        if uris.iter().any(|uri| parse_cue_range_uri(uri).is_some()) {
+            if let Err(error) = self.restore_queue_with_ranges_io(uris, None, false, &mut send) {
                 if error == "PLAYBACK_QUEUE_UNCERTAIN" { self.mark_queue_uncertain(); }
                 return Err(error);
             }
-            self.restored_resume=logical_cursor;
-            return Ok(DeviceSwitchRestoreOutcome::Complete);
+        } else {
+            let command = self.device_switch_queue_restore_commands(None, uris)?;
+            if send(&command).is_err() {
+                self.mark_queue_uncertain();
+                return Err("PLAYBACK_QUEUE_UNCERTAIN".into());
+            }
         }
-        let command=self.device_switch_queue_restore_commands(None,&resolved.playback_uris)?;
-        if Self::send_command_to_socket(&self.socket_path,&command).is_err(){self.mark_queue_uncertain();return Err("PLAYBACK_QUEUE_UNCERTAIN".into());}
-        self.restored_resume=logical_cursor;
+        self.restored_resume = logical_cursor;
         Ok(DeviceSwitchRestoreOutcome::Complete)
     }
 
@@ -5716,6 +5956,7 @@ impl AudioEngine {
             if crate::direct_playback::is_admission_refusal(&error) { return Err(error); }
             self.mark_queue_uncertain(); return Err("PLAYBACK_QUEUE_UNCERTAIN".into());
         }
+        self.unavailable_occurrences.clear();
         self.queue = vec![track]; self.prune_queue_media_resources(); self.restored_resume = None;
         self.startup_restore = StartupQueueRestore::Ready; self.queue_coherent = true;
         self.cache_persistence_pending = true;
@@ -5944,6 +6185,9 @@ impl AudioEngine {
     }
 
     fn queue_edit_guard(&self) -> Result<(), String> {
+        if !self.unavailable_occurrences.is_empty() {
+            return Err("QUEUE_EDIT_UNAVAILABLE".into());
+        }
         self.ensure_queue_structure_available()?; self.ensure_startup_queue_ready()?; self.ensure_queue_persisted()?;
         if self.queue.iter().any(|track| matches!(track.media_locator, Some(MediaLocator::Upnp { .. } | MediaLocator::Radio { .. }))) { return Err("QUEUE_INSERT_UPNP_ACTIVE".into()); }
         Ok(())
@@ -6280,6 +6524,7 @@ impl AudioEngine {
         command: &str,
         deadline: Instant,
     ) -> Result<Vec<String>, String> {
+        crate::source_quarantine::check_command(socket, command, Some(deadline))?;
         if crate::initial_plex_playback::command_peer(socket)?.is_some_and(|expected| expected != pid) {
             return Err("PLAYBACK_SUPERSEDED".into());
         }
@@ -6767,13 +7012,16 @@ impl AudioEngine {
             self.mark_queue_uncertain();
             return Err("PLAYBACK_QUEUE_UNCERTAIN".into());
         }
+        self.unavailable_occurrences.clear();
         self.queue = tracks;
         self.prune_queue_media_resources();
         self.restored_resume = None;
         self.startup_restore = StartupQueueRestore::Ready;
         self.queue_coherent = true;
         self.cache_persistence_pending = true;
-        persist(self).map_err(|_| "PLAYBACK_PERSISTENCE_FAILED".to_string())?;
+        if !self.cache_write_protected {
+            persist(self).map_err(|_| "PLAYBACK_PERSISTENCE_FAILED".to_string())?;
+        }
         self.cache_persistence_pending = false;
         Ok(())
     }
@@ -6906,13 +7154,16 @@ impl AudioEngine {
         let expected = staged.iter().enumerate().map(|(pos, (id, uri))| expected_queue_entry(uri, *id, pos)).collect::<Result<Vec<_>, _>>()?;
         if !queue_entries_match(&final_entries, &expected) { self.mark_queue_uncertain(); return Err("PLAYBACK_QUEUE_UNCERTAIN".into()); }
         if send(&format!("play {start_index}")).is_err() { self.mark_queue_uncertain(); return Err("PLAYBACK_QUEUE_UNCERTAIN".into()); }
+        self.unavailable_occurrences.clear();
         self.queue = tracks;
         self.prune_queue_media_resources();
         self.restored_resume = None;
         self.startup_restore = StartupQueueRestore::Ready;
         self.queue_coherent = true;
         self.cache_persistence_pending = true;
-        persist(self).map_err(|_| "PLAYBACK_PERSISTENCE_FAILED".to_string())?;
+        if !self.cache_write_protected {
+            persist(self).map_err(|_| "PLAYBACK_PERSISTENCE_FAILED".to_string())?;
+        }
         self.cache_persistence_pending = false;
         Ok(())
     }
@@ -6994,6 +7245,7 @@ impl AudioEngine {
 
     pub fn play_uris(&mut self, uris: Vec<String>, start_index: usize) -> Result<(), String> {
         self.ensure_queue_structure_available()?;
+        for uri in &uris { crate::source_quarantine::check_uri(&self.socket_path, uri)?; }
         if uris.iter().any(|uri| Self::contains_plex_token(uri)) {
             return Err(
                 "URLs Plex autenticadas não são aceitas como identidade persistente da faixa."
@@ -7711,7 +7963,8 @@ impl AudioEngine {
     // Catalog backup validation compares that exact projection, not a claim
     // that the live remote stream can be reconstructed after process restart.
     pub(crate) fn durable_queue_tracks(&self) -> Vec<TrackMetadata> {
-        self.queue.iter().filter_map(|track| {
+        self.queue_preview().into_iter().filter_map(|item| {
+            let track = &item.track;
             let entry = Self::durable_queue_entry(track)?;
             let mut saved = track.clone();
             if matches!(track.media_locator, Some(MediaLocator::Navidrome { .. })) {
@@ -7799,6 +8052,7 @@ impl AudioEngine {
             self.mark_queue_uncertain();
             return Err("PLAYBACK_QUEUE_UNCERTAIN".into());
         }
+        self.unavailable_occurrences.clear();
         self.queue.clear();
         self.prune_queue_media_resources();
         self.restored_resume = None;
@@ -8064,13 +8318,16 @@ impl AudioEngine {
         {
             return false;
         }
+        self.unavailable_occurrences.clear();
         self.queue = candidate.tracks;
         self.prune_queue_media_resources();
         self.restored_resume = None;
         self.startup_restore = StartupQueueRestore::Ready;
         self.queue_coherent = true;
         self.cache_persistence_pending = true;
-        if persist(self).is_ok() { self.cache_persistence_pending = false; }
+        if self.cache_write_protected || persist(self).is_ok() {
+            self.cache_persistence_pending = false;
+        }
         true
     }
 
@@ -11445,6 +11702,8 @@ mod tests {
             socket_path: String::new(),
             music_dir: String::new(),
             queue: Vec::new(),
+            unavailable_occurrences: Vec::new(),
+            cache_write_protected: false,
             queue_media_resources: Vec::new(),
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
@@ -11706,6 +11965,8 @@ mod tests {
                 socket_path: path,
                 music_dir: String::new(),
                 queue: Vec::new(),
+                unavailable_occurrences: Vec::new(),
+            cache_write_protected: false,
                 queue_media_resources: Vec::new(),
                 restored_resume: None,
                 startup_restore: StartupQueueRestore::Ready,
@@ -11725,6 +11986,8 @@ mod tests {
             socket_path: path,
             music_dir: String::new(),
             queue: Vec::new(),
+            unavailable_occurrences: Vec::new(),
+            cache_write_protected: false,
             queue_media_resources: Vec::new(),
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
@@ -12847,6 +13110,8 @@ mod tests {
                 uri: uri.to_string(),
                 duration: Some(120.0),
             }],
+            unavailable_occurrences: Vec::new(),
+            cache_write_protected: false,
             queue_media_resources: Vec::new(),
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
@@ -15586,6 +15851,176 @@ mod tests {
         assert_eq!(batch_count, 1);
     }
 
+    fn restore_subset(engine: &mut AudioEngine, kept: &[usize], uris: &[String], batch_uris: &[String]) -> Result<(), StartupQueueRestoreFailure> {
+        let mut script = startup_queue_empty_observation();
+        if !batch_uris.is_empty() {
+            let full = engine.queue.clone();
+            engine.queue = kept.iter().map(|index| full[*index].clone()).collect();
+            let batch = engine.device_switch_queue_restore_commands(None, batch_uris).unwrap();
+            engine.queue = full;
+            script.push((batch, Some("OK\n".into())));
+            script.extend(startup_queue_observation(batch_uris));
+        }
+        let (socket, server) = fake_mpd_script(script);
+        engine.socket_path = socket;
+        let captured = engine.queue.clone();
+        let rebound: Vec<_> = kept.iter().map(|index| captured[*index].clone()).collect();
+        let result = engine.restore_startup_queue_subset_with_recovery(
+            &captured, kept, rebound, uris, std::process::id(),
+            Instant::now() + Duration::from_secs(3), true,
+        );
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn startup_restore_drops_an_unavailable_item_and_moves_the_resume_cursor() {
+        let (mut engine, uris, _) = startup_queue_fixture(4);
+        engine.restored_resume = Some(PlaybackResumeSnapshot { queue_index: 2, elapsed: 12.5, state: PlaybackState::Paused });
+        let kept = [0, 2, 3];
+        let kept_uris: Vec<String> = kept.iter().map(|i| uris[*i].clone()).collect();
+        restore_subset(&mut engine, &kept, &kept_uris, &kept_uris).unwrap();
+        assert_eq!(engine.startup_restore, StartupQueueRestore::Ready);
+        assert_eq!(engine.queue.iter().map(|t| t.uri.clone()).collect::<Vec<_>>(), kept_uris);
+        assert_eq!(engine.restored_resume,
+            Some(PlaybackResumeSnapshot { queue_index: 1, elapsed: 12.5, state: PlaybackState::Paused }));
+    }
+
+    #[test]
+    fn verified_item_returns_to_its_position_without_starting_the_stopped_queue() {
+        let mut engine = engine_with_track("kept.wav");
+        let missing = sqlite_queue_track(7, b"return.wav", "/synthetic/return.wav");
+        engine.unavailable_occurrences = vec![(0, missing.clone())];
+        engine.restored_resume = Some(PlaybackResumeSnapshot {
+            queue_index: 0, elapsed: 4.0, state: PlaybackState::Paused,
+        });
+        let before = qi_status(8, 1, "stop", Some(0), 0.0);
+        let after = qi_status(9, 2, "stop", Some(1), 0.0);
+        let uri = "/synthetic/return.wav";
+        let mut script = qi_script(before, qi_entries(&[("kept.wav", 11)]),
+            Ok(vec!["Id: 17".into()]), after, qi_entries(&[(uri, 17), ("kept.wav", 11)]));
+        let mut commands = Vec::new();
+        let result = engine.reinsert_unavailable_sqlite_occurrence_with(0, &missing, uri, |command| {
+            commands.push(command.to_owned());
+            script.pop_front().expect("scripted MPD response")
+        }, |engine| {
+            assert!(engine.queue_preview().iter().all(|entry| !entry.unavailable));
+            Ok(())
+        });
+        assert_eq!(result, Ok(true));
+        assert!(script.is_empty());
+        assert_eq!(commands, ["status", "playlistinfo", "status",
+            "addid \"/synthetic/return.wav\" 0", "status", "playlistinfo", "status"]);
+        assert_eq!(engine.restored_resume.unwrap().queue_index, 1);
+        assert_eq!(engine.queue[1].uri, "kept.wav");
+    }
+
+    #[test]
+    fn verified_item_stays_marked_while_mpd_is_playing_or_the_occurrence_has_changed() {
+        let mut engine = engine_with_track("kept.wav");
+        let missing = sqlite_queue_track(7, b"return.wav", "/synthetic/return.wav");
+        engine.unavailable_occurrences = vec![(1, missing.clone())];
+        let result = engine.reinsert_unavailable_sqlite_occurrence_with(
+            1, &missing, "/synthetic/return.wav", |command| match command {
+                "status" => Ok(qi_status(8, 1, "play", Some(0), 4.0)),
+                "playlistinfo" => Ok(qi_entries(&[("kept.wav", 11)])),
+                other => panic!("no mutation allowed: {other}"),
+            }, |_| panic!("must not persist a change"),
+        );
+        assert_eq!(result, Ok(false));
+        assert!(engine.queue_preview()[1].unavailable);
+        assert_eq!(engine.reinsert_unavailable_sqlite_occurrence_with(
+            0, &missing, "/synthetic/return.wav", |_| panic!("stale attempt"),
+            |_| panic!("must not persist a change"),
+        ), Ok(false));
+    }
+
+    #[test]
+    fn startup_restore_keeps_unavailable_occurrences_in_the_logical_queue() {
+        let (mut engine, uris, _) = startup_queue_fixture(3);
+        let full_queue = engine.startup_queue_references();
+        let kept = [0, 2];
+        let playable = vec![uris[0].clone(), uris[2].clone()];
+
+        let rebound = kept.iter().map(|index| full_queue[*index].clone()).collect();
+        let mut expected = startup_queue_empty_observation();
+        let active = std::mem::replace(&mut engine.queue, kept.iter().map(|index| full_queue[*index].clone()).collect());
+        let batch = engine.device_switch_queue_restore_commands(None, &playable).unwrap();
+        engine.queue = active;
+        expected.push((batch, Some("OK\n".into())));
+        expected.extend(startup_queue_observation(&playable));
+        let mut replies = expected.into_iter();
+        engine.restore_startup_queue_subset_with_io(
+            &full_queue, &kept, rebound, &playable, std::process::id(), true,
+            |command| {
+                let (expected, reply) = replies.next().expect("unexpected MPD command");
+                assert_eq!(command, expected);
+                Ok(reply.unwrap().lines().filter(|line| *line != "OK").map(str::to_owned).collect())
+            },
+        ).unwrap();
+
+        let preview = engine.queue_preview();
+        assert_eq!(preview.iter().map(|entry| (entry.unavailable, entry.playback_index)).collect::<Vec<_>>(),
+            vec![(false, Some(0)), (true, None), (false, Some(1))]);
+        assert_eq!(engine.startup_queue_references(), full_queue);
+        assert_eq!(engine.queue.len(), 2, "MPD must only receive the playable subset");
+    }
+
+    #[test]
+    fn startup_restore_clears_the_resume_cursor_when_its_item_was_dropped() {
+        let (mut engine, uris, _) = startup_queue_fixture(3);
+        let kept = [0, 1];
+        let kept_uris: Vec<String> = kept.iter().map(|i| uris[*i].clone()).collect();
+        restore_subset(&mut engine, &kept, &kept_uris, &kept_uris).unwrap();
+        assert_eq!(engine.startup_restore, StartupQueueRestore::Ready);
+        assert_eq!(engine.queue.len(), 2);
+        assert_eq!(engine.restored_resume, None);
+    }
+
+    #[test]
+    fn startup_restore_with_every_item_unavailable_leaves_an_empty_ready_queue() {
+        let (mut engine, _, _) = startup_queue_fixture(3);
+        restore_subset(&mut engine, &[], &[], &[]).unwrap();
+        assert_eq!(engine.startup_restore, StartupQueueRestore::Ready);
+        assert!(engine.queue.is_empty());
+        assert_eq!(engine.restored_resume, None);
+    }
+
+    #[test]
+    fn a_failed_subset_restore_keeps_the_full_logical_queue_and_resume() {
+        let (mut engine, uris, _) = startup_queue_fixture(3);
+        engine.socket_path = format!("/tmp/sonante-no-such-mpd-{}.sock", std::process::id());
+        let captured = engine.queue.clone();
+        let resume = engine.restored_resume;
+        let kept = [0usize, 2];
+        let rebound: Vec<_> = kept.iter().map(|i| captured[*i].clone()).collect();
+        let kept_uris: Vec<String> = kept.iter().map(|i| uris[*i].clone()).collect();
+        let failure = engine.restore_startup_queue_subset_with_recovery(
+            &captured, &kept, rebound, &kept_uris, std::process::id(),
+            Instant::now() + Duration::from_secs(1), true,
+        ).unwrap_err();
+        assert_ne!(failure.disposition, StartupQueueRetryDisposition::Fatal);
+        assert_eq!(engine.queue, captured);
+        assert_eq!(engine.restored_resume, resume);
+        assert_ne!(engine.startup_restore, StartupQueueRestore::Ready);
+    }
+
+    #[test]
+    fn startup_restore_refuses_a_kept_list_that_does_not_describe_the_queue() {
+        let (mut engine, uris, _) = startup_queue_fixture(3);
+        let captured = engine.queue.clone();
+        for kept in [vec![1usize, 0], vec![0, 0], vec![0, 3]] {
+            let rebound: Vec<_> = kept.iter().map(|i| captured[(*i).min(2)].clone()).collect();
+            let kept_uris: Vec<String> = kept.iter().map(|i| uris[(*i).min(2)].clone()).collect();
+            let failure = engine.restore_startup_queue_subset_with_recovery(
+                &captured, &kept, rebound, &kept_uris, std::process::id(),
+                Instant::now() + Duration::from_secs(1), true,
+            ).unwrap_err();
+            assert_eq!(failure.cause, "STARTUP_QUEUE_CONTEXT_CHANGED");
+            assert_eq!(failure.disposition, StartupQueueRetryDisposition::Fatal);
+        }
+    }
+
     #[test]
     fn startup_restore_waits_for_stopped_queue_and_preserves_saved_resume() {
         let (mut engine, uris, batch) = startup_queue_fixture(2);
@@ -15777,6 +16212,7 @@ mod tests {
         let playlist = crate::playlists::Playlist {
             id: "playlist".into(), name: "Playlist".into(), created_at: 1, updated_at: 1,
             items: locators.iter().enumerate().map(|(index, locator)| crate::playlists::PlaylistItem {
+                local_proof: None,
                 id: index.to_string(), media_locator: locator.clone(),
                 metadata: crate::playlists::PlaylistItemMetadata {
                     title: format!("Track {index}"), artist: "Artist".into(),
@@ -17014,6 +17450,8 @@ mod tests {
             socket_path: String::new(),
             music_dir: String::new(),
             queue: vec![track],
+            unavailable_occurrences: Vec::new(),
+            cache_write_protected: false,
             queue_media_resources: Vec::new(),
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
@@ -17065,6 +17503,8 @@ mod tests {
             socket_path: String::new(),
             music_dir: String::new(),
             queue: vec![track],
+            unavailable_occurrences: Vec::new(),
+            cache_write_protected: false,
             queue_media_resources: Vec::new(),
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
@@ -17107,6 +17547,8 @@ mod tests {
             socket_path: String::new(),
             music_dir: String::new(),
             queue: vec![track],
+            unavailable_occurrences: Vec::new(),
+            cache_write_protected: false,
             queue_media_resources: Vec::new(),
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
@@ -17174,6 +17616,57 @@ mod tests {
         );
         assert!(!json.contains("X-Plex-Token"));
         assert!(!json.contains("SECRET"));
+    }
+
+    #[test]
+    fn legacy_eq_restore_never_sends_transport_before_explicit_play() {
+        let mut engine = engine_with_track("fixture.wav");
+        engine.queue.push(engine.queue[0].clone());
+        let resolved = engine.capture_device_switch_queue().unwrap()
+            .bind_resolved_uris(vec!["fixture.wav".into(); 2]).unwrap();
+        let saved = Some(DeviceSwitchSnapshot {
+            queue_index: 1, elapsed: 17.0, state: PlaybackState::Playing, selected_track: true,
+        });
+        let mut commands = Vec::new();
+        engine.restore_eq_switch_with(saved, &resolved, |command| {
+            commands.extend(command.lines().map(str::to_owned));
+            Ok(Vec::new())
+        }).unwrap();
+        assert_eq!(commands, [
+            "command_list_begin", "clear", "add \"fixture.wav\"", "add \"fixture.wav\"", "command_list_end",
+        ]);
+        assert_eq!(engine.restored_resume, Some(PlaybackResumeSnapshot {
+            queue_index: 1, elapsed: 17.0, state: PlaybackState::Paused,
+        }));
+    }
+
+    #[test]
+    fn legacy_eq_restore_stages_cue_ranges_without_transport() {
+        let path = "/synthetic/image.wav";
+        let cue = format!("sonante-cue-range://{}/501/1002",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(path));
+        let mut engine = engine_with_track(&cue);
+        let resolved = engine.capture_device_switch_queue().unwrap()
+            .bind_resolved_uris(vec![cue]).unwrap();
+        let mut added = false;
+        let mut range_set = false;
+        let saved = Some(DeviceSwitchSnapshot {
+            queue_index: 0, elapsed: 2.5, state: PlaybackState::Paused, selected_track: true,
+        });
+        engine.restore_eq_switch_with(saved, &resolved, |command| match command {
+            "status" => Ok(qi_status(if added { 2 } else { 1 }, usize::from(added), "stop", None, 0.0)),
+            "playlistinfo" if added && range_set => Ok([
+                format!("file: {path}"), "Range: 6.68-13.36".into(), "Pos: 0".into(), "Id: 31".into(),
+            ].into()),
+            "playlistinfo" | "stop" => Ok(Vec::new()),
+            "addid \"/synthetic/image.wav\" 0" => { added = true; Ok(vec!["Id: 31".into()]) }
+            value if value.starts_with("rangeid 31 ") => { range_set = true; Ok(Vec::new()) }
+            value => panic!("unexpected MPD command: {value}"),
+        }).unwrap();
+        assert!(range_set);
+        assert_eq!(engine.restored_resume, Some(PlaybackResumeSnapshot {
+            queue_index: 0, elapsed: 2.5, state: PlaybackState::Paused,
+        }));
     }
 
     #[test]
@@ -18052,6 +18545,8 @@ mod tests {
             socket_path: String::new(),
             music_dir: String::new(),
             queue: vec![plex_track()],
+            unavailable_occurrences: Vec::new(),
+            cache_write_protected: false,
             queue_media_resources: Vec::new(),
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
@@ -18356,6 +18851,8 @@ mod tests {
             socket_path: "/socket/que/não/existe".to_string(),
             music_dir: String::new(),
             queue: Vec::new(),
+            unavailable_occurrences: Vec::new(),
+            cache_write_protected: false,
             queue_media_resources: Vec::new(),
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,

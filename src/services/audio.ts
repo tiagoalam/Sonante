@@ -104,6 +104,11 @@ function decodeLocalSourceAvailability(value: unknown): LocalSourceAvailabilityO
   return { admission: "not_product_admission", sources, observed_conflict: value.observed_conflict };
 }
 
+export type QueuePreviewTrack = TrackMetadata & {
+  playback_index?: number;
+  unavailable?: boolean;
+};
+
 export const audioService = {
   getStatus: (): Promise<PlaybackStatus> => invoke<PlaybackStatus>("get_playback_status"),
   getCurrentLocalLyrics: (media: CurrentMedia): Promise<LocalLyricsLookup> =>
@@ -156,7 +161,7 @@ export const audioService = {
       return invoke<number>("enqueue_tracks", { tracks, placement, intent: token });
     });
   },
-  getQueue: (): Promise<TrackMetadata[]> => invoke<TrackMetadata[]>("get_queue"),
+  getQueue: (): Promise<QueuePreviewTrack[]> => invoke<TrackMetadata[]>("get_queue"),
   playQueueIndex: async (index: number, intent: PlaybackIntent = beginPlaybackIntent()): Promise<void> => requestedPlayback<void>("play_queue_index", { index },intent),
   clearQueue: async (intent: PlaybackIntent = beginPlaybackIntent()): Promise<void> => {
     const token = await playbackIntentToken(intent);
@@ -200,8 +205,8 @@ export const audioService = {
     );
     return isSqliteCatalogEnabled() ? read() : runLocalSourceRead(read);
   },
-  getLocalAlbumTracks: (albumId: string): Promise<LocalAlbumDiscTracks[]> =>
-    invoke<LocalAlbumDiscTracks[]>(isSqliteCatalogEnabled() ? "sqlite_library_local_album_tracks" : "get_local_album_tracks", { albumId }),
+  getLocalAlbumTracks: (albumId: string, favoriteProof?: string): Promise<LocalAlbumDiscTracks[]> =>
+    invoke<LocalAlbumDiscTracks[]>(isSqliteCatalogEnabled() ? "sqlite_library_local_album_tracks" : "get_local_album_tracks", { albumId, ...(favoriteProof ? { favoriteProof } : {}) }),
   resolveLocalLibraryPath: (path: string): Promise<string> =>
     invoke<string>("resolve_local_library_path", { path }),
   pickDirectory: (): Promise<string | null> => invoke<string | null>("pick_directory"),

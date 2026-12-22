@@ -156,7 +156,8 @@ export type MpdUnavailableReason =
   | "process_exited"
   | "socket_unavailable"
   | "protocol_unavailable"
-  | "startup_failed";
+  | "startup_failed"
+  | "waiting_for_source";
 
 export type MpdHealth =
   | { state: "starting" }
@@ -166,6 +167,7 @@ export type MpdHealth =
 
 export interface MpdStatusSnapshot {
   startup_playback?: "ready" | "restoring" | "recovery_required";
+  startup_queue?: "ready" | "restoring" | "partial" | "failed";
   queue_cache_notice?: "preserved";
   manual_check_playback?: boolean;
   manual_check_artwork?: boolean;

@@ -175,6 +175,7 @@ pub struct MpdSupervisor {
     // Some(None) proves it was started without the EQ FIFO.
     owned_process_eq_pipe: Option<Option<PathBuf>>,
     output_only_restart: bool,
+    partial_library: Option<PartialMpdLibrary>,
     startup_early_exit: bool,
     startup_cleanup_confirmed: bool,
     start_trace: crate::engine_start_diagnostics::StartTrace,
@@ -184,6 +185,14 @@ pub struct MpdSupervisor {
     route_generation: u64,
     route_operation: crate::audio_route::RouteOperationState,
     applied_audio_route: Option<crate::audio_route::AudioRoute>,
+}
+
+// Its private database must never replace the original managed MPD database.
+struct PartialMpdLibrary {
+    root: tempfile::TempDir,
+    music_dir: PathBuf,
+    has_confirmed_sources: bool,
+    _quarantine: crate::source_quarantine::Registration,
 }
 
 #[derive(Clone, Debug)]
@@ -222,6 +231,8 @@ pub enum MpdUnavailableReason {
     SocketUnavailable,
     ProtocolUnavailable,
     StartupFailed,
+    /// A configured root did not answer in time; a background retry is pending.
+    WaitingForSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,6 +324,7 @@ impl MpdSupervisor {
             requested_shared_eq_pipe: None,
             owned_process_eq_pipe: None,
             output_only_restart: false,
+            partial_library: None,
             startup_early_exit: false,
             startup_cleanup_confirmed: false,
             start_trace: crate::engine_start_diagnostics::StartTrace::new(),
@@ -348,6 +360,7 @@ impl MpdSupervisor {
             requested_shared_eq_pipe: None,
             owned_process_eq_pipe: None,
             output_only_restart: false,
+            partial_library: None,
             startup_early_exit: false,
             startup_cleanup_confirmed: false,
             start_trace: crate::engine_start_diagnostics::StartTrace::new(),
@@ -781,13 +794,15 @@ impl MpdSupervisor {
         if self.null_output_test_mode && self.requested_eq_pipe().is_some() {
             return Err("NULL_OUTPUT_TEST_EQ_DISABLED".into());
         }
-        let library_sync = if self.null_output_test_mode {
+        if let Some(admission) = existing { admission.validate(cfg)?; }
+        let library_sync = if let Some(partial) = &self.partial_library {
+            LibrarySyncResult { library_dir: partial.music_dir.clone(), changed: false }
+        } else if self.null_output_test_mode {
             // Never mirror configured Local roots in the disposable test
             // profile; the SQLite queue supplies absolute file URIs directly.
             let library_dir = Self::prepare_null_test_music_directory(&dir)?;
             LibrarySyncResult { library_dir, changed: false }
-        } else if let Some(admission)=existing {
-            admission.validate(cfg)?;
+        } else if existing.is_some() {
             LibrarySyncResult { library_dir: Self::library_dir(), changed: false }
         } else if self.output_only_restart {
             // The caller validated the existing generation before stopping.
@@ -796,9 +811,12 @@ impl MpdSupervisor {
         } else { crate::diagnostics::startup_stage("library.reconcile", Self::sync_library_symlinks(&cfg.local_folders))? };
 
         let conf_path = dir.join("mpd.conf");
-        let db_path = Self::database_path();
+        let (db_path, playlist_dir) = match &self.partial_library {
+            Some(partial) => (partial.root.path().join("mpd.db"), partial.root.path().to_path_buf()),
+            None => (Self::database_path(), dir.clone()),
+        };
         let lib_dir_value = Self::escape_config_value(&library_sync.library_dir.to_string_lossy())?;
-        let config_dir_value = Self::escape_config_value(&dir.to_string_lossy())?;
+        let playlist_dir_value = Self::escape_config_value(&playlist_dir.to_string_lossy())?;
         let database_section = Self::database_section(&db_path)?;
         let pid_path_value = Self::escape_config_value(&self.pid_path.to_string_lossy())?;
         let socket_path_value = Self::escape_config_value(&self.socket_path)?;
@@ -841,7 +859,7 @@ impl MpdSupervisor {
         let audio_buffer_size = cfg.audio_buffer_size_kb.to_string();
         let conf_content = Self::render_config(
             &lib_dir_value,
-            &config_dir_value,
+            &playlist_dir_value,
             &database_section,
             &pid_path_value,
             &socket_path_value,
@@ -902,7 +920,10 @@ impl MpdSupervisor {
         if self.null_output_test_mode { return Err("NULL_OUTPUT_TEST_EQ_DISABLED".into()); }
         if !crate::is_shared_output(cfg) { return Err("EQ_SHARED_ONLY".into()); }
         crate::managed_save_intent::check_startup(&Self::sonante_config_dir())?;
-        crate::local_media::resolve_local_sources(&Self::library_dir(), &cfg.local_folders).map_err(|_| "EQ_LIBRARY_UNAVAILABLE")?;
+        if self.partial_library.is_none() {
+            crate::local_media::resolve_local_sources(&Self::library_dir(), &cfg.local_folders)
+                .map_err(|_| "EQ_LIBRARY_UNAVAILABLE")?;
+        }
         if let Some(path) = &pipe {
             match Self::validate_eq_pipe(path) {
                 Ok(()) => crate::shared_dsp::diagnostics::event(
@@ -1208,6 +1229,45 @@ decoder {{
         if self.process.is_some() || self.output_only_restart {return Err("SOURCE_STARTUP_UNCONFIRMED".into());}
         self.start_admitted(cfg,Some(admission))
     }
+    pub(crate) fn stage_partial_library(
+        &mut self,
+        admission: &crate::InitialManagedGeneration<'_>,
+        confirmed: &std::collections::BTreeSet<String>,
+    ) -> Result<(), String> {
+        let error = crate::InitialManagedGeneration::ERROR;
+        if self.null_output_test_mode || self.process.is_some() || self.partial_library.is_some()
+            || admission.origins.iter().any(|(id, observation)|
+                confirmed.contains(id) != (*observation == crate::source_identity::ReadonlyOriginObservation::Available))
+        {
+            return Err(error.into());
+        }
+        let root = tempfile::Builder::new().prefix("mpd-partial-")
+            .tempdir_in(&admission.config_dir).map_err(|_| error)?;
+        let music_dir = root.path().join("music");
+        fs::create_dir(&music_dir).map_err(|_| error)?;
+        admission.mirror.populate_mpd_projection(&music_dir, confirmed, || {
+            admission.transactions.shutdown_requested() || admission.transactions.operations.shutdown_requested()
+        })?;
+        let ledger = admission.pins.iter().find(|(name, _, _)| *name == "local-source-identities.json")
+            .map(|(_, _, bytes)| bytes.clone()).ok_or(error)?;
+        let manifest = &admission.mirror.manifest;
+        let quarantine = crate::source_quarantine::Policy::register(
+            &self.socket_path, admission.library_dir.clone(), manifest.sources.clone(),
+            manifest.registry_id.clone().ok_or(error)?, ledger,
+            admission.origins.iter().cloned().collect(),
+        )?;
+        self.partial_library = Some(PartialMpdLibrary {
+            root, music_dir, has_confirmed_sources: !confirmed.is_empty(), _quarantine: quarantine,
+        });
+        eprintln!("[Supervisor] source_admission=partial confirmed={} quarantined={}",
+            confirmed.len(), manifest.sources.len() - confirmed.len());
+        Ok(())
+    }
+
+    pub(crate) fn uses_partial_library(&self) -> bool {
+        self.partial_library.is_some()
+    }
+
     fn start_admitted(&mut self,cfg:&AppConfig,existing:Option<&crate::InitialManagedGeneration<'_>>)->Result<LibrarySyncResult,String> {
         let requested_pipe = self.shared_eq_pipe.clone();
         self.start_admitted_with_eq_pipe(cfg, existing, requested_pipe, false)
@@ -1279,6 +1339,14 @@ decoder {{
         preserve_mute: bool,
     ) -> Result<LibrarySyncResult, String> {
         if let Some(admission)=existing {admission.validate(cfg)?;}
+        if let Some(scope) = &self.partial_library {
+            if !scope.has_confirmed_sources { return Err(crate::InitialManagedGeneration::ERROR.into()); }
+            if existing.is_none() {
+                // Recheck the already admitted origins before replacing the
+                // owned daemon. This plans the scope without sending a command.
+                crate::source_quarantine::check_command(&self.socket_path, "rescan", None)?;
+            }
+        }
         if self.null_output_test_mode && self.requested_eq_pipe().is_some() {
             return Err("NULL_OUTPUT_TEST_EQ_DISABLED".into());
         }

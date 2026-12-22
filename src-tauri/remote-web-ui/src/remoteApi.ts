@@ -77,7 +77,7 @@ export type QueuePage = {
 };
 
 export type LibrarySource = { id: string; name: string; trackCount: number | null; capabilities?: string[] };
-export type LibraryArtist = { name: string; id?: string; trackCount?: number; albumCount?: number };
+export type LibraryArtist = { name: string; id?: string; trackCount?: number; albumCount?: number | null };
 export type LibraryArtistReference = { name: string; id: string };
 export type LibraryFolder = { id: string; name: string };
 export type LibraryAlbum = {
@@ -419,7 +419,7 @@ export class RemoteApiClient {
     return { ...raw, sources: raw.sources.map(parseLibrarySource) };
   }
 
-  async getLibraryAlbums(source: string | null, offset = 0, signal?: AbortSignal, filters: { artist?: string; genre?: string; folder?: string; year?: string; sort?: "title" | "artist" | "year" } = {}): Promise<LibraryPage<LibraryAlbum>> {
+  async getLibraryAlbums(source: string | null, offset = 0, signal?: AbortSignal, filters: { artist?: string; genre?: string; folder?: string; year?: string; sort?: string } = {}): Promise<LibraryPage<LibraryAlbum>> {
     return this.getLibraryPage<LibraryAlbum>("albums", source, offset, signal, parseLibraryAlbum, filters);
   }
 
@@ -714,7 +714,7 @@ export class RemoteApiClient {
     offset: number,
     signal: AbortSignal | undefined,
     parse: (value: unknown) => T,
-    filters: { artist?: string; genre?: string; folder?: string; year?: string; sort?: "title" | "artist" | "year" } = {},
+    filters: { artist?: string; genre?: string; folder?: string; year?: string; sort?: string } = {},
   ): Promise<LibraryPage<T>> {
     if (!Number.isSafeInteger(offset) || offset < 0 || offset >= 100_000) throw new RemoteApiError("invalid");
     const params = new URLSearchParams({ offset: String(offset), limit: "36" });

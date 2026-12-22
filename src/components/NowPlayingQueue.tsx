@@ -8,7 +8,7 @@ import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } f
 import { Trash2, Search, X, LocateFixed, GripVertical } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { PlaybackStatus, QueueArtworkContext, TrackMetadata } from "../types/audio";
-import { audioService } from "../services/audio";
+import { audioService, type QueuePreviewTrack } from "../services/audio";
 import { playConfirmedQueuePosition, queueItemArtwork, QueuePreviewReader, queueItemIsCurrent, queueVisibleRange, type QueuePreviewState } from "../utils/nowPlayingPresentation";
 import { confirmedQueueIndex, formatQueueTime, queuePresentation, type QueueTime } from "../utils/queuePresentation";
 import { TrackArtwork } from "./TrackArtwork";
@@ -27,11 +27,13 @@ export const NowPlayingQueue: React.FC<{ open: boolean; available: boolean; stat
   const filterRef = useRef<HTMLInputElement>(null);
   const presentation = useMemo(() => queuePresentation(state.items), [state.items]);
   const queueUncertain = !queueCoherent || state.phase === "uncertain";
-  const queueKnown = queueAvailable && state.phase === "ready";
+  const queueKnown = queueCoherent && state.phase === "ready";
   const entries = useMemo(() => queueUncertain ? [] : presentation.filter(filter), [presentation, filter, queueUncertain]);
   const ready = queueAvailable && state.phase === "ready";
   const queueContext = useMemo(() => ({}), [presentation.identity, open, queueAvailable]);
-  const queueActions = useQueueInsertion(queueContext, open && ready);
+  const hasUnavailable = state.items.some(item => (item as QueuePreviewTrack).unavailable);
+  const canEdit = ready && !hasUnavailable;
+  const queueActions = useQueueInsertion(queueContext, open && canEdit);
   const selection = useTrackSelection(queueContext, state.items, open && ready, false);
   const queueRequest = (track: TrackMetadata, index: number) => ({ track: track.media_locator ? track : { ...track, media_locator: { kind: "local" as const, uri: track.uri || "" } },
     editOnly: track.media_locator?.kind === "navidrome",
@@ -55,7 +57,7 @@ export const NowPlayingQueue: React.FC<{ open: boolean; available: boolean; stat
     availableRef.current = queueAvailable && open;
     const reader = new QueuePreviewReader(audioService.getQueue, setState);
     readerRef.current = reader;
-    reader.setActive(open && queueAvailable);
+    reader.setActive(open && queueCoherent);
     return () => { availableRef.current = false; reader.setActive(false); readerRef.current = null; };
   }, []);
   useEffect(() => {
@@ -63,7 +65,7 @@ export const NowPlayingQueue: React.FC<{ open: boolean; available: boolean; stat
     if (!queueCoherent) {
       reader?.setActive(false);
       reader?.markUncertain();
-    } else reader?.setActive(open && queueAvailable);
+    } else reader?.setActive(open && queueCoherent);
   }, [open, queueAvailable, queueCoherent]);
   useEffect(() => {
     const node = listRef.current;
@@ -163,22 +165,23 @@ export const NowPlayingQueue: React.FC<{ open: boolean; available: boolean; stat
           const kind = item.media_locator?.kind;
           const showMenu = kind !== "upnp" && kind !== "radio"
             && (kind !== "navidrome" || (ready && !actionBusy));
-          const current = available && queueItemIsCurrent(item, index, status?.current_media ?? null);
-          return <li key={index} data-queue-index={index} onContextMenu={item.media_locator?.kind === "upnp" || item.media_locator?.kind === "radio" || item.media_locator?.kind === "navidrome" ? undefined : event => queueActions.open(event, queueRequest(item, index))} aria-current={current ? "true" : undefined} aria-posinset={displayIndex + 1} aria-setsize={entries.length}
+          const { playback_index, unavailable } = item as QueuePreviewTrack;
+          const current = available && !unavailable && queueItemIsCurrent(item, playback_index ?? index, status?.current_media ?? null);
+          return <li key={index} data-queue-index={index} onContextMenu={!canEdit || item.media_locator?.kind === "upnp" || item.media_locator?.kind === "radio" || item.media_locator?.kind === "navidrome" ? undefined : event => queueActions.open(event, queueRequest(item, index))} aria-current={current ? "true" : undefined} aria-posinset={displayIndex + 1} aria-setsize={entries.length}
             onDragOver={event => { if (drag.current?.context === queueContext) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }}
             onDrop={event => { event.preventDefault(); const owner = drag.current; drag.current = null; if (!owner || owner.context !== queueContext) return; const intent = beginPlaybackIntent(); void owner.snapshot.then(snapshot => { if (liveContext.current === owner.context && intent.current()) return edit({ kind: "move", from: owner.from, to: index }, intent, snapshot); }).catch(() => { if (availableRef.current) setActionError("failed"); }); }}
             className={`np-queue-row${selection.checked(index) ? " track-selected" : ""}${current ? " np-queue-current" : ""}`} style={{ top: displayIndex * 64 }}>
-            <button type="button" className="np-queue-drag" draggable={queueAvailable && !actionBusy && item.media_locator?.kind !== "upnp" && item.media_locator?.kind !== "radio"} disabled={!queueAvailable || actionBusy || (item.media_locator?.kind === "upnp" || item.media_locator?.kind === "radio")}
+            <button type="button" className="np-queue-drag" draggable={canEdit && !actionBusy && item.media_locator?.kind !== "upnp" && item.media_locator?.kind !== "radio"} disabled={!canEdit || actionBusy || (item.media_locator?.kind === "upnp" || item.media_locator?.kind === "radio")}
               title={t("queueEdit.drag")} aria-label={t("queueEdit.drag")}
               onDragStart={event => { const snapshot = audioService.getQueueEditSnapshot(); void snapshot.catch(() => { if (availableRef.current) setActionError("failed"); }); drag.current = { from: index, context: queueContext, snapshot }; event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", "sonante-queue"); }}
               onDragEnd={() => { drag.current = null; }} onKeyDown={event => { if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) { event.preventDefault(); const to = index + (event.key === "ArrowUp" ? -1 : 1); if (to >= 0 && to < state.items.length) void edit({ kind: "move", from: index, to }); } }}><GripVertical size={14} /></button>
             {item.media_locator?.kind !== "upnp" && item.media_locator?.kind !== "radio" && selection.checkbox(index)}
-            <button type="button" className="np-queue-track" disabled={!queueAvailable || actionBusy} onClick={event => { if (!selection.click(event, index)) void act(index); }} aria-label={t("nowPlaying.playQueueTrack", { title: item.title || t("player.noTrack") })}>
+            <button type="button" className="np-queue-track" disabled={!queueAvailable || actionBusy || unavailable} onClick={event => { if (!selection.click(event, index)) void act(index); }} aria-label={t("nowPlaying.playQueueTrack", { title: item.title || t("player.noTrack") })}>
             <span className="np-queue-number">{index + 1}</span>
             <div className="np-queue-art"><TrackArtwork track={navidromeArtwork(artwork(queueItemArtwork(item, index, status)))} /></div>
-            <div className="np-queue-label"><p title={item.title}>{item.title || t("player.noTrack")}</p><span title={[item.artist, item.album].filter(Boolean).join(" · ")}>{[item.artist, item.album].filter(Boolean).join(" · ") || "—"}</span></div>
+            <div className="np-queue-label"><p title={item.title}>{item.title || t("player.noTrack")}</p><span title={[item.artist, item.album].filter(Boolean).join(" · ")}>{[item.artist, item.album].filter(Boolean).join(" · ") || "—"}{unavailable && <> · {t("queue.itemUnavailable")}</>}</span></div>
             <span className="np-queue-duration">{Number.isFinite(item.duration) && item.duration! > 0 ? formatQueueTime(item.duration!) : "—"}</span>
-            </button>{showMenu && queueActions.trigger(queueRequest(item, index))}
+            </button>{canEdit && showMenu && queueActions.trigger(queueRequest(item, index))}
           </li>;
         })}
       </ol>

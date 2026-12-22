@@ -339,7 +339,7 @@ mod tests {
             let mut full = legacy.clone(); full.audio_output_type = route.into(); full.experimental_features = true;
             let mut simple = full.clone(); simple.usage_mode = UsageMode::Simple;
             assert!(simple.experimental_features);
-            assert!(!crate::route_save_resume_requested(&full, &simple));
+            assert!(!crate::is_explicit_output_switch(&full, &simple));
             let decoded: AppConfig = serde_json::from_slice(&serde_json::to_vec(&simple).unwrap()).unwrap();
             assert_eq!(decoded, simple);
             let mut restored = decoded; restored.usage_mode = UsageMode::Full;
@@ -419,7 +419,7 @@ mod tests {
         let original = serde_json::to_vec(&legacy).unwrap();
         assert!(!String::from_utf8_lossy(&original).contains("experimental_features"));
         let mut enabled = legacy.clone(); enabled.experimental_features = true;
-        assert!(!crate::route_save_resume_requested(&legacy, &enabled));
+        assert!(!crate::is_explicit_output_switch(&legacy, &enabled));
         assert!(!crate::is_local_folders_only_change(&legacy, &enabled));
         let encoded = serde_json::to_vec(&enabled).unwrap();
         assert!(serde_json::from_slice::<AppConfig>(&encoded).unwrap().experimental_features);

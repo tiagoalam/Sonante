@@ -60,6 +60,16 @@ impl CategoryIndex {
     }
 }
 
+/// Same identity as the main app (`normalizeLocalNavigationText`): trim, canonical
+/// decomposition, drop combining marks, lowercase. "Antônio" and "Antonio" are one artist.
+/// Credits are NOT split on separators here, as in the main app.
+pub(super) fn local_artist_identity(name: &str) -> String {
+    use icu_normalizer::DecomposingNormalizerBorrowed;
+    let decomposed = DecomposingNormalizerBorrowed::new_nfd().normalize(name.trim());
+    decomposed.chars().filter(|c| !matches!(*c as u32,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)).collect::<String>().to_lowercase()
+}
+
 pub(super) fn artist_hit(
     media: &MediaState,
     scope: &str,
@@ -68,7 +78,7 @@ pub(super) fn artist_hit(
     count: Option<u32>,
 ) -> Result<Value, String> {
     Ok(
-        json!({"id":remember_artist(media, scope, id, name)?, "name":clean(name,256), "albumCount":count.unwrap_or(0)}),
+        json!({"id":remember_artist(media, scope, id, name)?, "name":clean(name,256), "albumCount":count}),
     )
 }
 
@@ -115,7 +125,9 @@ pub(super) fn plex_album_page(
     limit: usize,
     artist: Option<&str>,
     genre: Option<&str>,
+    sort: Option<&str>,
 ) -> Result<super::RemotePage<super::RemoteLibraryAlbum>, String> {
+    let server_sort = super::album_sort::plex_server_sort(sort.unwrap_or("album_asc"));
     if artist.is_some() && genre.is_some() {
         return Err("REMOTE_INVALID".into());
     }
@@ -131,9 +143,10 @@ pub(super) fn plex_album_page(
             &id,
             offset,
             limit,
+            server_sort,
         ))?
     } else {
-        tauri::async_runtime::block_on(client.get_albums_page(section_id, offset, limit))?
+        tauri::async_runtime::block_on(client.get_albums_page(section_id, offset, limit, server_sort))?
     };
     client.validate_remote_metadata(server_id, &page.albums)?;
     let items = page
@@ -158,6 +171,7 @@ impl Adapter {
         limit: usize,
         artist: Option<&str>,
         genre: Option<&str>,
+        sort: Option<&str>,
         current: &Guard,
     ) -> Result<Value, String> {
         let media = self.0.state::<MediaState>();
@@ -231,6 +245,7 @@ impl Adapter {
                 limit,
                 artist,
                 genre,
+                sort,
             )?;
             if !current() { return Err("REMOTE_CHANGED".into()); }
             mark_remote_favorites(&self.0, &media, &mut page.items);
@@ -390,5 +405,36 @@ mod tests {
         assert_eq!(media.artist_refs.lock().unwrap().get(&second), Some(&(second_source.clone(), "202".into())));
         assert!(media.categories.resolve(&second_source, "artist", &first).is_err());
         assert!(media.categories.resolve(&first_source, "artist", "Homonymous artist").is_err());
+    }
+}
+
+#[cfg(test)]
+mod artist_count_tests {
+    use super::*;
+
+    // Simulated layer: MediaState with no provider; only the JSON projection is exercised.
+    #[test]
+    fn an_artist_count_the_provider_did_not_give_is_null_not_zero() {
+        let media = MediaState::default();
+        let unknown = artist_hit(&media, "plex-1", "7", "Artist", None).unwrap();
+        assert!(unknown["albumCount"].is_null(), "{unknown}");
+        let known = artist_hit(&media, "plex-1", "8", "Other", Some(3)).unwrap();
+        assert_eq!(known["albumCount"], 3);
+    }
+}
+
+#[cfg(test)]
+mod artist_identity_tests {
+    use super::local_artist_identity as id;
+
+    // Simulated layer: the pure identity function only; no catalog or Remote server.
+    #[test]
+    fn accent_and_case_variants_share_one_artist_identity_but_credits_stay_distinct() {
+        assert_eq!(id("Antônio Carlos Jobim"), id("Antonio Carlos Jobim"));
+        assert_eq!(id("  ANTÔNIO carlos jobim "), id("Antonio Carlos Jobim"));
+        assert_eq!(id("Caetano Veloso"), "caetano veloso");
+        // Same as the main app: "/" is not a separator, so these remain two names.
+        assert_ne!(id("Amaro Freitas/Shabaka"), id("Amaro Freitas/Jeff Parker"));
+        assert_ne!(id("Bjork"), id("Björn"));
     }
 }

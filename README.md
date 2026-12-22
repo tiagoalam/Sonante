@@ -18,7 +18,7 @@ A modern, open-source music player for enjoying your own albums, Plex and Navidr
 
 </div>
 
-**Sonante 0.8.7 is available.** The universal Linux installer is the recommended installation method; direct package downloads remain available below.
+**Sonante 0.8.8 is available.** The universal Linux installer is the recommended installation method; direct package downloads remain available below.
 
 ## More music. Less searching.
 
@@ -71,7 +71,7 @@ Use `bash install.sh --dry-run` to check compatibility, release selection and pa
 
 ## Manual package downloads
 
-The 0.8.7 distribution targets are listed below. The download link serves published stable installers.
+The 0.8.8 distribution targets are listed below. The download link serves published stable installers.
 
 [**Browse all release assets and checksums**](https://github.com/tiagoalam/Sonante/releases/latest)
 
@@ -92,7 +92,7 @@ After completing initial setup, open **Local** and use **Import saved folders** 
 
 Existing favorites are preserved, but a Local favorite without an exact safe match may need to be added again from the Local screen. The old queue is not automatically migrated or rebound to SQLite locators. Experimental development profiles are not imported.
 
-[New to Sonante? Start here.](docs/GETTING_STARTED.md) · [Installation requirements](docs/LINUX_GUIDE.md#system-requirements) · [Sonante 0.8.7 release notes](docs/releases/0.8.7/README.md)
+[New to Sonante? Start here.](docs/GETTING_STARTED.md) · [Installation requirements](docs/LINUX_GUIDE.md#system-requirements) · [Sonante 0.8.8 release notes](docs/releases/0.8.8/README.md)
 
 ## Help shape Sonante
 

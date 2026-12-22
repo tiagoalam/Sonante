@@ -1980,6 +1980,18 @@ mod tests {
             .contains("configuração Plex mudou"));
     }
 
+    // Simulated layer: canned Plex JSON; no server or network.
+    #[test]
+    fn remote_artist_album_total_comes_from_the_children_container_and_a_missing_count_stays_unknown() {
+        let listed = serde_json::json!({"MediaContainer":{"offset":0,"size":1,"totalSize":1,"Metadata":[
+            {"type":"artist","ratingKey":"7","title":"Artist","librarySectionID":"3"}]}});
+        let (rows, _) = parse_remote_categories(&listed, "3", true, 0, 36, &[]).unwrap();
+        assert_eq!(rows[0].2, None, "the listing has no count to report");
+        assert_eq!(parse_remote_children_total(&serde_json::json!({"MediaContainer":{"size":0,"totalSize":12}})), Some(12));
+        assert_eq!(parse_remote_children_total(&serde_json::json!({"MediaContainer":{"size":4}})), Some(4));
+        assert_eq!(parse_remote_children_total(&serde_json::json!({"MediaContainer":{}})), None);
+    }
+
     #[test]
     fn remote_plex_categories_and_filtered_pages_reject_secrets_foreign_membership_and_zero_progress() {
         let connection=navigation_connection();
@@ -2066,7 +2078,7 @@ mod tests {
         let artist_id = favorite.artist_rating_key.as_deref().unwrap();
         let page = client.remote_filtered_albums(
             favorite.server_id.as_deref().unwrap(), favorite.library_id.as_deref().unwrap(),
-            true, artist_id, 0, 36,
+            true, artist_id, 0, 36, "titleSort:asc",
         ).await.unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.albums.len(), 1);
@@ -2105,7 +2117,7 @@ mod tests {
         });
         let config = manager_config(&server.base_url, Some("fixture-machine-id"));
         let client = media_client_for_test(&config);
-        assert_eq!(client.remote_filtered_albums("fixture-machine-id", "3", true, "7", 0, 36)
+        assert_eq!(client.remote_filtered_albums("fixture-machine-id", "3", true, "7", 0, 36, "titleSort:asc")
             .await.unwrap_err(), "PLEX_DISCOVER_UNAVAILABLE");
     }
 
@@ -3945,6 +3957,18 @@ fn parse_remote_categories(json: &serde_json::Value, section: &str, artists: boo
     Ok((items,total))
 }
 
+// Only the fixed set the Remote maps from its sort modes ever reaches the Plex query string.
+fn plex_remote_sort_allowed(sort: &str) -> bool {
+    matches!(sort, "titleSort:asc" | "titleSort:desc" | "artist.titleSort:asc" | "artist.titleSort:desc"
+        | "originallyAvailableAt:asc" | "originallyAvailableAt:desc" | "addedAt:desc")
+}
+
+fn parse_remote_children_total(json: &serde_json::Value) -> Option<u32> {
+    let container = json.get("MediaContainer").filter(|c| c.is_object())?;
+    container.get("totalSize").or_else(|| container.get("size"))?
+        .as_u64().filter(|n| *n <= 100_000).and_then(|n| u32::try_from(n).ok())
+}
+
 fn parse_remote_filtered_albums(json: &serde_json::Value, connection: &ResolvedPlexConnection, section: &str, artist: Option<&str>, offset:usize, limit:usize, tokens:&[&str])
     -> Result<PlexAlbumPage,String> {
     let (records,total) = remote_plex_page(json,"Metadata",offset,limit)?;
@@ -4836,13 +4860,14 @@ impl PlexClient {
         section_key: &str,
         offset: usize,
         page_size: usize,
+        sort: &str,
     ) -> Result<PlexAlbumPage, String> {
-        if !navigation_rating_key(section_key) || offset > 200_000 || page_size != 36 {
+        if !navigation_rating_key(section_key) || offset > 200_000 || page_size != 36 || !plex_remote_sort_allowed(sort) {
             return Err("Plex album page parameters are invalid.".into());
         }
         let initial = self.connection_manager.snapshot().map_err(|error| error.public_message())?;
         let path = format!(
-            "/library/sections/{section_key}/all?type=9&sort=titleSort:asc&X-Plex-Container-Start={offset}&X-Plex-Container-Size={page_size}"
+            "/library/sections/{section_key}/all?type=9&sort={sort}&X-Plex-Container-Start={offset}&X-Plex-Container-Size={page_size}"
         );
         let (json, connection) = self.connection_manager.request_json(&path, "consultar uma página de álbuns").await
             .map_err(|error| error.public_message())?;
@@ -4864,18 +4889,34 @@ impl PlexClient {
         let path = format!("/library/sections/{section}/{resource}&X-Plex-Container-Start={offset}&X-Plex-Container-Size={limit}");
         let (json, connection, _) = self.discover_json(server, section, &path, "en", "categories").await.map_err(|_| "REMOTE_UNAVAILABLE")?;
         let tokens = self.discover_tokens(&connection)?;
-        parse_remote_categories(&json, section, artists, offset, limit, &tokens.iter().map(String::as_str).collect::<Vec<_>>())
+        let (mut rows, total) = parse_remote_categories(&json, section, artists, offset, limit, &tokens.iter().map(String::as_str).collect::<Vec<_>>())?;
+        if artists {
+            // The Plex section listing does not carry an album count for artists
+            // (`childCount` is absent), so ask each artist for its album total.
+            // An unanswered request leaves the count unknown, never a false zero.
+            for row in rows.iter_mut().filter(|row| row.2.is_none()) {
+                row.2 = self.remote_artist_album_total(server, section, &row.0).await;
+            }
+        }
+        Ok((rows, total))
     }
 
-    pub(crate) async fn remote_filtered_albums(&self, server: &str, section: &str, artist: bool, id: &str, offset: usize, limit: usize)
+    async fn remote_artist_album_total(&self, server: &str, section: &str, artist: &str) -> Option<u32> {
+        if !navigation_rating_key(artist) { return None; }
+        let path = format!("/library/metadata/{artist}/children?X-Plex-Container-Start=0&X-Plex-Container-Size=0");
+        let (json, _, _) = self.discover_json(server, section, &path, "en", "artist_album_total").await.ok()?;
+        parse_remote_children_total(&json)
+    }
+
+    pub(crate) async fn remote_filtered_albums(&self, server: &str, section: &str, artist: bool, id: &str, offset: usize, limit: usize, sort: &str)
         -> Result<PlexAlbumPage, String> {
-        if !navigation_rating_key(section) || !navigation_rating_key(id) || offset >= 100_000 || limit != 36 { return Err("REMOTE_INVALID".into()); }
+        if !navigation_rating_key(section) || !navigation_rating_key(id) || offset >= 100_000 || limit != 36 || !plex_remote_sort_allowed(sort) { return Err("REMOTE_INVALID".into()); }
         if artist {
             return self.remote_artist_album_page(server, section, id, offset, limit).await;
         }
         // Keep the filter under its section. Never reinterpret a metadata
         // child's missing section as evidence of membership in this source.
-        let path = format!("/library/sections/{section}/all?type=9&genre={id}&sort=titleSort:asc&X-Plex-Container-Start={offset}&X-Plex-Container-Size={limit}");
+        let path = format!("/library/sections/{section}/all?type=9&genre={id}&sort={sort}&X-Plex-Container-Start={offset}&X-Plex-Container-Size={limit}");
         let (json, connection, _) = self.discover_json(server, section, &path, "en", "filtered_albums").await.map_err(|error| error.public_code())?;
         let tokens = self.discover_tokens(&connection)?;
         parse_remote_filtered_albums(&json, &connection, section, None, offset, limit, &tokens.iter().map(String::as_str).collect::<Vec<_>>())

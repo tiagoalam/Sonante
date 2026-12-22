@@ -1,6 +1,7 @@
 import type { PlexImageRef } from "./plex";
 
 export interface FavoriteAlbum {
+  local_proof?: string;
   id: string;
   source: "local" | "plex";
   title: string;

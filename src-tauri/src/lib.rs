@@ -59,6 +59,7 @@ mod local_import_preview;
 mod local_media;
 mod local_own_writes;
 mod local_watcher;
+mod engine_source_retry;
 #[allow(dead_code)]
 mod managed_preparation;
 mod managed_save_intent;
@@ -102,6 +103,7 @@ mod sleep_timer;
 mod smart_playlists;
 mod source_availability;
 mod source_identity;
+mod source_quarantine;
 mod source_retirement;
 #[cfg(target_os = "linux")]
 mod sqlite_artwork;
@@ -466,20 +468,6 @@ fn start_direct_after_shared_release<T>(
     start_direct()
 }
 
-fn confirm_playing_direct_route_before_commit(
-    required: bool,
-    resume_and_confirm_mpd: impl FnOnce() -> Result<(), String>,
-    verify_owned_pcm: impl FnOnce() -> Result<(), String>,
-) -> Result<bool, String> {
-    if !required { return Ok(false); }
-    // MPD is the sole PCM acquisition owner. A successful protocol state alone
-    // is insufficient; the read-only procfs observation must attribute the
-    // selected PCM stream to that exact child before config is persisted.
-    resume_and_confirm_mpd()?;
-    verify_owned_pcm()?;
-    Ok(true)
-}
-
 fn verify_direct_pcm_owned(
     supervisor: &Mutex<MpdSupervisor>,
     config: &AppConfig,
@@ -515,27 +503,6 @@ fn verify_direct_pcm_owned(
         );
     }
     Ok(())
-}
-
-struct ProvisionalDirectChoice {
-    gate: Arc<direct_playback::Gate>,
-    previous: AppConfig,
-    finalized: bool,
-}
-
-impl ProvisionalDirectChoice {
-    fn stage(gate: Arc<direct_playback::Gate>, previous: &AppConfig, next: &AppConfig) -> Self {
-        gate.commit_choice(next);
-        Self { gate, previous: previous.clone(), finalized: false ,
-        }
-    }
-    fn finalize(&mut self) { self.finalized = true; }
-}
-
-impl Drop for ProvisionalDirectChoice {
-    fn drop(&mut self) {
-        if !self.finalized { self.gate.commit_choice(&self.previous); }
-    }
 }
 
 #[cfg(test)]
@@ -610,29 +577,7 @@ mod direct_route_release_tests {
         assert_eq!(*steps.borrow(), ["stop-owned"]);
     }
 
-    #[test]
-    fn direct_playback_is_confirmed_only_after_mpd_and_pcm_ownership_both_succeed() {
-        let steps = std::cell::RefCell::new(Vec::new());
-        assert!(confirm_playing_direct_route_before_commit(true,
-            || { steps.borrow_mut().push("mpd-playing"); Ok(()) },
-            || { steps.borrow_mut().push("owned-pcm"); Ok(()) },
-        ).unwrap());
-        assert_eq!(*steps.borrow(), ["mpd-playing", "owned-pcm"]);
 
-        let steps = std::cell::RefCell::new(Vec::new());
-        assert_eq!(confirm_playing_direct_route_before_commit(false,
-            || { steps.borrow_mut().push("unexpected-resume"); Ok(()) },
-            || { steps.borrow_mut().push("unexpected-pcm-check"); Ok(()) },
-        ), Ok(false));
-        assert!(steps.borrow().is_empty(), "paused and stopped route saves must not auto-resume to prove acquisition");
-
-        let steps = std::cell::RefCell::new(Vec::new());
-        assert_eq!(confirm_playing_direct_route_before_commit(true,
-            || { steps.borrow_mut().push("mpd-playing"); Ok(()) },
-            || { steps.borrow_mut().push("owned-pcm"); Err("not owned".into()) },
-        ), Err("not owned".into()));
-        assert_eq!(*steps.borrow(), ["mpd-playing", "owned-pcm"]);
-    }
 }
 
 fn should_rescan_library_on_startup(
@@ -1347,7 +1292,7 @@ where
     }
 }
 
-fn route_save_resume_requested(current:&AppConfig,next:&AppConfig)->bool {
+fn is_explicit_output_switch(current:&AppConfig,next:&AppConfig)->bool {
     !current.first_run && !next.first_run
         && (current.alsa_device!=next.alsa_device || is_shared_output(current)!=is_shared_output(next))
 }
@@ -3902,6 +3847,7 @@ pub struct MpdStatusSnapshot {
     pub manual_check_playback: bool,
     pub manual_check_artwork: bool,
     pub(crate) startup_playback: direct_playback::StartupPlayback,
+    pub(crate) startup_queue: &'static str,
     /// "preserved": the previous queue could not be restored; a copy of its data was kept.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) queue_cache_notice: Option<&'static str>,
@@ -4079,23 +4025,16 @@ async fn get_mpd_status_snapshot(app: AppHandle, diagnostic_id: Option<u64>,
     let route_snapshot_generation = next_audio_route_snapshot_generation();
     tauri::async_runtime::spawn_blocking(move || {
         let mut diagnostic = diagnostic;
-        use direct_playback::StartupPlayback;
         let gate = app.state::<Arc<direct_playback::Gate>>();
         let startup = gate.startup();
-        if startup != StartupPlayback::Ready {
-            let mut snapshot = unavailable_snapshot(if startup == StartupPlayback::Restoring {
-                MpdHealth::Starting
-            } else {
-                MpdHealth::Unavailable(MpdUnavailableReason::StartupFailed)
-            });
-            snapshot.startup_playback = startup;
-            return Ok(snapshot);
-        }
         let before = output_observation_context(&app);
         let result = collect_mpd_status_snapshot_with_diagnostic(
             &app.state::<SupervisorState>().0, &app.state::<AudioState>().0, &diagnostic,
         )
             .map(|mut snapshot| {
+                snapshot.startup_playback = startup;
+                snapshot.startup_queue = app.state::<AudioState>().0.lock()
+                    .map(|audio| audio.startup_queue_status()).unwrap_or("failed");
                 snapshot.manual_check_playback = app.state::<ConfigTransactionState>().manual_check_playback.active();
                 snapshot.manual_check_artwork = app.state::<ConfigTransactionState>().manual_check_playback.artwork_ready();
                 let playing = snapshot.health == MpdHealth::Available
@@ -4219,6 +4158,7 @@ fn unavailable_snapshot(health: MpdHealth) -> MpdStatusSnapshot {
         manual_check_playback: false,
         manual_check_artwork: false,
         startup_playback: direct_playback::StartupPlayback::Ready,
+        startup_queue: "ready",
         queue_cache_notice: audio::queue_cache_preserved_notice().then_some("preserved"),
         health,
         playback: None,
@@ -4603,6 +4543,7 @@ fn collect_mpd_status_snapshot_with_diagnostic(
                 manual_check_playback: false,
         manual_check_artwork: false,
                 startup_playback: direct_playback::StartupPlayback::Ready,
+        startup_queue: "ready",
         queue_cache_notice: audio::queue_cache_preserved_notice().then_some("preserved"),
                 health,
                 playback: Some(playback),
@@ -4957,14 +4898,199 @@ async fn resolve_playback_uris(
             }
             track.uri.clone()
         };
+        source_quarantine::check_default_uri(&uri)?;
         uris.push(uri);
     }
     Ok(uris)
 }
 
+/// Indexes of the queue items to keep after checking every SACD item. An SACD
+/// image that is individually unavailable is dropped; any other error is
+/// returned so the attempt stays retryable.
+fn retain_available_sacd_items(
+    tracks: &[TrackMetadata],
+    mut verify: impl FnMut(&str) -> Result<(), String>,
+) -> Result<Vec<usize>, String> {
+    let mut kept = Vec::with_capacity(tracks.len());
+    for (index, track) in tracks.iter().enumerate() {
+        if let Some(MediaLocator::Local { uri }) = &track.media_locator {
+            if SqliteLibraryState::is_sqlite_sacd_locator(uri) {
+                match verify(uri) {
+                    Ok(()) => {}
+                    Err(error) if is_individual_media_unavailable(&error) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        kept.push(index);
+    }
+    Ok(kept)
+}
+
+/// Folds one resolution result per queue item into the indexes that resolved
+/// and their URIs. An individually unavailable item is left out; any other
+/// error keeps the whole attempt retryable. Every item unavailable yields an
+/// empty queue, not an error.
+fn partition_startup_resolutions(results: Vec<Result<String, String>>) -> Result<(Vec<usize>, Vec<String>), String> {
+    let mut kept = Vec::with_capacity(results.len());
+    let mut uris = Vec::with_capacity(results.len());
+    for (index, result) in results.into_iter().enumerate() {
+        match result {
+            Ok(uri) => { kept.push(index); uris.push(uri); }
+            Err(error) if is_individual_media_unavailable(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((kept, uris))
+}
+
+const STARTUP_SOURCE_PROBE_LIMIT: usize = 8;
+const STARTUP_SOURCE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const STARTUP_SOURCE_UNCONFIRMED: &str = "STARTUP_SOURCE_PROBE_UNCONFIRMED";
+
+type StartupProbeResult = (usize, Result<String, String>);
+
+struct StartupSourceProbe {
+    positions: Vec<usize>,
+    response: tokio::sync::oneshot::Receiver<Vec<StartupProbeResult>>,
+}
+
+static STARTUP_SOURCE_PROBES: Mutex<std::collections::BTreeSet<i64>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+struct StartupProbeSlot(i64);
+
+impl Drop for StartupProbeSlot {
+    fn drop(&mut self) {
+        if let Ok(mut running) = STARTUP_SOURCE_PROBES.lock() {
+            running.remove(&self.0);
+        }
+    }
+}
+
+fn spawn_startup_source_probe(
+    source_id: i64,
+    positions: Vec<usize>,
+    work: impl FnOnce() -> Vec<StartupProbeResult> + Send + 'static,
+) -> Result<StartupSourceProbe, Vec<usize>> {
+    let Ok(mut running) = STARTUP_SOURCE_PROBES.lock() else { return Err(positions) };
+    if running.len() >= STARTUP_SOURCE_PROBE_LIMIT || !running.insert(source_id) {
+        return Err(positions);
+    }
+    drop(running);
+    let slot = StartupProbeSlot(source_id);
+    let (send, response) = tokio::sync::oneshot::channel();
+    let worker = std::thread::Builder::new().name("sonante-startup-source".into()).spawn(move || {
+        // The kernel can retain a hard-mounted NFS operation after the caller's deadline.
+        // Keep this slot reserved until the worker actually exits.
+        let results = work();
+        drop(slot);
+        let _ = send.send(results);
+    });
+    match worker {
+        Ok(_) => Ok(StartupSourceProbe { positions, response }),
+        Err(_) => Err(positions),
+    }
+}
+
+impl StartupSourceProbe {
+    async fn collect(self, deadline: tokio::time::Instant) -> Vec<StartupProbeResult> {
+        match tokio::time::timeout_at(deadline, self.response).await {
+            Ok(Ok(results)) => results,
+            _ => unavailable_startup_positions(self.positions),
+        }
+    }
+}
+
+fn unavailable_startup_positions(positions: Vec<usize>) -> Vec<StartupProbeResult> {
+    positions.into_iter().map(|index| (index, Err(STARTUP_SOURCE_UNCONFIRMED.into()))).collect()
+}
+
+async fn resolve_startup_playback_uris(
+    tracks: &[TrackMetadata],
+    plex_client: &PlexClient,
+    sqlite_library: Option<&SqliteLibraryState>,
+    configured_roots: &[String],
+) -> Result<(Vec<usize>, Vec<String>), String> {
+    let mut results = vec![None; tracks.len()];
+    let mut local = std::collections::BTreeMap::<i64, Vec<(usize, String)>>::new();
+    let mut other = Vec::new();
+    for (index, track) in tracks.iter().enumerate() {
+        let local_locator = match &track.media_locator {
+            Some(MediaLocator::Local { uri }) => {
+                SqliteLibraryState::sqlite_locator_source_id(uri)?.map(|id| (id, uri))
+            }
+            _ => None,
+        };
+        if let Some((id, uri)) = local_locator {
+            local.entry(id).or_default().push((index, uri.clone()));
+        } else {
+            other.push((index, track));
+        }
+    }
+    let mut local = local.into_iter().peekable();
+    while local.peek().is_some() {
+        let deadline = tokio::time::Instant::now() + STARTUP_SOURCE_PROBE_TIMEOUT;
+        let mut batch = Vec::new();
+        for (id, entries) in local.by_ref().take(STARTUP_SOURCE_PROBE_LIMIT) {
+            let library = sqlite_library.ok_or("SQLITE_LIBRARY_UNAVAILABLE")?.clone();
+            let roots = configured_roots.to_vec();
+            let positions = entries.iter().map(|(index, _)| *index).collect();
+            match spawn_startup_source_probe(id, positions, move || {
+                entries.into_iter().map(|(index, uri)| {
+                    (index, library.resolve_playback_locator_with_roots(&uri, &roots))
+                }).collect()
+            }) {
+                Ok(probe) => batch.push(probe),
+                Err(positions) => {
+                    for (index, result) in unavailable_startup_positions(positions) {
+                        results[index] = Some(result);
+                    }
+                }
+            }
+        }
+        for probe in batch {
+            for (index, result) in probe.collect(deadline).await {
+                results[index] = Some(result);
+            }
+        }
+    }
+    for (index, track) in other {
+        results[index] = Some(
+            resolve_playback_uris(std::slice::from_ref(track), plex_client, sqlite_library, configured_roots)
+                .await
+                .and_then(|uris| uris.into_iter().next().ok_or_else(|| "SQLITE_TRACK_RESOLUTION_UNCONFIRMED".to_owned())),
+        );
+    }
+    partition_startup_resolutions(results.into_iter().enumerate().map(|(index, result)| {
+        let result = result.unwrap_or_else(|| Err("SQLITE_TRACK_RESOLUTION_UNCONFIRMED".into()));
+        if let Err(error) = &result {
+            eprintln!("[Audio] startup_queue_item_unresolved position={} cause={}", index,
+                crate::diagnostics::error_summary(error));
+        }
+        result
+    }).collect())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn startup_source_probe_keeps_other_results_and_does_not_duplicate_stuck_worker() {
+    let (release, blocked) = std::sync::mpsc::channel();
+    let slow = spawn_startup_source_probe(-1, vec![0], move || {
+        let _ = blocked.recv_timeout(Duration::from_secs(2));
+        vec![(0, Ok("late".into()))]
+    }).unwrap();
+    let fast = spawn_startup_source_probe(-2, vec![1], || vec![(1, Ok("confirmed".into()))]).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+    assert_eq!(slow.collect(deadline).await, vec![(0, Err(STARTUP_SOURCE_UNCONFIRMED.into()))]);
+    assert!(spawn_startup_source_probe(-1, vec![0], Vec::new).is_err());
+    assert_eq!(fast.collect(deadline).await, vec![(1, Ok("confirmed".into()))]);
+    release.send(()).unwrap();
+}
+
 fn is_individual_media_unavailable(error: &str) -> bool {
     matches!(error,
-        "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED" | "SQLITE_TRACK_NOT_INDEXED"
+        STARTUP_SOURCE_UNCONFIRMED | source_quarantine::BLOCKED | "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED" | "SQLITE_TRACK_NOT_INDEXED"
         | "SQLITE_CUE_UNAVAILABLE_OR_CHANGED" | "SQLITE_CUE_AUDIO_UNAVAILABLE_OR_CHANGED"
         | "SQLITE_CUE_TRACK_NOT_INDEXED" | "SQLITE_CUE_AUDIO_NOT_INDEXED"
         | "SACD_IMAGE_UNAVAILABLE_OR_CHANGED" | "PLEX_TRACK_UNAVAILABLE" | "NAVIDROME_DATA_NOT_FOUND")
@@ -5312,7 +5438,59 @@ fn validate_resolved_queue_length(track_count: usize, uri_count: usize) -> Resul
 
 #[cfg(test)]
 mod queue_resolution_contract_tests {
-    use super::validate_resolved_queue_length;
+    use super::{partition_startup_resolutions, validate_resolved_queue_length, TrackMetadata, MediaLocator};
+
+    #[test]
+    fn startup_resolution_skips_an_individually_unavailable_item() {
+        let (kept, uris) = partition_startup_resolutions(vec![
+            Ok("a".into()),
+            Err("SQLITE_CUE_AUDIO_UNAVAILABLE_OR_CHANGED".into()),
+            Ok("c".into()),
+        ]).unwrap();
+        assert_eq!(kept, vec![0, 2]);
+        assert_eq!(uris, vec!["a".to_string(), "c".to_string()]);
+    }
+
+    #[test]
+    fn startup_resolution_with_every_item_unavailable_is_an_empty_queue() {
+        let (kept, uris) = partition_startup_resolutions(vec![
+            Err("SQLITE_CUE_UNAVAILABLE_OR_CHANGED".into()),
+            Err("SQLITE_TRACK_UNAVAILABLE_OR_CHANGED".into()),
+        ]).unwrap();
+        assert!(kept.is_empty() && uris.is_empty());
+    }
+
+    #[test]
+    fn startup_sacd_check_drops_an_unavailable_image_and_keeps_other_items() {
+        use super::retain_available_sacd_items;
+        let track_with = |uri: String| TrackMetadata {
+            title: "t".into(), artist: "a".into(), album: "b".into(), thumb: None, plex_image: None,
+            media_locator: Some(MediaLocator::Local { uri }), uri: String::new(), duration: None,
+        };
+        let sacd = |n: u32| track_with(sonante_sqlite_catalog::SacdTrackLocator {
+            source_id: 1, relative_path: format!("image-{n}.iso").into(),
+            area_slot: sonante_sqlite_catalog::SacdAreaSlot::Stereo, track_number: 1, toc_fingerprint: 7,
+        }.encode().unwrap());
+        let plain = track_with("sqlite-track://fixture/a".into());
+        let tracks = vec![plain.clone(), sacd(1), sacd(2), plain];
+        let hex_of = |name: &str| name.bytes().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let kept = retain_available_sacd_items(&tracks, |uri| {
+            if uri.contains(&hex_of("image-1.iso")) { Err("SACD_IMAGE_UNAVAILABLE_OR_CHANGED".into()) } else { Ok(()) }
+        });
+        assert_eq!(kept, Ok(vec![0, 2, 3]));
+        let other = retain_available_sacd_items(&tracks, |_| Err("SACD_PLAYBACK_SESSION_UNAVAILABLE".into()));
+        assert_eq!(other, Err("SACD_PLAYBACK_SESSION_UNAVAILABLE".to_string()));
+    }
+
+    #[test]
+    fn startup_resolution_keeps_a_non_individual_error_retryable() {
+        for error in ["SQLITE_LIBRARY_UNAVAILABLE", "VIEW_STALE: verify the source", "SACD_PLAYBACK_SESSION_UNAVAILABLE"] {
+            let result = partition_startup_resolutions(vec![
+                Ok("a".into()), Err("SQLITE_CUE_UNAVAILABLE_OR_CHANGED".into()), Err(error.into()),
+            ]);
+            assert_eq!(result.unwrap_err(), error);
+        }
+    }
 
     #[test]
     fn uri_pairing_check_remains_after_removing_the_intermediate_binding_pass() {
@@ -5374,6 +5552,62 @@ async fn resolve_device_switch_queue(
     captured.bind_resolved_uris(uris)
 }
 
+// Check one marked occurrence per pass, rotating even if a source stays offline.
+#[cfg(target_os = "linux")]
+async fn watch_unavailable_sqlite_queue_items(app: AppHandle) {
+    let mut previous_position = None;
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let transactions = app.state::<ConfigTransactionState>();
+        if transactions.shutdown_requested() || transactions.shutdown_started() { return; }
+        if app.state::<Arc<direct_playback::Gate>>().startup() != direct_playback::StartupPlayback::Ready {
+            continue;
+        }
+        let audio = app.state::<AudioState>();
+        let Some((position, track, intent)) = audio.0.lock().ok().and_then(|audio| {
+            audio.unavailable_sqlite_occurrence_after(previous_position)
+                .map(|(position, track)| (position, track, audio.current_playback_intent()))
+        }) else { continue };
+        previous_position = Some(position);
+        let Some(MediaLocator::Local { uri }) = &track.media_locator else { continue };
+        let Ok(Some(source_id)) = SqliteLibraryState::sqlite_locator_source_id(uri) else { continue };
+        let Ok(binding) = capture_startup_mpd_binding(&app) else { continue };
+        let catalog = app.state::<SqliteLibraryState>().inner().clone();
+        // Pin the generation before resolving. Filesystem work stays outside the
+        // playback lock and shares the startup pool's hard-NFS limits.
+        let Ok(generations) = catalog.playback_source_generations(std::slice::from_ref(&track)) else { continue };
+        let roots = match app.state::<ConfigState>().0.lock() {
+            Ok(config) => config.local_folders.clone(),
+            Err(_) => continue,
+        };
+        let locator = uri.clone();
+        let source_catalog = catalog.clone();
+        let Ok(probe) = spawn_startup_source_probe(source_id, vec![position], move || {
+            vec![(position, source_catalog.resolve_playback_locator_with_roots(&locator, &roots))]
+        }) else { continue };
+        let results = probe.collect(tokio::time::Instant::now() + STARTUP_SOURCE_PROBE_TIMEOUT).await;
+        let Some((_, Ok(resolved))) = results.into_iter().next() else { continue };
+        let Ok(_operation) = transactions.operations.try_begin_background() else { continue };
+        let supervisor = app.state::<SupervisorState>();
+        let Ok(mut supervisor) = supervisor.0.lock() else { continue };
+        if !startup_mpd_binding_is_current(&mut supervisor, binding) { continue; }
+        let Ok(mut audio) = audio.0.lock() else { continue };
+        if audio.validate_playback_intent(&intent).is_err()
+            || app.state::<Arc<direct_playback::Gate>>().startup() != direct_playback::StartupPlayback::Ready
+        {
+            continue;
+        }
+        let result = catalog.with_playback_generation_guard(&generations, || {
+            audio.reinsert_unavailable_sqlite_occurrence(position, &track, &resolved, binding.pid)
+        });
+        match result {
+            Ok(true) => eprintln!("[Audio] queue_item_returned position={position}"),
+            Err(error) => eprintln!("[Audio] queue_item_return_unconfirmed cause={}", diagnostics::error_summary(&error)),
+            Ok(false) => {}
+        }
+    }
+}
+
 async fn restore_cached_queue_after_ready(
     app: AppHandle,
     expected: StartupMpdBinding,
@@ -5433,6 +5667,12 @@ async fn restore_cached_queue_after_ready(
             local_diagnostics::timed(local_diagnostics::Stage::QueueResolveNavidromeBinding,
                 || navidrome::bind_tracks(&mut rebound))?;
         }
+        // An SACD image that is individually unavailable is dropped before the
+        // playback session is prepared, like any other individual item.
+        let sacd_kept = retain_available_sacd_items(&rebound, |uri| sqlite_library.verify_sacd_playback_locator(uri).map(drop))?;
+        if sacd_kept.len() != rebound.len() {
+            rebound = sacd_kept.iter().map(|index| rebound[*index].clone()).collect();
+        }
         #[cfg(target_os = "linux")]
         {
             let started = Instant::now();
@@ -5448,10 +5688,18 @@ async fn restore_cached_queue_after_ready(
             return Err("SACD_PLAYBACK_REQUIRES_LINUX".into());
         }
         let started = Instant::now();
-        let resolved_uris = resolve_playback_uris(&rebound, &plex_client, Some(&sqlite_library), &configured_roots).await;
+        let resolved_uris = resolve_startup_playback_uris(&rebound, &plex_client, Some(&sqlite_library), &configured_roots).await;
         local_diagnostics::record_unparented_result(local_diagnostics::Stage::QueueResolvePlaybackUris,
             started.elapsed(), resolved_uris.as_ref().err().map(String::as_str), None);
-        let uris = resolved_uris?;
+        let (resolved_kept, uris) = resolved_uris?;
+        if resolved_kept.len() != rebound.len() {
+            rebound = resolved_kept.iter().map(|index| rebound[*index].clone()).collect();
+        }
+        // Indexes into the saved queue: SACD pre-filter first, then resolution.
+        let kept: Vec<usize> = resolved_kept.iter().map(|index| sacd_kept[*index]).collect();
+        if kept.len() != queue.len() {
+            eprintln!("[Audio] startup_queue_skipped_unavailable={} kept={}", queue.len() - kept.len(), kept.len());
+        }
         validate_resolved_queue_length(rebound.len(), uris.len())?;
         for (track, uri) in rebound.iter_mut().zip(&uris) {
             if matches!(&track.media_locator, Some(MediaLocator::Local { uri })
@@ -5461,7 +5709,7 @@ async fn restore_cached_queue_after_ready(
         }
         let source_generations = local_diagnostics::timed(local_diagnostics::Stage::QueueResolveSourceGenerations,
             || sqlite_library.playback_source_generations(&rebound))?;
-        Ok::<_, String>((rebound, uris, source_generations))
+        Ok::<_, String>((rebound, uris, source_generations, kept))
     };
     let resolved = tokio::time::timeout_at(tokio::time::Instant::from_std(total_deadline), resolve).await
         .unwrap_or_else(|_| Err("STARTUP_QUEUE_RECOVERY_DEADLINE".into()));
@@ -5469,7 +5717,7 @@ async fn restore_cached_queue_after_ready(
         resolved.as_ref().err().map(String::as_str));
 
     match resolved {
-        Ok((rebound, uris, source_generations)) => {
+        Ok((rebound, uris, source_generations, kept)) => {
             let Ok(_operation) = transactions.operations.try_begin_background() else {
                 if transactions.shutdown_requested() || transactions.shutdown_started() {
                     return StartupQueueAttempt::Cancelled;
@@ -5489,8 +5737,8 @@ async fn restore_cached_queue_after_ready(
                             local_diagnostics::timed(local_diagnostics::Stage::QueueApplySqliteValidation,
                                 || revalidate_sqlite_playback_bindings(&rebound, &uris, &sqlite_library, &configured_roots))?;
                             navidrome::with_bound_tracks(rebound, |tracks| {
-                                audio.restore_startup_queue_references_with_recovery(
-                                    &queue, tracks, &uris, expected.pid, total_deadline, allow_mutation,
+                                audio.restore_startup_queue_subset_with_recovery(
+                                    &queue, &kept, tracks, &uris, expected.pid, total_deadline, allow_mutation,
                                 ).map_err(|failure| {
                                     disposition = Some(failure.disposition);
                                     failure.cause
@@ -5508,7 +5756,13 @@ async fn restore_cached_queue_after_ready(
                         result
                     });
                     match apply {
-                        Ok(()) => StartupQueueAttempt::Ready,
+                        Ok(()) => {
+                            if let Err(error) = audio.persist_unavailable_queue_occurrences() {
+                                eprintln!("[Audio] unavailable_queue_cache_not_saved cause={}",
+                                    crate::diagnostics::error_summary(&error));
+                            }
+                            StartupQueueAttempt::Ready
+                        }
                         Err(error) => {
                             eprintln!("[Audio] startup_queue_attempt=retry cause={}", crate::diagnostics::error_summary(&error));
                             match disposition.unwrap_or(audio::StartupQueueRetryDisposition::Fatal) {
@@ -5590,7 +5844,30 @@ fn local_watch_needs_check(app: &AppHandle, reason: &'static str) {
 fn current_local_watch_context(app: &AppHandle) -> Result<local_changes::Context, String> {
     let folders = app.state::<ConfigState>().0
         .lock().map_err(|_| "LOCAL_WATCH_CONFIG_UNAVAILABLE")?.local_folders.clone();
-    local_changes::Context::capture(&MpdSupervisor::library_dir(), &folders)
+    watch_context_for(&MpdSupervisor::library_dir(), &folders, source_quarantine::catalog_check_active()?)
+}
+
+// A partial (quarantined) session must not canonicalize or watch recursively
+// the configured roots: a doubtful mount can block the syscall indefinitely.
+// The caller already maps this error to the "needs check" state.
+fn watch_context_for(library: &Path, folders: &[String], partial_session: bool) -> Result<local_changes::Context, String> {
+    if partial_session { return Err("LOCAL_WATCH_PARTIAL_SESSION".into()); }
+    local_changes::Context::capture(library, folders)
+}
+
+#[cfg(test)]
+mod partial_watch_tests {
+    use super::*;
+
+    #[test]
+    fn partial_session_never_touches_configured_roots_for_the_watcher() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("doubtful-mount").to_string_lossy().into_owned();
+        let library = temp.path().join("library");
+        assert_eq!(watch_context_for(&library, &[missing.clone()], true).err().as_deref(), Some("LOCAL_WATCH_PARTIAL_SESSION"));
+        // Full sessions keep the previous behaviour (roots unavailable here).
+        assert_ne!(watch_context_for(&library, &[missing], false).err().as_deref(), Some("LOCAL_WATCH_PARTIAL_SESSION"));
+    }
 }
 
 fn install_saved_folders_watcher(app: &AppHandle, prepared: Option<local_watcher::PreparedWatch>, removal: bool,
@@ -5722,6 +5999,17 @@ async fn complete_startup_after_ready(app: AppHandle, manual: bool) -> bool {
         || transactions.shutdown_requested() || transactions.shutdown_started(),
         |retry, allow_mutation, deadline| run_audio_startup_attempt(app.clone(), binding, retry, allow_mutation, deadline),
     ).await;
+    if result != StartupAttemptResult::Ready && result != StartupAttemptResult::Cancelled {
+        let saved_queue_failed = app.state::<AudioState>().0.lock()
+            .is_ok_and(|audio| audio.ensure_startup_queue_ready().is_err());
+        if saved_queue_failed && (null_output_test_mode()
+            || equalizer_commands::restore_desired_on_startup(app.clone()).await)
+        {
+            record_startup_failure(&app.state::<AudioState>().0, false);
+            finish_startup_playback(&app, StartupAttemptResult::Ready);
+            return true;
+        }
+    }
     finish_startup_playback(&app, result);
     result == StartupAttemptResult::Ready
 }
@@ -6559,17 +6847,28 @@ where
 
 #[tauri::command]
 async fn get_queue(app: AppHandle, diagnostic_id: Option<u64>,
-) -> Result<Vec<audio::TrackMetadata>, String> {
+) -> Result<Vec<audio::QueuePreviewTrack>, String> {
     let diagnostic = diagnostics::DevSpan::ipc("queue.read", diagnostic_id);
     diagnostic.phase("executor.queued");
     tauri::async_runtime::spawn_blocking(move || {
         let mut diagnostic = diagnostic;
-        let result = read_queue_from_audio(&app.state::<AudioState>().0, &diagnostic);
+        let result = (|| {
+            diagnostic.phase("wait.audio");
+            let state = app.state::<AudioState>();
+            let audio = state.0.lock().map_err(|_| "Estado de reprodução indisponível.")?;
+            audio.ensure_queue_coherent()?;
+            let mut preview = audio.queue_preview();
+            for entry in &mut preview {
+                redact_sacd_transport_uris(std::slice::from_mut(&mut entry.track));
+            }
+            Ok(preview)
+        })();
         diagnostic.result(&result);
         result
     }).await.map_err(|_| "Consulta da fila indisponível.".to_string())?
 }
 
+#[cfg(test)]
 fn read_queue_from_audio(audio: &Mutex<AudioEngine>, diagnostic: &diagnostics::DevSpan,
 ) -> Result<Vec<TrackMetadata>, String> {
     diagnostic.phase("wait.audio");
@@ -7279,11 +7578,11 @@ fn load_favorites() -> Result<Vec<FavoriteAlbum>, String> {
 }
 
 #[tauri::command]
-async fn toggle_favorite(album: FavoriteAlbum, diagnostic_id: Option<u64>) -> Result<bool, String> {
+async fn toggle_favorite(album: FavoriteAlbum, diagnostic_id: Option<u64>, app: AppHandle) -> Result<bool, String> {
     run_favorites_io(&FAVORITES_READS, "favorites.toggle", diagnostic_id, move || {
         let config = AppConfig::load()?;
         if (album.source == "local" && !music_sources::local()) || (album.source == "plex" && !music_sources::plex()) { return Err("SOURCE_DISABLED".into()); }
-        FavoriteAlbum::toggle(album, &config)
+        FavoriteAlbum::toggle(album, &config, &app.state::<SqliteLibraryState>())
     },
     ).await
 }
@@ -7487,7 +7786,9 @@ async fn resolve_playlist_items(
             ),
             MediaLocator::Local { uri } => {
                 let result = if SqliteLibraryState::is_sqlite_track_locator(uri) {
-                    sqlite_library.resolve_playback_locator_with_roots(uri, &configured_roots).map(|_| true)
+                    sqlite_library.validate_saved_track_proof(&item.media_locator, item.local_proof.as_deref())
+                        .and_then(|_| sqlite_library.resolve_playback_locator_with_roots(uri, &configured_roots))
+                        .map(|_| true)
                 } else {
                     audio_state
                         .0
@@ -7697,7 +7998,9 @@ async fn play_saved_playlist(
                         }
                     }
                 } else if SqliteLibraryState::is_sqlite_track_locator(uri) {
-                    match sqlite_library.resolve_playback_locator_with_roots(uri, &configured_roots) {
+                    match sqlite_library.validate_saved_track_proof(&item.media_locator, item.local_proof.as_deref())
+                        .and_then(|_| sqlite_library.resolve_playback_locator_with_roots(uri, &configured_roots))
+                    {
                         Ok(path) => Some((path, None)),
                         Err(error) if is_individual_media_unavailable(&error) => {
                             eprintln!("[Playlist] SQLite item {} is unavailable or no longer current.", item.id);
@@ -8661,9 +8964,9 @@ async fn save_config_inner(
             || observed_cfg.dop_enabled != new_config.dop_enabled
             || observed_cfg.audio_buffer_size_kb != new_config.audio_buffer_size_kb
             || observed_cfg.replay_gain != new_config.replay_gain);
-    // Only explicit device/mode Save may resume; buffer/ReplayGain/DoP-only,
-    // folders and startup retain their existing contract.
-    let route_save_resume = route_save_resume_requested(&observed_cfg,&new_config);
+    // Explicit device/mode changes preserve silence and release the prior PCM.
+    // Hardware acquisition is observed after an explicit Play.
+    let explicit_output_switch = is_explicit_output_switch(&observed_cfg,&new_config);
     let route_save_watch = audio_state.0
         .lock().map_err(|_|"Playback unavailable")?.watch_eq_transition();
     let switch_queue = if output_change_expected {
@@ -8706,7 +9009,7 @@ async fn save_config_inner(
 
     // Capture the selected physical identity before pausing playback. This is
     // read-only procfs/sysfs validation; it does not compete with MPD for ALSA.
-    let direct_device_identity = if route_save_resume
+    let direct_device_identity = if explicit_output_switch
         && new_config.audio_output_type == "alsa"
         && !is_shared_output(&new_config)
     {
@@ -8741,8 +9044,7 @@ async fn save_config_inner(
     let mut library_changed_during_start = false;
     let mut restore_outcome = audio::DeviceSwitchRestoreOutcome::Complete;
     let mut playback_snapshot = None;
-    let mut provisional_direct_choice: Option<ProvisionalDirectChoice> = None;
-    let source_muted = if route_save_resume {
+    let source_muted = if explicit_output_switch {
         if is_shared_output(&current_cfg) {
             let backend=sup_state.0
                 .lock().map_err(|_|"OUTPUT_SAVE_VOLUME_UNAVAILABLE")?.shared_volume_backend();
@@ -8759,7 +9061,7 @@ async fn save_config_inner(
         } else { current_cfg.direct_muted }
     } else { false };
     // Carry intentional silence into a new Direct process before it can start.
-    if route_save_resume && new_config.direct_context().is_some() && source_muted {
+    if explicit_output_switch && new_config.direct_context().is_some() && source_muted {
         new_config.direct_muted=true;
     }
     let mut resume_analyzer = AnalyzerSwitchResume::new(|capture| {
@@ -8907,53 +9209,6 @@ async fn save_config_inner(
         })?;
     }
 
-    let verify_direct_before_commit = direct_device_identity.is_some()
-        && route_save_resume
-        && restore_outcome == audio::DeviceSwitchRestoreOutcome::Complete
-        && playback_snapshot.is_some_and(|snapshot| snapshot.state == audio::PlaybackState::Playing);
-    let direct_result = confirm_playing_direct_route_before_commit(
-        verify_direct_before_commit,
-        || {
-            let gate = Arc::clone(app.state::<Arc<direct_playback::Gate>>().inner());
-            provisional_direct_choice = Some(ProvisionalDirectChoice::stage(gate, &current_cfg, &new_config,
-            ));
-            let _restart = transaction_state.try_begin_restart().ok_or("ALSA_DIRECT_TRANSITION_CANCELLED")?;
-            let mut audio = audio_state.0
-                .lock().map_err(|_| "ALSA_DIRECT_PLAYBACK_UNAVAILABLE")?;
-            let playback = switch_playback.as_mut().ok_or("OUTPUT_SAVE_QUEUE_UNAVAILABLE")?;
-            match playback.resume_saved_route(&mut audio, &_transaction_guard, |_| Ok(()))? {
-                "resumed" => Ok(()),
-                _ => Err("ALSA_DIRECT_PLAYBACK_NOT_RESUMED".into()),
-            }
-        },
-        || {
-            verify_direct_pcm_owned(
-            &sup_state.0,
-            &new_config,
-            direct_device_identity.as_ref().ok_or("ALSA_DIRECT_ENDPOINT_IDENTITY_MISSING")?,
-        )},
-    );
-    let direct_acquisition_confirmed = match direct_result {
-        Ok(confirmed) => confirmed,
-        Err(error) => {
-            let rollback = resume_analyzer.after_rollback(rollback_applied_config_change(
-                finishing_first_run,
-                audio_hw_changed,
-                folders_changed,
-                &current_cfg,
-                playback_snapshot,
-                switch_playback.as_ref().map(|playback| playback.queue()),
-                &sup_state,
-                &audio_state,
-                &_transaction_guard,
-            ));
-            return Err(error_with_rollback(
-                format!("Falha ao confirmar a aquisição Direct antes de salvar a configuração: {error}"),
-                rollback,
-            ));
-        }
-    };
-
     if folders_changed
         || library_changed_during_start
         || (finishing_first_run && !new_config.local_folders.is_empty())
@@ -8998,7 +9253,7 @@ async fn save_config_inner(
         }
     }
 
-    if route_save_resume && source_muted && is_shared_output(&new_config) {
+    if explicit_output_switch && source_muted && is_shared_output(&new_config) {
         // Never mute the system sink as an incidental effect of route Save.
         // An owned software mixer can preserve silence; a PW sink must already
         // be observed muted, otherwise refuse and roll back without any Play.
@@ -9086,11 +9341,9 @@ async fn save_config_inner(
     }
 
     app.state::<Arc<direct_playback::Gate>>().commit_choice(&new_config);
-    if let Some(choice) = provisional_direct_choice.as_mut() { choice.finalize(); }
     plex_guard.update_config(&new_config);
     music_sources::install(&new_config);
     if !music_sources::navidrome() { navidrome::suspend(); }
-    let target_shared=is_shared_output(&new_config);
     *config_guard = new_config;
     drop(plex_guard);
     drop(config_guard);
@@ -9102,27 +9355,6 @@ async fn save_config_inner(
         // published. This confirms software route application only; the
         // snapshot still requires independent PCM/DSP evidence for hardware.
         _transaction_guard.confirm_audio_transition();
-    }
-    if route_save_resume && restore_outcome==audio::DeviceSwitchRestoreOutcome::Complete
-        && !direct_acquisition_confirmed
-    {
-        if let Some(_restart)=transaction_state.try_begin_restart() {
-            let backend=sup_state.0
-                .lock().map_err(|_|"OUTPUT_SAVE_COMMITTED_PLAYBACK_UNAVAILABLE")?.shared_volume_backend();
-            let mut audio=audio_state.0
-                .lock().map_err(|_|"OUTPUT_SAVE_COMMITTED_PLAYBACK_UNAVAILABLE")?;
-            switch_playback.as_mut().ok_or("OUTPUT_SAVE_QUEUE_UNAVAILABLE")?
-                .resume_saved_route(&mut audio,&_transaction_guard,|audio|{
-                if source_muted&&target_shared {
-                    if backend==Some(shared_volume::SharedVolumeBackend::PipeWire) {
-                        let value=shared_volume::read_pipewire_volume()?;
-                        if !value.muted&&value.value!=0{return Err("OUTPUT_SAVE_MUTE_UNCONFIRMED".into());}
-                    } else if audio.observed_software_volume()?!=0{return Err("OUTPUT_SAVE_MUTE_UNCONFIRMED".into());}
-                }
-                Ok(())
-            })
-                .map_err(|error|format!("OUTPUT_SAVE_COMMITTED_RESUME_FAILED: saída salva; reprodução não confirmada. {error}"))?;
-        }
     }
     Ok(config_save_operation::SaveResponse::completed(restore_outcome,
     ))
@@ -9877,6 +10109,40 @@ Audio resource shutdown could not be confirmed. Shutdown remains pending; new op
 }
 
 
+fn select_managed_startup_sources(
+    origins: &[(String, source_identity::ReadonlyOriginObservation)],
+) -> Result<Option<std::collections::BTreeSet<String>>, String> {
+    use source_identity::ReadonlyOriginObservation as Observation;
+    let confirmed = origins.iter().filter(|(_, observation)| *observation == Observation::Available)
+        .map(|(id, _)| id.clone()).collect::<std::collections::BTreeSet<_>>();
+    if confirmed.len() == origins.len() {
+        return Ok(None);
+    }
+    if confirmed.is_empty() || origins.iter().map(|(id, _)| id).collect::<std::collections::BTreeSet<_>>().len() != origins.len() {
+        return Err(InitialManagedGeneration::ERROR.into());
+    }
+    Ok(Some(confirmed))
+}
+
+#[cfg(test)]
+#[test]
+fn managed_mpd_admission_uses_only_confirmed_origins() {
+    use source_identity::ReadonlyOriginObservation as Observation;
+    let origins = [
+        ("Good".into(), Observation::Available),
+        ("Permission".into(), Observation::PermissionDenied),
+        ("Io".into(), Observation::IoError),
+        ("Conflict".into(), Observation::Conflict),
+        ("Absent".into(), Observation::NotFound),
+    ];
+    assert_eq!(select_managed_startup_sources(&origins),
+        Ok(Some(std::collections::BTreeSet::from(["Good".to_owned()]))));
+    assert!(select_managed_startup_sources(&origins[1..]).is_err());
+    assert!(select_managed_startup_sources(&origins[4..]).is_err());
+    assert_eq!(select_managed_startup_sources(&origins[..1]), Ok(None));
+    assert_eq!(select_managed_startup_sources(&[]), Ok(None));
+}
+
 // Initial startup only: ownership comes from the actual Lease, retained startup
 // mutex and Coordinator transaction, never from a preliminary Available row.
 // This bridge cannot enroll/retire IDs, reconcile a mirror, or request a rescan.
@@ -9890,7 +10156,7 @@ struct InitialManagedGeneration<'a> {
     library: recovery_fs::Dir,
     mirror: local_media::mirror::ReadonlyMirrorSnapshot,
     pins: Vec<(&'static str,recovery_fs::Identity,Vec<u8>)>,
-    database: recovery_fs::Identity,
+    database: Option<recovery_fs::Identity>,
     config_dir: PathBuf,
     library_dir: PathBuf,
     origins: Vec<(String,source_identity::ReadonlyOriginObservation)>,
@@ -9909,24 +10175,41 @@ impl InitialManagedGeneration<'_> {
         ) {
             return Err(Self::ERROR.into());
         }
-        let mut rows=Vec::new();
-        for (id,root) in &self.mirror.manifest.sources {
-            if self.transactions.shutdown_requested() || self.transactions.operations.shutdown_requested(){return Err(Self::ERROR.into());}
-            if let Some(meter)=origin_meter.as_deref_mut(){meter.source_observed();}
-            let observation=identity.observe_for_startup(id,ledger_reads,origin_meter.as_deref_mut()).map_err(|_|Self::ERROR)?;
-            match observation {
-                O::Available => {
-                    let started=Instant::now();
-                    let canonical=std::fs::canonicalize(root);
-                    if let Some(meter)=origin_meter.as_deref_mut(){
-                        meter.record(local_diagnostics::OriginObservationOperation::CanonicalPath,started.elapsed());
-                    }
-                    if canonical.map_err(|_|Self::ERROR)?.as_os_str()!=root.as_os_str(){return Err(Self::ERROR.into());}
-                }
-                O::NotFound=>{}// Known bound identity stays reserved, not removed.
-                _=>return Err(Self::ERROR.into()), // Conflict/permission/IO unknowns do not admit startup.
+        let mut rows = Vec::new();
+        for (id, root) in &self.mirror.manifest.sources {
+            if self.transactions.shutdown_requested() || self.transactions.operations.shutdown_requested() {
+                return Err(Self::ERROR.into());
             }
-            rows.push((id.clone(),observation));
+            // The first pass establishes the scope. Subsequent checks must
+            // prove every admitted root again and must never retry a withheld root.
+            if let Some((_, blocked)) = self.origins.iter().find(|(previous, observation)|
+                previous == id && *observation != O::Available)
+            {
+                rows.push((id.clone(), *blocked));
+                continue;
+            }
+            if let Some(meter) = origin_meter.as_deref_mut() { meter.source_observed(); }
+            let observation = identity.observe_for_startup(id, ledger_reads, origin_meter.as_deref_mut())
+                .map_err(|_| Self::ERROR)?;
+            let observation = if observation == O::Available {
+                let started = Instant::now();
+                let canonical = std::fs::canonicalize(root);
+                if let Some(meter) = origin_meter.as_deref_mut() {
+                    meter.record(local_diagnostics::OriginObservationOperation::CanonicalPath, started.elapsed());
+                }
+                match canonical {
+                    Ok(path) if path == *root => O::Available,
+                    Ok(_) => O::Conflict,
+                    Err(error) => match error.kind() {
+                        std::io::ErrorKind::NotFound => O::NotFound,
+                        std::io::ErrorKind::PermissionDenied => O::PermissionDenied,
+                        _ => O::IoError,
+                    },
+                }
+            } else {
+                observation
+            };
+            rows.push((id.clone(), observation));
         }
         identity.revalidate_for_startup(ledger_reads).map_err(|_|Self::ERROR)?;
         Ok(rows)
@@ -9961,7 +10244,7 @@ impl InitialManagedGeneration<'_> {
             if read_result.map_err(|_|error)?.as_deref()!=Some(bytes.as_slice())
                 || self.profile.file_identity(name).map_err(|_|error)?.as_ref()!=Some(id) {return Err(error.into());}
         }
-        if self.profile.file_identity("mpd-v2.db").map_err(|_|error)?.as_ref()!=Some(&self.database) {return Err(error.into());}
+        if self.profile.file_identity("mpd-v2.db").map_err(|_|error)? != self.database {return Err(error.into());}
         // Keep the ORIGINAL mirror snapshot through startup: library topology,
         // marker, inode and timestamps may not change. Profile directory ctime
         // may legitimately change when Supervisor creates mpd.conf; ledger and
@@ -9991,9 +10274,8 @@ fn start_initial_mpd(
         Ok(_)=>true,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
         Err(_)=>return Err(InitialManagedGeneration::ERROR.into()),
     };
-    // First-run/legacy/no-DB behavior stays strict; no partial inventory is
-    // converted into a new generation or silently rescanned here.
-    if !marker_present || database.is_none(){return supervisor.start(config);}
+    // Unmanaged startup keeps its existing strict reconciliation.
+    if !marker_present { return supervisor.start(config); }
     let library=recovery_fs::Dir::open(&library_dir)?;
     let marker_bytes=library.read(local_media::mirror::MANIFEST_NAME,16*1024*1024,&||transactions.shutdown_requested(),
         )?
@@ -10034,7 +10316,7 @@ fn start_initial_mpd(
         return Err(InitialManagedGeneration::ERROR.into());
     }
     let mut admission=InitialManagedGeneration{owner:&owner,transactions,transaction:&transaction,_startup_owned:&startup_owned,
-        config,profile,library,mirror,pins,database:database.unwrap(),config_dir,library_dir,origins:Vec::new(),
+        config,profile,library,mirror,pins,database,config_dir,library_dir,origins:Vec::new(),
     };
     let origins_clock=Instant::now();
     let mut origin_meter=local_diagnostics::OriginObservationMeter::new();
@@ -10043,6 +10325,17 @@ fn start_initial_mpd(
     local_diagnostics::record(local_diagnostics::Stage::StartupSourceOrigins, origins_clock.elapsed(), None,
     );
     admission.validate(config)?;
+    match select_managed_startup_sources(&admission.origins) {
+        Ok(Some(confirmed)) => supervisor.stage_partial_library(&admission, &confirmed)?,
+        Ok(None) if admission.database.is_none() => return supervisor.start(config),
+        Ok(None) => {}
+        Err(error) => {
+            // Remember this verdict even when there will be no initial child.
+            // A later output change must not start the unfiltered engine.
+            supervisor.stage_partial_library(&admission, &std::collections::BTreeSet::new())?;
+            return Err(error);
+        }
+    }
     supervisor.start_initial_existing(config,&admission)
 }
 
@@ -10580,6 +10873,7 @@ pub fn run() {
     }
     let mut supervisor = MpdSupervisor::new(&socket_path);
     supervisor.attach_playback_gate(playback_gate.clone());
+    let mut engine_source_wait = false;
     let mpd_started = if should_start_mpd {
         match local_diagnostics::timed(local_diagnostics::Stage::StartupEngine, || {
             if null_output_test {
@@ -10595,6 +10889,11 @@ pub fn run() {
                     "[Supervisor] Audio supervisor error: {}",
                     crate::diagnostics::error_summary(&error)
                 );
+                if !null_output_test && engine_source_retry::is_root_timeout(&error) {
+                    engine_source_wait = true;
+                    supervisor.mark_unavailable(MpdUnavailableReason::WaitingForSource);
+                    eprintln!("[Supervisor] engine_waiting_for_source: a configured root did not answer; retrying in the background");
+                }
                 false
             }
         }
@@ -10632,7 +10931,7 @@ pub fn run() {
     let audio_analyzer = AudioAnalyzer::new(
         socket_path.clone(),
         MpdSupervisor::analyzer_fifo_path());
-    if mpd_started && startup_rescan {
+    if mpd_started && (startup_rescan || supervisor.uses_partial_library()) {
         if let Err(e) = audio_engine.rescan_library() {
             eprintln!(
                 "[Audio] Failed to request initial library rescan: {}",
@@ -10692,6 +10991,8 @@ pub fn run() {
             }
             if config_valid {
                 sqlite_initial_index::spawn(app.handle().clone());
+                #[cfg(target_os = "linux")]
+                tauri::async_runtime::spawn(watch_unavailable_sqlite_queue_items(app.handle().clone()));
             }
             setup_span.finish(None, None);
             Ok(())
@@ -10715,7 +11016,7 @@ pub fn run() {
         .manage(sleep_timer::State::default())
         .manage(scrobbling::State::default())
         .manage(smart_playlists::State::default())
-        .manage(PlaylistState(Mutex::new(PlaylistStore::default())))
+        .manage(PlaylistState(Mutex::new(PlaylistStore::default().with_catalog(sqlite_library.clone()))))
         .manage(mpris::MprisState::default())
         .manage(upnp::State::default())
         .manage(remote_state)
@@ -11045,6 +11346,10 @@ pub fn run() {
                         }
                     },
                 );
+                if std::mem::take(&mut engine_source_wait) {
+                    spawn_engine_source_retry(app_handle.clone(), post_retry_services(
+                        sqlite_mode, config_valid, managed_startup_allowed, resume_initial, null_output_test));
+                }
                 if mpd_started && !restore_started.swap(true, Ordering::SeqCst) {
                     let app = app_handle.clone();
                     tauri::async_runtime::spawn(complete_startup_after_ready(app, false));
@@ -11071,6 +11376,63 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+// Strict/legacy startup could not start the engine because a root stayed silent.
+// Re-evaluate the roots off the UI thread; when they confirm, start the engine and
+// restore the saved queue stopped (same path as a normal startup, no play).
+#[derive(Debug, PartialEq, Eq)]
+struct PostRetryServices { mpris: bool, upnp_restore: bool, scrobbling: bool }
+
+// The same predicates as the normal startup, evaluated as if the engine had started.
+// Remote restore does not depend on the engine and already ran at Ready.
+fn post_retry_services(sqlite_mode: bool, config_valid: bool, managed_startup_allowed: bool,
+    resume_initial: bool, null_output_test: bool) -> PostRetryServices {
+    PostRetryServices {
+        mpris: should_start_mpris_for_profile(sqlite_mode, managed_startup_allowed, resume_initial, true, null_output_test),
+        upnp_restore: should_restore_profile_services(sqlite_mode, config_valid, true, null_output_test,
+            managed_startup_allowed || resume_initial),
+        scrobbling: should_start_scrobbling_for_profile(sqlite_mode, config_valid, true, null_output_test),
+    }
+}
+
+fn spawn_engine_source_retry(app: AppHandle, services: PostRetryServices) {
+    let spawned = std::thread::Builder::new().name("sonante-engine-source-retry".into()).spawn(move || {
+        let transactions = app.state::<ConfigTransactionState>();
+        let current_config = || app.state::<ConfigState>().0.lock().map(|config| config.clone()).map_err(|_| "config unavailable".to_string());
+        let outcome = engine_source_retry::run(
+            &engine_source_retry::schedule(),
+            || transactions.shutdown_requested() || transactions.shutdown_started(),
+            std::thread::sleep,
+            || {
+                let roots = current_config()?.local_folders.iter().map(PathBuf::from).collect::<Vec<_>>();
+                local_media::mirror::canonical_configured_roots(&roots).map(|_| ())
+            },
+            || {
+                let config = current_config()?;
+                let state = app.state::<SupervisorState>();
+                let mut supervisor = state.0.lock().map_err(|_| "supervisor unavailable".to_string())?;
+                if supervisor.observed_process_pid().is_none() { supervisor.start(&config).map(|_| ())? }
+                Ok(())
+            },
+            |line| eprintln!("[Supervisor] {line}"),
+        );
+        if matches!(outcome, engine_source_retry::Outcome::Started { .. }) {
+            app.state::<Arc<direct_playback::Gate>>().set_startup(direct_playback::StartupPlayback::Restoring);
+            if services.mpris { mpris::start(app.clone()); }
+            let transactions = app.state::<ConfigTransactionState>();
+            app.state::<ProfileServiceRestoreState>().run_once_if(
+                services.upnp_restore,
+                transactions.shutdown_requested() || transactions.shutdown_started(),
+                || upnp_bridge::restore(&app),
+            );
+            if services.scrobbling { scrobbling::start(&app); }
+            tauri::async_runtime::spawn(complete_startup_after_ready(app.clone(), false));
+        } else if matches!(outcome, engine_source_retry::Outcome::GaveUp { .. }) {
+            eprintln!("[Supervisor] engine_waiting_for_source: gave up; restart Sonante once the source is reachable");
+        }
+    });
+    if spawned.is_err() { eprintln!("[Supervisor] engine_source_retry could not start"); }
 }
 
 fn should_start_mpris_for_profile(
@@ -11575,5 +11937,22 @@ mod explicit_incremental_check_tests {
     fn explicit_incremental_check_refuses_global_rescan_without_relabeling_it() {
         assert_eq!(explicit_incremental_check_plan(Plan::Full,&sources()).unwrap_err(),"LOCAL_INCREMENTAL_CHECK_UNCONFIRMED");
         assert_eq!(explicit_incremental_check_plan(Plan::MetadataOnly,&sources()).unwrap(),Plan::MetadataOnly);
+    }
+}
+
+#[cfg(test)]
+mod post_retry_services_tests {
+    use super::{post_retry_services, PostRetryServices};
+
+    // Simulated layer: pure predicate plan, no AppHandle, MPD or services.
+    #[test]
+    fn retry_restores_the_services_a_normal_startup_would_have_started() {
+        assert_eq!(post_retry_services(true, true, true, false, false),
+            PostRetryServices { mpris: true, upnp_restore: true, scrobbling: true });
+        // An unadmitted profile or the null-output test gets none of them, as at startup.
+        assert_eq!(post_retry_services(true, false, false, false, false),
+            PostRetryServices { mpris: false, upnp_restore: false, scrobbling: false });
+        assert_eq!(post_retry_services(true, true, true, false, true),
+            PostRetryServices { mpris: false, upnp_restore: false, scrobbling: false });
     }
 }

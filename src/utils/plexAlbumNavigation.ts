@@ -5,14 +5,8 @@ import {
   type LocalAlbumIndexBucket,
 } from "./localAlbumNavigation.ts";
 
-export type PlexAlbumSortMode =
-  | "added_recent"
-  | "album_asc"
-  | "album_desc"
-  | "artist_asc"
-  | "artist_desc"
-  | "year_desc"
-  | "year_asc";
+import type { PlexAlbumSortMode } from "./albumSortOptions.ts";
+export type { PlexAlbumSortMode };
 
 function compareRaw(left: string, right: string): number {
   if (left < right) return -1;

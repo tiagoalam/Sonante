@@ -1699,6 +1699,10 @@ impl ReadonlyIdentitySnapshot {
         fresh.revalidate()?;
         Ok(fresh)
     }
+    pub(crate) fn matches_ledger(&self, bytes: &[u8]) -> bool {
+        self.ledger.bytes() == bytes
+    }
+
     pub(crate) fn matches_manifest(&self, namespace:&str, sources:&BTreeMap<String,PathBuf>) -> bool {
         namespace==self.registry.namespace && sources.iter().all(|(id,root)|
             self.registry.ids.get(id).is_some_and(|r| r.root.as_ref()==Some(root) && r.origin.is_some()))
@@ -1747,7 +1751,10 @@ impl ReadonlyIdentitySnapshot {
         if let (Some(meter), Some(started)) = (origin_meter.as_deref_mut(), capture_started) {
             meter.record(crate::local_diagnostics::OriginObservationOperation::OriginCapture, started.elapsed());
         }
-        let current=current_result.map_err(|_| ())?;
+        let current = match current_result {
+            Ok(current) => current,
+            Err(_) => return Ok(IoError),
+        };
         if !expected.matches_active(&current) { return Ok(Conflict); }
         // Repeat actual D03 capture after access check; do not trust first observation.
         let capture_started = origin_meter.is_some().then(Instant::now);
@@ -1755,7 +1762,10 @@ impl ReadonlyIdentitySnapshot {
         if let (Some(meter), Some(started)) = (origin_meter.as_deref_mut(), capture_started) {
             meter.record(crate::local_diagnostics::OriginObservationOperation::OriginCapture, started.elapsed());
         }
-        let after=after_result.map_err(|_| ())?;
+        let after = match after_result {
+            Ok(after) => after,
+            Err(_) => return Ok(IoError),
+        };
         if !expected.matches_active(&after) || !current.matches_active(&after) { return Ok(Conflict); }
         self.revalidate_measured(meter)?; Ok(Available)
     }

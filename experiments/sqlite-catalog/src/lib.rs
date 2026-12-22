@@ -2711,6 +2711,19 @@ fn existing_cue_sheets(connection: &Connection, source_id: i64) -> Result<HashMa
     Ok(existing)
 }
 
+/// Compares the catalog's stored CUE audio identity with the one observed on
+/// the opened file. The device number is skipped only where the filesystem
+/// does not keep it stable (NFS); inode and ctime must always match.
+fn cue_audio_identity_matches(
+    stored: (Option<u64>, Option<u64>, Option<i64>),
+    observed: (u64, u64, i64, i64, i64),
+    ignore_device: bool,
+) -> bool {
+    (ignore_device || stored.0 == Some(observed.0))
+        && stored.1 == Some(observed.1)
+        && stored.2 == Some(observed.4)
+}
+
 fn cue_stamp_matches(left: &DiskFile, right: &DiskFile) -> bool {
     left.size == right.size
         && left.mtime_ns == right.mtime_ns
@@ -4146,10 +4159,11 @@ impl SourceLibraryView {
         let (file, identity) = scanner::open_verified_file(
             &self.source_root, &cue.audio_path, cue.audio_size, cue.audio_mtime_ns,
         )?;
-        if Some(identity.0) != cue.audio_device
-            || Some(identity.1) != cue.audio_inode
-            || Some(identity.4) != cue.audio_ctime_ns
-        {
+        if !cue_audio_identity_matches(
+            (cue.audio_device, cue.audio_inode, cue.audio_ctime_ns),
+            identity,
+            scanner::device_number_is_unstable(&file),
+        ) {
             return Err("CUE audio identity changed while opening".into());
         }
         let after = self.verified_cue_track(cue_path, track_number)?
@@ -7140,6 +7154,19 @@ mod tests {
         assert_eq!(check.generation, generation, "unchanged CUE sheets must not force a generation write");
         assert_eq!(reopened.cue_tracks_for_source(source_id).unwrap(), cue_tracks);
         assert_database_integrity(&database);
+    }
+
+    #[test]
+    fn cue_audio_identity_ignores_only_the_device_and_only_when_it_is_unstable() {
+        let stored = (Some(59), Some(4242), Some(900));
+        let remounted = (61, 4242, 8192, 5, 900);
+        assert!(cue_audio_identity_matches(stored, (59, 4242, 8192, 5, 900), false));
+        assert!(!cue_audio_identity_matches(stored, remounted, false));
+        assert!(cue_audio_identity_matches(stored, remounted, true));
+        assert!(!cue_audio_identity_matches(stored, (61, 4243, 8192, 5, 900), true));
+        assert!(!cue_audio_identity_matches(stored, (61, 4242, 8192, 5, 901), true));
+        assert!(!cue_audio_identity_matches((None, Some(4242), Some(900)), remounted, false));
+        assert!(!cue_audio_identity_matches((Some(59), None, Some(900)), remounted, true));
     }
 
     #[cfg(target_os = "linux")]

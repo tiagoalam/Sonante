@@ -455,3 +455,16 @@ test('Radio Direct refusals use a cause-neutral station message; Local and Plex 
   }
  }
 });
+
+// Simulated layer: the PlayerBar render fixture with a fake health; no WebView or engine.
+test("PlayerBar shows a short waiting-for-source status, in both languages, only for that health reason", async () => {
+  for (const locale of ["en", "pt-BR"]) {
+    const f = await fixture(locale);
+    const title = tree => nodes(tree).find(node => node.type === "span" && node.props.title && node.props.className?.includes("text-[10px]"))?.props.title;
+    const waiting = f.render({ health: { state: "unavailable", reason: "waiting_for_source" } });
+    assert.equal(title(waiting), f.t("player.engineWaitingForSource"));
+    assert.notEqual(f.t("player.engineWaitingForSource"), "player.engineWaitingForSource");
+    assert.equal(title(f.render({ health: { state: "unavailable", reason: "startup_failed" } })), f.t("player.engineUnavailable"));
+    assert.equal(title(f.render({ health: { state: "starting" } })), f.t("player.engineTransitioning"));
+  }
+});

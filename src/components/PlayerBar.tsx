@@ -474,9 +474,9 @@ export const PlayerBar: React.FC<Props> = ({
           </div>
         ) : <span role="status" aria-live="polite" aria-atomic="true" className="sr-only" />}
         {!isAvailable && (
-          <span title={health.state === "unavailable" ? t("player.engineUnavailable") : t("player.engineTransitioning")} className="w-full truncate text-center text-[10px] leading-tight font-semibold text-[color:var(--theme-fg-accent,#C9A45D)]">
+          <span title={health.state === "unavailable" ? t(health.reason === "waiting_for_source" ? "player.engineWaitingForSource" : "player.engineUnavailable") : t("player.engineTransitioning")} className="w-full truncate text-center text-[10px] leading-tight font-semibold text-[color:var(--theme-fg-accent,#C9A45D)]">
             {health.state === "unavailable"
-              ? t("player.engineUnavailable")
+              ? t(health.reason === "waiting_for_source" ? "player.engineWaitingForSource" : "player.engineUnavailable")
               : t("player.engineTransitioning")}
           </span>
         )}
