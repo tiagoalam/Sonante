@@ -45,6 +45,7 @@ function fixture() {
     "react-i18next": { useTranslation: () => ({ t: key => key }) },
     "lucide-react": iconsStub,
     "../utils/playerNavigation": { currentMediaKey: media => JSON.stringify(media) },
+    "../utils/playbackIntent": { isPlaybackSuperseded: error => error === "PLAYBACK_SUPERSEDED" },
     "../utils/signalPath": {
       requiresDeviceVolumeControl: () => false, canToggleMute: () => false, muteLabel: () => "mute",
       directMuteRequest: () => null, sharedMuteRequest: () => null,

@@ -1,6 +1,7 @@
 import { sourceEnabled } from "../src/utils/musicSources.ts";
 import { NowPlayingFullscreen } from "../src/utils/nowPlayingFullscreen.ts";
 import { NowPlayingIdle } from "../src/utils/nowPlayingIdle.ts";
+import * as instrumentModels from "../src/utils/instrumentModels.ts";
 import * as instrumentMotion from "../src/utils/instrumentMotion.ts";
 import * as layoutHelpers from "../src/utils/nowPlayingLayout.ts";
 import * as psychoScene from "../src/utils/psychoScene.ts";
@@ -26,7 +27,7 @@ import { analyzerOwnerMatches } from '../src/utils/nowPlayingHosting.ts';
 import { signalPathInformation, requiresDeviceVolumeControl } from '../src/utils/signalPath.ts';
 const i18n=i18next.createInstance();await i18n.init({lng:'en',resources:Object.fromEntries(['en','pt-BR'].map(l=>[l,{translation:JSON.parse(readFileSync(new URL(`../src/locales/${l}.json`,import.meta.url)))}]))});
 globalThis.window={localStorage:{getItem:()=>null,setItem(){}},screen:{availWidth:1920,availHeight:1040},crypto:{randomUUID:()=> 'synthetic-session'},setTimeout,clearTimeout,addEventListener(){},removeEventListener(){}};
-const dependencies={'../utils/instrumentMotion':instrumentMotion,'../utils/nowPlayingFullscreen':{NowPlayingFullscreen},'./TrackLyrics':{TrackLyrics:()=>null},'./DirectVolumeChoiceDialog':{DirectVolumeChoiceDialog:()=>null},'./SleepTimerControl':{SleepTimerControl:()=>null},'./playerBar.css':{},'../utils/nowPlayingLayout':layoutHelpers,'../utils/playbackNoticePresentation':playbackNoticeHelpers,'../../utils/psychoScene':psychoScene,...passiveQueueInsertion,'../utils/queuePresentation':queuePresentationHelpers,'../utils/localCoverBatch':{createLocalCoverBatch},'../utils/localSourceReadQueue':{createLocalSourceReadQueue,localSourceReadQueue:createLocalSourceReadQueue()},'../utils/sqliteExperimentalMode':{isSqliteCatalogEnabled:()=>true},'./config':{ensureDirectOutputChoice:async()=>{}},'../utils/playbackIntent':{...playbackIntents,beginPlaybackIntent:()=>({current:()=>true,confirmCurrent:async()=>true,token:Promise.resolve(null),cancel(){}}),configurePlaybackIntents(){}},'../utils/useNavidromeQueueArtwork':{useNavidromeQueueArtwork:()=>item=>item},'../utils/useLocalQueueArtwork':{useLocalQueueArtwork:()=>item=>item},'react':{...React,default:React},'react/jsx-runtime':jsx,'lucide-react':icons,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'../utils/nowPlayingHosting':{analyzerOwnerMatches},'../utils/signalPath':{...directVolumeHelpers,signalPathInformation,requiresDeviceVolumeControl},'../utils/nowPlayingPresentation':{nowPlayingWindowBounds,queueItemArtwork,queueItemIsCurrent,queueVisibleRange,QueuePreviewReader,playConfirmedQueuePosition},'./nowPlaying.css':{},'../utils/frontendDiagnostics':{logError(){}}};
+const dependencies={'../../utils/instrumentModels':instrumentModels,'../utils/instrumentMotion':instrumentMotion,'../utils/nowPlayingFullscreen':{NowPlayingFullscreen},'./TrackLyrics':{TrackLyrics:()=>null},'./DirectVolumeChoiceDialog':{DirectVolumeChoiceDialog:()=>null},'./SleepTimerControl':{SleepTimerControl:()=>null},'./playerBar.css':{},'../utils/nowPlayingLayout':layoutHelpers,'../utils/playbackNoticePresentation':playbackNoticeHelpers,'../../utils/psychoScene':psychoScene,...passiveQueueInsertion,'../utils/queuePresentation':queuePresentationHelpers,'../utils/localCoverBatch':{createLocalCoverBatch},'../utils/localSourceReadQueue':{createLocalSourceReadQueue,localSourceReadQueue:createLocalSourceReadQueue()},'../utils/sqliteExperimentalMode':{isSqliteCatalogEnabled:()=>true},'./config':{ensureDirectOutputChoice:async()=>{}},'../utils/playbackIntent':{...playbackIntents,beginPlaybackIntent:()=>({current:()=>true,confirmCurrent:async()=>true,token:Promise.resolve(null),cancel(){}}),configurePlaybackIntents(){}},'../utils/useNavidromeQueueArtwork':{useNavidromeQueueArtwork:()=>item=>item},'../utils/useLocalQueueArtwork':{useLocalQueueArtwork:()=>item=>item},'react':{...React,default:React},'react/jsx-runtime':jsx,'lucide-react':icons,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'../utils/nowPlayingHosting':{analyzerOwnerMatches},'../utils/signalPath':{...directVolumeHelpers,signalPathInformation,requiresDeviceVolumeControl},'../utils/nowPlayingPresentation':{nowPlayingWindowBounds,queueItemArtwork,queueItemIsCurrent,queueVisibleRange,QueuePreviewReader,playConfirmedQueuePosition},'./nowPlaying.css':{},'../utils/frontendDiagnostics':{logError(){}}};
 const compile=(file,extra={})=>{const js=ts.transpileModule(readFileSync(new URL(`../src/${file}`,import.meta.url),'utf8'),{fileName:file,compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;const ex={};new Function('require','exports',js)(name=>{assert.ok(name in extra||name in dependencies,name);return extra[name]??dependencies[name];},ex);return ex;};
 dependencies['./PlexImage']={PlexImage:({alt,className})=>React.createElement('div',{'data-plex-artwork':true,'aria-label':alt,className})};
 dependencies['./TrackArtwork']=compile('components/TrackArtwork.tsx');
@@ -35,8 +36,8 @@ dependencies['./AnalyzerUnavailableNotice']=compile('components/visualizer/Analy
 dependencies['./SignalPath']=compile('components/SignalPath.tsx');
 dependencies['./PlaybackOptionsControls']=compile('components/PlaybackOptionsControls.tsx',{'../services/audio':{audioService:{changePlaybackOption:async()=>{throw new Error('unexpected option request');}}}});
 const graph=name=>({[name]:props=>React.createElement('svg',{'aria-label':props.label??name,role:'img',viewBox:'0 0 480 120',preserveAspectRatio:'none',style:{width:'100%',height:name==='VuHorizontal'?28:'100%'}},Array.from({length:40},(_,i)=>React.createElement('rect',{key:i,x:i*12,y:120-(25+(i*17)%85),width:8,height:25+(i*17)%85,rx:1,fill:'#E5A00D',opacity:.6})))});
-for(const name of ['InstrumentCanvas','AnalogVu','SpectrumNeon','SpectrumSegmented','VuHorizontal']) dependencies[`./${name}`]=graph(name);
-dependencies['./visualizer/VisualizerPanel']=compile('components/visualizer/VisualizerPanel.tsx');
+for(const name of ['InstrumentCanvas','AnalogVu','SpectrumCanvas','SpectrumNeon','SpectrumSegmented','VuHorizontal']) dependencies[`./${name}`]=graph(name);
+dependencies['./visualizer/VisualizerPanel']=compile('components/visualizer/VisualizerPanel.tsx',{'../../utils/instrumentModels':instrumentModels});
 dependencies['../utils/playerNavigation']={currentMediaKey:media=>JSON.stringify(media)};
 dependencies['./SourceAudioBadges']={SourceAudioBadges:()=>null};
 dependencies['./NowPlayingImmersive']=compile('components/NowPlayingImmersive.tsx',{'../utils/nowPlayingIdle':{NowPlayingIdle}});
@@ -232,13 +233,17 @@ test('window service reuses one window, waits for nonce readiness and sizes the 
  assert.equal(await ex.openNowPlayingWindow('Synthetic'),'synthetic-runtime');assert.deepEqual(calls,['focus']);existing=null;
  await Promise.all([ex.openNowPlayingWindow('Synthetic'),ex.openNowPlayingWindow('Synthetic')]);assert.deepEqual(calls,['focus','create']);assert.equal(options.fullscreen,false);assert.deepEqual(Object.fromEntries(Object.keys(nowPlayingWindowBounds(area,1.25)).map(k=>[k,options[k]])),nowPlayingWindowBounds(area,1.25));assert.equal(listeners.size,0);
 });
-test('all six visualizer modes and circular selection remain available and do not request audio',()=>{
- const modes=['combo','spectrum-neon','spectrum-segmented','vu-amber','vu-blue','vu-radial'];
+test('all visualizer modes and circular selection remain available and do not request audio',()=>{
+ const modes=['combo',...instrumentModels.SPECTRUM_MODEL_IDS,'vu-amber','vu-blue','vu-radial',...Object.keys(instrumentModels.VU_MODELS).slice(3)];
  for(let index=0;index<modes.length;index++){
   const selected=[];const hooks={...React,default:React,useState:()=>[modes[index],v=>selected.push(v)],useEffect(){}};
   const {VisualizerPanel}=compile('components/visualizer/VisualizerPanel.tsx',{'react':hooks});
   const tree=VisualizerPanel({levels:props.levels,active:true,fullscreen:true});
   assert.equal(tree.props['aria-label'],i18n.t(`nowPlaying.visualizer.modes.${modes[index]}`));
+  if (modes[index] === 'spectrum-contour' || modes[index] === 'spectrum-orbit') {
+   const canvas = nodes(tree, n => n.type === dependencies['./SpectrumCanvas'].SpectrumCanvas)[0];
+   assert.equal(canvas.props.style, instrumentModels.SPECTRUM_MODELS[modes[index]]);
+  }
   const buttons=nodes(tree,n=>n.type==='button');buttons[0].props.onClick();buttons[1].props.onClick();
   assert.deepEqual(selected,[modes[(index+modes.length-1)%modes.length],modes[(index+1)%modes.length]]);
  }
@@ -441,7 +446,7 @@ test('idle instruments stay visible in every mode alongside guidance for actual 
  const Notice=dependencies['./AnalyzerUnavailableNotice'].AnalyzerUnavailableNotice;
  for(const language of ['en','pt-BR']){
   await i18n.changeLanguage(language);
-  for(const mode of ['combo','spectrum-neon','spectrum-segmented','vu-amber','vu-blue','vu-radial']){
+  for(const mode of ['combo',...instrumentModels.SPECTRUM_MODEL_IDS,'vu-amber','vu-blue','vu-radial']){
    const hooks={...React,default:React,useState:()=>[mode,()=>{}],useEffect(){}};
    const {VisualizerPanel}=compile('components/visualizer/VisualizerPanel.tsx',{'react':hooks});
    const label=i18n.t('nowPlaying.analyzerReason.current_audio_format_is_dsd'),help=i18n.t('nowPlaying.visualizer.helpDsdDirect');
@@ -1024,4 +1029,45 @@ test('Psycho uses analyzer availability in both modes and keeps its pause guidan
   const unavailable=View({...props,embedded,layout:'psycho',analyzerAvailable,snapshot:{...snapshot,usageMode,health:{state:'unavailable'},playback:{...snapshot.playback,state}}});
   assert.equal(nodes(unavailable,node=>node.type===dependencies['./visualizer/PsychoVisualizer'].PsychoVisualizer)[0].props.active,false);
  }
+});
+
+test('Desktop and Appliance expose edit-only Subsonic actions while Local and Plex keep insertion menus', async () => {
+ const items = [
+  {title:'Subsonic',media_locator:{kind:'navidrome',connection_id:'server',song_id:'one'}},
+  {title:'Local',media_locator:{kind:'local',uri:'file:///local.flac'}},
+  {title:'Plex',media_locator:{kind:'plex',server_id:'plex',rating_key:'two'}},
+  {title:'Radio',media_locator:{kind:'radio',url:'radio'}},
+  {title:'UPnP',media_locator:{kind:'upnp',uri:'receiver'}},
+ ];
+ const requests = [], edits = [];
+ function render(appliance, available, status = snapshot.playback) {
+  requests.length = 0;
+  let cursor = 0;
+  const slots = [{items, phase:'ready'}, {top:0,height:480}];
+  const hooks = {...React, default:React, useEffect(){}, useLayoutEffect(){}, useMemo:fn=>fn(), useId:()=> 'queue-test',
+   useRef:value=>({current:value}), useState:value=>[slots[cursor++]??value,()=>{}]};
+  const {NowPlayingQueue} = compile('components/NowPlayingQueue.tsx', {
+   react:hooks, './QueueInsertionMenu':{useQueueInsertion:()=>({trigger(request){requests.push(request);},open(){}})},
+   '../services/audio':{audioService:{getQueueEditSnapshot:async()=>({tracks:items,revision:'rev'}),editQueue:async(revision,action)=>edits.push([revision,action])}},
+  });
+  return NowPlayingQueue({open:true, available, appliance, status});
+ }
+ for (const appliance of [false,true]) {
+  const tree = render(appliance,true);
+  assert.deepEqual(requests.map(request=>[request.track.media_locator.kind,request.editOnly]),[
+   ['navidrome',true],['local',false],['plex',false],
+  ]);
+  assert.equal(nodes(tree,n=>n.type==='button'&&n.props.draggable===true).length,3);
+  const subsonic = requests[0];
+  const actions = Object.fromEntries(subsonic.actions.map(action=>[action.id,action]));
+  assert.equal(actions['move-up'].disabled,true);
+  const intent = {current:()=>true,confirmCurrent:async()=>true};
+  await actions['move-down'].run(intent);
+  await actions.remove.run(intent);
+  assert.deepEqual(edits.slice(-2),[['rev',{kind:'move',from:0,to:1}],['rev',{kind:'remove',index:0}]]);
+  render(appliance,true,{...snapshot.playback,state:'play',current_media:{kind:'navidrome',connection_id:'server',song_id:'one',queue_index:0}});
+  assert.equal(requests[0].actions.find(action=>action.id==='remove').disabled,true);
+ }
+ render(false,false);
+ assert.equal(requests.some(request=>request.track.media_locator.kind==='navidrome'),false);
 });

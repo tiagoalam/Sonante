@@ -13,6 +13,7 @@ import * as intents from '../src/utils/playbackIntent.ts';
 import * as metadata from '../src/utils/queueActions.ts';
 import { createLocalSourceReadQueue } from '../src/utils/localSourceReadQueue.ts';
 import { localAlbumForMedia } from '../src/utils/playerNavigation.ts';
+import { activityWindow, dailyActivity, dailyActivityCounts, summarizeActivity } from '../src/utils/musicInsights.ts';
 import { flattenAlbumDiscs } from '../src/utils/localAlbumDiscs.ts';
 const read = path => readFileSync(new URL(`../src/${path}`, import.meta.url), 'utf8');
 const compile = (path, deps, env = {}) => {
@@ -231,6 +232,7 @@ test('multi-selection queued payload is discarded after its view becomes unavail
 async function historyFixture(f, initial) {
  const calls=[],service={
   list:async()=>{calls.push(['list']);return initial;},configure:async(enabled,clear)=>{calls.push(['configure',enabled,clear]);return{...initial,enabled:enabled??initial.enabled,entries:clear?[]:initial.entries};},
+  activity:async(start,end,source)=>{const rows=initial.entries.filter(entry=>entry.played_at>=start&&entry.played_at<=end&&(!source||(entry.track.media_locator?.kind??'local')===source));const sourceCounts={};const dailyCounts={};for(const row of rows){const kind=row.track.media_locator?.kind??'local';sourceCounts[kind]=(sourceCounts[kind]??0)+1;const day=new Date(row.played_at).toISOString().slice(0,10);dailyCounts[day]=(dailyCounts[day]??0)+1;}return{coverageStartedAt:rows.length?Math.min(...rows.map(row=>row.played_at)):Date.now(),plays:rows.length,distinctTracks:new Set(rows.map(row=>row.id)).size,activeDays:Object.keys(dailyCounts).length,sourceCounts,dailyCounts,topLocalAlbums:[],recentEvents:rows};},
   plexNavigation:async id=>{calls.push(['navigate',id]);return {album:{rating_key:'album-1',server_id:'server',title:'Album',artist:'Artist'}};},
   subscribe:async callback=>{service.changed=callback;return()=>calls.push(['unlisten']);},
  };
@@ -241,6 +243,7 @@ async function historyFixture(f, initial) {
  const {HistoryView}=compile('components/HistoryView.tsx',{
   react:f.react,'react/jsx-runtime':jsx,'react-i18next':{useTranslation:()=>({t:f.t,i18n:{language:'en'}})},'lucide-react':icons,
   '../services/history':{historyService:service},'../services/audio':{audioService:audio},'../utils/localAlbumCatalogSession':{localAlbumCatalog:{getSnapshot:()=>({loaded:true,albums:[album]})}},
+  '../utils/musicInsights':{activityWindow, dailyActivity,dailyActivityCounts,summarizeActivity},
   '../utils/queueAlbumLoader':{loadQueuedAlbum:async()=>{throw Error('unexpected album queue action');},resolveSqliteAlbumForTrack:async()=>{throw Error('unexpected SQLite album resolution');}},
   '../utils/playerNavigation':{localAlbumForMedia},'../utils/usePlaybackAttempt':playback,'./PlaybackRequestNotice':{PlaybackRequestNotice:()=>null},'./QueueInsertionMenu':{useQueueInsertion:f.useQueueInsertion},
   './LocalBrowserView':{LocalBrowserEntry:LocalEntry,LocalBrowserView:()=>null},'./AlbumView':{AlbumView:()=>null},'./NavidromeView':{NavidromeView:()=>null},'../services/navidrome':{navidromeService:{songNavigation:async locator=>{calls.push(['navNavigate',locator]);return{account_id:'a'.repeat(64),album_id:'nav-album'};}}},
@@ -248,6 +251,25 @@ async function historyFixture(f, initial) {
  const props={config:{local_folders:['synthetic'],plex_token:'configured',online_artwork_enabled:false},plexIdentity:{},status:{state:'stop',is_updating:false},active:true,isPlaybackAvailable:true,catalogRefreshRevision:0,localBrowserCatalogContext};
  const host=new f.Harness(()=>HistoryView(props));host.paint();await flush();host.paint();return{host,service,calls,props,LocalEntry,paint:()=>host.paint()};
 }
+
+test('Listening activity uses distinct latest-play records, period filters and touch-accessible summaries in Appliance',async()=>{
+ const f=await fixture();f.host.close();const now=Date.now();
+ const entries=[{id:'recent-local',played_at:now-86_400_000,track:local('Recent Local')},
+  {id:'older-plex',played_at:now-40*86_400_000,track:{...local('Older Plex'),media_locator:{kind:'plex',server_id:'server',part_key:'/library/parts/2/file.flac',rating_key:'2'}}}];
+ const h=await historyFixture(f,{version:1,enabled:true,entries});h.props.appliance=true;let tree=h.paint();
+ const region=()=>nodes(tree,n=>n.props?.['data-music-activity']==='appliance')[0];assert.ok(region());
+ const metric=(key)=>nodes(region(),n=>n.props?.['data-activity-count']===key)[0];
+ assert.equal(nodes(metric('tracks'),n=>n.props?.['data-activity-value'])[0].props.children,1,'the 30-day filter includes only the recent distinct track');
+ const seven=nodes(region(),n=>n.type==='button'&&n.props.children===f.t('history.period.sevenDays'))[0];seven.props.onClick();tree=h.paint();
+ assert.equal(nodes(metric('tracks'),n=>n.props?.['data-activity-value'])[0].props.children,1);
+ const all=nodes(region(),n=>n.type==='button'&&n.props.children===f.t('history.period.all'))[0];all.props.onClick();tree=h.paint();
+ assert.equal(nodes(metric('tracks'),n=>n.props?.['data-activity-value'])[0].props.children,2);
+ assert.ok(nodes(region(),n=>n.type==='figure'&&n.props['aria-label']===f.t('history.lastSevenDays')).length);
+ h.props.appliance=false;tree=h.paint();assert.ok(nodes(tree,n=>n.props?.['data-music-activity']==='desktop')[0]);
+ h.props.config={...h.props.config,sources:{local:true,plex:false,navidrome:true}};tree=h.paint();
+ assert.equal(nodes(nodes(tree,n=>n.props?.['data-music-activity']==='desktop')[0],n=>n.props?.['data-activity-count']==='sources')[0].props.children[1].props.children,1,'disabled sources are excluded from activity statistics');
+ h.host.close();
+});
 
 test('Recent history is source-filtered, plays only on explicit request and opens exact Local/Plex albums without touching transport',async()=>{
  const f=await fixture();f.host.close();

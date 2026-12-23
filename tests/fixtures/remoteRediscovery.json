@@ -1,0 +1,184 @@
+{
+  "now": 1784116800000,
+  "albums": [
+    {
+      "id": "album-00",
+      "folder": "Folder-00",
+      "source": 1
+    },
+    {
+      "id": "album-01",
+      "folder": "Folder-01",
+      "source": 1
+    },
+    {
+      "id": "album-02",
+      "folder": "Folder-02",
+      "source": 1
+    },
+    {
+      "id": "album-03",
+      "folder": "Folder-03",
+      "source": 1
+    },
+    {
+      "id": "album-04",
+      "folder": "Folder-04",
+      "source": 1
+    },
+    {
+      "id": "album-05",
+      "folder": "Folder-05",
+      "source": 1
+    },
+    {
+      "id": "album-06",
+      "folder": "Folder-06",
+      "source": 1
+    },
+    {
+      "id": "album-07",
+      "folder": "Folder-07",
+      "source": 1
+    },
+    {
+      "id": "album-08",
+      "folder": "Folder-08",
+      "source": 1
+    },
+    {
+      "id": "album-09",
+      "folder": "Folder-09",
+      "source": 1
+    },
+    {
+      "id": "album-10",
+      "folder": "Folder-10",
+      "source": 1
+    },
+    {
+      "id": "album-11",
+      "folder": "Folder-11",
+      "source": 1
+    },
+    {
+      "id": "album-12",
+      "folder": "Folder-12",
+      "source": 1
+    },
+    {
+      "id": "same-directory-other-source",
+      "folder": "Folder-00",
+      "source": 2
+    },
+    {
+      "id": "cue-album",
+      "folder": "Cue",
+      "source": 2,
+      "cue": true
+    }
+  ],
+  "events": [
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTAwL3RyYWNrLmZsYWM",
+      "daysAgo": 44
+    },
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTAxL3RyYWNrLmZsYWM",
+      "daysAgo": 44
+    },
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTAyL3RyYWNrLmZsYWM",
+      "daysAgo": 43
+    },
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTAzL3RyYWNrLmZsYWM",
+      "daysAgo": 42
+    },
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTA0L3RyYWNrLmZsYWM",
+      "daysAgo": 41
+    },
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTA1L3RyYWNrLmZsYWM",
+      "daysAgo": 40
+    },
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTA2L3RyYWNrLmZsYWM",
+      "daysAgo": 39
+    },
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTA3L3RyYWNrLmZsYWM",
+      "daysAgo": 38
+    },
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTA4L3RyYWNrLmZsYWM",
+      "daysAgo": 37
+    },
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTA5L3RyYWNrLmZsYWM",
+      "daysAgo": 36
+    },
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTEwL3RyYWNrLmZsYWM",
+      "daysAgo": 35
+    },
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTExL3RyYWNrLmZsYWM",
+      "daysAgo": 34
+    },
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTEyL3RyYWNrLmZsYWM",
+      "daysAgo": 33
+    },
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTAyL3RyYWNrLmZsYWM",
+      "daysAgo": 1
+    },
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTExL3RyYWNrLmZsYWM",
+      "daysAgo": 30
+    },
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTEyL3RyYWNrLmZsYWM",
+      "daysAgo": 29
+    },
+    {
+      "uri": "Folder-00/track.flac",
+      "daysAgo": 0
+    },
+    {
+      "uri": "sqlite-track://3/Rm9sZGVyLTAwL3RyYWNrLmZsYWM",
+      "daysAgo": 0
+    },
+    {
+      "uri": "sqlite-cue://2/Q3VlL2FsYnVtLmN1ZQ/1",
+      "daysAgo": 50
+    },
+    {
+      "uri": "sqlite-track://1/TWlzc2luZy90cmFjay5mbGFj",
+      "daysAgo": 100
+    },
+    {
+      "uri": "sqlite-track://1/../escape",
+      "daysAgo": 100
+    },
+    {
+      "uri": "sqlite-track://1/Rm9sZGVyLTAxL3RyYWNrLmZsYWM",
+      "daysAgo": 0,
+      "kind": "plex"
+    }
+  ],
+  "expected": [
+    "cue-album",
+    "album-00",
+    "album-01",
+    "album-03",
+    "album-04",
+    "album-05",
+    "album-06",
+    "album-07",
+    "album-08",
+    "album-09"
+  ]
+}

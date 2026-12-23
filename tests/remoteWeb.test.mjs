@@ -115,7 +115,9 @@ test("Now Playing keeps opt-in development grid diagnostics and distinct present
   assert.match(styles, /\.screen-heading \{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0/u);
   assert.match(styles, /\.screen-heading h1 \{ flex:\s*1 1 0; \}/u);
   assert.match(styles, /\.track-title-row h2 \{ flex:\s*1 1 0; min-width:\s*0/u);
-  assert.match(styles, /\.track-favorite \{ flex:\s*0 0 44px; width:\s*44px; min-height:\s*44px; \}/u);
+  assert.doesNotMatch(styles, /\.track-favorite\b/u, "Now Playing has no per-track favorite control");
+  assert.match(appSource, /className=\{"cover-action cover-favorite"/u, "favorites are attached to album artwork actions");
+  assert.match(appSource, /onFavorite\(album\.id, !album\.favorite\)/u, "the album identity is passed to the favorite action");
   assert.match(styles, /\.now-view\.layout-cover \.album-art \{ aspect-ratio: 1/u);
   assert.match(styles, /\.now-view\.layout-poster \.art-slot::after/u);
   assert.match(styles, /\.now-view\.layout-poster \.track-info \{[^}]*text-align:\s*left/u);
@@ -163,10 +165,16 @@ test("Local collection library choices use one selector and scope folder browsin
 
 test("Remote source labels follow the Desktop Subsonic abstraction but retain Navidrome ids", () => {
   const bridge = readFileSync(new URL("../src-tauri/src/remote_bridge.rs", import.meta.url), "utf8");
-  assert.match(appSource, /<h2>Subsonic<\/h2>/u);
   assert.match(appSource, /No Subsonic favorites/u);
   assert.doesNotMatch(appSource, /Navidrome favorites|favorite tracks in Navidrome|<h2>Navidrome/u);
-  assert.match(bridge, /"id":"navidrome","name":"Subsonic"/u);
+  const sourceObjects = [...bridge.matchAll(/items\.push\(serde_json::json!\(\{([\s\S]*?)\}\)\);/gu)].map(([, object]) =>
+    new Map([...object.matchAll(/"([^"\n]+)"\s*:\s*("(?:[^"\\]|\\.)*"|null)/gu)]
+      .map(([, key, value]) => [key, JSON.parse(value)])));
+  const fields = sourceObjects.find(value => value.get("id") === "navidrome");
+  assert.ok(fields, "Navidrome source is serialized as a structured JSON object");
+  assert.equal(fields.get("id"), "navidrome");
+  assert.equal(fields.get("name"), "Subsonic");
+  assert.equal(fields.get("trackCount"), null);
   assert.match(bridge, /source_name: Some\("Subsonic"\.into\(\)\)/u);
 });
 

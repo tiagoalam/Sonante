@@ -24,15 +24,16 @@ function nodes(tree,predicate,result=[]){if(!tree||typeof tree!=='object')return
 function text(tree){if(tree==null||typeof tree==='boolean')return '';if(typeof tree==='string'||typeof tree==='number')return String(tree);if(Array.isArray(tree))return tree.map(text).join(' ');return text(tree.props?.children);}
 async function fixture(options={}){
  const language=options.language??'en';const i18n=i18next.createInstance();await i18n.init({lng:language,resources:{[language]:{translation:JSON.parse(read(`src/locales/${language}.json`))}},interpolation:{escapeValue:false}});const t=i18n.t.bind(i18n);
- let cursor=0,disposed=false,closed=0;const slots=[],effects=[],calls=[],saved=[];const listeners=new Map();const old={document:globalThis.document,HTMLElement:globalThis.HTMLElement};globalThis.document={activeElement:null,addEventListener:(key,fn)=>listeners.set(key,fn),removeEventListener:(key,fn)=>{if(listeners.get(key)===fn)listeners.delete(key)}};globalThis.HTMLElement=class{};
+ let cursor=0,disposed=false,closed=0,playbackIntentGeneration=0;const slots=[],effects=[],calls=[],saved=[];const listeners=new Map();const old={document:globalThis.document,HTMLElement:globalThis.HTMLElement};globalThis.document={activeElement:null,addEventListener:(key,fn)=>listeners.set(key,fn),removeEventListener:(key,fn)=>{if(listeners.get(key)===fn)listeners.delete(key)}};globalThis.HTMLElement=class{};
+ const beginIntent=()=>{const generation=++playbackIntentGeneration;return{current:()=>generation===playbackIntentGeneration,confirmCurrent:async()=>generation===playbackIntentGeneration,cancel(){calls.push(['cancelIntent'])}}};
  const react={...React,default:React,useState(initial){const n=cursor++;if(!(n in slots))slots[n]=typeof initial==='function'?initial():initial;return[slots[n],value=>{assert.equal(disposed,false,'no setState after unmount');slots[n]=typeof value==='function'?value(slots[n]):value}]},useRef(initial){return slots[cursor++]??={current:initial}},useMemo(fn){cursor++;return fn()},useEffect(fn,deps){const n=cursor++,prior=slots[n];if(!prior||deps.some((v,i)=>!Object.is(v,prior.deps[i])))effects.push(()=>{prior?.cleanup?.();slots[n]={deps,setup:fn,cleanup:fn()};})}};
  const native={list:async()=>{calls.push(['list']);return[item]},sources:async()=>options.sources??({local:true,plex_server_id:'server-a'}),catalog:async(source,current)=>{calls.push(['catalog',source]);return options.catalog?options.catalog(source,current):albums},preview:async rules=>{calls.push(['preview',rules]);return options.preview?options.preview(rules):preview},save:async(id,name,rules)=>{calls.push(['save',id,name,rules]);return[item]},delete:async id=>{calls.push(['delete',id]);return[]}};
- const dependencies={'../utils/musicSources':musicSources,react,'react/jsx-runtime':jsx,'react-i18next':{useTranslation:()=>({t})},'lucide-react':icons,'../services/smartPlaylists':{smartPlaylistsService:native,smartError:service.smartError},'../services/playlists':{playlistsService:{createWithItems:async(...args)=>{calls.push(['snapshot',...args]);if(options.snapshot)return options.snapshot(...args);return {id:'manual-1',name:args[0],items:args[1]};}},isDuplicatePlaylistNameError:e=>String(e).includes('playlist_name_duplicate')},'../services/plex':{plexService:{getLibraries:async()=>[{key:'7',title:'Music'}]}},'../services/audio':{audioService:{playTracks:async(...args)=>{calls.push(['play',...args]);if(options.play)return options.play(...args)}}},'../utils/playbackIntent':{beginPlaybackIntent:()=>({current:()=>true,confirmCurrent:async()=>true,cancel(){calls.push(['cancelIntent'])}}),isPlaybackSuperseded:e=>e==='PLAYBACK_SUPERSEDED',playbackFailure:()=> 'failed'},'../utils/smartPlaylists':helpers,'../utils/localGenreFamilies':genreFamilies};
- const component=compile('components/SmartPlaylists.tsx',dependencies);const props={item:options.item??null,sources:options.sources??{local:true,plex_server_id:'server-a'},isPlaybackAvailable:true,onClose(){closed++},onSaved:list=>saved.push(list),onSelectionSaved:playlist=>calls.push(['snapshotCreated',playlist])};
- const render=()=>{cursor=0;const tree=options.panel?component.SmartPlaylists({config:options.config,isPlaybackAvailable:true,onCount:options.onCount??onCount}):component.SmartPlaylistDialog(props);effects.splice(0).forEach(fn=>fn());return tree};function onCount(){}
+ const dependencies={'../utils/musicSources':musicSources,react,'react/jsx-runtime':jsx,'react-i18next':{useTranslation:()=>({t})},'lucide-react':icons,'../services/smartPlaylists':{smartPlaylistsService:native,smartError:service.smartError},'../services/playlists':{playlistsService:{createWithItems:async(...args)=>{calls.push(['snapshot',...args]);if(options.snapshot)return options.snapshot(...args);return {id:'manual-1',name:args[0],items:args[1]};}},isDuplicatePlaylistNameError:e=>String(e).includes('playlist_name_duplicate')},'../services/plex':{plexService:{getLibraries:async()=>[{key:'7',title:'Music'}]}},'../services/audio':{audioService:{playTracks:async(...args)=>{calls.push(['play',...args]);if(options.play)return options.play(...args)}}},'../utils/playbackIntent':{beginPlaybackIntent:beginIntent,isPlaybackSuperseded:e=>e==='PLAYBACK_SUPERSEDED',playbackFailure:error=>error==='PLAYBACK_QUEUE_UNCERTAIN'?'uncertain':'failed'},'../utils/smartPlaylists':helpers,'../utils/localGenreFamilies':genreFamilies};
+ const component=compile('components/SmartPlaylists.tsx',dependencies);const props={item:options.item??null,sources:options.sources??{local:true,plex_server_id:'server-a'},isPlaybackAvailable:true,playbackStatus:options.playbackStatus??{snapshot_consistent:true,state:'stop',current_media:null,playback_error:null},onClose(){closed++},onSaved:list=>saved.push(list),onSelectionSaved:playlist=>calls.push(['snapshotCreated',playlist])};
+ const render=()=>{cursor=0;const tree=options.panel?component.SmartPlaylists({config:options.config,isPlaybackAvailable:true,playbackStatus:props.playbackStatus,onCount:options.onCount??onCount}):component.SmartPlaylistDialog({...props,playbackStatus:props.playbackStatus});effects.splice(0).forEach(fn=>fn());return tree};function onCount(){}
  const button=(tree,key)=>{const matches=nodes(tree,n=>n.type==='button'&&text(n).trim()===t(key));assert.equal(matches.length,1,key);return matches[0]};
  const field=(tree,key)=>{const label=nodes(tree,n=>n.type==='label'&&text(n.props.children?.[0])===t(key))[0];assert.ok(label,key);return nodes(label,n=>n.type==='input'||n.type==='select')[0]};
- return{render,calls,saved,button,field,t,replayEffects(){slots.forEach(slot=>slot?.cleanup?.());slots.forEach(slot=>{if(slot?.setup)slot.cleanup=slot.setup();});},get closed(){return closed},async settle(){let tree;for(let n=0;n<4;n++){tree=render();await flush();}return tree},dispose(){slots.forEach(slot=>slot?.cleanup?.());disposed=true;Object.assign(globalThis,old)}};
+ return{render,calls,saved,button,field,t,setPlaybackStatus(status){props.playbackStatus=status;return render()},supersedeIntent(){playbackIntentGeneration++},replayEffects(){slots.forEach(slot=>slot?.cleanup?.());slots.forEach(slot=>{if(slot?.setup)slot.cleanup=slot.setup();});},get closed(){return closed},async settle(){let tree;for(let n=0;n<4;n++){tree=render();await flush();}return tree},dispose(){slots.forEach(slot=>slot?.cleanup?.());disposed=true;Object.assign(globalThis,old)}};
 }
 test('templates keep a single selected source, apply explicit rules and use deduplicated catalog options',()=>{
  const source={kind:'plex',server_id:'server-a',library_id:'7'};for(const template of ['custom','recent','favorites','genre','decade'])assert.deepEqual(helpers.smartTemplate(template,helpers.defaultSmartRules(source),albums).source,source);
@@ -58,6 +59,13 @@ test('an outdated preview after rule changes cannot enable save or playback',asy
 test('saved rules evaluate again when opened and playback uses exactly the visible source-typed preview',async()=>{
  const f=await fixture({item});try{let tree=await f.settle();assert.equal(f.calls.filter(c=>c[0]==='preview').length,1);assert.equal(f.calls.filter(c=>c[0]==='catalog').length,0);assert.equal(f.calls.filter(c=>c[0]==='play').length,0);await f.button(tree,'playlists.play').props.onClick();await flush();const play=f.calls.find(c=>c[0]==='play');assert.deepEqual(play[1],[track]);assert.equal(play[2],0);}finally{f.dispose()}
 });
+
+test('successful smart selection reports individually skipped tracks discreetly',async()=>{
+ const f=await fixture({item,play:async()=>({skipped_count:1})});try{let tree=await f.settle();await f.button(tree,'playlists.play').props.onClick();await flush();tree=f.render();assert.ok(text(tree).includes(f.t('player.playbackSkippedCount_one',{count:1})));assert.equal(nodes(tree,n=>n.props?.role==='status'&&text(n).includes('unavailable track was skipped')).length,1);}finally{f.dispose()}
+});
+test('a selected smart track remains explicit even at position zero',async()=>{
+ const f=await fixture({item});try{const tree=await f.settle();const button=nodes(tree,n=>n.type==='button'&&n.props?.['aria-label']===f.t('playlists.playFromTrack'))[0];assert.ok(button);await button.props.onClick();await flush();assert.equal(f.calls.find(c=>c[0]==='play')[2],0);assert.equal(f.calls.find(c=>c[0]==='play')[4],true);}finally{f.dispose()}
+});
 test('generating another selection refreshes only the preview and never changes playback',async()=>{
  const second={...track,title:'Another track',media_locator:{kind:'local',uri:'local/2.flac'}};let generation=0;const f=await fixture({item,preview:async()=>generation++===0?preview:{...preview,tracks:[second]}});try{let tree=await f.settle();assert.ok(f.button(tree,'smart.generateAnotherSelection'));await f.button(tree,'smart.generateAnotherSelection').props.onClick();await flush();tree=f.render();assert.equal(nodes(tree,n=>n.type==='p'&&text(n)===second.title).length,1);assert.equal(f.calls.filter(c=>c[0]==='preview').length,2);assert.equal(f.calls.filter(c=>c[0]==='play'||c[0]==='save'||c[0]==='snapshot').length,0);}finally{f.dispose()}
 });
@@ -78,6 +86,50 @@ test('choosing Plex binds its library and resets Local filters before preview',a
 });
 test('repeated Play clicks share one pending request and closing cancels its owned preparation',async()=>{
  const pending=deferred();const f=await fixture({item,play:()=>pending.promise});let tree=await f.settle();f.button(tree,'playlists.play').props.onClick();f.button(tree,'playlists.play').props.onClick();assert.equal(f.calls.filter(c=>c[0]==='play').length,1);f.dispose();pending.resolve();await flush();assert.equal(f.calls.filter(c=>c[0]==='cancelIntent').length,1);
+});
+test('a confirmed recovery clears only the same smart-playlist queue warning',async()=>{
+ const f=await fixture({item,play:async()=>{throw 'PLAYBACK_QUEUE_UNCERTAIN'}});try{
+  let tree=await f.settle();f.button(tree,'playlists.play').props.onClick();await flush();tree=f.render();
+  const warning=f.t('player.requestError.uncertain');assert.ok(text(tree).includes(warning));
+  tree=f.setPlaybackStatus({snapshot_consistent:true,state:'play',current_media:null,playback_error:{code:'queue_uncertain'}});assert.ok(text(tree).includes(warning),'an uncertain snapshot keeps the warning');
+  f.setPlaybackStatus({snapshot_consistent:true,state:'play',current_media:null,playback_error:null});tree=f.render();
+  assert.ok(!text(tree).includes(warning),'a fresh coherent snapshot from the current intent clears the stale warning');
+ }finally{f.dispose()}
+});
+test('recovery observed while the playback request is pending prevents a stale warning',async()=>{
+ const pending=deferred();const f=await fixture({item,play:()=>pending.promise});try{
+  let tree=await f.settle();f.button(tree,'playlists.play').props.onClick();
+  f.setPlaybackStatus({snapshot_consistent:true,state:'play',current_media:null,playback_error:null});
+  pending.reject('PLAYBACK_QUEUE_UNCERTAIN');await flush();tree=f.render();
+  assert.ok(!text(tree).includes(f.t('player.requestError.uncertain')),'a coherent recovery already observed for this intent cannot leave a stale warning');
+ }finally{f.dispose()}
+});
+test('inconclusive or inconsistent telemetry preserves the smart-playlist warning',async()=>{
+ const f=await fixture({item,play:async()=>{throw 'PLAYBACK_QUEUE_UNCERTAIN'}});try{
+  let tree=await f.settle();f.button(tree,'playlists.play').props.onClick();await flush();tree=f.render();
+  const warning=f.t('player.requestError.uncertain');
+  f.setPlaybackStatus({snapshot_consistent:false,state:'play',current_media:null,playback_error:null});tree=f.render();
+  assert.ok(text(tree).includes(warning),'an inconsistent snapshot cannot confirm recovery');
+  f.setPlaybackStatus({snapshot_consistent:true,state:'play',current_media:null,playback_error:{code:'queue_uncertain'}});tree=f.render();
+  assert.ok(text(tree).includes(warning),'a still-uncertain queue keeps the warning');
+ }finally{f.dispose()}
+});
+test('a newer playback intent invalidates the prior recovery association',async()=>{
+ const f=await fixture({item,play:async()=>{throw 'PLAYBACK_QUEUE_UNCERTAIN'}});try{
+  let tree=await f.settle();f.button(tree,'playlists.play').props.onClick();await flush();tree=f.render();
+  const warning=f.t('player.requestError.uncertain');assert.ok(text(tree).includes(warning));
+  f.supersedeIntent();f.setPlaybackStatus({snapshot_consistent:true,state:'play',current_media:null,playback_error:null});tree=f.render();
+  assert.ok(text(tree).includes(warning),'a later healthy status cannot clear a superseded intent warning');
+ }finally{f.dispose()}
+});
+test('recovery from an earlier queue attempt never clears a later legitimate playback error',async()=>{
+ let plays=0;const f=await fixture({item,play:async()=>{if(plays++===0)throw 'PLAYBACK_QUEUE_UNCERTAIN';throw 'OUTPUT_BUSY'}});try{
+  let tree=await f.settle();f.button(tree,'playlists.play').props.onClick();await flush();tree=f.render();
+  f.button(tree,'playlists.play').props.onClick();await flush();tree=f.render();
+  const legitimate=f.t('playlists.playError');assert.ok(text(tree).includes(legitimate));
+  f.setPlaybackStatus({snapshot_consistent:true,state:'play',current_media:null,playback_error:null});tree=f.render();
+  assert.ok(text(tree).includes(legitimate),'the earlier attempt cannot clear the later error');
+ }finally{f.dispose()}
 });
 test('a failed refresh invalidates the earlier preview instead of enabling play or save on stale data',async()=>{
  let calls=0;const f=await fixture({item,preview:async()=>{if(calls++===0)return preview;throw 'SMART_PLAYLIST_READ'}});try{let tree=await f.settle();assert.equal(f.button(tree,'playlists.play').props.disabled,false);await f.button(tree,'smart.generateAnotherSelection').props.onClick();await flush();tree=f.render();assert.equal(f.button(tree,'playlists.play').props.disabled,true);assert.ok(text(tree).includes(f.t('smart.errors.read')));}finally{f.dispose()}

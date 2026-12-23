@@ -1,0 +1,26 @@
+{
+  "x86_64": {
+    "state": "identified",
+    "evidence_id": "mpd-strict-ubuntu2204-dop-tail-20261203",
+    "scope": "pcm_dsd_route_strict",
+    "pcm_eof_flush": true
+  },
+  "arm64": {
+    "state": "identified",
+    "evidence_id": "mpd-strict-arm64-dop-tail-20261205",
+    "scope": "pcm_dsd_route_strict",
+    "pcm_eof_flush": true
+  },
+  "private": {
+    "state": "identified",
+    "evidence_id": "mpd-strict-route-20261017",
+    "scope": "pcm_dsd_route_strict",
+    "pcm_eof_flush": true
+  },
+  "shared": {
+    "state": "identified",
+    "evidence_id": "mpd-strict-ubuntu2204-dop-tail-20261203",
+    "scope": "pcm_dsd_route_strict",
+    "pcm_eof_flush": false
+  }
+}

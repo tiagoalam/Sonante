@@ -4,10 +4,10 @@ import {readFileSync} from 'node:fs';
 import ts from 'typescript';
 import React from 'react';
 import * as jsx from 'react/jsx-runtime';
-import {InstrumentMotion,isFreshAnalyzerFrame,levelDbfs,meterPosition} from '../src/utils/instrumentMotion.ts';
+import {InstrumentMotion,isFreshAnalyzerFrame,levelDbfs,meterPosition,unitLevel} from '../src/utils/instrumentMotion.ts';
 const read=file=>readFileSync(new URL('../src/'+file,import.meta.url),'utf8');
 function compile(file,deps){const out={};new Function('require','exports',ts.transpileModule(read(file),{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText)(key=>{assert.ok(key in deps,key);return deps[key]},out);return out;}
-const drawing=compile('utils/instrumentDrawing.ts',{'./instrumentMotion':{INSTRUMENT_BANDS:48,levelDbfs,meterPosition}});
+const drawing=compile('utils/instrumentDrawing.ts',{'./instrumentMotion':{INSTRUMENT_BANDS:48,levelDbfs,meterPosition,unitLevel}});
 const frame=(value,extra={})=>({leftRms:value,rightRms:value,leftPeak:value,rightPeak:value,spectrum:Array(48).fill(value),...extra});
 
 test('instrument attacks reach current RMS and spectrum together within two 60Hz frames without frame-rate-dependent lag',()=>{
@@ -94,7 +94,7 @@ test('real combo has one animation loop, uses the latest frame, caches its face 
   globalThis.IntersectionObserver=class{constructor(fn){intersect=fn}observe(){}disconnect(){intersect=null}};
   const hooks={...React,default:React,useRef:initial=>{const index=cursor++;return slots[index]??={current:initial}},useEffect:(fn,deps)=>{const index=cursor++,old=slots[index];if(!old||deps.some((value,i)=>!Object.is(value,old.deps[i])))pending.push(()=>{old?.cleanup?.();slots[index]={deps,cleanup:fn()}})}};
   const {InstrumentCanvas}=compile('components/visualizer/InstrumentCanvas.tsx',{react:hooks,'react/jsx-runtime':jsx,'../../utils/instrumentMotion':{InstrumentMotion},'../../utils/instrumentDrawing':{...drawing,drawInstrumentBackground(){},drawInstrumentForeground:(_ctx,_w,_h,mode,value)=>draws.push({mode,rms:value.rms[0],spectrum:value.spectrum[0]})}});
-  const render=(levels)=>{cursor=0;const tree=InstrumentCanvas({levels,active:true,mode:'combo',label:'Combo'});tree.props.ref.current=canvas;pending.splice(0).forEach(fn=>fn());return tree;};
+  const render=(levels,mode='combo')=>{cursor=0;const tree=InstrumentCanvas({levels,active:true,mode,label:'Instrument'});tree.props.ref.current=canvas;pending.splice(0).forEach(fn=>fn());return tree;};
   const tick=time=>{for(const [id,fn]of [...raf]){raf.delete(id);fn(time)}};
   render(frame(1));render(frame(.4));assert.equal(raf.size,1);tick(1);assert.equal(draws.length,1);assert.equal(draws[0].rms,draws[0].spectrum);assert.ok(draws[0].rms<.4);assert.equal(faces,1);
   tick(18);assert.equal(faces,1);assert.ok(draws.at(-1).rms>.4*.95);
@@ -113,6 +113,99 @@ test('real combo has one animation loop, uses the latest frame, caches its face 
    for(let i=0;i<Math.ceil(hz);i++){render(frame(i%2?.3:.6));tick(2000+i*1000/hz);}
    assert.ok(Math.abs(draws.length-start-60)<=1,`${hz} Hz produced ${draws.length-start} draws`);
   }
+  render(frame(.4),'spectrum-contour');assert.equal(raf.size,1);tick(3500);assert.equal(draws.at(-1).mode,'spectrum-contour');
+  render(frame(.6),'spectrum-orbit');assert.equal(raf.size,1);tick(3520);assert.equal(draws.at(-1).mode,'spectrum-orbit');
   for(const slot of slots)slot?.cleanup?.();assert.equal(raf.size,0);assert.equal(docEvents.size,0);assert.equal(motionEvents.size,0);assert.equal(resize,null);assert.equal(intersect,null);
  }finally{globalThis.window=before.window;globalThis.document=before.document;globalThis.ResizeObserver=before.resize;globalThis.IntersectionObserver=before.intersection;}
+});
+
+for (const [mode, start, sweep] of [['vu-studio-silver', -152, 124], ['vu-broadcast-green', -158, 136]]) {
+test(`${mode} uses the same dBFS mapping for ticks, stereo needles and peak marks`, () => {
+ const labels = [], rotations = [];
+ let gradients = 0;
+ const gradient = {addColorStop() {}};
+ const ctx = new Proxy({
+  createLinearGradient() { gradients++; return gradient; },
+  createRadialGradient() { gradients++; return gradient; },
+  fillText(label) { labels.push(label); },
+  rotate(angle) { rotations.push(angle); },
+ }, {get: (object,key)=>object[key] ?? (()=>{})});
+ for (const [w,h] of [[240,100],[600,180],[1200,300]]) {
+  labels.length = 0;
+  drawing.drawInstrumentBackground(ctx,w,h,mode,{left:'LEFT',right:'RIGHT',relative:'Relative'});
+  assert.ok(labels.includes('-48') && labels.includes('0') && labels.includes('RMS · dBFS'));
+  assert.ok(!labels.some(label=>/^\+\d/.test(label)));
+  const count = gradients;
+  for (const [left,right] of [[0,0],[.01,.1],[.25,.5],[.8,1]]) {
+   rotations.length = 0;
+   drawing.drawInstrumentForeground(ctx,w,h,mode,{rms:[left,right],peak:[left,right]});
+   assert.deepEqual(rotations,[left,right].map(value=>(start + sweep*meterPosition(value))*Math.PI/180));
+  }
+  assert.equal(gradients,count,'dynamic frames reuse the cached face');
+ }
+});
+}
+
+test('Contour follows all band centers with bounded interpolation and no trace in silence', () => {
+ const curves = [], starts = [];
+ let gradients = 0;
+ const ctx = new Proxy({
+  canvas: {height: 180},
+  createLinearGradient() { gradients++; return {addColorStop() {}}; },
+  moveTo(x, y) { starts.push([x, y]); },
+  bezierCurveTo(...values) { curves.push(values); },
+ }, {get: (object, key) => object[key] ?? (() => {})});
+ const render = spectrum => drawing.drawInstrumentForeground(ctx, 600, 180, 'spectrum-contour', {spectrum});
+ render(Array(48).fill(0));
+ assert.equal(starts.length, 0);
+ for (const energy of [i => i < 9 ? .8 : 0, i => i === 24 ? 1 : .2, i => i > 36 ? .7 : .1, i => i % 2]) {
+  const spectrum = Array.from({length: 48}, (_, i) => energy(i));
+  curves.length = 0;
+  render(spectrum);
+  assert.equal(curves.length, 47);
+  let [px, py] = starts.at(-1);
+  assert.equal(py, 160 - 140 * spectrum[0]);
+  for (const [[c1x, c1y, c2x, c2y, x, y], i] of curves.map((curve, i) => [curve, i])) {
+   assert.ok(px < c1x && c1x < c2x && c2x < x);
+   assert.equal(c1y, py);
+   assert.equal(c2y, y);
+   assert.equal(y, 160 - 140 * spectrum[i + 1]);
+   px = x;
+   py = y;
+  }
+ }
+ assert.equal(gradients, 1);
+});
+
+test('Orbit draws one ordered spoke per active band and keeps radius proportional to energy', () => {
+ const segments = [];
+ let start;
+ const ctx = {
+  beginPath() {},
+  moveTo(x, y) { start = [x, y]; },
+  lineTo(x, y) { segments.push([start, [x, y]]); },
+  stroke() {},
+ };
+ for (const [w, h] of [[240, 100], [520, 180], [1120, 280]]) {
+  const render = spectrum => drawing.drawInstrumentForeground(ctx, w, h, 'spectrum-orbit', {spectrum});
+  segments.length = 0;
+  render(Array(48).fill(0));
+  assert.equal(segments.length, 0);
+  for (const band of [0, 8, 24, 39, 47]) {
+   for (const level of [.1, .5, 1]) {
+    segments.length = 0;
+    render(Array.from({length: 48}, (_, i) => i === band ? level : 0));
+    assert.equal(segments.length, 1);
+    const [[[x1, y1], [x2, y2]]] = segments;
+    const angle = (-72 + 324 * (band + .5) / 48) * Math.PI / 180;
+    const radius = h * .44;
+    assert.ok(Math.abs(Math.cos(angle) - (x1 - w / 2) / (radius * .38)) < 1e-10);
+    assert.ok(Math.abs(Math.sin(angle) - (y1 - h / 2) / (radius * .38)) < 1e-10);
+    assert.ok(Math.abs(Math.hypot(x2 - x1, y2 - y1) - radius * .62 * level) < 1e-10);
+   }
+  }
+  segments.length = 0;
+  render(Array(48).fill(.6));
+  assert.equal(segments.length, 48);
+ }
 });

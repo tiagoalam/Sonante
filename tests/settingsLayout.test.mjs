@@ -64,3 +64,17 @@ test("settings categories classify every existing group without a General page",
     assert.ok(ids.every(id => typeof labels[id] === "string" && labels[id].length > 0), `${language} labels every category`);
   }
 });
+
+test("Appliance opens existing About diagnostics and returns to the mounted settings", () => {
+  const settings = read("SettingsModal.tsx");
+  const about = read("AboutModal.tsx");
+  assert.match(settings, /interfaceMode === "appliance" && <button\s+ref=\{aboutButtonRef\}/);
+  assert.match(settings, /setShowAbout\(true\)/);
+  assert.match(settings, /style=\{showAbout \? \{ display: "none" \} : undefined\}/);
+  assert.match(settings, /<AboutModal appliance onClose=\{\(\) => setShowAbout\(false\)\}/);
+  assert.match(settings, /aboutButtonRef\.current\?\.focus/);
+  assert.match(about, /<LocalDiagnostics \/>/);
+  assert.match(about, /max-h-\[90vh\]/);
+  assert.match(about, /overflow-y-auto/);
+  assert.match(about, /appliance \? "grid min-h-12 min-w-12/);
+});
