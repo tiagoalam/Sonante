@@ -301,7 +301,7 @@ pub(crate) fn is_enabled(app: &AppHandle) -> bool {
 }
 fn media_key(media:&crate::audio::CurrentMedia,sources:crate::config::EnabledSources)->Option<String>{
     use crate::audio::CurrentMedia;
-    let allowed=match media{CurrentMedia::Local{..}=>sources.local,CurrentMedia::Plex{..}=>sources.plex,CurrentMedia::Navidrome{..}=>sources.navidrome,_=>false};
+    let allowed=match media{CurrentMedia::Local{..}=>sources.local,CurrentMedia::Plex{..}=>sources.plex,CurrentMedia::Navidrome{..}=>sources.navidrome,CurrentMedia::Jellyfin{..}=>sources.jellyfin,_=>false};
     allowed.then(||serde_json::to_string(media).ok()).flatten()
 }
 pub(crate) fn observe(
@@ -318,7 +318,7 @@ pub(crate) fn observe(
     // This call is bounded and nonblocking; disk/network belong to the actor.
     let metadata = track.and_then(|t| Track::new(&t.artist, &t.title, &t.album, status.duration));
     let key = if metadata.is_some() && status.snapshot_consistent && status.playback_error.is_none() {
-        status.current_media.as_ref().and_then(|media|media_key(media,crate::config::EnabledSources{local:crate::music_sources::local(),plex:crate::music_sources::plex(),navidrome:crate::music_sources::navidrome()}))
+        status.current_media.as_ref().and_then(|media|media_key(media,crate::config::EnabledSources{local:crate::music_sources::local(),plex:crate::music_sources::plex(),navidrome:crate::music_sources::navidrome(),jellyfin:crate::music_sources::jellyfin()}))
     } else {None};
     let observation = Observation {
         at: Instant::now(),
@@ -332,7 +332,7 @@ pub(crate) fn observe(
                 status.current_media,
                 Some(
                     crate::audio::CurrentMedia::Local { .. }
-                        | crate::audio::CurrentMedia::Plex { .. } | crate::audio::CurrentMedia::Navidrome { .. }
+                        | crate::audio::CurrentMedia::Plex { .. } | crate::audio::CurrentMedia::Navidrome { .. } | crate::audio::CurrentMedia::Jellyfin { .. }
                 )
             ) && metadata.is_none(),
         elapsed: status.elapsed,
@@ -946,15 +946,21 @@ mod navidrome_tests {
  #[test]
  fn enabled_source_policy_accepts_navidrome_and_keeps_radio_upnp_excluded(){
   let nav=CurrentMedia::Navidrome{connection_id:"fixture-session".into(),song_id:"song-a".into(),queue_index:0};
-  for mask in 0..8 {let sources=EnabledSources{local:mask&1!=0,plex:mask&2!=0,navidrome:mask&4!=0};assert_eq!(media_key(&nav,sources).is_some(),sources.navidrome);
+  for mask in 0..8 {let sources=EnabledSources{local:mask&1!=0,plex:mask&2!=0,navidrome:mask&4!=0,jellyfin:false};assert_eq!(media_key(&nav,sources).is_some(),sources.navidrome);
    assert!(media_key(&CurrentMedia::Radio{station_id:"radio".into(),queue_index:0},sources).is_none());assert!(media_key(&CurrentMedia::Upnp{session_id:"remote".into(),queue_index:0},sources).is_none());}
+ }
+
+ #[test]
+ fn jellyfin_counts_only_while_the_source_is_enabled(){
+  let media=CurrentMedia::Jellyfin{connection_id:"fixture".into(),song_id:"song".into(),queue_index:0};
+  for jellyfin in [false,true] {assert_eq!(media_key(&media,EnabledSources{jellyfin,..Default::default()}).is_some(),jellyfin);}
  }
 
  #[test]
  fn sqlite_locator_is_only_an_internal_deduplication_key_and_never_enters_provider_track_data(){
   use crate::{audio::CurrentMedia,config::EnabledSources};
   let media=CurrentMedia::Local{uri:"sqlite-track://source-17/track-91".into(),queue_index:3};
-  let key=media_key(&media,EnabledSources{local:true,plex:false,navidrome:false}).unwrap();
+  let key=media_key(&media,EnabledSources{local:true,plex:false,navidrome:false,jellyfin:false}).unwrap();
   assert!(key.contains("sqlite-track://source-17/track-91"));
   let track=Track::new("Fixture Artist","Fixture Track","Fixture Album",180.).unwrap();
   let provider_payload=serde_json::to_string(&track).unwrap();
@@ -967,7 +973,7 @@ mod navidrome_tests {
   use model::{Tracker,Observation,Target,Track};
   let origin=Instant::now();let targets=[Some(Target{account:"lastfm-fixture".into(),since:origin}),Some(Target{account:"brainz-fixture".into(),since:origin})];
   let media=CurrentMedia::Navidrome{connection_id:"PRIVATE_SESSION".into(),song_id:"PRIVATE_SONG_ID".into(),queue_index:2};
-  let key=media_key(&media,EnabledSources{local:true,plex:true,navidrome:true}).unwrap();let mut tracker=Tracker::default();let mut sent=Vec::new();let mut np=0;
+  let key=media_key(&media,EnabledSources{local:true,plex:true,navidrome:true,jellyfin:false}).unwrap();let mut tracker=Tracker::default();let mut sent=Vec::new();let mut np=0;
   for second in 0..=70 {
    let (now,pending)=tracker.observe(Observation{at:origin+Duration::from_secs(second),utc:1_000+second,key:Some(key.clone()),playing:true,stopped:false,gap:false,elapsed:second as f64,track:Track::new("Artist","Track","Album",120.)},&targets);
    if second<60 {assert!(pending.is_empty());}np+=now.len();sent.extend(pending);

@@ -19,7 +19,8 @@ export function recentlyAddedLocalAlbums(albums: readonly LocalAlbum[], limit = 
 export type HeardAlbum =
   | { kind: "local"; album: LocalAlbum; identity: string }
   | { kind: "plex"; album: PlexAlbum; identity: string }
-  | { kind: "navidrome"; album: NavidromeAlbum; identity: string; connectionId: string; accountId: string };
+  | { kind: "navidrome"; album: NavidromeAlbum; identity: string; connectionId: string; accountId: string }
+  | { kind: "jellyfin"; album: NavidromeAlbum; identity: string; connectionId: string; accountId: string };
 export interface RecentlyHeardAlbum { entry: HistoryEntry; album: HeardAlbum }
 export interface ResolvedHeardAlbum { album: HeardAlbum }
 
@@ -39,7 +40,7 @@ export async function recentlyHeardAlbums(history: HistoryFile | null, config: A
     const track = entry.track;
     const locator = track.media_locator;
     if (!track.title.trim()
-      || !locator || !["local", "plex", "navidrome"].includes(locator.kind)
+      || !locator || !["local", "plex", "navidrome", "jellyfin"].includes(locator.kind)
       || !sourceLocatorEnabled(config, locator)) continue;
     if (scanned++ >= scanLimit) break;
     const resolved = await resolveAlbum(entry, localAlbums).catch(() => null);

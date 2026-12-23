@@ -164,6 +164,8 @@ pub struct MpdSupervisor {
     playback_gate: Option<Arc<crate::direct_playback::Gate>>,
     shared_software_volume: Option<u32>,
     engine_evidence: Option<crate::mpd_engine::EngineEvidence>,
+    /// Set only after /proc/PID/exe of the running engine matched.
+    verified_engine_sha: Option<String>,
     // The published pipe belongs to an admitted MPD output. Startup requests
     // are staged separately until the existing startup contract succeeds.
     shared_eq_pipe: Option<PathBuf>,
@@ -317,6 +319,7 @@ impl MpdSupervisor {
             playback_gate: None,
             shared_software_volume: None,
             engine_evidence: None,
+            verified_engine_sha: None,
             shared_eq_pipe: None,
             eq_reservation: None,
             pending_eq_reservation: None,
@@ -353,6 +356,7 @@ impl MpdSupervisor {
             playback_gate: None,
             shared_software_volume: None,
             engine_evidence: None,
+            verified_engine_sha: None,
             shared_eq_pipe: None,
             eq_reservation: None,
             pending_eq_reservation: None,
@@ -487,6 +491,11 @@ impl MpdSupervisor {
     pub(crate) fn engine_evidence_for_pid(&self, pid: u32) -> Option<crate::mpd_engine::EngineEvidence> {
         if self.observed_process_pid()? != pid { return None; }
         self.engine_evidence.clone()
+    }
+
+    pub(crate) fn verified_engine_sha_for_pid(&self, pid: u32) -> Option<String> {
+        if self.observed_process_pid()? != pid { return None; }
+        self.verified_engine_sha.clone()
     }
 
     pub fn sonante_config_dir() -> PathBuf {
@@ -1549,6 +1558,7 @@ decoder {{
             self.start_trace.enter(crate::engine_start_diagnostics::Stage::Identity);
             let identity = crate::local_diagnostics::timed(crate::local_diagnostics::Stage::StartupEngineVerify,
                 || engine.verify_child(&child));
+            self.verified_engine_sha = identity.as_ref().ok().and_then(|_| engine.sha256().map(str::to_owned));
             self.owned_process_eq_pipe = identity
                 .as_ref()
                 .ok()
@@ -2195,6 +2205,7 @@ decoder {{
         if let Some(session) = self.direct_volume.take() { session.invalidate(); }
         if let Some(gate)=&self.playback_gate {gate.clear();}
         self.engine_evidence = None;
+        self.verified_engine_sha = None;
         self.health = MpdHealth::Stopping;
         self.volume_backend = VolumeBackend::Unavailable;
         if let Some(mut child) = self.process.take() {
@@ -3064,15 +3075,20 @@ mod tests {
         supervisor.engine_evidence=Some(crate::mpd_engine::EngineEvidence::Identified {
             evidence_id:"mpd-pcm-eof-20261017",scope:"pcm24_96000_stereo_gapless",pcm_eof_flush:true,
         });
+        supervisor.verified_engine_sha=Some("synthetic".into());
         supervisor.health=MpdHealth::Starting;
         assert!(supervisor.engine_evidence_for_pid(pid).is_none());
+        assert!(supervisor.verified_engine_sha_for_pid(pid).is_none());
         supervisor.mark_available();
         assert!(supervisor.engine_evidence_for_pid(pid).is_some());
+        assert_eq!(supervisor.verified_engine_sha_for_pid(pid).as_deref(),Some("synthetic"));
+        assert!(supervisor.verified_engine_sha_for_pid(pid+1).is_none());
         assert!(supervisor.engine_evidence_for_pid(pid+1).is_none());
         supervisor.owns_runtime_files=false;
         assert!(supervisor.engine_evidence_for_pid(pid).is_none());
         supervisor.stop().unwrap();
         assert!(supervisor.engine_evidence.is_none());
+        assert!(supervisor.verified_engine_sha.is_none());
         assert!(supervisor.engine_evidence_for_pid(pid).is_none());
         fs::remove_dir_all(dir).unwrap();
     }

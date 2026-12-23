@@ -1,3 +1,4 @@
+import { expandSource, loadSourceBrowser } from "../../tests/support/sourceBrowser.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -236,7 +237,7 @@ const layoutJs = ts.transpileModule(`function Layout(props) {
   const LocalAlbumCard = ({album, readEnabled, isLibraryUpdating, isPlaybackAvailable}) => React.createElement("div", {"data-confirmed": album.id, "data-read-enabled": readEnabled, "data-artwork-blocked": isLibraryUpdating, "data-playback-enabled": isPlaybackAvailable}, album.title);
   return (${expression});
 }`, { compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2020 } }).outputText;
-const Layout = new Function("React", "AlbumCatalog", "albumPresentation", "LocalImportPreviewSection", `${layoutJs}; return Layout;`)(React, gridMock.VirtualAlbumGrid, {layout:"grid",coverSize:"medium"}, LocalImportPreviewSection);
+const Layout = new Function("React", "AlbumCatalog", "albumPresentation", "LocalImportPreviewSection", "SourceState", `${layoutJs}; return Layout;`)(React, gridMock.VirtualAlbumGrid, {layout:"grid",coverSize:"medium"}, LocalImportPreviewSection, loadSourceBrowser({ t: key => key }).SourceState);
 const renderLayout = (confirmed, preview, state = "indexing", scrollContainer = {}, catalog = {
   albums: confirmed, loaded: confirmed.length > 0, loading: false, error: null, mpdBusy: true, saveBlocked: true,
 }) => renderToStaticMarkup(React.createElement(Layout, {
@@ -246,10 +247,11 @@ const renderLayout = (confirmed, preview, state = "indexing", scrollContainer = 
 test("empty catalog displays provisional cards in the main scroll without an empty loading block", () => {
   const markup = renderLayout([], [row(1)]);
   assert.ok(markup.includes("importPreviewIndexing"));
-  assert.doesNotMatch(markup, /h-60|indexingTooltip|emptyAlbums/);
+  assert.doesNotMatch(markup, /data-source-state|indexingTooltip|emptyAlbums/);
   assert.ok(browser.indexOf('ref={setScrollContainer}') < browser.indexOf("<LocalImportPreviewSection"));
   assert.ok(renderLayout([], []).includes("indexingTooltip"));
-  assert.doesNotMatch(renderLayout([], [row(1)], "error"), /h-60/);
+  assert.doesNotMatch(renderLayout([], [row(1)], "error"), /data-source-state/);
+  assert.match(renderLayout([], []), /data-source-state="loading"/);
   assert.ok(browser.includes('catalog.error && ('));
 });
 

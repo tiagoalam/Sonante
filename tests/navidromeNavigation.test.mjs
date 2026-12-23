@@ -1,3 +1,4 @@
+import { remoteSource } from "./support/remoteSource.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -10,7 +11,7 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
 function fixture(options={}){
  let cursor=0,closed=false,props;const slots=[],effects=[],calls=[],opened=[];
  const react={useState(initial){const i=cursor++;if(!(i in slots))slots[i]=initial;return[slots[i],v=>{assert.equal(closed,false,'no state after unmount');slots[i]=typeof v==='function'?v(slots[i]):v}]},useRef(initial){return slots[cursor++]??={current:initial}},useEffect(fn,deps){const i=cursor++,old=slots[i];if(!old||deps.some((d,j)=>!Object.is(d,old.deps[j])))effects.push(()=>{old?.cleanup?.();slots[i]={deps,cleanup:fn()}})}};
- const exports={},deps={react,'react/jsx-runtime':jsx,'react-i18next':{useTranslation:()=>({t:key=>key})},'../services/navidrome':{navidromeService:{album:async(...args)=>{calls.push(args);return options.album?options.album(...args):{album:{id:props.albumId},artist_id:'artist-1'}}},navidromeError:()=> 'unavailable'}};
+ const exports={},deps={react,'react/jsx-runtime':jsx,'./source/RemoteSource':remoteSource({service:{album:async(...args)=>{calls.push(args);return options.album?options.album(...args):{album:{id:props.albumId},artist_id:'artist-1'}}}}),'../services/navidrome':{navidromeError:()=> 'unavailable'}};
  new Function('require','exports',ts.transpileModule(read('components/NavidromeArtistLink.tsx'),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2022}}).outputText)(name=>{assert.ok(name in deps,name);return deps[name]},exports);
  props={artist:'Same artist',connectionId:'session',accountId:'a'.repeat(64),albumId:'album-1',onOpen:target=>opened.push(target)};
  const render=(next={})=>{props={...props,...next};cursor=0;const tree=exports.NavidromeArtistLink(props);effects.splice(0).forEach(fn=>fn());return tree;};

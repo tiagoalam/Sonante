@@ -917,6 +917,7 @@ impl SqliteLibraryState {
                     if let Some(history) = history.as_deref_mut() {
                         history.cue_group(source.id, &cue_group, index);
                     }
+                    cue_dto.formats = std::mem::take(&mut albums[index].formats);
                     albums[index] = cue_dto;
                 } else {
                     // Keep the physical catalog entry canonical when the CUE
@@ -979,6 +980,41 @@ impl SqliteLibraryState {
                 })
                 .collect()
         })
+    }
+
+    /// Every indexed track that has its own file, with what a playlist item stores.
+    pub(crate) fn playlist_files(&self) -> Result<Vec<crate::m3u::LibraryFile>, String> {
+        let sources = self.catalog()?.sources()?;
+        let mut files = Vec::new();
+        for source in sources {
+            let view = self.ensure_source_view(source.id)?;
+            for album in view.albums() {
+                let Some(tracks) = view.tracks_for_album(&album.id) else { continue };
+                for item in tracks.filter(|item| view.file_available(&item.track.relative_path)) {
+                    let values = item.metadata.as_ref().filter(|metadata| metadata.current_for_file)
+                        .and_then(|metadata| metadata.last_success.as_ref());
+                    let name = item.track.relative_path.file_stem().map(|name| name.to_string_lossy().into_owned())
+                        .filter(|name| !name.trim().is_empty()).unwrap_or_else(|| "Audio track".to_owned());
+                    files.push(crate::m3u::LibraryFile {
+                        path: source.canonical_path.join(&item.track.relative_path),
+                        item: crate::playlists::NewPlaylistItem {
+                            media_locator: crate::audio::MediaLocator::Local {
+                                uri: sqlite_track_locator(source.id, &item.track.relative_path)?,
+                            },
+                            metadata: crate::playlists::PlaylistItemMetadata {
+                                title: values.and_then(|values| values.title.clone())
+                                    .filter(|title| !title.trim().is_empty()).unwrap_or(name),
+                                artist: values.and_then(|values| values.track_artists.first().cloned()).unwrap_or_default(),
+                                album: values.and_then(|values| values.album.clone()).unwrap_or_default(),
+                                duration: values.and_then(|values| values.duration_ms)
+                                    .map(|duration| duration as f64 / 1000.0).filter(|duration| *duration >= 0.0),
+                            },
+                        },
+                    });
+                }
+            }
+        }
+        Ok(files)
     }
 
     pub(crate) fn has_indexed_sources(&self) -> Result<bool, String> {
@@ -2315,6 +2351,16 @@ pub struct LocalBrowserAlbumDto {
     pub(crate) area_slot: Option<String>,
     pub(crate) channel_count: Option<u8>,
     pub(crate) playback_available: bool,
+    /// Distinct container and rate of the album's tracks, for the local filter.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) formats: Vec<LocalAlbumAudioFormat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalAlbumAudioFormat {
+    pub(crate) format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sample_rate: Option<u32>,
 }
 
 /// Bounded lookup driven by the history query. Album positions identify the
@@ -2583,6 +2629,8 @@ fn sacd_browser_album_dto(source: &Source, album: &SacdAlbumRecord) -> LocalBrow
         }),
         channel_count: Some(album.channel_count),
         playback_available: false,
+        // A SACD area is always DSD64.
+        formats: vec![LocalAlbumAudioFormat { format: "sacd".into(), sample_rate: Some(2_822_400) }],
     }
 }
 
@@ -2707,6 +2755,7 @@ fn cue_album_dto(source: &Source, group: &CueAlbumGroup) -> LocalBrowserAlbumDto
         area_slot: None,
         channel_count: None,
         playback_available: true,
+        formats: Vec::new(),
     }
 }
 
@@ -2822,7 +2871,16 @@ fn local_browser_album_dto(
     let mut genres = Vec::new();
     let mut dates = Vec::new();
     let mut discs = std::collections::BTreeMap::<u32, usize>::new();
+    let mut formats = Vec::<LocalAlbumAudioFormat>::new();
     for item in tracks {
+        if let Some(metadata) = item.metadata.as_ref().filter(|metadata| metadata.current_for_file) {
+            let fact = LocalAlbumAudioFormat {
+                format: metadata.file_format.clone(),
+                sample_rate: metadata.last_success.as_ref().and_then(|values| values.sample_rate)
+                    .and_then(|rate| u32::try_from(rate).ok()).filter(|rate| *rate > 0),
+            };
+            if !formats.contains(&fact) { formats.push(fact); }
+        }
         let values = item
             .metadata
             .as_ref()
@@ -2893,6 +2951,7 @@ fn local_browser_album_dto(
         area_slot: None,
         channel_count: None,
         playback_available: true,
+        formats,
     }
 }
 
@@ -4438,6 +4497,9 @@ mod tests {
         assert_eq!(album.track_count, 2);
         assert_eq!(album.artist, "CUE Artist");
         assert_eq!(album.artist_names, ["Singer One", "CUE Artist", "Singer Two"]);
+        // The CUE that replaces the image keeps the file's format for the local filter.
+        assert_eq!(album.formats.iter().map(|fact| fact.format.as_str()).collect::<Vec<_>>(), ["wav_pcm"]);
+        assert!(album.formats[0].sample_rate.is_some());
 
         let discs = state.local_browser_album_tracks(&album.id).unwrap();
         assert_eq!(discs.len(), 1);
@@ -5668,7 +5730,7 @@ mod tests {
         fs::write(&mpd_database, b"synthetic private MPD database marker").unwrap();
         let mut next = current.clone();
         next.first_run = false;
-        next.sources = Some(EnabledSources { local: true, plex: false, navidrome: false });
+        next.sources = Some(EnabledSources { local: true, plex: false, navidrome: false, jellyfin: false });
         next.local_folders = vec![root.to_string_lossy().into_owned()];
 
         let save = || next.save_to_path(&config_path).map_err(|error| error.to_string());
@@ -5735,7 +5797,7 @@ mod tests {
 
         let mut remote_only = current.clone();
         remote_only.first_run = false;
-        remote_only.sources = Some(EnabledSources { local: false, plex: true, navidrome: false });
+        remote_only.sources = Some(EnabledSources { local: false, plex: true, navidrome: false, jellyfin: false });
         assert_eq!(crate::confirm_sqlite_initial_preferences(&current, &remote_only, &state, || Ok(42)), Ok(42));
         remote_only.local_folders.push(root.to_string_lossy().into_owned());
         assert_eq!(crate::confirm_sqlite_initial_preferences(&current, &remote_only, &state, || -> Result<(), String> {
@@ -6508,7 +6570,7 @@ mod tests {
         );
 
         let favorites: Vec<FavoriteAlbum> =
-            serde_json::from_slice(&FavoriteAlbum::portable_snapshot(&favorites_path).unwrap())
+            serde_json::from_slice(&FavoriteAlbum::portable_snapshot(&favorites_path).unwrap().0)
                 .unwrap();
         assert_eq!(favorites.len(), 1);
         assert_eq!(favorites[0].path_or_key, album.folder_path);

@@ -1,3 +1,4 @@
+import { expandSource, loadSourceBrowser } from "../../tests/support/sourceBrowser.mjs";
 import { bindCollectionReset } from "../../tests/helpers/collectionResetFixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -94,7 +95,8 @@ test("UI wiring restricts genres to album data and keeps confirmed source identi
   assert.match(local, /deriveLocalArtists\(scopedAlbums\)/);
   assert.match(local, /deriveLocalYearNavigation\(scopedAlbums\)/);
   assert.doesNotMatch(local, /common\.(?:allGenres|genreLabel)/);
-  assert.match(local, /\["genres", Tags, t\("common\.genresLabel"\)\]/);
+  assert.match(local, /<SourceTabs[\s\S]{0,120}?views=\{sourceViews\("local"/);
+  assert.match(app, /<SourceTabs[\s\S]{0,120}?views=\{sourceViews\("plex"/);
   assert.match(local, /localLibrarySelectorPresentation\(configuredLocalFolders\)/);
   assert.match(local, /libraryPresentation\.mode === "single" \?[\s\S]*?<span[\s\S]*?libraryPresentation\.label[\s\S]*?: <ToolbarSelect/);
   assert.match(local, /validLocalLibrarySourceSelection\(selectedSourceId, sourceOptions\)/);
@@ -274,7 +276,7 @@ function renderGenreBranch(source, variable, end, bindings) {
   const from = source.indexOf(start, source.indexOf(variable === "viewMode" ? 'ref={setScrollContainer}' : 'items={selectedPlexYearAlbums}'));
   assert.ok(from >= 0);
   const expression = source.slice(from + start.length, source.indexOf(end, from));
-  return compile(expression, { React, AlbumGenreGrid, canPlayLocalAlbum, t: (key, values) => values?.count !== undefined ? `${key}:${values.count}` : key, ...bindings });
+  return compile(expression, { React, AlbumGenreGrid, canPlayLocalAlbum, ...loadSourceBrowser({ t: key => key }), t: (key, values) => values?.count !== undefined ? `${key}:${values.count}` : key, ...bindings });
 }
 
 test("Local genre page reuses the virtual grid and real album identities, isolated from other views", () => {

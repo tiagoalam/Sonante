@@ -1,3 +1,4 @@
+import { expandSource } from "../../tests/support/sourceBrowser.mjs";
 import { sourceEnabled } from "./musicSources.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -37,7 +38,7 @@ const componentMocks = new Map([
   ["queueAlbumLoader.ts", dataModule('export const loadQueuedAlbum = async () => []; export const loadLocalAlbumQueue = async () => [];')],
   ["audio.ts", audioUrl], ["favorites.ts", favoritesUrl], ["localArtworkSession.ts", artworkUrl],
   ["VirtualList.tsx", virtualUrl], ["VirtualAlbumGrid.tsx", virtualUrl], ["AlbumCatalog.tsx", virtualUrl],
-  ...["LocalAlbumTagEditorModal", "LibraryDoctorModal", "LocalTagEditorModal", "PlaylistPickerModal", "LocalImportPreviewSection", "AlbumArtworkPlaceholder", "ToolbarSelect", "AlbumGenreGrid", "AlbumViewControls"].map(name => [name + ".tsx", dataModule(`export const ${name} = () => null;`)]),
+  ...["LocalAlbumTagEditorModal", "LibraryDoctorModal", "LocalTagEditorModal", "PlaylistPickerModal", "LocalImportPreviewSection", "AlbumArtworkPlaceholder", "ToolbarSelect", "AlbumGenreGrid", "AlbumViewControls", "LocalAudioFilterMenu"].map(name => [name + ".tsx", dataModule(`export const ${name} = () => null;`)]),
 ]);
 const moduleCache = new Map();
 function moduleUrl(url) {
@@ -55,6 +56,7 @@ function moduleUrl(url) {
   const result = dataModule(code); moduleCache.set(path.href, result); return result;
 }
 const { LocalBrowserView, localAlbumCatalog } = await import(moduleUrl(new URL("../components/LocalBrowserView.tsx", import.meta.url)));
+const sourceBrowser = await import(moduleUrl(new URL("../components/source/SourceBrowser.tsx", import.meta.url)));
 const { LocalMetadataView } = await import(moduleUrl(new URL("../components/LocalMetadataView.tsx", import.meta.url)));
 const { VirtualList, VirtualAlbumGrid } = await import(virtualUrl);
 const { LocalAlbumTagEditorModal: Editor } = await import(componentMocks.get("LocalAlbumTagEditorModal.tsx"));
@@ -94,7 +96,7 @@ function fixture(extra = {}) {
     onlineArtworkEnabled: true, configuredLocalFolders: [], onSubviewChange: view => callbacks.push(view), onPlayerNavigationBack: () => callbacks.push("player-back"), ...extra };
   const h = host(LocalBrowserView, props);
   const metadata = tree => get(tree, LocalMetadataView).props;
-  return { h, props, reads, callbacks, metadata, async settle(next = props) { for (let i = 0; i < 3; i++) { h.render(next); h.effects(); await flush(); } return h.render(next); } };
+  return { h, props, reads, callbacks, metadata, async settle(next = props) { for (let i = 0; i < 3; i++) { h.render(next); h.effects(); await flush(); } return expandSource(h.render(next), sourceBrowser); } };
 }
 
 test("Metadata renders searchable virtual rows with exact IDs, catalog-only totals and explicit actions in both languages", () => {

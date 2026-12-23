@@ -1,3 +1,4 @@
+import { remoteSource } from "./support/remoteSource.mjs";
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
@@ -51,7 +52,7 @@ const service = compile(new URL('../src/services/navidrome.ts', import.meta.url)
 const component = compile(new URL('../src/components/NavidromeConnectionSetting.tsx', import.meta.url), {
   react: { __esModule: true, default: React, ...hooks },
   'react/jsx-runtime': jsx,
-  'react-i18next': { useTranslation: () => ({ t: translate }) },
+  './source/RemoteSource': remoteSource({ t: translate, service: service.navidromeService }),
   '../services/navidrome': service,
   '../utils/platform': { isWindowsPreview: () => false },
 }).NavidromeConnectionSetting;
@@ -59,7 +60,7 @@ const nodes = (tree, predicate) => Array.isArray(tree) ? tree.flatMap(node => no
   : !tree || typeof tree !== 'object' ? []
     : [...(predicate(tree) ? [tree] : []), ...nodes(tree.props?.children, predicate)];
 async function flush() { for (let i = 0; i < 30; i++) await Promise.resolve(); }
-function fixture(initialStatus, windowsPreview = false, language = 'en') {
+function fixture(initialStatus, windowsPreview = false, language = 'en', kind = 'navidrome') {
   const calls = [], configured = [], busy = [];
   let status = initialStatus;
   const api = {
@@ -74,8 +75,8 @@ function fixture(initialStatus, windowsPreview = false, language = 'en') {
   const loaded = compile(new URL('../src/components/NavidromeConnectionSetting.tsx', import.meta.url), {
     react: { __esModule: true, default: React, ...hooks },
     'react/jsx-runtime': jsx,
-    'react-i18next': { useTranslation: () => ({ t: (key, values) => translate(key, language, values) }) },
-    '../services/navidrome': { ...service, navidromeService: api },
+    './source/RemoteSource': remoteSource({ kind, t: (key, values) => translate(key, language, values), service: api }),
+    '../services/navidrome': service,
     '../utils/platform': { isWindowsPreview: () => windowsPreview },
   }).NavidromeConnectionSetting;
   const host = {
@@ -197,5 +198,25 @@ test('new protocol errors map to translated permission and capability messages',
   assert.equal(service.navidromeError('NAVIDROME_AUTH_METHOD_UNSUPPORTED'), 'authMethodUnsupported');
   for (const code of ['permission', 'apiKeyUnsupported', 'authMethodUnsupported']) {
     assert.notEqual(translate(`navidrome.errors.${code}`), `navidrome.errors.${code}`);
+  }
+});
+
+test('the Jellyfin form asks for address, user and password only, and maps each refusal to its own text', async () => {
+  const f = fixture({ connection_id: null, server: null, username: null }, false, 'pt-BR', 'jellyfin');
+  f.host.render(); await flush(); let tree = f.host.render();
+  assert.equal(nodes(tree, node => node.type === 'select').length, 0);
+  field(tree, 'url').props.onChange({ target: { value: 'http://127.0.0.1:8096' } });
+  field(tree, 'text').props.onChange({ target: { value: 'pessoa' } });
+  field(tree, 'password').props.onChange({ target: { value: 'fixture-password' } });
+  tree = f.host.render();
+  nodes(tree, node => node.type === 'button')[0].props.onClick(); await flush(); tree = f.host.render();
+  assert.deepEqual(f.calls.map(call => call.slice(0, 3)), [['http://127.0.0.1:8096', 'pessoa', 'fixture-password']]);
+  assert.equal(field(tree, 'password').props.value, '');
+  assert.deepEqual(f.configured, [false, true]);
+  const { navidromeError } = service;
+  const errors = JSON.parse(readFileSync(new URL('../src/locales/pt-BR.json', import.meta.url), 'utf8'));
+  for (const [code, key] of [['AUTH', 'auth'], ['SESSION', 'session'], ['TLS', 'tls'], ['REDIRECT', 'redirect'], ['NOT_JELLYFIN', 'notServer'], ['VERSION_UNSUPPORTED', 'version'], ['DATA_NOT_FOUND', 'notFound'], ['OFFLINE', 'offline'], ['PERMISSION', 'permission'], ['anything', 'unavailable']]) {
+    assert.equal(navidromeError(`JELLYFIN_${code}`), key);
+    assert.ok(errors.jellyfin.errors[key] ?? errors.navidrome.errors[key], key);
   }
 });

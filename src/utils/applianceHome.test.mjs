@@ -1,3 +1,4 @@
+import { remoteSource } from "../../tests/support/remoteSource.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -33,7 +34,7 @@ async function fixture(language = "pt-BR", hooks = React, options = {}) {
     "../../services/favorites": { favoritesService: options.favorites ?? { getFavorites: async () => [] } },
     "../../services/history": { historyService: { list: async () => null, subscribe: async () => () => {} } },
     "../../services/plex": { plexService: { getAlbumTracks: async () => [{ rating_key: "track-1", title: "Plex song", media_locator: { kind: "plex", server_id: "server-1", part_key: "/part/1", rating_key: "track-1" } }] } },
-    "../../services/navidrome": { navidromeService: options.navidrome ?? { album: async () => ({ songs: [{ id: "song-1", title: "Nav song" }] }), play: async (...args) => { actions.navidromePlay = args; }, songNavigation: async () => ({ account_id: "a", album_id: "b" }), status: async () => ({ connection_id: "connection-1", account_id: "a" }), favorites: async () => [] } },
+    "../source/RemoteSource": remoteSource(), "../../services/navidrome": { remoteLibraries: { jellyfin: options.jellyfin, navidrome: options.navidrome ?? { album: async () => ({ songs: [{ id: "song-1", title: "Nav song" }] }), play: async (...args) => { actions.navidromePlay = args; }, songNavigation: async () => ({ account_id: "a", album_id: "b" }), status: async () => ({ connection_id: "connection-1", account_id: "a" }), favorites: async () => [] } } },
     "../../types/config": {},
     "../../types/local": {},
     "../../types/audio": {},

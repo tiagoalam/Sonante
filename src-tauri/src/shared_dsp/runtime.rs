@@ -27,6 +27,8 @@ const MAX_REPLY_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const VOLUME_RAMP_MS: u32 = 40;
 const TRANSITION_SETTLE: Duration = Duration::from_millis(100);
 const TRANSITION_ATTENUATION_DB: f64 = -60.0;
+/// A test changes sound in the same time in both directions, whatever the engine took.
+const TRIAL_TRANSITION: Duration = Duration::from_millis(260);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeError {
@@ -96,6 +98,9 @@ enum Command {
     GetState,
     GetConfigJson,
     GetVolume,
+    GetPeaks,
+    ResetPeaks,
+    GetLevels(f64),
     SetVolume(f64),
     PatchConfig(Value),
 }
@@ -214,6 +219,8 @@ pub(super) struct RuntimeShared {
     applying: AtomicBool,
     poisoned: AtomicBool,
     published_preset: Mutex<Option<String>>,
+    /// Where the main fader rests between changes: 0, or lower after a headphone saturated.
+    rest_db: Mutex<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +269,9 @@ impl<T: RuntimeTransport> CamillaRuntimeController<T> {
             Command::GetState => ("GetState", json!("GetState")),
             Command::GetConfigJson => ("GetConfigJson", json!("GetConfigJson")),
             Command::GetVolume => ("GetVolume", json!("GetVolume")),
+            Command::GetPeaks => ("GetSignalPeaksSinceStart", json!("GetSignalPeaksSinceStart")),
+            Command::ResetPeaks => ("ResetSignalPeaksSinceStart", json!("ResetSignalPeaksSinceStart")),
+            Command::GetLevels(seconds) => ("GetSignalLevelsSince", json!({"GetSignalLevelsSince": seconds})),
             Command::SetVolume(db) => ("SetVolume", json!({"SetVolume":db})),
             Command::PatchConfig(patch) => ("PatchConfig", json!({"PatchConfig":patch})),
         };
@@ -437,6 +447,52 @@ impl<T: RuntimeTransport> CamillaRuntimeController<T> {
         Ok(())
     }
 
+    pub(super) fn rest(&self) -> f64 { self.shared.rest_db.lock().map_or(0., |v| *v) }
+    fn rest_at(&self, db: f64) { if let Ok(mut v) = self.shared.rest_db.lock() { *v = db; } }
+
+    /// Moves the resting level with the fader's own ramp: no filter swap and no pause.
+    pub(super) fn set_rest(&self, db: f64) -> Result<(), RuntimeError> {
+        let generation = self.endpoint.generation;
+        if self.shared.poisoned.load(Ordering::Acquire) { return Err(RuntimeError::RuntimePoisoned); }
+        self.shared.applying.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| RuntimeError::ConcurrentApply)?;
+        let _claim = ApplyClaim(&self.shared.applying);
+        let result = self.set_transition_gain(generation, db);
+        // After a doubtful answer, what the engine reports is the truth.
+        match &result {
+            Ok(()) => self.rest_at(db),
+            Err(_) => if let Ok(seen) = self.volume_target(generation) { self.rest_at(seen); },
+        }
+        result
+    }
+
+    /// Highest sample sent to the output since the last reset; 1 is full scale.
+    pub(super) fn playback_peak(&self) -> Result<f64, RuntimeError> {
+        let reply = self.request(self.endpoint.generation, Command::GetPeaks)?;
+        let peaks = reply.pointer("/value/playback").and_then(Value::as_array).ok_or(RuntimeError::UnexpectedReply)?;
+        peaks.iter().try_fold(0f64, |most, v| v.as_f64().filter(|v| v.is_finite()).map(|v| most.max(v))).ok_or(RuntimeError::UnexpectedReply)
+    }
+    pub(super) fn reset_peaks(&self) -> Result<(), RuntimeError> {
+        self.request(self.endpoint.generation, Command::ResetPeaks).map(|_| ())
+    }
+
+    /// How many dB the power of the last seconds changed from the input to the output.
+    /// `None` when there was hardly any sound.
+    pub(super) fn power_change(&self, seconds: f64) -> Result<Option<f64>, RuntimeError> {
+        let reply = self.request(self.endpoint.generation, Command::GetLevels(seconds))?;
+        let power = |side: &str| -> Result<f64, RuntimeError> {
+            let channels = reply.pointer(&format!("/value/{side}")).and_then(Value::as_array).ok_or(RuntimeError::UnexpectedReply)?;
+            Ok(channels.iter().filter_map(Value::as_f64).map(|db| 10f64.powf(db / 10.)).sum())
+        };
+        let (input, output) = (power("capture_rms")?, power("playback_rms")?);
+        Ok((input > 1e-6 && output > 1e-9).then(|| 10. * (output / input).log10()))
+    }
+
+    /// Temporary filters. Always a full transition, even to the same filters, and always as long.
+    pub(super) fn apply_trial(&self, generation: u64, preset: &EqPreset, format: PcmFormat, rest: f64) -> Result<(), RuntimeError> {
+        self.apply_rendered_inner(generation, preset, format, false, true, TRANSITION_ATTENUATION_DB, TRANSITION_SETTLE, rest, Some(Instant::now() + TRIAL_TRANSITION), &|| true)
+    }
+
     pub fn apply_preset(
         &self,
         generation: u64,
@@ -462,12 +518,13 @@ impl<T: RuntimeTransport> CamillaRuntimeController<T> {
         attenuation_db: f64,
         settle: Duration,
     ) -> Result<(), RuntimeError> {
-        self.apply_rendered_inner(generation,preset,format,false,mitigate,attenuation_db,settle,&||true)
+        self.apply_rendered_inner(generation,preset,format,false,mitigate,attenuation_db,settle,0.,None,&||true)
     }
     pub(super) fn apply_comparison(&self,generation:u64,preset:&EqPreset,format:PcmFormat,reference:bool,valid:&dyn Fn()->bool)->Result<(),RuntimeError>{
-        self.apply_rendered_inner(generation,preset,format,reference,true,TRANSITION_ATTENUATION_DB,TRANSITION_SETTLE,valid)
+        self.apply_rendered_inner(generation,preset,format,reference,true,TRANSITION_ATTENUATION_DB,TRANSITION_SETTLE,self.rest(),None,valid)
     }
-    fn apply_rendered_inner(&self,generation:u64,preset:&EqPreset,format:PcmFormat,reference:bool,mitigate:bool,attenuation_db:f64,settle:Duration,valid:&dyn Fn()->bool)->Result<(),RuntimeError>{
+    fn apply_rendered_inner(&self,generation:u64,preset:&EqPreset,format:PcmFormat,reference:bool,mitigate:bool,attenuation_db:f64,settle:Duration,next_rest:f64,until:Option<Instant>,valid:&dyn Fn()->bool)->Result<(),RuntimeError>{
+        let rest=self.rest();
         let desired = if reference {super::peq::convert_reference(preset,format)}else{convert_preset(preset, format)}.map_err(RuntimeError::Conversion)?;
         self.current(generation)?;
         if !valid(){return Err(RuntimeError::IntentChanged)}
@@ -495,7 +552,7 @@ impl<T: RuntimeTransport> CamillaRuntimeController<T> {
             .pointer("/devices/volume_ramp_time")
             .and_then(Value::as_f64)
             != Some(f64::from(VOLUME_RAMP_MS))
-            || self.volume_target(generation)?.abs() > 0.001
+            || (self.volume_target(generation)? - rest).abs() > 0.001
         {
             return Err(RuntimeError::UnexpectedConfig);
         }
@@ -508,7 +565,7 @@ impl<T: RuntimeTransport> CamillaRuntimeController<T> {
                 if error == RuntimeError::SessionStale {
                     return Err(error);
                 }
-                self.set_transition_gain(generation, 0.0).map_err(|_| {
+                self.set_transition_gain(generation, rest).map_err(|_| {
                     self.shared.poisoned.store(true, Ordering::Release);
                     RuntimeError::RollbackFailed
                 })?;
@@ -518,7 +575,7 @@ impl<T: RuntimeTransport> CamillaRuntimeController<T> {
         }
         // An intervening transport/config choice revokes the filter swap during settle.
         if !valid(){
-            self.set_transition_gain(generation,0.0).map_err(|_|{self.shared.poisoned.store(true,Ordering::Release);RuntimeError::RollbackFailed})?;
+            self.set_transition_gain(generation,rest).map_err(|_|{self.shared.poisoned.store(true,Ordering::Release);RuntimeError::RollbackFailed})?;
             return Err(RuntimeError::IntentChanged);
         }
         let update = self
@@ -526,7 +583,8 @@ impl<T: RuntimeTransport> CamillaRuntimeController<T> {
             .and_then(|_| self.verify(generation, &desired_value, &previous))
             .and_then(|_| {
                 if mitigate {
-                    self.set_transition_gain(generation, 0.0)
+                    if let Some(until) = until { std::thread::sleep(until.saturating_duration_since(Instant::now())); }
+                    self.set_transition_gain(generation, next_rest)
                 } else {
                     Ok(())
                 }
@@ -545,7 +603,7 @@ impl<T: RuntimeTransport> CamillaRuntimeController<T> {
                 let restore = dsp_patch(&observed, &previous)?;
                 self.request(generation, Command::PatchConfig(restore))?;
                 self.verify(generation, &previous, &previous)?;
-                self.set_transition_gain(generation, 0.0)
+                self.set_transition_gain(generation, rest)
             })();
             if let Err(rollback_error) = rollback {
                 self.shared.poisoned.store(true, Ordering::Release);
@@ -560,6 +618,7 @@ impl<T: RuntimeTransport> CamillaRuntimeController<T> {
             }
             return Err(error);
         }
+        if mitigate { self.rest_at(next_rest); }
         self.current(generation)?;
         *self
             .shared
@@ -660,6 +719,7 @@ mod tests {
     struct FakeState {
         config: Mutex<Value>,
         volume: Mutex<f64>,
+        peak: Mutex<f64>,
         patches: AtomicUsize,
         reject_patch: AtomicUsize,
         skip_patch: AtomicUsize,
@@ -692,6 +752,17 @@ mod tests {
                 return Ok(
                     json!({"GetVolume":{"result":"Ok","value":*self.0.volume.lock().unwrap()}}),
                 );
+            }
+            if command == json!("GetSignalPeaksSinceStart") {
+                let peak = *self.0.peak.lock().unwrap();
+                return Ok(json!({"GetSignalPeaksSinceStart":{"result":"Ok","value":{"playback":[peak / 2., peak],"capture":[1.0, 1.0]}}}));
+            }
+            if command.get("GetSignalLevelsSince").is_some() {
+                return Ok(json!({"GetSignalLevelsSince":{"result":"Ok","value":{"playback_rms":[-23.0, -23.0],"capture_rms":[-20.0, -20.0],"playback_peak":[-1.0, -1.0],"capture_peak":[0.0, 0.0]}}}));
+            }
+            if command == json!("ResetSignalPeaksSinceStart") {
+                *self.0.peak.lock().unwrap() = 0.;
+                return Ok(json!({"ResetSignalPeaksSinceStart":{"result":"Ok"}}));
             }
             if let Some(volume) = command.get("SetVolume").and_then(Value::as_f64) {
                 *self.0.volume.lock().unwrap() = volume;
@@ -755,6 +826,7 @@ mod tests {
                 json!({"title":"private_token","devices":{"samplerate":rate,"volume_ramp_time":40,"capture":{"node_name":"cap"},"playback":{"node_name":"play"}},"filters":null,"pipeline":[]}),
             ),
             volume: Mutex::new(0.0),
+            peak: Mutex::new(0.0),
             patches: AtomicUsize::new(0),
             reject_patch: AtomicUsize::new(0),
             skip_patch: AtomicUsize::new(0),
@@ -788,6 +860,71 @@ mod tests {
             sample_rate_hz: rate,
             channels: 2,
         }
+    }
+
+    #[test]
+    fn a_saturated_headphone_comes_down_one_db_at_a_time_without_swapping_filters_until_its_floor() {
+        let (controller, state) = fixture(48000);
+        let format = PcmFormat { sample_rate_hz: 48000, channels: 2 };
+        let mut preset = flat_preset();
+        preset.id = "hp-test".into();
+        (preset.bands[0].enabled, preset.bands[0].gain_db) = (true, 6.);
+        controller.apply_preset_inner(7, &preset, format, true, -60., Duration::ZERO).unwrap();
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut watch = super::super::level::Watch::new(start);
+        let mut levels = Vec::new();
+        *state.peak.lock().unwrap() = 1.4; // left over from before the change: not counted
+        for ms in (0..60_000).step_by(500) {
+            if let Some(level) = watch.tick(&controller, &preset, at(ms)) { levels.push((ms, level)); }
+            if ms >= 1500 { *state.peak.lock().unwrap() = 1.2; }
+        }
+        assert_eq!(levels.iter().map(|(_, level)| level.round()).collect::<Vec<_>>(), [-4., -5., -6., -7.]);
+        assert!(levels.windows(2).all(|pair| pair[1].0 - pair[0].0 >= 5000), "{levels:?}");
+        assert!((*state.volume.lock().unwrap() + 4.).abs() < 1e-6);
+        assert_eq!(state.patches.load(Ordering::SeqCst), 1);
+        // The A/B keeps that level on both sides; the next adjustment starts from its own.
+        controller.apply_comparison(7, &preset, format, true, &|| true).unwrap();
+        assert!((*state.volume.lock().unwrap() + 4.).abs() < 1e-6);
+        controller.apply_preset(7, &preset, format).unwrap();
+        assert_eq!((*state.volume.lock().unwrap(), controller.rest()), (0., 0.));
+    }
+
+    #[test]
+    fn a_trial_always_makes_the_whole_transition_and_gives_the_level_back() {
+        let (controller, state) = fixture(48000);
+        let format = PcmFormat { sample_rate_hz: 48000, channels: 2 };
+        let mut preset = flat_preset();
+        preset.id = "hp-test".into();
+        controller.apply_preset(7, &preset, format).unwrap();
+        controller.set_rest(-2.).unwrap();
+        // The same filters twice: skipping the second would tell that nothing changed.
+        for patches in [2, 3] {
+            let started = Instant::now();
+            controller.apply_trial(7, &preset, format, 0.).unwrap();
+            assert!(started.elapsed() >= TRIAL_TRANSITION);
+            assert_eq!((state.patches.load(Ordering::SeqCst), *state.volume.lock().unwrap()), (patches, 0.));
+        }
+        controller.apply_trial(7, &preset, format, -2.).unwrap();
+        assert_eq!((*state.volume.lock().unwrap(), controller.rest()), (-2., -2.));
+        assert!((controller.power_change(5.).unwrap().unwrap() + 3.).abs() < 1e-9);
+    }
+
+    #[test]
+    fn full_scale_music_and_manual_presets_never_lower_the_level() {
+        let (controller, state) = fixture(48000);
+        let mut preset = flat_preset();
+        (preset.bands[0].enabled, preset.bands[0].gain_db) = (true, 6.);
+        let start = Instant::now();
+        for (id, peak) in [("hp-test", 1.), ("user_test", 1.5)] {
+            preset.id = id.into();
+            let mut watch = super::super::level::Watch::new(start);
+            for s in 1..20 {
+                assert_eq!(watch.tick(&controller, &preset, start + Duration::from_secs(s)), None);
+                *state.peak.lock().unwrap() = peak;
+            }
+        }
+        assert_eq!(*state.volume.lock().unwrap(), 0.);
     }
 
     #[test]
@@ -1371,6 +1508,7 @@ mod tests {
                 json!({"title":"private_token","devices":{"samplerate":48000,"volume_ramp_time":40,"capture":{"node_name":"cap"},"playback":{"node_name":"play"}},"filters":null,"pipeline":[]}),
             ),
             volume: Mutex::new(0.0),
+            peak: Mutex::new(0.0),
             patches: AtomicUsize::new(0),
             reject_patch: AtomicUsize::new(0),
             skip_patch: AtomicUsize::new(0),

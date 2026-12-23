@@ -261,3 +261,6 @@ select option:checked {
 .album-queue-trigger { position:absolute; bottom:6px; right:6px; z-index:22; border-radius:8px; background:var(--theme-surface-panel,#181818); opacity:0; }
 .group:hover .album-queue-trigger, .album-queue-trigger:focus-within { opacity:1; }
 @media (hover:none) { .album-queue-trigger { opacity:1; } }
+
+/* Dragging over a control never selects its label, also inside pages whose text can be selected. */
+button, [role="button"], [role="tab"] { -webkit-user-select: none; user-select: none; }

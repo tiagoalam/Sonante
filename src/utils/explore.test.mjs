@@ -243,8 +243,8 @@ test("existing Plex album query publishes error or data once and drops disposed/
     const setters=["setAlbums","setCollections","setHasCollections","setLoading","setActiveAlbum","setActiveCollection","setActiveArtist","setFallbackPlexArtist","setSelectedPlexDecade","setSelectedPlexYear","setSelectedPlexUnknownYear","setSelectedPlexGenre","setSearchQuery","setSearchResults","setPlexViewMode"];
     const values=setters.map(name=>name==="setAlbums"?v=>published.push(v):()=>{});
     const resetScope = {}, reset = bindCollectionReset(resetScope);
-    const run=new Function("clearCollection","centralSection","plexArea","selectedLibrary","plexLibrariesIdentity","plexConnectionIdentity","plexBrowserIdentity","plexLibraryRequestGenerationRef","setPlexAlbumLoad","plexService","plexCatalog","plexAlbumLoad","logError","sourceReadiness",...setters,`return (${effect("plexCatalog.loadLibrary(selectedLibrary")});`)(resetScope.clearCollection,
-      "plex","library",{key:"exact-library"},conn,conn,identity,generation,v=>status.push(v),{getCollections:()=>Promise.resolve([])},{loadLibrary:(...a)=>{calls.push(a);return pending.promise;}},null,()=>{},{report:(...args)=>sourceStates.push(args)},...values);
+    const run=new Function("clearCollection","centralSection","plexArea","selectedLibrary","plexLibrariesIdentity","plexConnectionIdentity","plexBrowserIdentity","plexLibraryRequestGenerationRef","setPlexAlbumLoad","plexService","plexCatalog","plexAlbumLoad","logError","sourceReadiness","isPlexConnectionFailure","setPlexOffline",...setters,`return (${effect("plexCatalog.loadLibrary(selectedLibrary")});`)(resetScope.clearCollection,
+      "plex","library",{key:"exact-library"},conn,conn,identity,generation,v=>status.push(v),{getCollections:()=>Promise.resolve([])},{loadLibrary:(...a)=>{calls.push(a);return pending.promise;}},null,()=>{},{report:(...args)=>sourceStates.push(args)},()=>false,()=>{},...values);
     const cleanup=run();reset.assertReset();assert.deepEqual(calls,[[{key:"exact-library"}]]);assert.equal(status[0].phase,"loading");
     if(scenario==="disposed")cleanup();if(scenario==="generation")generation.current++;
     if(scenario==="error")pending.reject(Error("DO_NOT_EXPOSE"));else pending.resolve([plex("exact")]);await flush();
@@ -258,8 +258,8 @@ test("existing Plex discovery captures library failures and discards responses a
   for (const scenario of ["success", "error", "disposed"]) {
     const pending=deferred(), identity={}, errors=[], libraries=[], loading=[], selected=[]; let calls=0;
     const setters=["setAlbums","setCollections","setActiveAlbum","setActiveCollection","setActiveArtist","setFallbackPlexArtist","setSelectedPlexDecade","setSelectedPlexYear","setSelectedPlexUnknownYear","setSelectedPlexGenre"];
-    const run=new Function("sourceEnabled","config","sqliteMode","mainSectionPreference","setLoadingLibraries","setLibraries","setSelectedLibrary","setPlexLibrariesError","setPlexLibrariesIdentity","plexConnectionIdentity","plexService","logError",...setters,`return (${effect(".getLibraries()")});`)(
-      sourceEnabled,{plex_token:"SYNTHETIC"},false,{plexDiscoveryFinished(){}},v=>loading.push(v),v=>libraries.push(v),v=>selected.push(v),v=>errors.push(v),v=>assert.equal(v,identity),identity,{getLibraries(){calls++;return pending.promise;}},()=>{},...setters.map(()=>()=>{}));
+    const run=new Function("sourceEnabled","config","sqliteMode","mainSectionPreference","setLoadingLibraries","setLibraries","setSelectedLibrary","setPlexLibrariesError","setPlexLibrariesIdentity","plexConnectionIdentity","plexService","logError","isPlexConnectionFailure","setPlexOffline",...setters,`return (${effect(".getLibraries()")});`)(
+      sourceEnabled,{plex_token:"SYNTHETIC"},false,{plexDiscoveryFinished(){}},v=>loading.push(v),v=>libraries.push(v),v=>selected.push(v),v=>errors.push(v),v=>assert.equal(v,identity),identity,{getLibraries(){calls++;return pending.promise;}},()=>{},()=>false,()=>{},...setters.map(()=>()=>{}));
     const cleanup=run(); assert.equal(calls,1); assert.equal(loading.at(-1),true);
     if(scenario==="disposed")cleanup();
     if(scenario==="error")pending.reject(Error("DO_NOT_EXPOSE"));else pending.resolve([{key:"exact",title:"Library"}]);

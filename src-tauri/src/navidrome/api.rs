@@ -1,5 +1,5 @@
 //! Subsonic/OpenSubsonic subset. Only explicit, configured-origin requests; safe errors.
-use super::{AUTH, INVALID, PROTOCOL, UNAVAILABLE};
+use super::{AUTH, INVALID, OFFLINE, PROTOCOL, UNAVAILABLE};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -367,9 +367,11 @@ async fn request_guarded(
             .timeout(timeout)
             .send()
             .await
-            .map_err(|_| UNAVAILABLE)?;
+            .map_err(|_| OFFLINE)?;
         let total = total_count(response.headers());
-        let body = bytes(response, 2 * 1024 * 1024).await?;
+        // The artist index has no pages: a large library does not fit in 2 MiB.
+        let limit = if endpoint == "getArtists" { 16 } else { 2 };
+        let body = bytes(response, limit * 1024 * 1024).await?;
         let value = serde_json::from_slice(&body).map_err(|_| PROTOCOL)?;
         match envelope(value) {
             Err(error) if error == VERSION_MISMATCH => {
@@ -485,6 +487,35 @@ pub fn songs(value: &Value) -> Result<Vec<Song>, String> {
         .collect::<Result<Vec<_>, String>>()?;
     out.sort_by_key(|song| (song.disc, song.track));
     Ok(out)
+}
+/// What the server declares about the original file. Paths are never returned.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct SongFile {
+    pub container: Option<String>,
+    pub content_type: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u32>,
+    pub channels: Option<u32>,
+    pub bitrate_kbps: Option<u32>,
+    pub size: Option<u64>,
+    pub duration: Option<f64>,
+}
+pub fn song_file(value: &Value) -> SongFile {
+    let word = |key: &str, extra: &[u8]| value[key].as_str()
+        .filter(|v| !v.is_empty() && v.len() <= 64 && v.bytes().all(|b| b.is_ascii_alphanumeric() || extra.contains(&b)))
+        .map(str::to_owned);
+    // Servers write 0 for what they do not know.
+    let number = |key: &str, limit: u64| value[key].as_u64().filter(|n| *n > 0 && *n <= limit);
+    SongFile {
+        container: word("suffix", b"-_").map(|v| v.to_ascii_uppercase()),
+        content_type: word("contentType", b"/.+-"),
+        sample_rate: number("samplingRate", 100_000_000).map(|n| n as u32),
+        bit_depth: number("bitDepth", 64).map(|n| n as u32),
+        channels: number("channelCount", 64).map(|n| n as u32),
+        bitrate_kbps: number("bitRate", 1_000_000).map(|n| n as u32),
+        size: number("size", 9_007_199_254_740_991),
+        duration: value["duration"].as_f64().filter(|v| v.is_finite() && *v > 0.0 && *v <= 86400.0),
+    }
 }
 pub fn cover_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
@@ -846,7 +877,7 @@ mod tests {
             request(&client().unwrap(), &c, "ping", &[])
                 .await
                 .unwrap_err(),
-            UNAVAILABLE
+            OFFLINE
         );
     }
     #[tokio::test]
@@ -878,7 +909,7 @@ mod tests {
             )
             .await
             .unwrap_err(),
-            UNAVAILABLE
+            OFFLINE
         );
         server.await.unwrap();
     }

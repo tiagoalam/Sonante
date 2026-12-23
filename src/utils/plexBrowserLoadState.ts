@@ -16,3 +16,9 @@ export function plexBrowserLoadState(input: {
   if (!input.albumLoad || input.albumLoad.identity !== input.browserIdentity || input.albumLoad.phase === "loading") return "catalog_loading";
   return input.albumLoad.phase === "error" ? "catalog_error" : null;
 }
+
+/** Time limit or connection failure, as worded by `PlexError::public_message` in src-tauri/src/plex.rs. */
+export function isPlexConnectionFailure(error: unknown): boolean {
+  const message = typeof error === "string" ? error : error instanceof Error ? error.message : "";
+  return /^Tempo limite ao .+ no Plex\.$|por erro de conexão\.$/.test(message);
+}

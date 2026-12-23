@@ -137,21 +137,29 @@ impl FavoriteAlbum {
         Self::load_all_from_path(&Self::favorites_file_path(), config)
     }
 
-    pub(crate) fn portable_snapshot(path: &Path) -> Result<Vec<u8>, String> {
+    /// The favorites for the portable backup and how many could not go in.
+    pub(crate) fn portable_snapshot(path: &Path) -> Result<(Vec<u8>, u64), String> {
         let mut values = Self::load_all_from_path(path, None)?;
+        let before = values.len();
         for value in &mut values {
             value.thumb = None; // Artwork URLs/caches are reconstructible and may contain legacy tokens.
-            if crate::plex::contains_plex_token(&value.id) || crate::plex::contains_plex_token(&value.path_or_key)
-                || value.path_or_key.contains(['?', '#', '\0', '\r', '\n']) {
-                return Err("BACKUP_SENSITIVE_DATA".into());
-            }
         }
-        serde_json::to_vec(&values).map_err(|_| "FAVORITES_UNAVAILABLE".into())
+        values.retain(|value| value.is_portable() && !crate::portable_backup::is_sensitive(value));
+        let omitted = (before - values.len()) as u64;
+        serde_json::to_vec(&values).map(|bytes| (bytes, omitted)).map_err(|_| "FAVORITES_UNAVAILABLE".into())
+    }
+
+    fn is_portable(&self) -> bool {
+        !self.id.trim().is_empty() && self.id.len() <= 4096 && !self.source.trim().is_empty() && self.source.len() <= 64
+            && !contains_plex_token(&self.id) && !contains_plex_token(&self.path_or_key)
+            && !self.path_or_key.contains(['\0', '\r', '\n'])
+            // `?` and `#` are ordinary characters in a folder name, but start parameters in an address.
+            && (self.source == "local" || !self.path_or_key.contains(['?', '#']))
     }
 
     pub(crate) fn validate_portable(bytes:&[u8])->Result<(),String>{
         let values:Vec<FavoriteAlbum>=serde_json::from_slice(bytes).map_err(|_|"BACKUP_COMPONENT_INVALID")?;
-        if values.len()>100_000 || values.iter().any(|v|v.id.trim().is_empty()||v.id.len()>4096||v.source.trim().is_empty()||v.source.len()>64||crate::plex::contains_plex_token(&v.id)||crate::plex::contains_plex_token(&v.path_or_key)||v.path_or_key.contains(['?','#','\0','\r','\n'])) {return Err("BACKUP_COMPONENT_INVALID".into());}
+        if values.len()>100_000 || !values.iter().all(Self::is_portable) {return Err("BACKUP_COMPONENT_INVALID".into());}
         Ok(())
     }
 
@@ -448,6 +456,7 @@ mod tests {
                 local: true,
                 plex: true,
                 navidrome: true,
+                jellyfin: false,
             }),
             ..AppConfig::default()
         };

@@ -480,3 +480,60 @@ fn cache_load_keeps_saved_bytes_and_reopened_navidrome_status_returns_paused_at_
     );
     std::fs::remove_file(path).unwrap();
 }
+
+fn jellyfin(session: &str, song: usize) -> TrackMetadata {
+    track(
+        "Jellyfin",
+        MediaLocator::Jellyfin {
+            connection_id: session.into(),
+            account_id: Some("b".repeat(64)),
+            song_id: format!("{song:032x}"),
+        },
+    )
+}
+
+#[test]
+fn a_queue_with_jellyfin_and_every_other_source_is_saved_without_secrets_and_restored_in_order() {
+    let mut first = jellyfin("PRIVATE_OLD_SESSION", 1);
+    first.uri = "http://127.0.0.1:1234/nav/PRIVATE_PROXY/song".into();
+    first.thumb = Some("data:image/png;base64,PRIVATE_ARTWORK".into());
+    let queue = vec![local(), first.clone(), plex(), nav("PRIVATE_OLD_SESSION", "song-b"), first];
+    let cursor = PlaybackResumeSnapshot { queue_index: 4, elapsed: 61.25, state: PlaybackState::Paused };
+    let bytes = AudioEngine::encode_queue_cache_with_resume(&queue, Some(&cursor)).unwrap();
+    let safe = String::from_utf8(bytes.clone()).unwrap();
+    for secret in ["PRIVATE_", "127.0.0.1", "data:image"] { assert!(!safe.contains(secret)); }
+    let (loaded, resume, changed) = AudioEngine::decode_queue_cache_with_resume(bytes.as_slice()).unwrap();
+    assert!(!changed);
+    assert_eq!((loaded.len(), resume), (5, Some(cursor)));
+    assert_eq!(loaded[1].media_locator, loaded[4].media_locator);
+    assert!(matches!(&loaded[1].media_locator, Some(MediaLocator::Jellyfin { connection_id, .. }) if connection_id.is_empty()));
+    let audio = engine(queue.clone());
+    crate::recovery_set::validate_queue_capture(Some(&bytes), &audio.durable_queue_tracks()).unwrap();
+
+    // Without an account, or with an identifier Jellyfin never writes, nothing is guessed.
+    let mut anonymous = jellyfin("session", 1);
+    if let Some(MediaLocator::Jellyfin { account_id, .. }) = &mut anonymous.media_locator { *account_id = None; }
+    let mut strange = jellyfin("session", 1);
+    if let Some(MediaLocator::Jellyfin { song_id, .. }) = &mut strange.media_locator { *song_id = "../song".into(); }
+    let kept = AudioEngine::encode_queue_cache(&[anonymous, strange, local()]).unwrap();
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&kept).unwrap()["tracks"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn restoring_jellyfin_tracks_never_starts_playback_and_refuses_another_account() {
+    let (loaded, _, _) = AudioEngine::decode_queue_cache_with_resume(
+        AudioEngine::encode_queue_cache(&[jellyfin("old", 1), jellyfin("old", 2)]).unwrap().as_slice(),
+    ).unwrap();
+    let uris = ["http://127.0.0.1:1234/nav/NEW/1".to_string(), "http://127.0.0.1:1234/nav/NEW/2".to_string()];
+    let mut audio = engine(loaded.clone());
+    let mut other = vec![jellyfin("new", 1), jellyfin("new", 2)];
+    if let Some(MediaLocator::Jellyfin { account_id, .. }) = &mut other[1].media_locator { *account_id = Some("c".repeat(64)); }
+    assert!(audio.restore_startup_queue_references(&loaded, other, &uris, std::process::id(), false).is_err());
+    let mut audio = engine(loaded.clone());
+    let (socket, peer) = peer("OK\n");
+    audio.socket_path = socket;
+    audio.restore_startup_queue_references(&loaded, vec![jellyfin("new", 1), jellyfin("new", 2)], &uris, std::process::id(), false).unwrap();
+    let batch = peer.join().unwrap();
+    assert!(batch.contains(&uris[0]) && batch.contains(&uris[1]));
+    assert!(!batch.lines().any(|line| line.starts_with("play") || line.starts_with("seek")));
+}

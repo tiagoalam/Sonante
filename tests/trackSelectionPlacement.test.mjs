@@ -24,12 +24,15 @@ test("Plex album and Local favorites details place selection beside their track 
   assert.match(favorites, /plex\.tracks[\s\S]*?selectedAlbum && !loadingTracks && tracks\.length > 0 && selection\.toolbar/);
 });
 
-test("search results have no album-selection command and Navidrome gains no unsupported selector", () => {
+test("search results have no album-selection command and Subsonic selects only the tracks of the opened album", () => {
   const search = read("../src/components/UnifiedSearchView.tsx");
   const navidrome = read("../src/components/NavidromeView.tsx");
   assert.doesNotMatch(search, /queueActions\.notice\}\{queueActions\.menu\}\{selection\.toolbar/);
   assert.match(search, /useTrackSelection\(playbackContext,[\s\S]*?, false\)/);
-  assert.doesNotMatch(navidrome, /useTrackSelection|selection\.toolbar/);
+  assert.match(navidrome, /useTrackSelection\(queueContext, queueReady && detail \? queueTracks\(detail\.songs\) : \[\], queueReady\)/);
+  assert.match(navidrome, /plex\.tracks[\s\S]{0,60}?detail\.songs\.length > 0 && selection\.toolbar/, "beside the track heading");
+  assert.equal(navidrome.match(/selection\.toolbar/g).length, 1);
+  assert.doesNotMatch(navidrome, /queueActions\.notice\}\{queueActions\.menu\}\{selection\.toolbar/);
 });
 
 test("artist, playlist and Now Playing track lists do not expose album-only selection", () => {

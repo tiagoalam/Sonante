@@ -1,3 +1,4 @@
+import { remoteSource } from "./support/remoteSource.mjs";
 import { navidromeQueueTrack } from "../src/utils/navidromeTracks.ts";
 import * as musicSources from "../src/utils/musicSources.ts";
 import { passiveQueueInsertion } from "./support/passiveQueueInsertion.mjs";
@@ -40,6 +41,8 @@ function fixture(language = "en", overrides = {}) {
     props: { config: { local_folders: ["fixture"], plex_token: "fixture", plex_server_id: "server", online_artwork_enabled: false }, plexIdentity: {},
       status: { is_updating: false }, isPlaybackAvailable: true, catalogRefreshRevision: 0, active: true, onFavoritesChanged() {}, ...overrides.props },
     readNav: overrides.readNav ?? (async () => ({connection_id:"fixture-nav",account_id:"a".repeat(64),artists:[],albums:[],songs:[]})),
+    readJelly: overrides.readJelly ?? (async () => ({connection_id:"fixture-jelly",account_id:"b".repeat(64),artists:[],albums:[],songs:[]})),
+    jellyStatus: overrides.jellyStatus ?? (async () => ({connection_id:"fixture-jelly",account_id:"b".repeat(64),server:"http://fixture.invalid",username:"fixture"})),
     navStatus: overrides.navStatus ?? (async () => ({connection_id:"fixture-nav",account_id:"a".repeat(64),server:"http://fixture.invalid",username:"fixture"})),
     readLocal: overrides.readLocal ?? (async () => ({ tracks: [], limited: false })), readPlex: overrides.readPlex ?? (async () => empty),
     paint(props = host.props) { host.props = props; let result; for (let i = 0; i < 2; i++) { host.cursor = 0; host.effects = []; current = host; result = View(host.props); current = null; host.effects.splice(0).forEach(effect => effect()); } host.tree = result; return result; },
@@ -62,7 +65,7 @@ function fixture(language = "en", overrides = {}) {
     "./PlaybackRequestNotice": { PlaybackRequestNotice: () => null }, "./LocalBrowserView": { LocalBrowserEntry: LocalView, LocalBrowserView: LocalView },
     "./SearchAlbumArtwork": { SearchAlbumArtwork: SearchArtwork },
     "./AlbumView": { AlbumView }, "./ArtistView": { ArtistView },
-    "../services/navidrome": {navidromeService:{status:()=>{calls.push(["nav-status"]);return host.navStatus();},search:(...args)=>{calls.push(["nav-search",...args]);return host.readNav(...args);}}},
+    "./source/RemoteSource": remoteSource({ logError: (...args) => errors.push(args) }), "../services/navidrome": {remoteLibraries:{jellyfin:{status:()=>host.jellyStatus(),search:(...args)=>{calls.push(["jelly-search",...args]);return host.readJelly(...args);}},navidrome:{status:()=>{calls.push(["nav-status"]);return host.navStatus();},search:(...args)=>{calls.push(["nav-search",...args]);return host.readNav(...args);}}}},
     "../utils/navidromeTracks": {navidromeQueueTrack},
     "./NavidromeView": {NavidromeView: AlbumView}, "./NavidromeArtistView": {NavidromeArtistView: ArtistView},
   };
@@ -447,3 +450,21 @@ for (const selected of ["local", "plex", "navidrome"]) {
     } finally { host.close(); }
   });
 }
+
+const jellyResults={connection_id:"fixture-jelly",account_id:"b".repeat(64),albums:[{id:"nav-album",title:"Live Jelly",artist:"Jelly Artist"}],artists:[],songs:[]};
+const jellyConfig={local_folders:["/fixture"],plex_token:"",sources:{local:true,plex:false,navidrome:true,jellyfin:true}};
+test("Jellyfin has its own search lane, beside Subsonic, and a failure stays in its own source",async()=>{
+ const {host,calls,errors}=fixture("en",{props:{navidromeConfigured:true,jellyfinConfigured:true,config:jellyConfig},readNav:async()=>navResults,readJelly:async()=>jellyResults});
+ host.type("Live");await host.tick();const html=renderToStaticMarkup(host.tree);
+ assert.match(html,/Open: Live Jelly · Jellyfin/);assert.match(html,/Open: Live Nav · Subsonic/);
+ assert.deepEqual(calls.filter(call=>call[0]==="jelly-search").map(call=>call.slice(1)),[["fixture-jelly","Live"]]);assert.equal(errors.length,0);
+ host.paint({...host.props,jellyfinRevision:1});assert.doesNotMatch(renderToStaticMarkup(host.tree),/Live Jelly/);assert.match(renderToStaticMarkup(host.tree),/Live Nav/);host.close();
+ const failed=fixture("en",{props:{navidromeConfigured:true,jellyfinConfigured:true,config:jellyConfig},readNav:async()=>navResults,readJelly:async()=>{throw Error("PRIVATE");}});
+ failed.host.type("Live");await failed.host.tick();const text=renderToStaticMarkup(failed.host.tree);assert.match(text,/Live Nav/);assert.doesNotMatch(text,/PRIVATE/);
+ assert.deepEqual(failed.errors.map(error=>error[0]),["search.jellyfin"]);failed.host.close();
+});
+test("Jellyfin that is off or not configured is never read by the search",async()=>{
+ for(const props of [{jellyfinConfigured:false,config:jellyConfig},{jellyfinConfigured:true,config:{...jellyConfig,sources:{local:true,plex:false,navidrome:true}}}]){
+  const f=fixture("en",{props});f.host.type("Live");await f.host.tick();assert.equal(f.calls.some(call=>call[0].startsWith("jelly-")),false);f.host.close();
+ }
+});

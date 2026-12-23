@@ -1,3 +1,4 @@
+import { expandSource, loadSourceBrowser } from "./support/sourceBrowser.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -10,6 +11,7 @@ import i18next from 'i18next';
 import * as model from '../src/utils/albumPresentation.ts';
 import {virtualGridMetrics} from '../src/utils/virtualGrid.ts';
 const compile=(name,deps)=>{const exports={};const source=readFileSync(new URL(`../src/components/${name}.tsx`,import.meta.url),'utf8');const code=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2022}}).outputText;new Function('require','exports',code)(key=>{assert.ok(key in deps,key);return deps[key]},exports);return exports[name]};
+const ToolbarSelect=()=>null;
 const nodes=tree=>Array.isArray(tree)?tree.flatMap(nodes):!tree||typeof tree!=='object'?[]:[tree,...nodes(tree.props?.children)];
 test('invalid or unavailable storage keeps the existing medium grid; each source preference is independent',()=>{
  const previous=Object.getOwnPropertyDescriptor(globalThis,'localStorage');const values=new Map();
@@ -41,12 +43,12 @@ test('catalog uses the existing virtual grid or list, preserves album objects an
 });
 for(const language of ['pt-BR','en'])test(`view controls and detailed rows preserve explicit actions and never render cover images (${language})`,async()=>{
  const i18n=i18next.createInstance();await i18n.init({lng:language,resources:{[language]:{translation:JSON.parse(readFileSync(new URL(`../src/locales/${language}.json`,import.meta.url),'utf8'))}}});
- const deps={react:React,'react/jsx-runtime':jsx,'lucide-react':icons,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n),i18n})},'../utils/albumPresentation':model};
+ const deps={react:{...React,useMemo:fn=>fn()},'react/jsx-runtime':jsx,'lucide-react':icons,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n),i18n})},'../utils/albumPresentation':model,'./ToolbarSelect':{ToolbarSelect}};
  const Controls=compile('AlbumViewControls',deps),Row=compile('AlbumCatalogRow',deps),changed=[];
  let tree=Controls({value:{layout:'grid',coverSize:'medium'},onChange:value=>changed.push(value)});
  const controls=nodes(tree).filter(node=>node.type==='button');assert.equal(controls.length,4);controls[3].props.onClick();assert.deepEqual(changed,[{layout:'details',coverSize:'medium'}]);
- nodes(tree).find(node=>node.type==='select').props.onChange({target:{value:'small'}});assert.deepEqual(changed[1],{layout:'grid',coverSize:'small'});
- tree=Controls({value:changed[0],onChange(){}});assert.equal(nodes(tree).filter(node=>node.type==='select').length,0);
+ nodes(tree).find(node=>node.type===ToolbarSelect).props.onChange('small');assert.deepEqual(changed[1],{layout:'grid',coverSize:'small'});
+ tree=Controls({value:changed[0],onChange(){}});assert.equal(nodes(tree).filter(node=>node.type===ToolbarSelect).length,0);
  const calls=[];const props={title:'Synthetic album',artist:'Synthetic artist',trackCount:12,discCount:2,year:'2001',genres:['Jazz','Fusion'],library:'Local fixture',addedAt:'2026-10-30T12:00:00Z',detailed:true,artwork:React.createElement('img',{src:'data:image/png;base64,fixture',alt:''}),favorite:false,readable:true,playable:true,onOpen:()=>calls.push('open'),onPlay:()=>calls.push('play'),onFavorite:()=>calls.push('favorite'),queueAction:React.createElement('button',null,'queue')};
  tree=Row(props);const html=renderToStaticMarkup(tree);assert.doesNotMatch(html,/<img|albumViews\.|localBrowser\./);for(const text of ['Synthetic album','Synthetic artist','Jazz','Local fixture','2001'])assert.ok(html.includes(text));assert.deepEqual(calls,[]);
  const actions=nodes(tree).filter(node=>node.type==='button');actions[0].props.onClick();actions[1].props.onClick();actions[2].props.onClick();assert.deepEqual(calls,['open','play','favorite']);

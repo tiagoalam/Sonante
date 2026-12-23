@@ -31,7 +31,7 @@ export function ApplianceLibraryToolbar({ title, count, sourceNavigation, librar
       {categories && <nav className="appliance-library-categories" aria-label={title}>{categories}</nav>}
       {sort}
       {filters && <details className="appliance-library-filter-disclosure">
-        <summary><SlidersHorizontal size={18} aria-hidden="true" /><span>{t("appliance.filters")}</span></summary>
+        <summary><SlidersHorizontal size={18} aria-hidden="true" /><span>{t("appliance.options")}</span></summary>
         <div className="appliance-library-filter-panel">{filters}</div>
       </details>}
     </div>

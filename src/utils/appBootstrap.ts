@@ -1,21 +1,22 @@
 import { sourceEnabled } from "./musicSources.ts";
 import type { AppConfig } from "../types/config";
 
-export function initialMediaSource(config: Pick<AppConfig, "plex_token" | "sources"> | null): "plex" | "local" | "navidrome" | "radio" | null {
+export function initialMediaSource(config: Pick<AppConfig, "plex_token" | "sources"> | null): "plex" | "local" | "navidrome" | "jellyfin" | "radio" | null {
   if (!config) return null;
   if (sourceEnabled(config, 'plex') && config.plex_token?.trim()) return 'plex';
   if (sourceEnabled(config, 'local')) return 'local';
   if (sourceEnabled(config, 'navidrome')) return 'navidrome';
+  if (sourceEnabled(config, 'jellyfin')) return 'jellyfin';
   return 'radio';
 }
 
-export function initialSqliteMediaSource(config: Pick<AppConfig, "plex_token" | "sources"> | null): "plex" | "local" | "navidrome" | "radio" | null {
+export function initialSqliteMediaSource(config: Pick<AppConfig, "plex_token" | "sources"> | null): "plex" | "local" | "navidrome" | "jellyfin" | "radio" | null {
   if (!config) return null;
   if (sourceEnabled(config, "local")) return "local";
   return initialMediaSource(config);
 }
 
-export type MainSection = "editions" | "sessions" | "navidrome" | "radio" | "history" | "search" | "local" | "plex" | "favorites" | "playlists" | "collections" | "explore" | "equalizer" | "autoeq";
+export type MainSection = "editions" | "sessions" | "navidrome" | "jellyfin" | "radio" | "history" | "search" | "local" | "plex" | "favorites" | "playlists" | "collections" | "explore" | "equalizer" | "autoeq";
 export function disabledAutoEqFallback(section: MainSection | null, betaEnabled: boolean): MainSection | null {
   return section === "autoeq" && !betaEnabled ? "equalizer" : null;
 }
@@ -32,7 +33,7 @@ export const SQLITE_EXPERIMENTAL_LOCAL_SOURCE_STORAGE_KEY = "sonante.0.6.4-sqlit
 type SectionStorage = Pick<Storage, "getItem" | "setItem">;
 
 function isMainSection(value: unknown): value is MainSection {
-  return value === "editions" || value === "sessions" || value === "navidrome" || value === "radio" || value === "history" || value === "search" || value === "local" || value === "plex" || value === "favorites" || value === "playlists" || value === "collections" || value === "explore" || value === "equalizer" || value === "autoeq";
+  return value === "editions" || value === "sessions" || value === "navidrome" || value === "jellyfin" || value === "radio" || value === "history" || value === "search" || value === "local" || value === "plex" || value === "favorites" || value === "playlists" || value === "collections" || value === "explore" || value === "equalizer" || value === "autoeq";
 }
 
 function browserStorage(): SectionStorage | null {
@@ -85,10 +86,10 @@ export function createMainSectionPreference(
         try { preferred = storage()?.getItem(storageKey); } catch { /* Storage is optional. */ }
       }
       const initial = initialSource(config);
-      fallback = sourceEnabled(config, "local") ? "local" : sourceEnabled(config, "navidrome") ? "navidrome" : "radio";
+      fallback = sourceEnabled(config, "local") ? "local" : sourceEnabled(config, "navidrome") ? "navidrome" : sourceEnabled(config, "jellyfin") ? "jellyfin" : "radio";
       const preferredSourceUnavailable = preferred === "local" && !sourceEnabled(config, "local")
         || preferred === "plex" && (!sourceEnabled(config, "plex") || !config?.plex_token?.trim())
-        || preferred === "navidrome" && !sourceEnabled(config, "navidrome");
+        || (preferred === "navidrome" || preferred === "jellyfin") && !sourceEnabled(config, preferred);
       const section = navigationEnabled && isMainSection(preferred)
         ? preferred === "explore" ? (sourceEnabled(config, 'local') ? 'local' : initial) :
           preferredSourceUnavailable ? initial : preferred

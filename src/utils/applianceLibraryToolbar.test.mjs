@@ -70,3 +70,18 @@ test("filter toolbar stacks above album-card layers while portal context menus r
   assert.match(styles, /\.appliance-library-filter-panel\s*\{[^}]*position:\s*absolute;[^}]*z-index:\s*5;/s);
   assert.match(queueMenuSource, /createPortal\([\s\S]*?data-queue-actions-menu className="fixed inset-0 z-\[80\]"/);
 });
+
+test("the queue menu never shares the corner of the play button", () => {
+  assert.match(styles, /\[data-interface-mode="appliance"\] \.album-queue-trigger\s*\{[^}]*right:\s*auto;[^}]*left:\s*6px;/s);
+  assert.match(styles, /@media \(hover: none\)[\s\S]*?justify-content:\s*flex-end;/);
+  assert.match(appSource, /data-interface-mode=\{interfaceMode\}/);
+});
+
+test("the Appliance panel that gathers everything is called Options, never Filters", () => {
+  assert.match(componentSource, /t\("appliance\.options"\)/);
+  for (const [language, label] of [["pt-BR", "Opções"], ["en", "Options"]]) {
+    const { appliance } = JSON.parse(readFileSync(new URL(`../locales/${language}.json`, import.meta.url), "utf8"));
+    assert.equal(appliance.options, label);
+    assert.equal(appliance.filters, undefined);
+  }
+});

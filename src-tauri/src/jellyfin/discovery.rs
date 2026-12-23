@@ -1,0 +1,138 @@
+//! Artists, years, genres, search and Explore. Each reads one bounded page, or
+//! one page per music library, and never changes playback.
+use super::{api, current, Album, Connection, INVALID, PROTOCOL};
+use crate::navidrome::api::Song;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+const LIMIT: usize = 21;
+const LIST: usize = 1000;
+const LIST_MAX: usize = 100_000;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct Artist { pub(super) id: String, pub(super) name: String, pub(super) album_count: Option<u32> }
+#[derive(Clone, Serialize)]
+pub(crate) struct SearchSong { #[serde(flatten)] pub(super) song: Song, pub(super) album_id: Option<String> }
+#[derive(Serialize)]
+pub(crate) struct SearchResults {
+    connection_id: String, account_id: String,
+    pub(super) artists: Vec<Artist>, pub(super) albums: Vec<Album>, pub(super) songs: Vec<SearchSong>,
+}
+#[derive(Serialize)]
+pub(crate) struct ArtistDetail { pub(super) artist: Artist, pub(super) albums: Vec<Album> }
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct Genre { pub(super) name: String, pub(super) album_count: Option<u32> }
+#[derive(Serialize)]
+pub(crate) struct Explore { pub(super) suggested: Vec<Album>, pub(super) added: Vec<Album> }
+
+fn name(value: &Value, max: usize) -> Option<String> {
+    value["Name"].as_str().filter(|v| !v.trim().is_empty() && v.len() <= max && !v.chars().any(char::is_control)).map(str::to_owned)
+}
+fn count(value: &Value) -> Option<u32> { value["AlbumCount"].as_u64().filter(|n| *n <= 1_000_000).map(|n| n as u32) }
+/// An entry without an identity or a name cannot be opened, so it is left out
+/// instead of hiding all the others.
+fn artist(value: &Value) -> Option<Artist> {
+    Some(Artist { id: value["Id"].as_str().filter(|v| api::id(v))?.to_owned(), name: name(value, 2048)?, album_count: count(value) })
+}
+fn user(c: &Connection) -> (&'static str, String) { ("userId", c.credentials.user_id.clone()) }
+
+/// Reads a whole list, page by page.
+async fn all(c: &Connection, path: &str, params: &[(&str, String)]) -> Result<Vec<Value>, String> {
+    let mut rows = Vec::new();
+    loop {
+        let mut params = params.to_vec();
+        params.extend([("startIndex", rows.len().to_string()), ("limit", LIST.to_string())]);
+        let value = c.request(path, &params).await?;
+        let added = value["Items"].as_array().filter(|rows| rows.len() <= LIST).ok_or(PROTOCOL)?;
+        rows.extend(added.iter().cloned());
+        if added.len() < LIST { return Ok(rows); }
+        if rows.len() >= LIST_MAX { return Err(PROTOCOL.into()); }
+    }
+}
+/// Genres are only listed inside a library, so the music ones are asked first.
+async fn music_libraries(c: &Connection) -> Result<Vec<String>, String> {
+    let value = c.request("UserViews", &[user(c)]).await?;
+    let (rows, _) = api::page(&value, 1000)?;
+    Ok(rows.iter().filter(|row| row["CollectionType"] == "music")
+        .filter_map(|row| row["Id"].as_str().filter(|v| api::id(v)).map(str::to_owned)).collect())
+}
+pub(super) async fn artists(connection_id: String) -> Result<Vec<Artist>, String> {
+    let c = current(&connection_id)?;
+    let params = [user(&c), ("fields", "ItemCounts".into()), ("enableImages", "false".into()), ("enableUserData", "false".into()), ("sortBy", "SortName".into())];
+    let rows = all(&c, "Artists/AlbumArtists", &params).await?;
+    current(&connection_id)?;
+    Ok(rows.iter().filter_map(artist).collect())
+}
+pub(super) async fn genres(connection_id: String) -> Result<Vec<Genre>, String> {
+    let c = current(&connection_id)?;
+    let mut found = BTreeMap::<String, Option<u32>>::new();
+    for library in music_libraries(&c).await? {
+        let params = [user(&c), ("parentId", library), ("includeItemTypes", "MusicAlbum".into()), ("fields", "ItemCounts".into()), ("enableImages", "false".into())];
+        for row in all(&c, "Genres", &params).await? {
+            // The name is what filters the albums; `|` separates names there.
+            let Some(name) = name(&row, 128).filter(|name| !name.contains('|')) else { continue };
+            let total = count(&row);
+            found.entry(name).and_modify(|old| *old = old.zip(total).map(|(a, b)| a.saturating_add(b))).or_insert(total);
+        }
+    }
+    current(&connection_id)?;
+    Ok(found.into_iter().filter(|(_, count)| *count != Some(0)).map(|(name, album_count)| Genre { name, album_count }).collect())
+}
+/// Decades with albums, or the years of one decade. Newest first.
+pub(super) async fn years(connection_id: String, decade: Option<u32>) -> Result<Vec<u32>, String> {
+    if decade.is_some_and(|decade| decade % 10 != 0 || decade > 9990) { return Err(INVALID.into()); }
+    let c = current(&connection_id)?;
+    let params = [user(&c), ("includeItemTypes", "MusicAlbum".into()), ("recursive", "true".into()), ("enableImages", "false".into()), ("enableUserData", "false".into())];
+    let rows = all(&c, "Years", &params).await?;
+    current(&connection_id)?;
+    let mut years: Vec<u32> = rows.iter().filter_map(|row| row["Name"].as_str()?.parse().ok()).filter(|year| (1..=9999).contains(year))
+        .filter_map(|year| match decade { None => Some(year - year % 10), Some(decade) => (year - year % 10 == decade).then_some(year) }).collect();
+    years.sort_unstable_by(|a, b| b.cmp(a));
+    years.dedup();
+    Ok(years)
+}
+fn albums(value: &Value, max: usize) -> Result<Vec<Album>, String> { api::page(value, max)?.0.iter().map(api::album).collect() }
+
+pub(super) async fn search(connection_id: String, query: String) -> Result<SearchResults, String> {
+    let query = query.trim();
+    if !(2..=160).contains(&query.chars().count()) || query.chars().any(char::is_control) { return Err(INVALID.into()); }
+    let c = current(&connection_id)?;
+    let params = |kind: &str| [user(&c), ("searchTerm", query.to_owned()), ("includeItemTypes", kind.to_owned()), ("recursive", "true".into()),
+        ("limit", LIMIT.to_string()), ("fields", "RecursiveItemCount".into())];
+    let (by_artist, by_album, by_song) = (params("MusicArtist"), params("MusicAlbum"), params("Audio"));
+    let (artists, found, songs) = tokio::try_join!(c.request("Items", &by_artist), c.request("Items", &by_album), c.request("Items", &by_song))?;
+    let songs = api::page(&songs, LIMIT)?.0.iter()
+        .map(|row| Ok(SearchSong { song: api::song(row)?, album_id: row["AlbumId"].as_str().filter(|v| api::id(v)).map(str::to_owned) }))
+        .collect::<Result<_, String>>()?;
+    current(&connection_id)?;
+    Ok(SearchResults {
+        account_id: super::scope(&c.credentials),
+        artists: api::page(&artists, LIMIT)?.0.iter().filter_map(artist).collect(),
+        albums: albums(&found, LIMIT)?,
+        songs, connection_id,
+    })
+}
+pub(super) async fn artist_detail(connection_id: String, id: String) -> Result<ArtistDetail, String> {
+    if !api::id(&id) { return Err(INVALID.into()); }
+    let c = current(&connection_id)?;
+    let item = c.item(&id).await?;
+    if item["Type"] != "MusicArtist" { return Err(PROTOCOL.into()); }
+    let mut artist = artist(&item).ok_or(PROTOCOL)?;
+    // Every album the person takes part in, the same set the search leads to.
+    let params = [user(&c), ("artistIds", id), ("includeItemTypes", "MusicAlbum".into()), ("recursive", "true".into()),
+        ("fields", "RecursiveItemCount".into()), ("sortBy", "ProductionYear,SortName".into()), ("sortOrder", "Descending,Ascending".into())];
+    let albums = all(&c, "Items", &params).await?.iter().map(api::album).collect::<Result<Vec<_>, _>>()?;
+    current(&connection_id)?;
+    artist.album_count = Some(albums.len() as u32);
+    Ok(ArtistDetail { artist, albums })
+}
+pub(super) async fn explore(connection_id: String) -> Result<Explore, String> {
+    let c = current(&connection_id)?;
+    let params = |sort: &str, order: &str| [user(&c), ("includeItemTypes", "MusicAlbum".into()), ("recursive", "true".into()), ("limit", "18".into()),
+        ("fields", "RecursiveItemCount".into()), ("sortBy", sort.to_owned()), ("sortOrder", order.to_owned())];
+    let (random, newest) = (params("Random", "Ascending"), params("DateCreated,SortName", "Descending,Ascending"));
+    let (suggested, added) = tokio::try_join!(c.request("Items", &random), c.request("Items", &newest))?;
+    current(&connection_id)?;
+    Ok(Explore { suggested: albums(&suggested, 18)?, added: albums(&added, 18)? })
+}

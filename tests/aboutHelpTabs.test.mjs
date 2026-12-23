@@ -5,6 +5,7 @@ import React from "react";
 import * as jsx from "react/jsx-runtime";
 import * as icons from "lucide-react";
 import ts from "typescript";
+import * as headphoneUtils from "../src/utils/headphones.ts";
 
 const read = path => readFileSync(new URL("../" + path, import.meta.url), "utf8");
 const nodes = (tree, predicate) => Array.isArray(tree)
@@ -60,6 +61,7 @@ function fixture(language = "en", initialTab = "about") {
     "react-i18next": { useTranslation: () => ({ t }) },
     "lucide-react": new Proxy({}, { get: (_target, icon) => icon }),
     "@tauri-apps/plugin-opener": { openUrl: async () => {} },
+    "../utils/headphones": headphoneUtils,
     "../services/updateChecker": { updateCheckerService: { getAppVersion: async () => "0.7.3", check: async () => ({ status: "up_to_date" }) }, officialReleaseUrl: () => null },
     "./LocalDiagnostics": { LocalDiagnostics: () => null },
     "./KeyboardShortcutsHelp": { KeyboardShortcutsHelp: shortcut },

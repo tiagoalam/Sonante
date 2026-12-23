@@ -1,18 +1,21 @@
+import { leaveEqualizer } from "./utils/unsavedEqualizer";
 import { configBootstrapCause, type ConfigBootstrapCause } from "./utils/configBootstrapCause.ts";
 import { SourceStatus } from './components/SourceStatus';
 import { useSourceReadiness } from './utils/useSourceReadiness';
 import {useNavidromeConfiguration} from "./utils/useNavidromeConfiguration";
-import { sourceEnabled } from "./utils/musicSources";
+import { isWindowsPreview } from "./utils/platform";
+import { availableMusicSources, sourceEnabled } from "./utils/musicSources";
 import { subscribeAlbumEditions, type EditionAnchor } from './utils/albumEditions';
 import { createExperimentalSessionObserver } from './utils/experimentalFeatures';
 import { frontendStartup } from './utils/frontendStartup';
 import { useAppWindowTitle } from './utils/useAppWindowTitle';
 import { AboutModal } from './components/AboutModal';
 import { LocalDiagnostics } from './components/LocalDiagnostics';
-import { navidromeService } from './services/navidrome';
+import { remoteLibraries } from './services/navidrome';
+import { RemoteSource } from './components/source/RemoteSource';
 import { AlbumEditionsView, ListeningSessionsView, RadioView, HistoryView, EqualizerView, NavidromeArtistView, NavidromeView, NavidromeExploreView, PlaylistsView, UnifiedSearchView, ExploreView, PlexDiscoverView } from './components/deferredViews';
 import { PlexBrowserLoadNotice } from "./components/PlexBrowserLoadNotice";
-import { plexBrowserLoadState } from "./utils/plexBrowserLoadState";
+import { isPlexConnectionFailure, plexBrowserLoadState } from "./utils/plexBrowserLoadState";
 import { Radio } from "lucide-react";
 import { History } from "lucide-react";
 import { useQueueInsertion } from "./components/QueueInsertionMenu";
@@ -57,7 +60,6 @@ import {
   Sparkles,
   Play,
   Settings,
-  ArrowLeft,
   Search,
   X,
   User,
@@ -124,6 +126,11 @@ import { AlbumViewControls } from "./components/AlbumViewControls";
 import { readAlbumPresentation, saveAlbumPresentation, type AlbumPresentation, type AlbumLayout } from "./utils/albumPresentation";
 import { VirtualList, type VirtualListHandle } from "./components/VirtualList";
 import { ToolbarSelect } from "./components/ToolbarSelect";
+import { focusSourceSearch } from "./utils/sourceSearchFocus";
+import { SOURCE_CAPABILITIES, sourceViews } from "./utils/sourceCapabilities";
+import { createLibrarySortSaver, sourceAlbumSort, type LibrarySort } from "./utils/sourceSort";
+import type { SourceArtistLibrary } from "./components/source/SourceArtistAlbums";
+import { SourceAlbumCard, SourceArtistRow, SourceBack, SourceLetterIndex, SourceRefresh, SourceSearch, SourceSort, SourceState, SourceTabs, SourceToolbar, SourceYears } from "./components/source/SourceBrowser";
 import { deriveAlbumGenres, filterAlbumsByGenre, validAlbumGenre } from "./utils/albumGenres";
 import { AlbumGenreGrid } from "./components/AlbumGenreGrid";
 import { SidebarNavItem } from "./components/SidebarNavItem";
@@ -173,7 +180,6 @@ import {
   sortPlexAlbums,
   type PlexAlbumSortMode,
 } from "./utils/plexAlbumNavigation";
-import { LOCAL_ALBUM_INDEX_BUCKETS } from "./utils/localAlbumNavigation";
 import { currentMediaKey, PlayerNavigationRequests, visitPlayerTarget, type PlayerNavigationTarget, type PlayerNavigationSession } from "./utils/playerNavigation";
 import {
   albumsForPlexArtist,
@@ -335,10 +341,8 @@ const PlexAlbumCard = memo<{
   onSelect: (album: PlexAlbum) => void;
   onPlayQuick: (e: React.MouseEvent, album: PlexAlbum) => void;
   onToggleFav: (e: React.MouseEvent, album: PlexAlbum) => void;
-  onSelectArtist: (artist: SelectedArtist) => void;
-  removeFavText: string;
-  addFavText: string;
-  playAlbumText: string;
+  /** Absent on the artist's own screen. */
+  onSelectArtist?: (artist: SelectedArtist) => void;
   isPlaybackAvailable: boolean;
   layout?: AlbumLayout;
 }>(({
@@ -348,13 +352,9 @@ const PlexAlbumCard = memo<{
   onPlayQuick,
   onToggleFav,
   onSelectArtist,
-  removeFavText,
-  addFavText,
-  playAlbumText,
   isPlaybackAvailable,
   layout = "grid",
 }) => {
-  const { t } = useTranslation();
   const collectionSelection = usePersonalCollectionSelection();
   const collectionAlbum = album.server_id && album.library_id
     ? { source: "plex" as const, serverId: album.server_id, libraryId: album.library_id, ratingKey: album.rating_key, title: album.title, artist: album.artist }
@@ -363,10 +363,10 @@ const PlexAlbumCard = memo<{
   const cardContext = useMemo(() => ({}), [album]);
   const cardActions = useQueueInsertion(cardContext, isPlaybackAvailable);
   const artistTarget = plexAlbumArtistTarget(album);
-  const artistAction = artistTarget ? (
+  const artistAction = artistTarget && onSelectArtist ? (
     <button type="button" title={album.artist}
       onClick={event => { event.stopPropagation(); onSelectArtist(artistTarget); }}
-      className="max-w-full truncate text-left text-xs text-[color:var(--theme-fg-secondary,#999999)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] transition-colors">
+      className="max-w-full truncate text-left hover:text-[color:var(--theme-fg-accent,#E5A00D)] transition-colors">
       {album.artist}
     </button>
   ) : undefined;
@@ -384,80 +384,15 @@ const PlexAlbumCard = memo<{
         queueAction={cardActions.trigger(albumRequest)} artistAction={artistAction} />
     </div>;
   }
-  return (
-    <div data-album-open onContextMenu={event => cardActions.open(event, albumRequest)}
-      onClick={() => onSelect(album)}
-      className="group flex flex-col cursor-pointer relative"
-    >
-      {cardActions.menu}{cardActions.notice}
-      <div className="relative aspect-square w-full rounded-lg bg-[var(--theme-surface-raised,#202020)] overflow-hidden mb-2.5 shadow-md">
-        <span className="album-queue-trigger">{cardActions.trigger(albumRequest)}</span>
-        {album.thumb ? (
-          <PlexImage
-            image={album.thumb}
-            alt={album.title}
-            className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
-            loading="lazy"
-          />
-        ) : (
-          <div className="w-full h-full flex items-center justify-center text-[color:var(--theme-fg-faint,#444444)]">
-            <Disc3 size={40} />
-          </div>
-        )}
-
-        {collectionSelection.enabled && collectionAlbum && <button type="button" data-theme-surface="contrast"
-          aria-pressed={selectedForCollection} aria-label={t(selectedForCollection ? "collections.deselectAlbum" : "collections.selectAlbum", { title: album.title })}
-          title={t(selectedForCollection ? "collections.deselectAlbum" : "collections.selectAlbum", { title: album.title })}
-          onClick={event => { event.stopPropagation(); collectionSelection.toggle(collectionAlbum); }}
-          className={`absolute left-2 top-2 z-20 rounded-full p-1.5 shadow backdrop-blur-xs ${selectedForCollection ? "bg-[var(--theme-control-accent,#E5A00D)] text-[color:var(--theme-control-on-accent,#000)]" : "bg-black/60 text-white/85 hover:text-white"}`}>
-          {selectedForCollection ? <CheckCircle2 size={14} /> : <ListPlus size={14} />}
-        </button>}
-
-
-        <button data-theme-surface="contrast"
-          onClick={(e) => onToggleFav(e, album)}
-          className={`absolute top-2 right-2 p-1.5 rounded-full backdrop-blur-xs transition-transform active:scale-90 cursor-pointer shadow z-20 ${
-            isFav
-              ? "bg-black/60 text-[color:var(--theme-fg-accent,#E5A00D)]"
-              : "bg-[var(--theme-surface-subtle,rgb(0_0_0_/_0.4))] text-[color:var(--theme-fg-secondary,rgb(255_255_255_/_0.7))] hover:text-[color:var(--theme-fg-primary,#ffffff)] opacity-0 group-hover:opacity-100"
-          }`}
-          title={isFav ? removeFavText : addFavText}
-        >
-          <Heart size={14} fill={isFav ? "#E5A00D" : "none"} />
-        </button>
-
-        <div data-theme-surface="contrast" className="absolute inset-0 bg-[var(--theme-surface-subtle,rgb(0_0_0_/_0.4))] opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center pointer-events-none">
-          <button
-            onClick={(e) => onPlayQuick(e, album)}
-            disabled={!isPlaybackAvailable}
-            className="w-12 h-12 rounded-full bg-[#E5A00D] hover:bg-[#F5B01D] text-black flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer pointer-events-auto disabled:opacity-50 disabled:cursor-not-allowed"
-            title={isPlaybackAvailable ? playAlbumText : undefined}
-          >
-            <Play size={20} className="ml-1" fill="black" />
-          </button>
-        </div>
-      </div>
-
-      <span className="album-card-caption text-sm font-semibold text-[color:var(--theme-fg-primary,#ffffff)] truncate" title={album.title}>
-        {album.title}
-      </span>
-      {artistTarget ? (
-        <button type="button" onClick={event => { event.stopPropagation(); onSelectArtist(artistTarget); }}
-          className="album-card-caption text-xs text-[color:var(--theme-fg-secondary,#999999)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] transition-colors truncate mt-0.5 text-left cursor-pointer">
-          {album.artist}
-        </button>
-      ) : (
-        <span className="album-card-caption text-xs text-[color:var(--theme-fg-secondary,#999999)] truncate mt-0.5">
-          {album.artist}
-        </span>
-      )}
-      {album.year && (
-        <span className="album-card-caption album-card-detail text-[11px] text-[color:var(--theme-fg-muted,#666666)] mt-0.5">
-          {album.year}
-        </span>
-      )}
-    </div>
-  );
+  return <SourceAlbumCard title={album.title} artist={artistAction ?? album.artist}
+    artwork={album.thumb ? <PlexImage image={album.thumb} alt={album.title} loading="lazy"
+      className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105" />
+      : <div className="w-full h-full flex items-center justify-center text-[color:var(--theme-fg-faint,#444444)]"><Disc3 size={40} /></div>}
+    detail={album.year} favorite={isFav} playable={isPlaybackAvailable}
+    collection={collectionSelection.enabled && collectionAlbum ? { selected: selectedForCollection, toggle: () => collectionSelection.toggle(collectionAlbum) } : null}
+    queueAction={cardActions.trigger(albumRequest)} overlays={<>{cardActions.menu}{cardActions.notice}</>}
+    onContextMenu={event => cardActions.open(event, albumRequest)}
+    onOpen={() => onSelect(album)} onPlay={event => onPlayQuick(event, album)} onFavorite={event => onToggleFav(event, album)} />;
 });
 
 PlexAlbumCard.displayName = "PlexAlbumCard";
@@ -503,7 +438,11 @@ export function App() {
   useEffect(() => {
     if (configLoaded) setShowQueue(interfaceMode === "appliance" && readApplianceQueueOpen());
   }, [configLoaded]); // eslint-disable-line react-hooks/exhaustive-deps
-  const [appliancePage, setAppliancePage] = useState<AppliancePage>("home");
+  const [appliancePage, publishAppliancePage] = useState<AppliancePage>("home");
+  const setAppliancePage = useCallback((page: AppliancePage) => {
+    if (page === "equalizer") publishAppliancePage(page);
+    else leaveEqualizer(() => publishAppliancePage(page));
+  }, []);
   const [screenLayout, setScreenLayout] = useState(readAppliancePlayerView);
   const [screenRequest, setScreenRequest] = useState(0);
   const [screenListening, setScreenListening] = useState(false);
@@ -550,6 +489,7 @@ export function App() {
   const [legacySqliteSourcesPending, setLegacySqliteSourcesPending] = useState(0);
   const sqliteArtworkContextRequest = useRef(0);
   const navidromeConfiguration=useNavidromeConfiguration(sourceEnabled(config,"navidrome"));
+  const jellyfinConfiguration=useNavidromeConfiguration(sourceEnabled(config,"jellyfin"),"jellyfin");
   useLayoutEffect(() => {
     frontendStartup.mark("shell_committed");
     let nextFrame: number | undefined;
@@ -607,7 +547,11 @@ export function App() {
     await refreshSqliteArtworkContext();
   }, [refreshSqliteArtworkContext]);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
-  const [mediaSource, setMediaSource] = useState<MainSection | null>(sqliteMode ? "local" : null);
+  const [mediaSource, publishMediaSource] = useState<MainSection | null>(sqliteMode ? "local" : null);
+  const setMediaSource = useCallback((section: MainSection | null) => {
+    if (section === "equalizer" || section === "autoeq") publishMediaSource(section);
+    else leaveEqualizer(() => publishMediaSource(section));
+  }, []);
   // Older installations may still restore the former AutoEQ destination.
   // Keep that stored route usable by showing the stable manual editor only.
   const showManualEqualizer = mediaSource === "equalizer" || mediaSource === "autoeq";
@@ -615,6 +559,7 @@ export function App() {
   const [playerNavigation, setPlayerNavigation] = useState<PlayerNavigationSession | null>(null);
   const playerTarget = playerNavigation?.target ?? null;
   const [exploreDetail, setExploreDetail] = useState<ExploreEntry | null>(null);
+  // The Subsonic and Jellyfin sections share it: only one of them is on screen.
   const [navidromeArea,setNavidromeArea]=useState<"library"|"explore">("library");
   const [exploreSource, setExploreSource] = useState<ExploreSource>("local");
   const [exploreSourceId, setExploreSourceId] = useState<string | null>(null);
@@ -705,6 +650,7 @@ export function App() {
   const plexCatalogRetryRef = useRef<unknown>(null);
   const [plexLibrariesIdentity, setPlexLibrariesIdentity] = useState<unknown>(null);
   const [plexLibrariesError, setPlexLibrariesError] = useState(false);
+  const [plexOffline, setPlexOffline] = useState(false);
   const [plexDiscoveryAttempt, setPlexDiscoveryAttempt] = useState(0);
   const plexCatalog = useMemo(() => new PlexCatalogCoordinator(
     libraryId => plexService.getAlbums(libraryId, "added"), error => logError("plex.albums-load", error)), []);
@@ -732,7 +678,16 @@ export function App() {
     setPlexAlbumPresentation(next);
     saveAlbumPresentation("plex", next);
   };
-  const [plexSortMode, setPlexSortMode] = useState<PlexAlbumSortMode>("added_recent");
+  // Orders chosen since the app opened come before the ones config.json remembers.
+  const [librarySortChoice, setLibrarySortChoice] = useState<LibrarySort>({});
+  const [saveLibrarySort] = useState(() => createLibrarySortSaver(
+    (source, order) => invoke("set_library_sort", { source, order }), error => logError("library-sort.save", error)));
+  const librarySort = (source: MusicSource) => sourceAlbumSort(source, librarySortChoice[source] ?? config?.library_sort?.[source]);
+  const chooseLibrarySort = (source: MusicSource, order: string) => {
+    setLibrarySortChoice(previous => ({ ...previous, [source]: order }));
+    saveLibrarySort(source, order);
+  };
+  const plexSortMode = librarySort("plex") as PlexAlbumSortMode;
   const [selectedPlexGenre, setSelectedPlexGenre] = useState<string | null>(null);
   const [plexArtistSortMode, setPlexArtistSortMode] = useState<PlexArtistSortMode>("artist_asc");
   const [showSettings, setShowSettings] = useState(false);
@@ -872,7 +827,8 @@ export function App() {
   const sourceReadiness = useSourceReadiness({ config, available: isPlaybackAvailable, unavailable: mpdHealth.state === 'unavailable', updating: playbackStatus.is_updating, catalog: localCatalog, sqliteMode,
     plexIdentity: plexConnectionIdentity, plexCurrent: plexLibrariesIdentity === plexConnectionIdentity, plexLoading: loadingLibraries, plexError: plexLibrariesError,
     plexAttempt: plexDiscoveryAttempt, retryPlex: () => setPlexDiscoveryAttempt(value => value + 1),
-    navConfigured: navidromeConfiguration.configured, navRevision: navidromeConfiguration.revision });
+    navConfigured: navidromeConfiguration.configured, navRevision: navidromeConfiguration.revision,
+    jellyfinConfigured: jellyfinConfiguration.configured, jellyfinRevision: jellyfinConfiguration.revision });
   const statusRequestGenerationRef = useRef(0);
   const audioRouteGenerationRef = useRef(-1);
   const audioRouteSnapshotRef = useRef<AudioRouteProjection | null>(null);
@@ -928,7 +884,7 @@ export function App() {
     localCatalog.loading, localCatalog.saveBlocked, localCatalog.mpdBusy, localCatalog.error, config?.sources?.local, config?.online_artwork_enabled, queueArtworkRevision.current.value]);
   const ensurePlaybackArtworkCatalog = useCallback(() => localAlbumCatalog.ensureLoaded(false, sourceEnabled(config, "local")), [config?.sources?.local]);
   const sourceArtworkPlayback = useNavidromePlaybackArtwork(playbackStatus, isPlaybackAvailable,
-    Boolean(sourceEnabled(config, "navidrome") && config && !config.first_run && !showSettings && !showAbout));
+    Boolean(sourceEnabled(config, playbackStatus.current_media?.kind === "jellyfin" ? "jellyfin" : "navidrome") && config && !config.first_run && !showSettings && !showAbout));
   const presentationPlayback = useLocalPlaybackArtwork(sourceArtworkPlayback, localCatalog, isPlaybackAvailable,
     Boolean(sourceEnabled(config, "local") && config && !config.first_run && !showSettings && !showAbout),
     (sourceEnabled(config, "local") && config?.online_artwork_enabled) ?? false, ensurePlaybackArtworkCatalog);
@@ -1130,7 +1086,6 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<PlexSearchResults | null>(null);
   const [isSearching, setIsSearching] = useState(false);
-  const searchInputRef = useRef<HTMLInputElement>(null);
 
   const [loading, setLoading] = useState(false);
 
@@ -1144,7 +1099,7 @@ export function App() {
     activeCollection, plexViewMode, searchQuery, config?.plex_server_id, playerNavigationRequests]);
   useLayoutEffect(() => { playerNavigationRequests.invalidate(); }, [localCatalog.albums,
     localCatalog.saveBlocked, localCatalog.loading, localCatalog.mpdBusy, localCatalog.error,
-    playbackStatus.is_updating, mpdHealth.state, config?.plex_token, navidromeConfiguration.revision, config?.sources?.navidrome, playerNavigationRequests]);
+    playbackStatus.is_updating, mpdHealth.state, config?.plex_token, navidromeConfiguration.revision, config?.sources?.navidrome, jellyfinConfiguration.revision, config?.sources?.jellyfin, playerNavigationRequests]);
   useEffect(() => () => playerNavigationRequests.invalidate(), [playerNavigationRequests]);
 
   const closePlayerNavigation = () => {
@@ -1171,7 +1126,7 @@ export function App() {
       () => setPlayerNavigationError(true),
       playbackStatus.artist,
       audioService.getLocalAlbumTracks,
-      navidromeService.resolvePlayerNavigation,
+      media => remoteLibraries[media.kind].resolvePlayerNavigation(media),
       sqliteMode ? sqliteLibrary.albumForTrack : undefined,
     );
   };
@@ -1849,6 +1804,8 @@ export function App() {
         ...previous,
         output_observation: null,
         engine_evidence: null,
+        bit_perfect: null,
+        bit_perfect_port: null,
         shared_dsp: null,
         audio_route: audioRouteSnapshotRef.current,
       }));
@@ -1878,7 +1835,7 @@ export function App() {
         if (snapshot.health.state === "available" && snapshot.playback) {
           localAlbumCatalog.onMpdStatus(snapshot.playback.is_updating, snapshot.manual_check_playback === true, snapshot.manual_check_artwork === true);
           setMpdHealth(snapshot.health);
-          setPlaybackStatus({ ...snapshot.playback, output_observation: snapshot.output_observation ?? null, engine_evidence: snapshot.engine_evidence ?? null, shared_dsp: snapshot.shared_dsp ?? null, audio_route: audioRouteSnapshotRef.current });
+          setPlaybackStatus({ ...snapshot.playback, output_observation: snapshot.output_observation ?? null, engine_evidence: snapshot.engine_evidence ?? null, bit_perfect: snapshot.bit_perfect ?? null, bit_perfect_port: snapshot.bit_perfect_port ?? null, shared_dsp: snapshot.shared_dsp ?? null, audio_route: audioRouteSnapshotRef.current });
         } else if (snapshot.health.state === "available") {
           clearPlaybackEvidence({ state: "unavailable", reason: "protocol_unavailable" });
         } else {
@@ -2070,8 +2027,7 @@ export function App() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
         if (playerTarget || centralSection === "search" || (centralSection === "plex" && plexArea === "discover")) return; // The library search field is hidden in these views.
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
+        focusSourceSearch();
         return;
       }
 
@@ -2200,6 +2156,7 @@ export function App() {
           mainSectionPreference.plexDiscoveryFinished(false);
           setPlexLibrariesIdentity(plexConnectionIdentity);
           setPlexLibrariesError(true);
+          setPlexOffline(isPlexConnectionFailure(err));
           logError("plex.libraries-load", err);
         }
       })
@@ -2255,6 +2212,7 @@ export function App() {
       } else {
         sourceReadiness.report('plex', 'error');
         setPlexAlbumLoad({ identity: plexBrowserIdentity, phase: "error" });
+        setPlexOffline(isPlexConnectionFailure(albumResult.reason));
         logError("plex.albums-load", albumResult.reason);
       }
       if (collectionResult.status === "fulfilled") {
@@ -2277,7 +2235,7 @@ export function App() {
     };
   }, [selectedLibrary, plexLibrariesIdentity, plexConnectionIdentity, plexBrowserIdentity, plexCatalog, centralSection, plexArea]);
 
-  const retryPlexBrowser = async () => {
+  const retryPlexBrowser = async (refresh = false) => {
     if (loadingLibraries || plexCatalogRetryRef.current === plexBrowserIdentity) return;
     if (plexLibrariesError || plexLibrariesIdentity !== plexConnectionIdentity || !selectedLibrary) {
       // Same discovery path used by Discover's existing retry button.
@@ -2291,7 +2249,7 @@ export function App() {
     plexCatalogRetryRef.current = identity;
     setPlexAlbumLoad({ identity, phase: "loading" });
     try {
-      const loaded = await plexCatalog.loadLibrary(selectedLibrary, true);
+      const loaded = await plexCatalog.loadLibrary(selectedLibrary, true, refresh);
       if (!current()) return;
       setAlbums(loaded);
       sourceReadiness.report('plex', 'ready');
@@ -2300,9 +2258,26 @@ export function App() {
       if (!current()) return;
       sourceReadiness.report('plex', 'error');
       setPlexAlbumLoad({ identity, phase: "error" });
+      setPlexOffline(isPlexConnectionFailure(error));
       logError("plex.albums-load", error);
     } finally {
       if (plexCatalogRetryRef.current === identity) plexCatalogRetryRef.current = null;
+    }
+  };
+
+  // The refresh button asks the server again; what is on screen stays until the answer arrives.
+  const refreshPlexBrowser = async () => {
+    const library = selectedLibrary, identity = plexBrowserIdentity;
+    await retryPlexBrowser(true);
+    if (!library || plexBrowserIdentityRef.current !== identity) return;
+    try {
+      const loaded = await plexService.getCollections(library.key);
+      if (plexBrowserIdentityRef.current !== identity) return;
+      setCollections(loaded);
+      setHasCollections(loaded.length > 0);
+      if (loaded.length === 0) setPlexViewMode(current => current === "collections" ? "albums" : current);
+    } catch (error) {
+      logError("plex.collections-load", error);
     }
   };
 
@@ -2485,24 +2460,26 @@ export function App() {
     if (sqliteMode) saveSqlitePlexLibraryPreference(config?.plex_server_id, library.key);
   };
 
-  const configureSource = (source: 'local' | 'plex' | 'navidrome') => {
+  const configureSource = (source: MusicSource) => {
     if (configSaveInProgressRef.current) return;
     setSettingsInitialPage(source); setShowSettings(true);
   };
   const isPlexConnected = Boolean(sourceEnabled(config, "plex") && config?.plex_token && config.plex_token.trim().length > 0);
   const localExploreConfigured = Boolean(sourceEnabled(config, "local")
     && (sqliteMode ? config : config?.local_folders.length));
-  const exploreSources = config ? configuredExploreSources(config,navidromeConfiguration.configured) : [];
-  const isExploreSection = centralSection === "explore" || centralSection === "plex" && plexArea === "discover" || centralSection === "navidrome" && navidromeArea === "explore";
+  const exploreSources = config ? configuredExploreSources(config,navidromeConfiguration.configured,jellyfinConfiguration.configured) : [];
+  const remoteSection = centralSection === "navidrome" || centralSection === "jellyfin" ? centralSection : null;
+  const remoteConfiguration = remoteSection === "jellyfin" ? jellyfinConfiguration : navidromeConfiguration;
+  const isExploreSection = centralSection === "explore" || centralSection === "plex" && plexArea === "discover" || !!remoteSection && navidromeArea === "explore";
   const showExploreTabs = isExploreSection && exploreSources.length > 1;
-  const activeExploreSource: ExploreSource = centralSection === "explore" ? "local" : centralSection === "navidrome" ? "navidrome" : "plex";
+  const activeExploreSource: ExploreSource = centralSection === "explore" ? "local" : remoteSection ?? "plex";
   const navigateExplore = (preferred: ExploreSource = exploreSource) => {
     const source = exploreSourceFor(exploreSources, preferred);
     resetAllNavigation();
     setExploreSource(source);
     setPlexArea(source === "plex" ? "discover" : "library");
-    setNavidromeArea(source === "navidrome" ? "explore" : "library");
-    mainSectionPreference.navigate(source === "plex" ? "plex" : source === "navidrome" ? "navidrome" : "explore");
+    setNavidromeArea(source === "navidrome" || source === "jellyfin" ? "explore" : "library");
+    mainSectionPreference.navigate(source === "local" ? "explore" : source);
   };
   const applianceExploreNavigation = interfaceMode === "appliance" && isExploreSection ? {
     sourceNavigation: showExploreTabs
@@ -2650,7 +2627,7 @@ export function App() {
             : selectedPlexDecadeSummary ? t("plex.albumsCount", { count: selectedPlexDecadeSummary.albumCount })
               : plexViewMode === "collections" ? t("plex.collectionsCount", { count: collections.length })
                 : plexViewMode === "artists" ? t("plex.artistsCount", { count: plexArtists.length })
-                  : t("plex.albumsCount", { count: albums.length });
+                  : albums.length === 0 && !plexCountsReady ? null : t("plex.albumsCount", { count: albums.length });
   const showPlexSourceHeader = !hasPlexSubview && searchQuery.trim().length === 0;
   const visibleSearchAlbums = useMemo(() => filterAlbumsByGenre(searchResults?.albums ?? [],
     activePlexGenre), [searchResults, activePlexGenre]);
@@ -2662,38 +2639,37 @@ export function App() {
     && plexViewMode === "artists";
   const isApplianceLibraryRoot = interfaceMode === "appliance" && centralSection === "plex"
     && !activeAlbum && !activeArtist && !hasPlexSubview;
-  const appliancePlexCategoryOptions: { mode: typeof plexViewMode; label: string; count: number }[] = [
-    { mode: "albums", label: t("plex.tabAlbums"), count: plexCounts.albums },
-    { mode: "artists", label: t("plex.tabArtists"), count: plexCounts.artists },
-    { mode: "genres", label: t("common.genresLabel"), count: plexCounts.genres },
-    { mode: "years", label: t("plex.tabYears"), count: plexCounts.years },
-    ...(hasCollections ? [{ mode: "collections" as const, label: t("plex.tabCollections"), count: plexCounts.collections }] : []),
-  ];
-  const appliancePlexCategories = !hasPlexSubview && !searchQuery.trim() ? appliancePlexCategoryOptions.map(option =>
-    <button key={option.mode} type="button" aria-pressed={plexViewMode === option.mode}
-      onClick={() => handlePlexModeChange(option.mode)} className="appliance-library-category">
-      <span>{option.label}{plexCountsReady && <span className="ml-1 tabular-nums opacity-70">{option.count}</span>}</span>
-    </button>) : null;
-  const appliancePlexSort = !searchQuery.trim() && plexViewMode === "albums"
-    ? <ToolbarSelect value={plexSortMode} options={plexAlbumSortOptions} onChange={value => setPlexSortMode(value as PlexAlbumSortMode)} label={t("plex.sortLabel")} />
-    : !searchQuery.trim() && plexViewMode === "artists"
-      ? <ToolbarSelect value={plexArtistSortMode} options={plexArtistSortOptions} onChange={value => setPlexArtistSortMode(value as PlexArtistSortMode)} label={t("plex.sortLabel")} />
-      : null;
+  const plexSearching = searchQuery.trim().length > 0;
+  const plexArtistLibrary: SourceArtistLibrary<PlexAlbum> = {
+    presentation: plexAlbumPresentation, onPresentation: changePlexAlbumPresentation,
+    renderAlbum: (album, { onOpen }, layout) => <PlexAlbumCard album={album} layout={layout} isFav={plexFavIds.has(String(album.rating_key))}
+      onSelect={onOpen} onPlayQuick={handlePlayQuick} onToggleFav={handleTogglePlexCardFav} isPlaybackAvailable={isPlaybackAvailable} />,
+  };
+  const plexTabs = (appliance: boolean) => !hasPlexSubview && !plexSearching && <SourceTabs appliance={appliance}
+    views={sourceViews("plex", hasCollections ? [] : ["collections"])} value={plexViewMode}
+    counts={SOURCE_CAPABILITIES.plex.totals && plexCountsReady ? plexCounts : null}
+    onChange={view => { if (view !== "folders") handlePlexModeChange(view); }} />;
+  const plexSort = (appliance: boolean) => plexSearching ? null
+    : (!hasPlexSubview && plexViewMode === "albums") || activePlexGenre !== null
+      ? <SourceSort appliance={appliance} value={plexSortMode} options={plexAlbumSortOptions} onChange={order => chooseLibrarySort("plex", order)} />
+      : !hasPlexSubview && plexViewMode === "artists"
+        ? <SourceSort appliance={appliance} value={plexArtistSortMode} options={plexArtistSortOptions} onChange={value => setPlexArtistSortMode(value as PlexArtistSortMode)} />
+        : null;
+  const plexSearch = (appliance: boolean) => <SourceSearch appliance={appliance} value={searchQuery} onChange={setSearchQuery} placeholder={t("plex.searchPlaceholder")} />;
+  const plexAlbumViews = (plexSearching || hasPlexSubview || plexViewMode === "albums")
+    && <AlbumViewControls value={plexAlbumPresentation} onChange={changePlexAlbumPresentation} />;
+  const plexRefreshing = plexLoadState === "libraries_loading" || plexLoadState === "catalog_loading";
+  const plexRefresh = (appliance: boolean) => <SourceRefresh appliance={appliance} label={t("sqliteLibrary.refreshLibrary")}
+    busy={plexRefreshing} disabled={plexRefreshing || plexSearching || hasPlexSubview} onRefresh={() => { void refreshPlexBrowser(); }} />;
   const appliancePlexLibrarySelection = <div className="appliance-library-selection">
     <span className="appliance-library-selection-label">{t("plex.libraryLabel")}</span>
     <ToolbarSelect value={selectedLibrary?.key ?? ""} options={plexLibraryOptions} onChange={handlePlexLibraryChange}
       label={t("plex.libraryLabel")} disabled={loadingLibraries || libraries.length === 0} className="appliance-library-selection-select" />
   </div>;
   const appliancePlexFilters = <>
-    <div className="relative min-w-56 flex-1">
-      <Search size={16} className="absolute left-3 top-4 text-[color:var(--theme-fg-muted,#888)]" />
-      <input ref={searchInputRef} type="text" value={searchQuery} onChange={event => setSearchQuery(event.target.value)}
-        placeholder={t("plex.searchPlaceholder")} aria-label={t("plex.searchPlaceholder")}
-        className="min-h-12 w-full rounded-lg border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#1A1A1A)] pl-10 pr-9 text-sm text-[color:var(--theme-fg-primary,#fff)] placeholder-[color:var(--theme-fg-muted,#888)] outline-none focus:border-[color:var(--theme-border-accent,#E5A00D)]" />
-      {searchQuery && <button type="button" aria-label={t("unifiedSearch.clear")} onClick={() => setSearchQuery("")}
-        className="absolute right-2 top-1 min-h-10 min-w-10 text-[color:var(--theme-fg-muted,#888)] hover:text-white"><X size={16} /></button>}
-    </div>
-    {(plexViewMode === "albums" || searchQuery.trim()) && <div className="appliance-library-filter-view-controls"><AlbumViewControls value={plexAlbumPresentation} onChange={changePlexAlbumPresentation} /></div>}
+    {plexSearch(true)}
+    {plexAlbumViews && <div className="appliance-library-filter-view-controls">{plexAlbumViews}</div>}
+    {plexRefresh(true)}
   </>;
 
   const handlePlexContextBack = () => {
@@ -2765,7 +2741,7 @@ export function App() {
     const previousRecentAlbum = applianceLocalAlbumId !== null;
     setApplianceLocalAlbumId(null);
     const navigation = applianceLibraryNavigationFor(mediaSource,
-      mediaSource === "plex" ? plexArea : mediaSource === "navidrome" ? navidromeArea : null,
+      mediaSource === "plex" ? plexArea : mediaSource === "navidrome" || mediaSource === "jellyfin" ? navidromeArea : null,
       applianceLibrarySources);
     if (navigation.source === "local") {
       if (navigation.resetNavigation) {
@@ -2784,10 +2760,10 @@ export function App() {
       setPlexArea("library");
       return;
     }
-    if (navigation.source === "navidrome") {
+    if (navigation.source === "navidrome" || navigation.source === "jellyfin") {
       if (navigation.resetNavigation) {
         resetAllNavigation();
-        mainSectionPreference.navigate("navidrome");
+        mainSectionPreference.navigate(navigation.source);
       }
       setNavidromeArea("library");
       return;
@@ -2813,10 +2789,10 @@ export function App() {
       mainSectionPreference.navigate("plex");
     } else {
       setNavidromeArea("library");
-      mainSectionPreference.navigate("navidrome");
+      mainSectionPreference.navigate(source);
     }
   };
-  const applianceHasMusicSource = sourceEnabled(config, "local") || sourceEnabled(config, "plex") || sourceEnabled(config, "navidrome");
+  const applianceHasMusicSource = sourceEnabled(config, "local") || sourceEnabled(config, "plex") || sourceEnabled(config, "navidrome") || sourceEnabled(config, "jellyfin");
   const availableApplianceShortcuts: ApplianceShortcutId[] = [
     "direct", "equalizer", "favorites", "playlists", "radio", "history", "audio-output", "remote", "settings", "player",
     ...(sourceEnabled(config, "local") ? ["library-refresh"] as const : []),
@@ -2847,8 +2823,7 @@ export function App() {
         if (!configSaveInProgressRef.current) { setSettingsInitialPage("audio"); setShowSettings(true); }
       } else if (shortcut === "direct") {
         if (coordinatedAudio.confirmed !== "direct") void requestAudioMode("direct");
-      } else if (coordinatedAudio.confirmed === "equalizer") openApplianceEqualizer();
-      else void requestAudioMode("equalizer");
+      } else openApplianceEqualizer(); // The page itself says when Direct is on and offers the change.
       return;
     }
     if (shortcut === "library-refresh") {
@@ -2869,7 +2844,7 @@ export function App() {
     if (shortcut === "player") { setAppliancePage("player"); return; }
     if (shortcut === "sources") {
       const source: MusicSource | null = sourceEnabled(config, "local") ? "local"
-        : sourceEnabled(config, "plex") ? "plex" : sourceEnabled(config, "navidrome") ? "navidrome" : null;
+        : sourceEnabled(config, "plex") ? "plex" : sourceEnabled(config, "navidrome") ? "navidrome" : sourceEnabled(config, "jellyfin") ? "jellyfin" : null;
       if (source) openApplianceSource(source);
       return;
     }
@@ -2884,6 +2859,7 @@ export function App() {
         handlePlexModeChange(shortcut === "decades" ? "years" : shortcut);
         mainSectionPreference.navigate("plex");
       } else if (shortcut === "albums" && sourceEnabled(config, "navidrome")) openApplianceSource("navidrome");
+      else if (shortcut === "albums" && sourceEnabled(config, "jellyfin")) openApplianceSource("jellyfin");
       return;
     }
     const destination: Partial<Record<ApplianceShortcutId, MainSection>> = {
@@ -2897,13 +2873,12 @@ export function App() {
       mainSectionPreference.navigate(section);
     }
   };
-  const applianceLibrarySource = centralSection === "local" || centralSection === "plex" || centralSection === "navidrome"
-    ? centralSection : null;
-  const applianceLibrarySources = (["local", "plex", "navidrome"] as const).filter(source => sourceEnabled(config, source));
+  const applianceLibrarySource = centralSection === "local" || centralSection === "plex" ? centralSection : remoteSection;
+  const applianceLibrarySources = (["local", "plex", "navidrome", "jellyfin"] as const).filter(source => sourceEnabled(config, source));
   const applianceLibrarySourceNavigation = interfaceMode === "appliance" && applianceLibrarySource
     ? <LibrarySourceTabs source={applianceLibrarySource} onChange={openApplianceSource} idPrefix="appliance-library-source"
         label={t("appliance.library")} sources={applianceLibrarySources}
-        labels={{ local: t("sources.names.local"), plex: t("sources.names.plex"), navidrome: t("navidrome.title") }} compact />
+        labels={{ local: t("sources.names.local"), plex: t("sources.names.plex"), navidrome: t("navidrome.title"), jellyfin: t("jellyfin.title") }} compact />
     : undefined;
   const openApplianceRecentAlbum = (album: LocalAlbum) => {
     setAppliancePage("library");
@@ -2929,8 +2904,8 @@ export function App() {
           server_id: heard.album.server_id, library_id: heard.album.library_id } };
     } else {
       setNavidromeArea("library");
-      mainSectionPreference.navigate("navidrome");
-      target = { kind: "navidrome", view: "album", accountId: heard.accountId, albumId: heard.album.id, artistId: null };
+      mainSectionPreference.navigate(heard.kind);
+      target = { kind: heard.kind, view: "album", accountId: heard.accountId, albumId: heard.album.id, artistId: null };
     }
     setPlayerNavigation(previous => visitPlayerTarget(previous, target, heard.kind));
   };
@@ -2998,14 +2973,14 @@ export function App() {
             <section aria-labelledby="sidebar-sources-group">
               <h2 id="sidebar-sources-group" className="mb-1 px-3 text-[10px] font-bold uppercase tracking-[0.16em] text-[color:var(--theme-fg-muted,#5F5F5F)]">{t('sources.title')}</h2>
               <nav aria-label={t('sources.title')} className="ml-2 space-y-0.5 border-l border-[color:var(--theme-border-soft,#303030)] pl-1">
-                <SidebarNavItem diagnosticAction="local" sourceEnabled={sourceEnabled(config, "local")}
+                <SidebarNavItem diagnosticAction="local" sourceEnabled={sourceEnabled(config, "local")} disabledNote={t("sources.disabledNotice")}
                   icon={Folder}
                   label={t("sidebar.local")}
                   active={mediaSource === "local"}
                   onClick={() => navigateLocalSubview("browser")}
                   trailing={<SourceStatus state={sourceReadiness.statuses.local} />}
                 />
-                <SidebarNavItem diagnosticAction="plex" sourceEnabled={sourceEnabled(config, "plex")}
+                <SidebarNavItem diagnosticAction="plex" sourceEnabled={sourceEnabled(config, "plex")} disabledNote={t("sources.disabledNotice")}
                   icon={Server}
                   label={t("sidebar.plex")}
                   trailing={<SourceStatus state={sourceReadiness.statuses.plex} />}
@@ -3016,7 +2991,8 @@ export function App() {
                     mainSectionPreference.navigate("plex");
                   }}
                 />
-                <SidebarNavItem diagnosticAction="navidrome" sourceEnabled={sourceEnabled(config, "navidrome")} trailing={<SourceStatus state={sourceReadiness.statuses.navidrome} />} icon={Database} label={t('navidrome.title')} active={mediaSource === 'navidrome' && navidromeArea === "library"} onClick={() => { setNavidromeArea("library"); resetAllNavigation(); mainSectionPreference.navigate('navidrome'); }} />
+                <SidebarNavItem diagnosticAction="navidrome" sourceEnabled={sourceEnabled(config, "navidrome")} disabledNote={t("sources.disabledNotice")} trailing={<SourceStatus state={sourceReadiness.statuses.navidrome} />} icon={Database} label={t('navidrome.title')} active={mediaSource === 'navidrome' && navidromeArea === "library"} onClick={() => { setNavidromeArea("library"); resetAllNavigation(); mainSectionPreference.navigate('navidrome'); }} />
+                {availableMusicSources(isWindowsPreview()).includes("jellyfin") && <SidebarNavItem diagnosticAction="jellyfin" sourceEnabled={sourceEnabled(config, "jellyfin")} disabledNote={t("sources.disabledNotice")} trailing={<SourceStatus state={sourceReadiness.statuses.jellyfin} />} icon={Database} label={t('jellyfin.title')} active={mediaSource === 'jellyfin' && navidromeArea === "library"} onClick={() => { setNavidromeArea("library"); resetAllNavigation(); mainSectionPreference.navigate('jellyfin'); }} />}
                 <SidebarNavItem icon={Radio} label={t("radio.title")} active={mediaSource === "radio"}
                   onClick={() => { resetAllNavigation(); mainSectionPreference.navigate("radio"); }} />
               </nav>
@@ -3180,8 +3156,8 @@ export function App() {
         <div id={showExploreTabs && interfaceMode !== "appliance" ? "explore-source-panel" : undefined} role={showExploreTabs && interfaceMode !== "appliance" ? "tabpanel" : undefined}
           aria-labelledby={showExploreTabs && interfaceMode !== "appliance" ? `explore-source-${activeExploreSource}` : undefined}
           className={isExploreSection ? `flex min-h-0 min-w-0 flex-1 ${interfaceMode === "appliance" ? "flex-col" : ""}` : "contents"}>
-        {centralSection && (centralSection === 'local' || centralSection === 'plex' || centralSection === 'navidrome' || centralSection === 'explore') && !sourceEnabled(config, centralSection === 'explore' ? 'local' : centralSection) ? <main className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center"><p className="text-sm text-[color:var(--theme-fg-secondary,#999)]">{t('sources.disabledNotice')}</p><button type="button" className="rounded-lg bg-[var(--theme-control-accent,#E5A00D)] px-4 py-2 text-sm font-semibold text-[color:var(--theme-control-on-accent,#000)]" onClick={() => configureSource(centralSection === 'explore' ? 'local' : centralSection)}>{t('sources.enableConfigure')}</button></main> : centralSection === "collections" && sqliteMode ? <PersonalCollectionsView sourceContext={collectionSourceContext} requestedCollectionId={collectionToOpen} onRequestHandled={() => setCollectionToOpen(null)} onOpenAlbum={(member, target) => { void openCollectionAlbum(member, target); }} onContextChange={() => { collectionNavigationGeneration.current++; }} /> : centralSection === "navidrome" && navidromeArea === "explore" ? <NavidromeExploreView playbackStatus={playbackStatus} available={isPlaybackAvailable} active={!playerTarget && !showSettings && !showAbout && !nowPlayingEmbedded} revision={navidromeConfiguration.revision} onConfigure={() => configureSource("navidrome")} applianceNavigation={applianceExploreNavigation} /> : centralSection === "navidrome" ? <NavidromeView playbackStatus={playbackStatus} onCatalogAvailability={phase => sourceReadiness.report('navidrome', phase)} available={isPlaybackAvailable} active={!playerTarget&&!showSettings&&!showAbout&&!nowPlayingEmbedded} onConfigure={() => configureSource("navidrome")} appliance={interfaceMode === "appliance"} applianceSourceNavigation={applianceLibrarySourceNavigation} /> : centralSection === "search" ? (
-          <UnifiedSearchView config={config} navidromeConfigured={navidromeConfiguration.configured} navidromeRevision={navidromeConfiguration.revision} plexIdentity={plexConnectionIdentity} status={playbackStatus}
+        {centralSection && (centralSection === 'local' || centralSection === 'plex' || centralSection === 'navidrome' || centralSection === 'jellyfin' || centralSection === 'explore') && !sourceEnabled(config, centralSection === 'explore' ? 'local' : centralSection) ? <main className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center"><p className="text-sm text-[color:var(--theme-fg-secondary,#999)]">{t('sources.disabledNotice')}</p><button type="button" className="rounded-lg bg-[var(--theme-control-accent,#E5A00D)] px-4 py-2 text-sm font-semibold text-[color:var(--theme-control-on-accent,#000)]" onClick={() => configureSource(centralSection === 'explore' ? 'local' : centralSection)}>{t('sources.enableConfigure')}</button></main> : centralSection === "collections" && sqliteMode ? <PersonalCollectionsView sourceContext={collectionSourceContext} requestedCollectionId={collectionToOpen} onRequestHandled={() => setCollectionToOpen(null)} onOpenAlbum={(member, target) => { void openCollectionAlbum(member, target); }} onContextChange={() => { collectionNavigationGeneration.current++; }} /> : remoteSection && navidromeArea === "explore" ? <RemoteSource key={remoteSection} kind={remoteSection}><NavidromeExploreView playbackStatus={playbackStatus} available={isPlaybackAvailable} active={!playerTarget && !showSettings && !showAbout && !nowPlayingEmbedded} revision={remoteConfiguration.revision} onConfigure={() => configureSource(remoteSection)} applianceNavigation={applianceExploreNavigation} /></RemoteSource> : remoteSection ? <RemoteSource key={remoteSection} kind={remoteSection}><NavidromeView albumSort={librarySort(remoteSection)} onAlbumSortChange={order => chooseLibrarySort(remoteSection, order)} playbackStatus={playbackStatus} onCatalogAvailability={phase => sourceReadiness.report(remoteSection, phase)} available={isPlaybackAvailable} active={!playerTarget&&!showSettings&&!showAbout&&!nowPlayingEmbedded} onConfigure={() => configureSource(remoteSection)} appliance={interfaceMode === "appliance"} applianceSourceNavigation={applianceLibrarySourceNavigation} /></RemoteSource> : centralSection === "search" ? (
+          <UnifiedSearchView config={config} navidromeConfigured={navidromeConfiguration.configured} navidromeRevision={navidromeConfiguration.revision} jellyfinConfigured={jellyfinConfiguration.configured} jellyfinRevision={jellyfinConfiguration.revision} plexIdentity={plexConnectionIdentity} status={playbackStatus}
             sqliteBacked={sqliteMode}
             sqliteIndexing={sqliteIndexing} sqliteSources={sqliteSources}
             sqliteTagEditorEarlyAccessEnabled={sqliteMode}
@@ -3245,6 +3221,7 @@ export function App() {
             appliance={interfaceMode === "appliance"} applianceSourceNavigation={applianceLibrarySourceNavigation}
             playbackStatus={playbackStatus}
             subview={localSubview} onSubviewChange={setLocalSubview}
+            albumSort={librarySort("local")} onAlbumSortChange={order => chooseLibrarySort("local", order)}
             initialViewMode={interfaceMode === "appliance" ? applianceLocalViewMode : "albums"}
             initialAlbumId={applianceLocalAlbumId ?? undefined}
             onAlbumNavigationBack={() => {
@@ -3301,7 +3278,7 @@ export function App() {
                 onOpenAlbum={album => { if (discoverScope && plexDiscover.isScope(discoverScope)) setDiscoverAlbum({ identity: discoverIdentity, album }); }} />
             </div>
             {discoverPages.map((page, index) => page.identity === discoverIdentity && <div key={index} className={index === discoverPages.length - 1 ? "contents" : "hidden"}>
-              {page.artist ? <ArtistView appliance={interfaceMode === "appliance"} artist={page.artist} requestIdentity={discoverIdentity} loadContent={loadDiscoverArtist}
+              {page.artist ? <ArtistView appliance={interfaceMode === "appliance"} artist={page.artist} requestIdentity={discoverIdentity} loadContent={loadDiscoverArtist} library={plexArtistLibrary}
                 active={index === discoverPages.length - 1 && !playerTarget} onBack={closeDiscoverArtist}
                 onSelectAlbum={album => { if (discoverScope && plexDiscover.isScope(discoverScope)) setDiscoverAlbum({ identity: discoverIdentity, album }); }}
                 status={playbackStatus} isPlaybackAvailable={isPlaybackAvailable} />
@@ -3337,22 +3314,17 @@ export function App() {
             onSelectAlbum={(alb) => setActiveAlbum(alb)}
             status={playbackStatus}
             isPlaybackAvailable={isPlaybackAvailable}
+            library={plexArtistLibrary}
           />
         ) : (
           <main data-appliance-library={isApplianceLibraryRoot ? "true" : undefined} className="flex-1 flex flex-col overflow-hidden bg-[var(--theme-surface-base,#121212)]">
             {isApplianceLibraryRoot && <ApplianceLibraryToolbar title={t("appliance.library")} count={plexHeaderCount}
-              sourceNavigation={applianceLibrarySourceNavigation} librarySelection={appliancePlexLibrarySelection} categories={appliancePlexCategories}
-              sort={appliancePlexSort} filters={appliancePlexFilters} />}
+              sourceNavigation={applianceLibrarySourceNavigation} librarySelection={appliancePlexLibrarySelection} categories={plexTabs(true)}
+              sort={plexSort(true)} filters={appliancePlexFilters} />}
             <div className={isApplianceLibraryRoot ? "hidden" : "flex flex-wrap items-center justify-between gap-4 px-8 pt-8 pb-4"}>
               <div className="flex min-w-0 items-start space-x-3">
                 {hasPlexSubview && (
-                  <button
-                    onClick={handlePlexContextBack}
-                    className="p-1.5 rounded-lg bg-[var(--theme-surface-raised,#1E1E1E)] border border-[color:var(--theme-border-soft,#333333)] hover:bg-[var(--theme-surface-hover,#2A2A2A)] text-[color:var(--theme-fg-primary,#ffffff)] transition-colors cursor-pointer mr-1"
-                    title={t("plex.back")}
-                  >
-                    <ArrowLeft size={16} />
-                  </button>
+                  <SourceBack onBack={handlePlexContextBack} label={t("plex.back")} />
                 )}
                 {showPlexSourceHeader ? <SourceHeader icon={Disc3} title={t("sources.names.plex")}
                   description={t("sourceHeaders.plexDescription")} meta={plexHeaderCount} accentClassName="text-orange-400" /> : <div>
@@ -3371,162 +3343,36 @@ export function App() {
                               ? String(selectedPlexYear)
                               : selectedPlexDecade !== null
                                 ? `${selectedPlexDecade}s`
-                                : plexViewMode === "genres" ? t("common.genresLabel") : t("player.source.plex")}
+                                : plexViewMode === "genres" ? t("common.genresLabel") : t("sources.names.plex")}
                   </h2>
                   {plexHeaderCount && <p className="mt-1 text-sm font-medium tabular-nums text-[color:var(--theme-fg-secondary,#BBBBBB)]">{plexHeaderCount}</p>}
                 </div>}
               </div>
             </div>
 
-            {!isApplianceLibraryRoot && !hasPlexSubview && searchQuery.trim().length === 0 && (
-              <div className="flex flex-wrap gap-1 border-b border-[color:var(--theme-border-soft,#222222)] px-8 pb-3">
-                <button
-                  type="button"
-                  onClick={() => handlePlexModeChange("albums")}
-                  className={`rounded-md px-4 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
-                    plexViewMode === "albums" ? "bg-[#E5A00D] text-black shadow" : "text-[color:var(--theme-fg-secondary,#999999)] hover:bg-[var(--theme-surface-raised,#1E1E1E)] hover:text-[color:var(--theme-fg-primary,#ffffff)]"
-                  }`}
-                >
-                  {t("plex.tabAlbums")} {plexCountsReady && <span className="tabular-nums opacity-75">({plexCounts.albums})</span>}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handlePlexModeChange("artists")}
-                  className={`rounded-md px-4 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
-                    plexViewMode === "artists" ? "bg-[#E5A00D] text-black shadow" : "text-[color:var(--theme-fg-secondary,#999999)] hover:bg-[var(--theme-surface-raised,#1E1E1E)] hover:text-[color:var(--theme-fg-primary,#ffffff)]"
-                  }`}
-                >
-                  {t("plex.tabArtists")} {plexCountsReady && <span className="tabular-nums opacity-75">({plexCounts.artists})</span>}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handlePlexModeChange("years")}
-                  className={`rounded-md px-4 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
-                    plexViewMode === "years" ? "bg-[#E5A00D] text-black shadow" : "text-[color:var(--theme-fg-secondary,#999999)] hover:bg-[var(--theme-surface-raised,#1E1E1E)] hover:text-[color:var(--theme-fg-primary,#ffffff)]"
-                  }`}
-                >
-                  {t("plex.tabYears")} {plexCountsReady && <span className="tabular-nums opacity-75">({plexCounts.years})</span>}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handlePlexModeChange("genres")}
-                  className={`rounded-md px-4 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
-                    plexViewMode === "genres" ? "bg-[#E5A00D] text-black shadow" : "text-[color:var(--theme-fg-secondary,#999999)] hover:bg-[var(--theme-surface-raised,#1E1E1E)] hover:text-[color:var(--theme-fg-primary,#ffffff)]"
-                  }`}
-                >
-                  {t("common.genresLabel")} {plexCountsReady && <span className="tabular-nums opacity-75">({plexCounts.genres})</span>}
-                </button>
-                {hasCollections && (
-                  <button
-                    type="button"
-                    onClick={() => handlePlexModeChange("collections")}
-                    className={`rounded-md px-4 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
-                      plexViewMode === "collections" ? "bg-[#E5A00D] text-black shadow" : "text-[color:var(--theme-fg-secondary,#999999)] hover:bg-[var(--theme-surface-raised,#1E1E1E)] hover:text-[color:var(--theme-fg-primary,#ffffff)]"
-                    }`}
-                  >
-                    {t("plex.tabCollections")} {plexCountsReady && <span className="tabular-nums opacity-75">({plexCounts.collections})</span>}
-                  </button>
-                )}
-              </div>
-            )}
+            {!isApplianceLibraryRoot && plexTabs(false)}
 
-            <div className={isApplianceLibraryRoot ? "hidden" : "flex flex-wrap items-center gap-3 border-b border-[color:var(--theme-border-soft,#222222)] px-8 py-3"}>
-              <div className="flex items-center gap-2 text-xs text-[color:var(--theme-fg-muted,#888888)]">
-                <span>{t("plex.libraryLabel")}</span>
-                <ToolbarSelect
-                  value={selectedLibrary?.key ?? ""}
-                  options={plexLibraryOptions}
-                  onChange={handlePlexLibraryChange}
-                  label={t("plex.libraryLabel")}
-                  disabled={loadingLibraries || libraries.length === 0}
-                  className="max-w-52"
-                />
-              </div>
+            {!isApplianceLibraryRoot && <SourceToolbar
+              library={<div className="flex min-w-0 items-center gap-2 text-xs text-[color:var(--theme-fg-muted,#888888)]">
+                <span className="shrink-0">{t("plex.libraryLabel")}</span>
+                <ToolbarSelect value={selectedLibrary?.key ?? ""} options={plexLibraryOptions} onChange={handlePlexLibraryChange}
+                  label={t("plex.libraryLabel")} disabled={loadingLibraries || libraries.length === 0} className="max-w-52" minWidthClass="min-w-[7rem]" />
+              </div>}
+              search={plexSearch(false)}
+              sort={plexSort(false)}
+              view={plexAlbumViews}
+              refresh={plexRefresh(false)} />}
 
-              <div className="relative flex w-72 max-w-full items-center">
-                <Search size={15} className="absolute left-3 text-[color:var(--theme-fg-muted,#666666)]" />
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  value={searchQuery}
-                  onChange={(event) => setSearchQuery(event.target.value)}
-                  placeholder={t("plex.searchPlaceholder")}
-                  className="w-full rounded-lg border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#1A1A1A)] py-1.5 pl-9 pr-8 text-xs text-[color:var(--theme-fg-primary,#ffffff)] placeholder-[color:var(--theme-fg-muted,#666666)] outline-none focus:border-[color:var(--theme-border-accent,#E5A00D)]"
-                />
-                {searchQuery && (
-                  <button type="button" onClick={() => setSearchQuery("")} className="absolute right-2.5 text-[color:var(--theme-fg-muted,#666666)] hover:text-[color:var(--theme-fg-primary,#ffffff)] cursor-pointer">
-                    <X size={14} />
-                  </button>
-                )}
-              </div>
-
-              {searchQuery.trim().length === 0 && ((!hasPlexSubview && plexViewMode === "albums") || activePlexGenre !== null) && (
-                <div className="flex items-center gap-2 text-xs text-[color:var(--theme-fg-muted,#888888)]">
-                  <span>{t("plex.sortLabel")}</span>
-                  <ToolbarSelect
-                    value={plexSortMode}
-                    options={plexAlbumSortOptions}
-                    onChange={(nextValue) => setPlexSortMode(nextValue as PlexAlbumSortMode)}
-                    label={t("plex.sortLabel")}
-                    className="max-w-52"
-                  />
-                </div>
-              )}
-              {(searchQuery.trim().length > 0 || hasPlexSubview || plexViewMode === "albums") && (
-                <AlbumViewControls value={plexAlbumPresentation} onChange={changePlexAlbumPresentation} />
-              )}
-              {!hasPlexSubview && searchQuery.trim().length === 0 && plexViewMode === "artists" && (
-                <div className="flex items-center gap-2 text-xs text-[color:var(--theme-fg-muted,#888888)]">
-                  <span>{t("plex.sortLabel")}</span>
-                  <ToolbarSelect
-                    value={plexArtistSortMode}
-                    options={plexArtistSortOptions}
-                    onChange={(nextValue) => setPlexArtistSortMode(nextValue as PlexArtistSortMode)}
-                    label={t("plex.sortLabel")}
-                    className="max-w-52"
-                  />
-                </div>
-              )}
-            </div>
-
-            {(showPlexAlbumIndex || showPlexArtistIndex) && (
-              <nav
-                aria-label={t(plexViewMode === "artists" ? "plex.artistIndex" : "plex.albumIndex")}
-                className={isApplianceLibraryRoot ? "appliance-library-index flex items-center gap-1 overflow-x-auto px-8 py-1" : "flex flex-wrap items-center gap-1 border-b border-[color:var(--theme-border-soft,#222222)] px-8 py-2"}
-              >
-                {LOCAL_ALBUM_INDEX_BUCKETS.map((bucket) => {
-                  const index = plexViewMode === "artists"
-                    ? plexArtistBucketIndices.get(bucket)
-                    : plexAlbumBucketIndices.get(bucket);
-                  const label = t("plex.jumpToBucket", { bucket });
-                  return (
-                    <button
-                      key={bucket}
-                      type="button"
-                      disabled={index === undefined}
-                      title={label}
-                      aria-label={label}
-                      onClick={() => {
-                        if (index === undefined) return;
-                        if (plexViewMode === "artists") plexArtistListRef.current?.scrollToIndex(index);
-                        else plexGridRef.current?.scrollToIndex(index);
-                      }}
-                      className={`${isApplianceLibraryRoot ? "min-h-10 min-w-10" : "h-6 min-w-6"} rounded px-1 text-[11px] font-semibold text-[color:var(--theme-fg-secondary,#999999)] transition-colors hover:bg-[var(--theme-surface-hover,#282828)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-default disabled:text-[color:var(--theme-fg-faint,#444444)] disabled:hover:bg-transparent`}
-                    >
-                      {bucket}
-                    </button>
-                  );
-                })}
-              </nav>
-            )}
+            {(showPlexAlbumIndex || showPlexArtistIndex) && <SourceLetterIndex appliance={isApplianceLibraryRoot}
+              label={t(plexViewMode === "artists" ? "plex.artistIndex" : "plex.albumIndex")}
+              indices={plexViewMode === "artists" ? plexArtistBucketIndices : plexAlbumBucketIndices}
+              onJump={index => { if (plexViewMode === "artists") plexArtistListRef.current?.scrollToIndex(index); else plexGridRef.current?.scrollToIndex(index); }} />}
 
             <div ref={setPlexScrollContainer} className={isApplianceLibraryRoot ? "appliance-library-content min-h-0 flex-1 overflow-y-auto" : "flex-1 overflow-y-auto p-8"}>
-              <PlexBrowserLoadNotice state={plexLoadState} compact={!plexLoadBlocksContent} onRetry={() => { void retryPlexBrowser(); }} />
+              <PlexBrowserLoadNotice state={plexLoadState} offline={plexOffline} compact={!plexLoadBlocksContent} onRetry={() => { void retryPlexBrowser(); }} />
               {plexLoadBlocksContent ? null : searchQuery.trim().length > 0 ? (
                 isSearching ? (
-                  <div className="h-40 flex items-center justify-center text-xs text-[color:var(--theme-fg-muted,#666666)]">
-                    {t("plex.searching")}
-                  </div>
+                  <SourceState kind="loading" message={t("plex.searching")} />
                 ) : searchResults &&
                   (searchResults.artists.length > 0 ||
                     visibleSearchAlbums.length > 0 ||
@@ -3580,9 +3426,6 @@ export function App() {
                                 onPlayQuick={handlePlayQuick}
                                 onToggleFav={handleTogglePlexCardFav}
                                 onSelectArtist={handleSelectArtist}
-                                removeFavText={t("favorites.removeFavorite")}
-                                addFavText={t("common.addFavorite")}
-                                playAlbumText={t("plex.playAlbum")}
                                 isPlaybackAvailable={isPlaybackAvailable}
                               />
                             );
@@ -3678,14 +3521,10 @@ export function App() {
                     )}
                   </div>
                 ) : (
-                  <div className="h-40 flex items-center justify-center text-xs text-[color:var(--theme-fg-muted,#666666)]">
-                    {t("plex.noResults", { query: searchQuery })}
-                  </div>
+                  <SourceState kind="empty" message={t("plex.noResults", { query: searchQuery })} />
                 )
               ) : ((loading && !plexLoadState) || (activeCollection && loadingCollection)) ? (
-                <div className="h-full flex items-center justify-center text-[color:var(--theme-fg-muted,#666666)]">
-                  {t("plex.loading")}
-                </div>
+                <SourceState kind="loading" message={t("plex.loading")} />
               ) : activeCollection ? (
                 <AlbumCatalog sourceLabel={t("sources.names.plex")} presentation={plexAlbumPresentation} applianceGrid={isApplianceLibraryRoot} items={collectionAlbums}
                   getItemKey={album => album.rating_key} scrollContainer={plexScrollContainer}
@@ -3702,9 +3541,6 @@ export function App() {
                         onPlayQuick={handlePlayQuick}
                         onToggleFav={handleTogglePlexCardFav}
                         onSelectArtist={handleSelectArtist}
-                        removeFavText={t("favorites.removeFavorite")}
-                        addFavText={t("common.addFavorite")}
-                        playAlbumText={t("plex.playAlbum")}
                         isPlaybackAvailable={isPlaybackAvailable}
                       />
                     );
@@ -3729,9 +3565,6 @@ export function App() {
                         onPlayQuick={handlePlayQuick}
                         onToggleFav={handleTogglePlexCardFav}
                         onSelectArtist={handleSelectArtist}
-                        removeFavText={t("favorites.removeFavorite")}
-                        addFavText={t("common.addFavorite")}
-                        playAlbumText={t("plex.playAlbum")}
                         isPlaybackAvailable={isPlaybackAvailable}
                       />
                     );
@@ -3756,14 +3589,13 @@ export function App() {
                         onPlayQuick={handlePlayQuick}
                         onToggleFav={handleTogglePlexCardFav}
                         onSelectArtist={handleSelectArtist}
-                        removeFavText={t("favorites.removeFavorite")}
-                        addFavText={t("common.addFavorite")}
-                        playAlbumText={t("plex.playAlbum")}
                         isPlaybackAvailable={isPlaybackAvailable}
                       />
                     );
                   }}
                 />
+              ) : plexCountsReady && albums.length === 0 && plexViewMode !== "collections" ? (
+                <SourceState kind="empty" message={t("sourceBrowser.emptyLibrary")} />
               ) : plexViewMode === "genres" ? (
                 activePlexGenre !== null ? (
                   <AlbumCatalog
@@ -3784,9 +3616,6 @@ export function App() {
                           onPlayQuick={handlePlayQuick}
                           onToggleFav={handleTogglePlexCardFav}
                           onSelectArtist={handleSelectArtist}
-                          removeFavText={t("favorites.removeFavorite")}
-                          addFavText={t("common.addFavorite")}
-                          playAlbumText={t("plex.playAlbum")}
                           isPlaybackAvailable={isPlaybackAvailable}
                         />
                       );
@@ -3814,9 +3643,6 @@ export function App() {
                         onPlayQuick={handlePlayQuick}
                         onToggleFav={handleTogglePlexCardFav}
                         onSelectArtist={handleSelectArtist}
-                        removeFavText={t("favorites.removeFavorite")}
-                        addFavText={t("common.addFavorite")}
-                        playAlbumText={t("plex.playAlbum")}
                         isPlaybackAvailable={isPlaybackAvailable}
                       />
                     );
@@ -3831,71 +3657,15 @@ export function App() {
                   scrollContainer={plexScrollContainer}
                   resetKey={JSON.stringify([selectedLibrary?.key, plexArtistSortMode])}
                   renderItem={(artist) => (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (artist.ratingKey) {
-                          setActiveArtist({ rating_key: artist.ratingKey, name: artist.name });
-                        } else {
-                          setFallbackPlexArtist(artist);
-                        }
-                      }}
-                      className="flex h-full w-full items-center justify-between border-b border-[color:var(--theme-border-soft,#1D1D1D)] px-4 text-left transition-colors hover:bg-[var(--theme-surface-raised,#1E1E1E)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]"
-                    >
-                      <span className="truncate pr-4 text-sm font-semibold text-[color:var(--theme-fg-primary,#ffffff)]">{artist.name}</span>
-                      <span className="shrink-0 text-xs text-[color:var(--theme-fg-muted,#777777)]">
-                        {t("plex.albumsCount", { count: artist.albumCount })}
-                      </span>
-                    </button>
+                    <SourceArtistRow name={artist.name} albumCount={artist.albumCount} onOpen={() => {
+                      if (artist.ratingKey) setActiveArtist({ rating_key: artist.ratingKey, name: artist.name });
+                      else setFallbackPlexArtist(artist);
+                    }} />
                   )}
                 />
               ) : plexViewMode === "years" ? (
-                selectedPlexDecadeSummary ? (
-                  <div className="grid grid-cols-[repeat(auto-fill,minmax(130px,1fr))] gap-4">
-                    {selectedPlexDecadeSummary.years.map((year) => (
-                      <button
-                        key={year.year}
-                        type="button"
-                        onClick={() => setSelectedPlexYear(year.year)}
-                        className="rounded-xl border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#181818)] p-5 text-left transition-colors hover:border-[color:var(--theme-border-accent,#E5A00D)] hover:bg-[var(--theme-surface-raised,#1E1E1E)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]"
-                      >
-                        <span className="block text-xl font-bold text-[color:var(--theme-fg-primary,#ffffff)]">{year.year}</span>
-                        <span className="mt-1 block text-xs text-[color:var(--theme-fg-muted,#777777)]">
-                          {t("plex.albumsCount", { count: year.albumCount })}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-4">
-                    {plexYearNavigation.decades.map((decade) => (
-                      <button
-                        key={decade.decade}
-                        type="button"
-                        onClick={() => setSelectedPlexDecade(decade.decade)}
-                        aria-label={t("plex.decadeLabel", { decade: decade.decade })}
-                        className="rounded-xl border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#181818)] p-5 text-left transition-colors hover:border-[color:var(--theme-border-accent,#E5A00D)] hover:bg-[var(--theme-surface-raised,#1E1E1E)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]"
-                      >
-                        <span className="block text-xl font-bold text-[color:var(--theme-fg-primary,#ffffff)]">{t("plex.decadeShort", { decade: decade.decade })}</span>
-                        <span className="mt-1 block text-xs text-[color:var(--theme-fg-muted,#777777)]">
-                          {t("plex.albumsCount", { count: decade.albumCount })}
-                        </span>
-                      </button>
-                    ))}
-                    {plexYearNavigation.unknownCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedPlexUnknownYear(true)}
-                        className="rounded-xl border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#181818)] p-5 text-left transition-colors hover:border-[color:var(--theme-border-accent,#E5A00D)] hover:bg-[var(--theme-surface-raised,#1E1E1E)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]"
-                      >
-                        <span className="block text-lg font-bold text-[color:var(--theme-fg-primary,#ffffff)]">{t("plex.unknownYear")}</span>
-                        <span className="mt-1 block text-xs text-[color:var(--theme-fg-muted,#777777)]">
-                          {t("plex.albumsCount", { count: plexYearNavigation.unknownCount })}
-                        </span>
-                      </button>
-                    )}
-                  </div>
-                )
+                <SourceYears navigation={plexYearNavigation} decade={selectedPlexDecade} onDecade={setSelectedPlexDecade} onYear={setSelectedPlexYear}
+                  onUnknown={() => setSelectedPlexUnknownYear(true)} />
               ) : (
                 <div className="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-6">
                   {collections.map((col) => (
@@ -3938,15 +3708,15 @@ export function App() {
                 onlineArtworkEnabled={(sourceEnabled(config, "local") && config?.online_artwork_enabled) ?? false}
                 configuredLocalFolders={config?.local_folders ?? []}
               />
-            ) : playerTarget.kind === "navidrome" ? (
+            ) : playerTarget.kind === "navidrome" || playerTarget.kind === "jellyfin" ? <RemoteSource kind={playerTarget.kind}>{
               playerTarget.view === "artist" && playerTarget.artistId ? <NavidromeArtistView appliance={interfaceMode === "appliance"} playbackStatus={playbackStatus}
                 key={`${playerNavigation?.revision}:${playerTarget.artistId}`} artist={{account_id:playerTarget.accountId,id:playerTarget.artistId}}
-                onBack={closePlayerNavigation} available={isPlaybackAvailable && sourceEnabled(config,"navidrome")} revision={navidromeConfiguration.revision} />
+                onBack={closePlayerNavigation} available={isPlaybackAvailable && sourceEnabled(config,playerTarget.kind)} revision={(playerTarget.kind === "jellyfin" ? jellyfinConfiguration : navidromeConfiguration).revision} />
                 : <NavidromeView playbackStatus={playbackStatus} key={`${playerNavigation?.revision}:${playerTarget.albumId}`} embedded
                   appliance={interfaceMode === "appliance"}
                   initialAlbum={{account_id:playerTarget.accountId,id:playerTarget.albumId}} onAlbumBack={closePlayerNavigation}
-                  available={isPlaybackAvailable && sourceEnabled(config,"navidrome")} />
-            ) : playerTarget.view === "album" ? (
+                  available={isPlaybackAvailable && sourceEnabled(config,playerTarget.kind)} />
+            }</RemoteSource> : playerTarget.view === "album" ? (
               <AlbumView
                 appliance={interfaceMode === "appliance"}
                 status={playbackStatus}
@@ -3966,6 +3736,7 @@ export function App() {
                 artist={playerTarget.artist}
                 requestIdentity={plexConnectionIdentity}
                 onBack={closePlayerNavigation}
+                library={plexArtistLibrary}
                 onSelectAlbum={album => setPlayerTarget({ ...playerTarget, album, view: "album", returnToArtist: true })}
                 status={playbackStatus}
                 isPlaybackAvailable={isPlaybackAvailable}

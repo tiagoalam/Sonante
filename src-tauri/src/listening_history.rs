@@ -319,6 +319,12 @@ impl EventDatabase {
                     .map(|value| hash_id("navidrome-account", value)),
                 None,
             ),
+            #[cfg(target_os = "linux")]
+            MediaLocator::Jellyfin { account_id, .. } => (
+                "jellyfin",
+                account_id.as_deref().map(|value| hash_id("jellyfin-account", value)),
+                None,
+            ),
             _ => return Err(ERROR.into()),
         };
         let track_json = serde_json::to_string(&entry.track).map_err(|_| ERROR)?;
@@ -429,6 +435,15 @@ impl EventDatabase {
         Ok(values)
     }
 }
+/// Writes through the real writer, so that backup tests see what the app stores.
+#[cfg(test)]
+pub(crate) fn record_event_for_test(path: &std::path::Path, entry: &HistoryEntry) {
+    EventDatabase::open(path).unwrap().record(entry).unwrap();
+}
+#[cfg(test)]
+pub(crate) fn recent_events_for_test(path: &std::path::Path) -> Vec<HistoryEntry> {
+    EventDatabase::open(path).unwrap().recent(100).unwrap()
+}
 fn hash_id(scope: &str, value: &str) -> String {
     format!(
         "{:x}",
@@ -523,6 +538,8 @@ fn sanitized(track: &TrackMetadata) -> Option<TrackMetadata> {
         Some(locator @ MediaLocator::Navidrome { .. }) => {
             crate::navidrome::storage_locator(locator)?
         }
+        #[cfg(target_os = "linux")]
+        Some(locator @ MediaLocator::Jellyfin { .. }) => crate::jellyfin::storage_locator(locator)?,
         None if valid_local_locator(&track.uri) => MediaLocator::Local {
             uri: track.uri.clone(),
         },
@@ -554,6 +571,8 @@ pub(crate) fn identity(track: &TrackMetadata) -> String {
             song_id,
             ..
         } => serde_json::json!(["navidrome", account_id, song_id]),
+        #[cfg(target_os = "linux")]
+        MediaLocator::Jellyfin { account_id, song_id, .. } => serde_json::json!(["jellyfin", account_id, song_id]),
         _ => unreachable!(),
     };
     format!("{:x}", Sha256::digest(key.to_string().as_bytes()))
@@ -752,10 +771,15 @@ impl HistoryStore {
         self.pending_event.take()
     }
 
-    pub(crate) fn portable_snapshot(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    /// The list for the portable backup and how many entries could not go in.
+    pub(crate) fn portable_snapshot(path: &std::path::Path) -> Result<(Vec<u8>, u64), String> {
         let mut store = Self::new(path.to_path_buf());
         store.load()?;
-        serde_json::to_vec(store.data.as_ref().ok_or(ERROR)?).map_err(|_| ERROR.into())
+        let mut data = store.data.take().ok_or(ERROR)?;
+        let before = data.entries.len();
+        data.entries.retain(|entry| !crate::portable_backup::is_sensitive(entry));
+        let omitted = (before - data.entries.len()) as u64;
+        serde_json::to_vec(&data).map(|bytes| (bytes, omitted)).map_err(|_| ERROR.into())
     }
 
     pub(crate) fn validate_portable(bytes:&[u8])->Result<(),String>{
@@ -813,6 +837,11 @@ pub(crate) fn observed_track(
         } => {
             let track = queue.get(*queue_index)?;
             matches!(&track.media_locator,Some(MediaLocator::Navidrome {connection_id:c,song_id:s,..}) if c==connection_id && s==song_id).then(||track.clone())
+        }
+        #[cfg(target_os = "linux")]
+        CurrentMedia::Jellyfin { connection_id, song_id, queue_index } => {
+            let track = queue.get(*queue_index)?;
+            matches!(&track.media_locator, Some(MediaLocator::Jellyfin { connection_id: c, song_id: s, .. }) if c == connection_id && s == song_id).then(|| track.clone())
         }
         _ => None,
     }
@@ -1033,6 +1062,20 @@ mod tests {
         assert!(
             matches!(&saved.entries[0].track.media_locator,Some(MediaLocator::Navidrome{connection_id,..}) if connection_id.is_empty())
         );
+    }
+
+    #[test]
+    fn jellyfin_history_is_durable_and_deduplicates_reconnected_sessions() {
+        let mut history = store();
+        let heard = |session: &str| {
+            let mut track = local(1);
+            track.media_locator = Some(MediaLocator::Jellyfin { account_id: Some("a".repeat(64)), connection_id: session.into(), song_id: "0123456789abcdef".repeat(2) });
+            track
+        };
+        assert!(history.observe("play", Some(heard("OLD_SESSION")), 1));
+        assert!(!history.observe("play", Some(heard("NEW_SESSION")), 2));
+        assert!(!std::fs::read_to_string(&history.path).unwrap().contains("SESSION"));
+        assert_eq!(HistoryStore::new(history.path.clone()).list().unwrap().entries.len(), 1);
     }
 
     #[test]

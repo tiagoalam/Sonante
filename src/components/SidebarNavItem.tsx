@@ -8,6 +8,8 @@ interface SidebarNavItemProps {
   active?: boolean;
   // Source readiness is not the same as whether this navigation action is disabled.
   sourceEnabled?: boolean;
+  /** Said by screen readers and shown on hover while the source is off. */
+  disabledNote?: string;
   disabled?: boolean;
   onClick: () => void;
   trailing?: React.ReactNode;
@@ -20,6 +22,7 @@ export const SidebarNavItem: React.FC<SidebarNavItemProps> = ({
   label,
   active = false,
   sourceEnabled = true,
+  disabledNote,
   disabled = false,
   onClick,
   trailing,
@@ -32,7 +35,7 @@ export const SidebarNavItem: React.FC<SidebarNavItemProps> = ({
     aria-disabled={disabled || undefined}
     onClick={() => traceInteractionAction(diagnosticAction, onClick)}
     aria-current={active ? "page" : undefined}
-    title={title}
+    title={title ?? (sourceEnabled ? undefined : disabledNote)}
     className={`group relative flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] ${
       disabled
         ? "cursor-not-allowed opacity-55 disabled:hover:bg-transparent"
@@ -52,6 +55,7 @@ export const SidebarNavItem: React.FC<SidebarNavItemProps> = ({
       className={`shrink-0 transition-colors ${active && sourceEnabled ? "text-[color:var(--theme-fg-accent,#E5A00D)]" : sourceEnabled ? "text-[color:var(--theme-fg-primary,#ffffff)]" : "text-[color:var(--theme-fg-muted,#8b8b8b)]"}`}
     />
     <span className="min-w-0 flex-1 truncate">{label}</span>
+    {!sourceEnabled && disabledNote && <span className="sr-only">{disabledNote}</span>}
     {trailing && <span className="shrink-0">{trailing}</span>}
   </button>
 );

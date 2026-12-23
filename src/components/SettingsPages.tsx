@@ -3,7 +3,7 @@ import { Languages, Network, Palette, Radio, Server } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import "./settings.css";
 
-export type SettingsPage = "interface" | "appearance" | "audio" | "sources" | "network" | "local" | "plex" | "navidrome";
+export type SettingsPage = "interface" | "appearance" | "audio" | "sources" | "network" | "local" | "plex" | "navidrome" | "jellyfin";
 
 interface SettingsPagesProps {
   interfacePage: React.ReactNode;
@@ -22,7 +22,7 @@ export function SettingsPages({
   readOnly = false, disabledPages = [],
 }: SettingsPagesProps) {
   const { t } = useTranslation();
-  const requestedPage = (["local", "plex", "navidrome"].includes(initialPage) ? "sources" : initialPage) as SettingsPage;
+  const requestedPage = (["local", "plex", "navidrome", "jellyfin"].includes(initialPage) ? "sources" : initialPage) as SettingsPage;
   const firstEnabledPage = (["interface", "appearance", "audio", "sources", "network"] as SettingsPage[])
     .find(page => !disabledPages.includes(page)) ?? "interface";
   // Consume the destination once on mount; polling must not override user navigation.

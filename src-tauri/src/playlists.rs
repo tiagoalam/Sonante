@@ -83,29 +83,23 @@ impl PlaylistStore {
         self.load()
     }
 
-    pub(crate) fn portable_snapshot(&self) -> Result<Vec<u8>, String> {
+    /// The playlists for the portable backup and how many items could not go in.
+    pub(crate) fn portable_snapshot(&self) -> Result<(Vec<u8>, u64), String> {
         let mut playlists=self.load()?;
+        let mut omitted=0;
+        playlists.retain(|playlist|{
+            let keep=!crate::portable_backup::is_sensitive(&(&playlist.id,&playlist.name));
+            if !keep {omitted+=playlist.items.len().max(1) as u64;}
+            keep
+        });
         for playlist in &mut playlists {
-            for item in &mut playlist.items {
-                match &mut item.media_locator {
-                    MediaLocator::Local{uri} => {
-                        if crate::plex::contains_plex_token(uri) || uri.starts_with("http://") || uri.starts_with("https://") || uri.contains(['?', '#', '\0', '\r', '\n']) { return Err("BACKUP_SENSITIVE_DATA".into()); }
-                    }
-                    MediaLocator::Plex{server_id,part_key,rating_key,file_path} => {
-                        *file_path=None;
-                        if server_id.is_empty() || server_id.len()>256 || part_key.len()>4096 || part_key.contains(['?', '#', '\0', '\r', '\n']) || crate::plex::contains_plex_token(part_key) || rating_key.as_ref().is_some_and(|key|key.len()>32||!key.bytes().all(|c|c.is_ascii_digit())) { return Err("BACKUP_SENSITIVE_DATA".into()); }
-                    }
-                    MediaLocator::Navidrome{connection_id,song_id,account_id} => {
-                        if connection_id.is_empty() || song_id.is_empty() || connection_id.len()>256 || song_id.len()>256 || account_id.as_ref().is_some_and(|v|v.len()>256||crate::plex::contains_plex_token(v)) { return Err("BACKUP_SENSITIVE_DATA".into()); }
-                    }
-                    MediaLocator::Radio{station_id} | MediaLocator::Upnp{session_id:station_id} => {
-                        if station_id.is_empty() || station_id.len()>512 || crate::plex::contains_plex_token(station_id) || station_id.contains(['?', '#', '\0', '\r', '\n']) { return Err("BACKUP_SENSITIVE_DATA".into()); }
-                    }
-                }
-                if [item.metadata.title.as_str(),item.metadata.artist.as_str(),item.metadata.album.as_str()].iter().any(|v|crate::plex::contains_plex_token(v)) { return Err("BACKUP_SENSITIVE_DATA".into()); }
-            }
+            playlist.items.retain_mut(|item|{
+                let keep=portable_item(item);
+                if !keep {omitted+=1;}
+                keep
+            });
         }
-        serde_json::to_vec(&PlaylistFile{version:PLAYLISTS_SCHEMA_VERSION,playlists}).map_err(|_| "PLAYLISTS_UNAVAILABLE".into())
+        serde_json::to_vec(&PlaylistFile{version:PLAYLISTS_SCHEMA_VERSION,playlists}).map(|bytes|(bytes,omitted)).map_err(|_| "PLAYLISTS_UNAVAILABLE".into())
     }
 
     pub(crate) fn validate_portable(bytes:&[u8])->Result<(),String>{
@@ -343,6 +337,8 @@ fn prepare_new_items(items: Vec<NewPlaylistItem>) -> Result<Vec<PlaylistItem>, S
         .into_iter()
         .map(|mut item| {
             if matches!(item.media_locator, MediaLocator::Navidrome { .. }) { item.media_locator = crate::navidrome::storage_locator(&item.media_locator).ok_or("NAVIDROME_INVALID")?; }
+            #[cfg(target_os = "linux")]
+            if matches!(item.media_locator, MediaLocator::Jellyfin { .. }) { item.media_locator = crate::jellyfin::storage_locator(&item.media_locator).ok_or("JELLYFIN_INVALID")?; }
             validate_new_item(&item)?;
             Ok(PlaylistItem {
                 id: generate_item_id(timestamp),
@@ -373,6 +369,25 @@ fn validate_new_item(item: &NewPlaylistItem) -> Result<(), String> {
 fn touch(playlist: &mut Playlist) -> Result<(), String> {
     playlist.updated_at = now_millis()?.max(playlist.updated_at.saturating_add(1));
     Ok(())
+}
+
+/// Leaves only what identifies the track; `false` when the item cannot go into a backup.
+fn portable_item(item: &mut PlaylistItem) -> bool {
+    let safe = match &mut item.media_locator {
+        // `?` and `#` are ordinary characters in a file name.
+        MediaLocator::Local { uri } => !uri.contains("://") || uri.starts_with("sqlite-track://") || uri.starts_with("sqlite-cue://") || crate::portable_backup::is_unresolved_local_reference(uri),
+        MediaLocator::Plex { server_id, part_key, rating_key, file_path } => {
+            *file_path = None;
+            server_id.len() <= 256 && part_key.len() <= 4096 && !part_key.contains(['?', '#'])
+                && rating_key.as_ref().is_none_or(|key| key.len() <= 32 && key.bytes().all(|c| c.is_ascii_digit()))
+        }
+        // The account and the track are all that a playlist keeps of a server.
+        locator @ MediaLocator::Navidrome { .. } => crate::navidrome::storage_locator(locator).is_some_and(|stored| { *locator = stored; true }),
+        #[cfg(target_os = "linux")]
+        locator @ MediaLocator::Jellyfin { .. } => crate::jellyfin::storage_locator(locator).is_some_and(|stored| { *locator = stored; true }),
+        MediaLocator::Radio { .. } | MediaLocator::Upnp { .. } => false,
+    };
+    safe && !crate::portable_backup::is_sensitive(item)
 }
 
 fn validate_loaded_playlists(playlists: &[Playlist]) -> Result<(), String> {
@@ -438,6 +453,8 @@ fn validate_media_locator(locator: &MediaLocator) -> Result<(), String> {
     let valid = match locator {
         MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } => false,
         MediaLocator::Navidrome { .. } => crate::navidrome::storage_locator(locator).is_some(),
+        #[cfg(target_os = "linux")]
+        MediaLocator::Jellyfin { .. } => crate::jellyfin::storage_locator(locator).is_some(),
         MediaLocator::Local { uri } => {
             !uri.trim().is_empty()
                 && !uri.contains(['\0', '\r', '\n'])
@@ -836,5 +853,15 @@ mod tests {
         assert!(store.add_items(&playlist.id,vec![invalid]).is_err());assert_eq!(store.get(&playlist.id).unwrap().items.len(),1);
         fs::remove_dir_all(directory).unwrap();
     }
-
+    #[test]
+    fn jellyfin_playlist_items_store_only_the_account_and_the_track_and_can_be_backed_up() {
+        let (directory,store)=test_store("jellyfin-durable");let song="0123456789abcdef".repeat(2);
+        let make=|account_id:Option<String>|{let mut item=local_item("local.flac","Track");item.media_locator=MediaLocator::Jellyfin{connection_id:"TEMPORARY_SESSION".into(),account_id,song_id:song.clone()};item};
+        let playlist=store.create_with_items("Jellyfin",vec![make(Some("a".repeat(64)))]).unwrap();
+        assert!(!fs::read_to_string(directory.join(PLAYLISTS_FILE_NAME)).unwrap().contains("TEMPORARY_SESSION"));
+        assert!(matches!(&store.get(&playlist.id).unwrap().items[0].media_locator,MediaLocator::Jellyfin{connection_id,..} if connection_id.is_empty()));
+        assert!(store.add_items(&playlist.id,vec![make(None)]).is_err());assert_eq!(store.get(&playlist.id).unwrap().items.len(),1);
+        let (saved,omitted)=store.portable_snapshot().unwrap();assert_eq!(omitted,0);assert!(String::from_utf8(saved).unwrap().contains("jellyfin"));
+        fs::remove_dir_all(directory).unwrap();
+    }
 }

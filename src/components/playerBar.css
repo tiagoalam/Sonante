@@ -120,3 +120,7 @@
   .player-compact-grid > [data-player-area="state-volume"] { justify-content: flex-start; }
   .player-compact-grid [data-player-area="signal"] { flex-basis: 180px; }
 }
+/* The bit-perfect badge takes its own column instead of a second row. */
+.player-compact-grid [data-signal-summary]:has([data-bitperfect]) {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+}

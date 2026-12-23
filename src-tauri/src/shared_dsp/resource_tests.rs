@@ -74,6 +74,9 @@ pub(super) fn session_fixture() -> (tempfile::TempDir, Session) {
         sink: node,
         env: Environment::default(),
         preset: crate::equalizer::flat_preset(),
+        level: level::Watch::new(Instant::now()),
+        trial: None,
+        sounding_since: Instant::now(),
     };
     setup.armed = false;
     (parent, session)

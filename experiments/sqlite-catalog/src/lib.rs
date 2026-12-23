@@ -483,7 +483,9 @@ impl Db {
             if existing_version > 0 && existing_version < CURRENT_SCHEMA_VERSION {
                 // Mandatory: no migration runs without a verified copy of the
                 // catalog taken first. If the copy cannot be made, nothing changes.
-                backup_before_migration(&connection, path, existing_version)?;
+                if reusable_backup(path, existing_version).is_none() {
+                    backup_before_migration(&connection, path, existing_version)?;
+                }
             }
         }
         ensure_schema(&mut connection)?;
@@ -632,6 +634,42 @@ fn available_space(directory: &Path) -> Result<u64> {
         let _ = directory;
         Ok(u64::MAX)
     }
+}
+
+/// A verified backup of this version taken after the catalog last changed, so an
+/// opening that keeps failing does not add one copy per attempt. Nothing is
+/// removed; on any doubt a new backup is taken.
+#[cfg(unix)]
+fn reusable_backup(path: &Path, version: i64) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    // The change time cannot be set back, unlike the modification time that a
+    // restored copy may carry over.
+    let changed = |file: &Path| std::fs::metadata(file).ok().map(|meta| (meta.ctime(), meta.ctime_nsec()));
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
+    let mut last_change = changed(path)?;
+    if std::fs::metadata(&wal).is_ok_and(|meta| meta.len() > 0) {
+        last_change = last_change.max(changed(&wal)?);
+    }
+    let prefix = format!("{}.pre-migration-v{version}-", path.file_name()?.to_str()?);
+    let directory = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let newest = std::fs::read_dir(directory).ok()?.filter_map(|entry| {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let stamp = name.to_str()?.strip_prefix(&prefix)?.strip_suffix(".bak")?.parse::<u128>().ok()?;
+        entry.file_type().ok()?.is_file().then(|| (stamp, entry.path()))
+    }).max_by_key(|(stamp, _)| *stamp)?.1;
+    let meta = std::fs::metadata(&newest).ok()?;
+    if (meta.mtime(), meta.mtime_nsec()) <= last_change { return None; }
+    let copy = Connection::open_with_flags(&newest, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let check: String = copy.query_row("PRAGMA integrity_check", [], |row| row.get(0)).ok()?;
+    (check == "ok" && schema_version(&copy).ok()? == version).then_some(newest)
+}
+
+#[cfg(not(unix))]
+fn reusable_backup(_path: &Path, _version: i64) -> Option<PathBuf> {
+    None
 }
 
 fn backup_before_migration_with_space(
@@ -13121,6 +13159,34 @@ mod tests {
         assert_eq!(user_table_snapshot(&f.db()), before_rows);
         drop(Catalog::open(f.db()).unwrap());
         assert_eq!(schema_version(&Connection::open(f.db()).unwrap()).unwrap(), CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_opening_that_keeps_failing_reuses_the_backup_until_the_catalog_changes() {
+        let f = Fixture::new();
+        v14_fixture_with_data(&f);
+        // An object that a later step refuses: every opening fails after the backup.
+        Connection::open(f.db()).unwrap()
+            .execute_batch("CREATE TABLE cue_tracks_blocker(x); CREATE VIEW sacd_blocker AS SELECT 1; PRAGMA foreign_keys=OFF; DROP TABLE tracks;").unwrap();
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+        pause();
+        assert!(Catalog::open(f.db()).is_err());
+        let first = backups_of(&f, SCHEMA_V14_VERSION);
+        assert_eq!(first.len(), 1);
+        for _ in 0..3 { pause(); assert!(Catalog::open(f.db()).is_err()); }
+        assert_eq!(backups_of(&f, SCHEMA_V14_VERSION), first, "nothing added, nothing removed");
+        pause();
+        Connection::open(f.db()).unwrap().execute_batch("CREATE TABLE later(x); INSERT INTO later VALUES(1);").unwrap();
+        pause();
+        assert!(Catalog::open(f.db()).is_err());
+        assert_eq!(backups_of(&f, SCHEMA_V14_VERSION).len(), 2, "a changed catalog is backed up again");
+        // A damaged copy is not relied on.
+        let newest = backups_of(&f, SCHEMA_V14_VERSION).pop().unwrap();
+        pause();
+        fs::write(&newest, b"damaged").unwrap();
+        assert!(Catalog::open(f.db()).is_err());
+        assert_eq!(backups_of(&f, SCHEMA_V14_VERSION).len(), 3);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 import { LocalDiagnostics } from "./LocalDiagnostics";
 import { SourceCards } from "./SourceCards";
 import { NavidromeConnectionSetting } from "./NavidromeConnectionSetting";
+import { RemoteSource } from "./source/RemoteSource";
 import { sourceEnabled } from "../utils/musicSources";
 import { logError } from "../utils/frontendDiagnostics";
 import React, { useState, useEffect, useRef, useId } from "react";
@@ -69,13 +70,15 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
   const [usePlex, setUsePlex] = useState<boolean>(onCancel ? sourceEnabled(initialConfig, "plex") : false);
   const [useNavidrome, setUseNavidrome] = useState(onCancel ? sourceEnabled(initialConfig, "navidrome") : false);
   const [navidromeReady, setNavidromeReady] = useState(false);
+  const [useJellyfin, setUseJellyfin] = useState(onCancel ? sourceEnabled(initialConfig, "jellyfin") : false);
+  const [jellyfinReady, setJellyfinReady] = useState(false);
   const [connectionBusy, setConnectionBusy] = useState(false);
   const [isFinishing, setIsFinishing] = useState<boolean>(false);
   const [isPickingFolder, setIsPickingFolder] = useState(false);
   const sqliteFolderTokensRef = useRef(new Map<string, string>());
   const pickingFolderRef = useRef(false);
   const finishingRef = useRef(false);
-  const [completionError, setCompletionError] = useState<WizardSaveErrorKey | "wizard.plexNotReady" | "wizard.navidromeNotReady" | "wizard.folderError" | null>(null);
+  const [completionError, setCompletionError] = useState<WizardSaveErrorKey | "wizard.plexNotReady" | "wizard.navidromeNotReady" | "wizard.jellyfinNotReady" | "wizard.folderError" | null>(null);
   const preparationBlockedRef = useRef(false);
   const [availability, setAvailability] = useState<AvailabilityQueryState>({ checking: false, results: [], failed: false });
   const availabilityQueryRef = useRef<ReturnType<typeof createDeviceAvailabilityQuery> | null>(null);
@@ -285,6 +288,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
       case "sqliteLibrary.errors.catalogNewer": return t("sqliteLibrary.errors.catalogNewer");
       case "wizard.plexNotReady": return t("wizard.plexNotReady");
       case "wizard.navidromeNotReady": return t("wizard.navidromeNotReady");
+      case "wizard.jellyfinNotReady": return t("wizard.jellyfinNotReady");
       case "wizard.folderError": return t("wizard.folderError");
       default: {
         const unsupported: never = error;
@@ -300,6 +304,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
       return;
     }
     if (useNavidrome && !navidromeReady) { setCompletionError("wizard.navidromeNotReady"); return; }
+    if (useJellyfin && !jellyfinReady) { setCompletionError("wizard.jellyfinNotReady"); return; }
     finishingRef.current = true;
     availabilityQueryRef.current?.invalidate();
     setCompletionError(null);
@@ -309,8 +314,8 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
         ...config,
         first_run: false,
         interface_mode: selectedInterfaceMode,
-        sources: !initialConfig.first_run && useLocal === sourceEnabled(initialConfig, 'local') && usePlex === sourceEnabled(initialConfig, 'plex') && useNavidrome === sourceEnabled(initialConfig, 'navidrome')
-          ? initialConfig.sources : { local: useLocal, plex: usePlex, navidrome: useNavidrome },
+        sources: !initialConfig.first_run && useLocal === sourceEnabled(initialConfig, 'local') && usePlex === sourceEnabled(initialConfig, 'plex') && useNavidrome === sourceEnabled(initialConfig, 'navidrome') && useJellyfin === sourceEnabled(initialConfig, 'jellyfin')
+          ? initialConfig.sources : { local: useLocal, plex: usePlex, navidrome: useNavidrome, ...(useJellyfin ? { jellyfin: true } : {}) },
       };
       const selectedFolderTokens = isSqliteCatalogEnabled() && initialConfig.first_run && useLocal
         ? finalConfig.local_folders.map(folder => {
@@ -341,7 +346,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
     }
   };
 
-  const pages = [...OPENING_PAGES, ...(useLocal ? ["local"] : []), ...(usePlex ? ["plex"] : []), ...(useNavidrome ? ["navidrome"] : []), "review"];
+  const pages = [...OPENING_PAGES, ...(useLocal ? ["local"] : []), ...(usePlex ? ["plex"] : []), ...(useNavidrome ? ["navidrome"] : []), ...(useJellyfin ? ["jellyfin"] : []), "review"];
   const totalSteps = pages.length;
   const currentPage = pages[step - 1];
   const localFolderRequired = currentPage === "local" && config.local_folders.length === 0;
@@ -351,7 +356,8 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
   const nextStep = () => {
     if (pickingFolderRef.current || localFolderRequired || connectionBusy || isFinishing || currentPage === "audio" && pendingDirect) return;
     if (currentPage === "navidrome" && !navidromeReady) { setCompletionError("wizard.navidromeNotReady"); return; }
-    if (currentPage === "sources" && !useLocal && !usePlex && !useNavidrome) {
+    if (currentPage === "jellyfin" && !jellyfinReady) { setCompletionError("wizard.jellyfinNotReady"); return; }
+    if (currentPage === "sources" && !useLocal && !usePlex && !useNavidrome && !useJellyfin) {
       alert(t("wizard.sourceRequired"));
       return;
     }
@@ -584,13 +590,14 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
                 <p className="text-xs text-[color:var(--theme-fg-secondary,#999999)]">{t("wizard.step2Desc")}</p>
               </div>
 
-              <SourceCards value={{local:useLocal,plex:usePlex,navidrome:useNavidrome}} disabled={isFinishing}
+              <SourceCards value={{local:useLocal,plex:usePlex,navidrome:useNavidrome,jellyfin:useJellyfin}} disabled={isFinishing}
                 onChange={(source, enabled) => {
                   if (source === "local") handleLocalToggle(enabled);
                   else if (source === "plex") {
                     if (!enabled) cancelPlexAuth();
                     setUsePlex(enabled);
-                  } else setUseNavidrome(enabled);
+                  } else if (source === "jellyfin") setUseJellyfin(enabled);
+                  else setUseNavidrome(enabled);
                 }} />
             </div>
           )}
@@ -707,6 +714,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
 
           {/* ETAPA FINAL: REVISÃO & CONCLUSÃO */}
           {currentPage === "navidrome" && <div className="space-y-4"><h2 ref={headingRef} tabIndex={-1} className="text-xl font-bold">{t("navidrome.title")}</h2><p className="text-xs text-[color:var(--theme-fg-muted,#999)]">{t("wizard.navidromeDesc")}</p><NavidromeConnectionSetting onBusyChange={setConnectionBusy} onConfiguredChange={setNavidromeReady} /></div>}
+          {currentPage === "jellyfin" && <div className="space-y-4"><h2 ref={headingRef} tabIndex={-1} className="text-xl font-bold">{t("jellyfin.title")}</h2><p className="text-xs text-[color:var(--theme-fg-muted,#999)]">{t("wizard.jellyfinDesc")}</p><RemoteSource kind="jellyfin"><NavidromeConnectionSetting onBusyChange={setConnectionBusy} onConfiguredChange={setJellyfinReady} /></RemoteSource></div>}
           {currentPage === "review" && (
             <div className="space-y-5 animate-in fade-in duration-150">
               <div className="space-y-1.5">
@@ -744,6 +752,10 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
                   <span className="text-[color:var(--theme-fg-muted,#888888)]">{t('navidrome.title')}:</span>
                   <span>{t(useNavidrome && navidromeReady ? 'sources.connectionSaved' : 'wizard.disabled')}</span>
                 </div>
+                {useJellyfin && <div className="flex justify-between gap-3 py-1">
+                  <span className="text-[color:var(--theme-fg-muted,#888888)]">{t('jellyfin.title')}:</span>
+                  <span>{t(jellyfinReady ? 'sources.connectionSaved' : 'wizard.disabled')}</span>
+                </div>}
               </div>
             </div>
           )}
@@ -773,7 +785,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
             <button
               type="button"
               onClick={nextStep}
-              disabled={isFinishing || connectionBusy || isPickingFolder || localFolderRequired || (currentPage === "audio" && pendingDirect) || (currentPage === "plex" && !plexReady) || (currentPage === "navidrome" && !navidromeReady)}
+              disabled={isFinishing || connectionBusy || isPickingFolder || localFolderRequired || (currentPage === "audio" && pendingDirect) || (currentPage === "plex" && !plexReady) || (currentPage === "navidrome" && !navidromeReady) || (currentPage === "jellyfin" && !jellyfinReady)}
               className="flex items-center space-x-2 px-6 py-2.5 rounded-xl bg-[#E5A00D] hover:bg-[#F5B01D] text-black font-bold text-xs shadow-md transition-transform active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <span>{t("wizard.next")}</span>
@@ -783,7 +795,7 @@ export const WelcomeWizard: React.FC<Props> = ({ initialConfig, devices, onFinis
             <button
               type="button"
               onClick={handleComplete}
-              disabled={isFinishing || connectionBusy || completionError === "wizard.preparationIncomplete" || availability.checking || (plexRequired && !plexReady) || (useNavidrome && !navidromeReady)}
+              disabled={isFinishing || connectionBusy || completionError === "wizard.preparationIncomplete" || availability.checking || (plexRequired && !plexReady) || (useNavidrome && !navidromeReady) || (useJellyfin && !jellyfinReady)}
               className="flex items-center space-x-2 px-6 py-2.5 rounded-xl bg-[#E5A00D] hover:bg-[#F5B01D] text-black font-bold text-xs shadow-md transition-transform active:scale-95 cursor-pointer disabled:opacity-50"
             >
               <Check size={16} />

@@ -217,7 +217,7 @@ export function EqualizerToggle({ shared, available = null, runtime, audioRoute,
         onCancel={event => { event.preventDefault(); if (!pending) setBypassConfirm(null); }}
         className="m-auto max-w-md rounded-xl border border-[color:var(--theme-border-soft,#333333)] bg-[var(--theme-surface-panel,#1b1c1f)] p-5 text-[color:var(--theme-fg-primary,#ffffff)] shadow-xl backdrop:bg-black/65">
         <h2 id="settings-eq-bypass-title" className="font-semibold">{t("equalizer.bypassConfirmTitle")}</h2>
-        <p className="mt-3 text-sm leading-relaxed text-[color:var(--theme-fg-secondary,#AAAAAA)]">{t("equalizer.bypassConfirmHelp", { db: Math.abs(protection(bypassConfirm)?.effective_preamp_db ?? 0).toFixed(1) })}</p>
+        <p className="mt-3 text-sm leading-relaxed text-[color:var(--theme-fg-secondary,#AAAAAA)]">{t("equalizer.bypassConfirmHelp", { db: Math.abs((current?.protection ?? protection(bypassConfirm))?.effective_preamp_db ?? 0).toFixed(1) })}</p>
         <div className="mt-5 flex justify-end gap-2">
           <button type="button" disabled={pending} onClick={() => setBypassConfirm(null)} className="rounded-lg border border-[color:var(--theme-border-soft,#444444)] px-3 py-2 text-xs">{t("equalizer.cancel")}</button>
           <button type="button" disabled={pending} onClick={() => void apply(false, bypassConfirm)} className="rounded-lg bg-[#E5A00D] px-3 py-2 text-xs text-black disabled:opacity-40">{t("equalizer.confirmBypass")}</button>

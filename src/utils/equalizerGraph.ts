@@ -13,7 +13,9 @@ export function equalizerGraphTicks(range: number): number[] {
   const limit = Number.isFinite(range)
     ? Math.max(EQ_GRAPH_MIN_RANGE_DB, Math.min(EQ_GRAPH_MAX_RANGE_DB, range))
     : EQ_GRAPH_MIN_RANGE_DB;
-  return Array.from({ length: 7 }, (_, index) => Number((-limit + index * limit / 3).toFixed(1)));
+  // Whole numbers on every step of the scale: thirds of it, or halves when it does not divide by three.
+  const parts = limit % 3 === 0 ? 3 : 2;
+  return Array.from({ length: parts * 2 + 1 }, (_, index) => Number((-limit + index * limit / parts).toFixed(1)));
 }
 
 export function equalizerGraphFrequencyLabels(plotWidth: number): number[] {

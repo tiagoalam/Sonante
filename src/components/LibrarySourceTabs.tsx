@@ -1,13 +1,13 @@
 import { Folder, Server } from "lucide-react";
 
 export type LibrarySource = "local" | "plex";
-type SupportedLibrarySource = LibrarySource | "navidrome";
+type SupportedLibrarySource = LibrarySource | "navidrome" | "jellyfin";
 interface Props<S extends SupportedLibrarySource> {
   source: S;
   onChange: (source: S) => void;
   idPrefix: string;
   label: string;
-  labels: Record<LibrarySource, string> & Partial<Record<"navidrome", string>>;
+  labels: Record<LibrarySource, string> & Partial<Record<"navidrome" | "jellyfin", string>>;
   sources?: readonly S[];
   compact?: boolean;
 }
@@ -18,8 +18,8 @@ export const LibrarySourceTabs = <S extends SupportedLibrarySource,>({ source, o
   return <div className={compact ? "shrink-0" : "shrink-0 border-b border-[color:var(--theme-border-soft,#262626)] px-6 py-4 sm:px-8"}>
     <div data-source-navigation role={compact ? "group" : "tablist"} aria-label={label}
       className={compact
-        ? `grid w-fit ${sources.length === 3 ? "grid-cols-3" : sources.length === 1 ? "grid-cols-1" : "grid-cols-2"} gap-1 rounded-lg bg-[var(--theme-surface-panel,#181818)] p-1`
-        : `grid w-full ${sources.length === 3 ? "max-w-2xl grid-cols-3" : sources.length === 1 ? "max-w-sm grid-cols-1" : "max-w-lg grid-cols-2"} gap-2 rounded-xl border border-[color:var(--theme-border-soft,#333333)] bg-[var(--theme-surface-panel,#181818)] p-1.5`}>
+        ? `grid w-fit ${sources.length === 4 ? "grid-cols-4" : sources.length === 3 ? "grid-cols-3" : sources.length === 1 ? "grid-cols-1" : "grid-cols-2"} gap-1 rounded-lg bg-[var(--theme-surface-panel,#181818)] p-1`
+        : `grid w-full ${sources.length === 4 ? "max-w-3xl grid-cols-4" : sources.length === 3 ? "max-w-2xl grid-cols-3" : sources.length === 1 ? "max-w-sm grid-cols-1" : "max-w-lg grid-cols-2"} gap-2 rounded-xl border border-[color:var(--theme-border-soft,#333333)] bg-[var(--theme-surface-panel,#181818)] p-1.5`}>
     {sources.map((item, index) => {
       const Icon = item === "local" ? Folder : Server;
       return <button key={item} id={`${idPrefix}-${item}`} type="button" role={compact ? undefined : "tab"}

@@ -1,3 +1,4 @@
+import { remoteSource } from "./support/remoteSource.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
@@ -36,7 +37,7 @@ function compile(artwork, IntersectionObserver = class {}) {
   const exports = {};
   const dependencies = {
     react: { __esModule: true, ...hooks, default: hooks }, "react/jsx-runtime": jsx, "lucide-react": icons,
-    "./PlexImage": { PlexImage: function PlexImage() {} }, "./NavidromeArtwork": { Artwork: function NavArtwork() {} },
+    "./source/RemoteSource": remoteSource(), "./PlexImage": { PlexImage: function PlexImage() {} }, "./NavidromeArtwork": { Artwork: function NavArtwork() {} },
     "../utils/localArtworkSession": artwork,
     "../utils/frontendDiagnostics": { logError: (...args) => artwork.errors.push(args) },
   };
@@ -102,7 +103,8 @@ test("album search artwork routes each source through its existing identity-awar
 
   const nav = SearchAlbumArtwork({ ...shared, row: { source: "navidrome", kind: "album", key: "navidrome:account:album:4",
     album: { id: "4", title: "Fixture", artist: "Nav", cover_id: "cover-4" }, connection: { connection_id: "connection-2", account_id: "account" } } });
-  const navNode = nav.props.children;
+  assert.deepEqual([nav.props.children.type.name, nav.props.children.props.kind], ["RemoteSource", "navidrome"]);
+  const navNode = nav.props.children.props.children;
   assert.equal(navNode.type.name, "NavArtwork");
   assert.deepEqual([navNode.props.connection, navNode.props.id], ["connection-2", "cover-4"]);
 

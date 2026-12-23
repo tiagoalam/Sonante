@@ -32,6 +32,11 @@ export interface NavidromeSong {
     disc: number;
     track: number;
 }
+/** Declared by the server; null is what it did not say. */
+export interface NavidromeSongFile {
+    container: string | null; content_type: string | null; sample_rate: number | null; bit_depth: number | null;
+    channels: number | null; bitrate_kbps: number | null; size: number | null; duration: number | null;
+}
 export interface NavidromeDetail {
     album: NavidromeAlbum;
     songs: NavidromeSong[];
@@ -46,9 +51,13 @@ export interface NavidromePage {
     more: boolean;
     total?: number | null;
 }
-export type NavidromeSort = 'recent' | 'name';
+/** Subsonic offers the first two; Jellyfin all of them. */
+export type NavidromeSort = 'recent' | 'name' | 'artist' | 'year';
 
 export interface NavidromeArtist {id:string;name:string;album_count:number|null}
+/** Narrows the album list; the server decides the order inside it. */
+export type NavidromeAlbumFilter = {genre:string}|{years:{from:number;to:number}};
+export interface NavidromeGenre {name:string;album_count:number|null}
 export interface NavidromeSearchSong extends NavidromeSong {album_id:string|null}
 export interface NavidromeSearchResults {connection_id:string;account_id:string;artists:NavidromeArtist[];albums:NavidromeAlbum[];songs:NavidromeSearchSong[]}
 export interface NavidromeArtistDetail {artist:NavidromeArtist;albums:NavidromeAlbum[]}

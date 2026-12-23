@@ -35,6 +35,7 @@ export interface LocalAlbum {
   area_slot?: "stereo" | "multichannel";
   channel_count?: number;
   playback_available?: boolean;
+  formats?: { format: string; sample_rate?: number }[];
 }
 
 export interface LocalAlbumDisc {

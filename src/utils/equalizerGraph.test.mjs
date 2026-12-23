@@ -54,9 +54,10 @@ test("adaptive dB ranges fit ordinary curves and remain within readable bounds",
 });
 
 test("graph labels use clean dB increments and reduce frequency text on narrow plots", () => {
-  assert.deepEqual(equalizerGraphTicks(4), [-4, -2.7, -1.3, 0, 1.3, 2.7, 4]);
+  assert.deepEqual(equalizerGraphTicks(4), [-4, -2, 0, 2, 4]);
   assert.deepEqual(equalizerGraphTicks(9), [-9, -6, -3, 0, 3, 6, 9]);
-  assert.deepEqual(equalizerGraphTicks(Number.NaN), [-4, -2.7, -1.3, 0, 1.3, 2.7, 4]);
+  for (let db = 0; db <= 600; db += 0.7) for (const tick of equalizerGraphTicks(equalizerGraphRange([[db]]))) assert.ok(Number.isInteger(tick), `${db}: ${tick}`);
+  assert.deepEqual(equalizerGraphTicks(Number.NaN), [-4, -2, 0, 2, 4]);
   assert.deepEqual(equalizerGraphFrequencyLabels(224), [20, 100, 500, 2_000, 5_000, 20_000]);
   assert.equal(equalizerGraphFrequencyLabels(504).length, 10, "wide plots keep each log-frequency label");
 });

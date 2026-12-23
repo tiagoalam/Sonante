@@ -3,6 +3,7 @@ import { Disc3 } from "lucide-react";
 import type { SearchRow } from "../utils/unifiedSearch";
 import { PlexImage } from "./PlexImage";
 import { Artwork as NavidromeArtwork } from "./NavidromeArtwork";
+import { RemoteSource } from "./source/RemoteSource";
 import { localArtworkResolver, localAlbumThumbnails } from "../utils/localArtworkSession";
 import { logError } from "../utils/frontendDiagnostics";
 
@@ -94,7 +95,7 @@ export function SearchAlbumArtwork({ row, active, localReady, sqliteBacked, onli
   const connection = row.connection.connection_id;
   return <span className={frame}>
     {connection && row.album.cover_id
-      ? <NavidromeArtwork connection={connection} id={row.album.cover_id} />
+      ? <RemoteSource kind={row.source}><NavidromeArtwork connection={connection} id={row.album.cover_id} /></RemoteSource>
       : <Placeholder />}
   </span>;
 }

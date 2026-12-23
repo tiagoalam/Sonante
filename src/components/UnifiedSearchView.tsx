@@ -1,4 +1,5 @@
-import {navidromeService} from "../services/navidrome";
+import {remoteLibraries,type RemoteKind} from "../services/navidrome";
+import {logRemoteError,RemoteSource} from "./source/RemoteSource";
 import {navidromeQueueTrack} from "../utils/navidromeTracks";
 import {NavidromeView} from "./NavidromeView";
 import {NavidromeArtistView} from "./NavidromeArtistView";
@@ -31,6 +32,8 @@ interface Props {
   config: AppConfig;
   navidromeConfigured?:boolean;
   navidromeRevision?:number;
+  jellyfinConfigured?:boolean;
+  jellyfinRevision?:number;
   plexIdentity: object;
   status: PlaybackStatus;
   isPlaybackAvailable: boolean;
@@ -44,7 +47,30 @@ interface Props {
 }
 type DetailRow = Exclude<SearchRow, { kind: "track" }>;
 
-export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured=false, navidromeRevision=0, plexIdentity, status, isPlaybackAvailable, catalogRefreshRevision, active, onFavoritesChanged, sqliteBacked = false, sqliteIndexing = false, sqliteSources = [], sqliteTagEditorEarlyAccessEnabled = false }) => {
+/** One request at a time to one Subsonic or Jellyfin server. */
+function useRemoteSearch(kind:RemoteKind,configured:boolean,revision:number,scope:SearchSource,query:string|null,active:boolean,retry:number){
+  const identity=useMemo(()=>({}),[configured,revision]);
+  const lane=useMemo(()=>new SearchLane<SearchPreview>(error=>logRemoteError(kind,"search",error)),[]);
+  const result=useSyncExternalStore(lane.subscribe,lane.getSnapshot);
+  const show=configured&&(scope==="all"||scope===kind);
+  useLayoutEffect(()=>{lane.clear();},[lane,identity,query,scope,retry]);
+  useEffect(()=>{
+    if(!active||!query||!show){lane.cancel();return;}
+    const service=remoteLibraries[kind];
+    const timer=setTimeout(()=>lane.request(query,async current=>{
+      const connection=await service.status();
+      if(!current())throw "SEARCH_CONTEXT_CHANGED";
+      if(!connection.connection_id||!connection.account_id)throw "NAVIDROME_CONTEXT_CHANGED";
+      return navidromeSearchPreview(await service.search(connection.connection_id,query),connection,kind);
+    }),300);
+    return()=>{clearTimeout(timer);lane.cancel();};
+  },[active,query,scope,show,identity,lane,retry]);
+  useEffect(()=>()=>lane.cancel(),[lane]);
+  const loading=show&&(result.phase==="idle"||result.phase==="loading"),failed=show&&result.phase==="error";
+  return {kind,identity,lane,configured,show,loading,failed,value:show?result.value:null};
+}
+
+export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured=false, navidromeRevision=0, jellyfinConfigured=false, jellyfinRevision=0, plexIdentity, status, isPlaybackAvailable, catalogRefreshRevision, active, onFavoritesChanged, sqliteBacked = false, sqliteIndexing = false, sqliteSources = [], sqliteTagEditorEarlyAccessEnabled = false }) => {
   const { t } = useTranslation();
   const [text, setText] = useState("");
   const [source, setSource] = useState<SearchSource>("all");
@@ -55,8 +81,8 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
   const localConfigured = sourceEnabled(config, "local") && (sqliteBacked || config.local_folders.length > 0);
   const plexConfigured = sourceEnabled(config, "plex") && Boolean(config.plex_token.trim());
   const navConfigured=sourceEnabled(config,"navidrome")&&navidromeConfigured;
-  const navIdentity=useMemo(()=>({}),[navConfigured,navidromeRevision]);
-  const scope = source === "navidrome"&&!navConfigured || source === "local" && !localConfigured || source === "plex" && !plexConfigured ? "all" : source;
+  const jellyConfigured=sourceEnabled(config,"jellyfin")&&jellyfinConfigured;
+  const scope = source === "navidrome"&&!navConfigured || source === "jellyfin"&&!jellyConfigured || source === "local" && !localConfigured || source === "plex" && !plexConfigured ? "all" : source;
   const query = searchQuery(text);
   const localReady = sqliteBacked
     ? catalog.loaded && !catalog.loading && !catalog.error
@@ -72,8 +98,9 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
   const localMetadataRef = useRef(localMetadata); localMetadataRef.current = localMetadata;
   const localLane = useMemo(() => new SearchLane<SearchPreview>(error => logError("search.local", error)), []);
   const plexLane = useMemo(() => new SearchLane<SearchPreview>(error => logError("search.plex", error)), []);
-  const navLane=useMemo(()=>new SearchLane<SearchPreview>(error=>logError("search.navidrome",error)),[]);
-  const nav=useSyncExternalStore(navLane.subscribe,navLane.getSnapshot);
+  const nav=useRemoteSearch("navidrome",navConfigured,navidromeRevision,scope,query,active,retry);
+  const jelly=useRemoteSearch("jellyfin",jellyConfigured,jellyfinRevision,scope,query,active,retry);
+  const remotes=[nav,jelly];
   const local = useSyncExternalStore(localLane.subscribe, localLane.getSnapshot);
   const plex = useSyncExternalStore(plexLane.subscribe, plexLane.getSnapshot);
   const input = useRef<HTMLInputElement>(null), scroll = useRef<HTMLDivElement>(null);
@@ -81,13 +108,11 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
   const resultButtons = useRef(new Map<string, HTMLButtonElement>());
   const keyboardHelp = useId();
   const showLocal = localConfigured && (scope === "all" || scope === "local"), showPlex = plexConfigured && (scope === "all" || scope === "plex");
-  const showNav=navConfigured&&(scope==="all"||scope==="navidrome");
-  const identityFor=(row:SearchRow)=>row.source==="local"?localDetailIdentity:row.source==="plex"?plexIdentity:navIdentity;
-  const configuredFor=(row:SearchRow)=>row.source==="local"?localConfigured:row.source==="plex"?plexConfigured:navConfigured;
+  const identityFor=(row:SearchRow)=>row.source==="local"?localDetailIdentity:row.source==="plex"?plexIdentity:(row.source==="jellyfin"?jelly:nav).identity;
+  const configuredFor=(row:SearchRow)=>row.source==="local"?localConfigured:row.source==="plex"?plexConfigured:(row.source==="jellyfin"?jelly:nav).configured;
   const currentDetail = detail && configuredFor(detail.row) && detail.identity === identityFor(detail.row) ? detail.row : null;
 
   useLayoutEffect(() => { localLane.clear(); }, [localLane, localIdentity, query, scope, retry]);
-  useLayoutEffect(()=>{navLane.clear();},[navLane,navIdentity,query,scope,retry]);
   useLayoutEffect(() => { plexLane.clear(); }, [plexLane, plexIdentity, query, scope, retry]);
   useLayoutEffect(() => { if (detail && !currentDetail) setDetail(null); }, [detail, currentDetail]);
   useEffect(() => {
@@ -118,17 +143,7 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
     }), 300);
     return () => { clearTimeout(timer); plexLane.cancel(); };
   }, [active, query, scope, showPlex, plexIdentity, plexLane, config.plex_server_id, retry]);
-  useEffect(()=>{
-    if(!active||!query||!showNav){navLane.cancel();return;}
-    const timer=setTimeout(()=>navLane.request(query,async current=>{
-      const connection=await navidromeService.status();
-      if(!current())throw "SEARCH_CONTEXT_CHANGED";
-      if(!connection.connection_id||!connection.account_id)throw "NAVIDROME_CONTEXT_CHANGED";
-      return navidromeSearchPreview(await navidromeService.search(connection.connection_id,query),connection);
-    }),300);
-    return()=>{clearTimeout(timer);navLane.cancel();};
-  },[active,query,scope,showNav,navIdentity,navLane,retry]);
-  useEffect(() => () => { localLane.cancel(); plexLane.cancel(); navLane.cancel(); }, [localLane, plexLane,navLane]);
+  useEffect(() => () => { localLane.cancel(); plexLane.cancel(); }, [localLane, plexLane]);
 
   useLayoutEffect(() => {
     if (!currentDetail && active && scroll.current) { scroll.current.scrollTop = position.current; origin.current?.focus({ preventScroll: true }); }
@@ -146,13 +161,13 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
     window.addEventListener("keydown", focus); return () => { window.removeEventListener("keydown", focus); window.removeEventListener("sonante:focus-unified-search", focusSearch); };
   }, [active]);
 
-  const playbackContext = useMemo(() => ({}), [localIdentity, plexIdentity, navIdentity, query, scope, kind, active, currentDetail, isPlaybackAvailable]);
+  const playbackContext = useMemo(() => ({}), [localIdentity, plexIdentity, nav.identity, jelly.identity, query, scope, kind, active, currentDetail, isPlaybackAvailable]);
   const request = usePlaybackAttempt(playbackContext);
   const queueActions = useQueueInsertion(playbackContext, active && !currentDetail && isPlaybackAvailable && !status.is_updating);
   const queueRequest = (row: Extract<SearchRow, { kind: "track" }>) => ({
     track: searchTrackMetadata(row), current: () => isCurrent(row),
     album: row.source === "local" ? () => loadQueuedAlbum(searchTrackMetadata(row))
-      : row.source === "navidrome" ? row.track.album_id ? async()=> (await navidromeService.album(row.connection.connection_id!,row.track.album_id!)).songs.map(song=>navidromeQueueTrack(row.connection,song)) : undefined
+      : "connection" in row ? row.track.album_id ? async()=> (await remoteLibraries[row.source].album(row.connection.connection_id!,row.track.album_id!)).songs.map(song=>navidromeQueueTrack(row.connection,song,row.source)) : undefined
       : row.track.album_rating_key ? async () => (await plexService.getAlbumTracks(row.track.album_rating_key!)).map(item => plexQueueTrack(item)) : undefined,
   });
   const live = useRef({ active, localReady, currentDetail, scope }); live.current = { active, localReady, currentDetail, scope };
@@ -163,7 +178,7 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
     && configuredFor(row)
     && (row.source !== "local" || live.current.localReady)
     && (row.source === "local" && row.kind !== "track" ? localMetadataRef.current.rows.includes(row)
-      : (row.source === "local" ? localLane : row.source === "plex" ? plexLane : navLane).getSnapshot().value?.rows.includes(row) === true);
+      : (row.source === "local" ? localLane : row.source === "plex" ? plexLane : (row.source === "jellyfin" ? jelly : nav).lane).getSnapshot().value?.rows.includes(row) === true);
   const open = (row: SearchRow, button: HTMLElement) => {
     if (!isCurrent(row)) return;
     if (row.kind === "track") {
@@ -175,7 +190,7 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
     }
   };
   const rows = query ? sortSearchRows([
-    ...(showLocal && localReady ? [...localMetadata.rows, ...local.value?.rows ?? []] : []), ...(showPlex ? plex.value?.rows ?? [] : []), ...(showNav ? nav.value?.rows ?? [] : []),
+    ...(showLocal && localReady ? [...localMetadata.rows, ...local.value?.rows ?? []] : []), ...(showPlex ? plex.value?.rows ?? [] : []), ...remotes.flatMap(remote => remote.value?.rows ?? []),
   ], query) : [];
   const selectionRows = rows.filter((row): row is Extract<SearchRow, { kind: "track" }> => row.kind === "track" && canPlayTrack(row));
   const selection = useTrackSelection(playbackContext, selectionRows.map(searchTrackMetadata), active && !currentDetail && isPlaybackAvailable && !status.is_updating, false);
@@ -196,7 +211,7 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
     ? Boolean(catalog.error) || catalog.loading || !catalog.loaded
     : Boolean(catalog.error) || !isPlaybackAvailable || catalog.saveBlocked && !catalog.manualCheckPlayback;
   const searching = Boolean(query && (showLocal && !localUnavailable && (!localReady || local.phase === "idle" || local.phase === "loading")
-    || showPlex && (plex.phase === "idle" || plex.phase === "loading") || showNav&&(nav.phase==="idle"||nav.phase==="loading")));
+    || showPlex && (plex.phase === "idle" || plex.phase === "loading") || remotes.some(remote=>remote.loading)));
   const sourceStatus = (name: string, loading: boolean, failed: boolean, partial = false) => <span className="inline-flex items-center gap-2">
     {loading && <LoaderCircle size={13} className="animate-spin" aria-hidden="true" />}{name}: {t(failed ? "unifiedSearch.unavailable" : partial ? "unifiedSearch.partial" : loading ? "unifiedSearch.searching" : "unifiedSearch.ready")}
   </span>;
@@ -245,7 +260,7 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
         </div>
         <p id={keyboardHelp} className="text-xs text-[color:var(--theme-fg-muted,#888888)]">{t("unifiedSearch.keyboardHint")}</p>
         <div className="flex flex-wrap items-center gap-2" role="group" aria-label={t("unifiedSearch.sourceFilter")}>
-          {(["all", ...(localConfigured ? ["local"] : []), ...(plexConfigured ? ["plex"] : []), ...(navConfigured ? ["navidrome"] : [])] as SearchSource[]).map(item => <button key={item} type="button" aria-pressed={scope === item}
+          {(["all", ...(localConfigured ? ["local"] : []), ...(plexConfigured ? ["plex"] : []), ...(navConfigured ? ["navidrome"] : []), ...(jellyConfigured ? ["jellyfin"] : [])] as SearchSource[]).map(item => <button key={item} type="button" aria-pressed={scope === item}
             onClick={() => { position.current = 0; setSource(item); }} className={`${chip} ${scope === item ? selectedChip : idleChip}`}>
             {item === "all" ? t("unifiedSearch.allSources") : t(`explore.sources.${item}`)}</button>)}
           <span aria-hidden="true" className="mx-1 h-5 border-l border-[color:var(--theme-border-soft,#333333)]" />
@@ -255,14 +270,14 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
       <div ref={scroll} onScroll={event => { if (!currentDetail) position.current = event.currentTarget.scrollTop; }} className="min-h-0 flex-1 overflow-y-auto px-6 py-6 sm:px-8">
         <PlaybackRequestNotice failure={request.failure} />
         {queueActions.notice}{queueActions.menu}
-        {!query || !localConfigured && !plexConfigured && !navConfigured ? <div className="mx-auto max-w-xl py-16 text-center"><Search size={42} className="mx-auto mb-5 text-[color:var(--theme-fg-accent,#E5A00D)]" /><h2 className="text-lg font-semibold">{t("unifiedSearch.startTitle")}</h2><p className="mt-3 text-sm leading-relaxed text-[color:var(--theme-fg-muted,#888888)]">{t(localConfigured || plexConfigured || navConfigured ? "unifiedSearch.startHint" : "unifiedSearch.configureHint")}</p></div> : <>
+        {!query || !localConfigured && !plexConfigured && !navConfigured && !jellyConfigured ? <div className="mx-auto max-w-xl py-16 text-center"><Search size={42} className="mx-auto mb-5 text-[color:var(--theme-fg-accent,#E5A00D)]" /><h2 className="text-lg font-semibold">{t("unifiedSearch.startTitle")}</h2><p className="mt-3 text-sm leading-relaxed text-[color:var(--theme-fg-muted,#888888)]">{t(localConfigured || plexConfigured || navConfigured || jellyConfigured ? "unifiedSearch.startHint" : "unifiedSearch.configureHint")}</p></div> : <>
           <div role="status" className="mb-5 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-[color:var(--theme-fg-muted,#888888)]">
             {showLocal && sourceStatus(t("explore.sources.local"), !localUnavailable && (!localReady || local.phase === "loading" || local.phase === "idle"), localUnavailable || local.phase === "error", local.value?.tracksUnavailable)}
-            {showNav&&sourceStatus(t("explore.sources.navidrome"),nav.phase==="loading"||nav.phase==="idle",nav.phase==="error")}
+            {remotes.map(remote=>remote.show&&<React.Fragment key={remote.kind}>{sourceStatus(t(`explore.sources.${remote.kind}`),remote.loading,remote.failed)}</React.Fragment>)}
             {showPlex && sourceStatus(t("explore.sources.plex"), plex.phase === "loading" || plex.phase === "idle", plex.phase === "error")}
             <button type="button" onClick={() => setRetry(value => value + 1)} className="inline-flex items-center gap-1.5 rounded px-2 py-1 text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:text-[color:var(--theme-fg-accent,#E5A00D)]"><RefreshCw size={13} />{t("unifiedSearch.retry")}</button>
           </div>
-          {(showLocal && (localUnavailable || local.phase === "error" || local.value?.tracksUnavailable) || showPlex && plex.phase === "error" || showNav&&nav.phase==="error") && <p role="alert" className="mb-5 rounded-lg border border-[color:var(--theme-border-soft,#333333)] p-3 text-sm text-[color:var(--theme-fg-secondary,#AAAAAA)]">{t("unifiedSearch.partialError")}</p>}
+          {(showLocal && (localUnavailable || local.phase === "error" || local.value?.tracksUnavailable) || showPlex && plex.phase === "error" || remotes.some(remote=>remote.failed)) && <p role="alert" className="mb-5 rounded-lg border border-[color:var(--theme-border-soft,#333333)] p-3 text-sm text-[color:var(--theme-fg-secondary,#AAAAAA)]">{t("unifiedSearch.partialError")}</p>}
           {(["album", "artist", "track"] as const).map(group => {
             if (kind !== "all" && kind !== group) return null;
             const entries = rows.filter(row => row.kind === group), Icon = group === "album" ? Disc3 : group === "artist" ? Users : Music2;
@@ -289,7 +304,7 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
               })}</div></section>;
           })}
           {!searching && !rows.some(row => kind === "all" || row.kind === kind) && <p className="py-12 text-center text-sm text-[color:var(--theme-fg-muted,#888888)]">{t("unifiedSearch.empty")}</p>}
-          {(localMetadata.limited || local.value?.limited || plex.value?.limited || nav.value?.limited) && <p className="mt-5 text-xs text-[color:var(--theme-fg-muted,#888888)]">{t("unifiedSearch.previewHint")}</p>}
+          {(localMetadata.limited || local.value?.limited || plex.value?.limited || remotes.some(remote=>remote.value?.limited)) && <p className="mt-5 text-xs text-[color:var(--theme-fg-muted,#888888)]">{t("unifiedSearch.previewHint")}</p>}
         </>}
       </div>
     </main>
@@ -301,8 +316,8 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
         initialArtist={currentDetail.kind === "artist" ? currentDetail.artist.name : undefined} onClearInitialArtist={back}
         onAlbumNavigationBack={back} catalogRefreshRevision={catalogRefreshRevision} isPlaybackAvailable={isPlaybackAvailable}
         isLibraryUpdating={status.is_updating} onlineArtworkEnabled={config.online_artwork_enabled} configuredLocalFolders={config.local_folders} />
-      : currentDetail.source === "navidrome" ? currentDetail.kind === "album" ? <NavidromeView key={currentDetail.key} embedded available={isPlaybackAvailable&&active} initialAlbum={{account_id:currentDetail.connection.account_id!,id:currentDetail.album.id}} onAlbumBack={back} backLabel={t("unifiedSearch.back")}/>
-      : <NavidromeArtistView key={currentDetail.key} artist={{account_id:currentDetail.connection.account_id!,id:currentDetail.artist.id}} revision={navidromeRevision} onBack={back} backLabel={t("unifiedSearch.back")} available={isPlaybackAvailable} active={active}/>
+      : "connection" in currentDetail ? <RemoteSource key={currentDetail.key} kind={currentDetail.source}>{currentDetail.kind === "album" ? <NavidromeView key={currentDetail.key} embedded available={isPlaybackAvailable&&active} initialAlbum={{account_id:currentDetail.connection.account_id!,id:currentDetail.album.id}} onAlbumBack={back} backLabel={t("unifiedSearch.back")}/>
+      : <NavidromeArtistView key={currentDetail.key} artist={{account_id:currentDetail.connection.account_id!,id:currentDetail.artist.id}} revision={currentDetail.source === "jellyfin" ? jellyfinRevision : navidromeRevision} onBack={back} backLabel={t("unifiedSearch.back")} available={isPlaybackAvailable} active={active}/>}</RemoteSource>
       : currentDetail.kind === "album" ? <AlbumView album={currentDetail.album} active={active} onBack={back} backLabel={t("unifiedSearch.back")} isPlaybackAvailable={isPlaybackAvailable}
         onToggleFavorite={onFavoritesChanged} onSelectArtist={artist => setDetail({ row: { source: "plex", kind: "artist", key: `plex:artist:${artist.rating_key}`, artist: { rating_key: artist.rating_key, name: artist.name, thumb: artist.thumb ?? undefined } }, identity: plexIdentity })} />
       : <ArtistView artist={{ ...currentDetail.artist, server_id: config.plex_server_id ?? undefined }} requestIdentity={plexIdentity} active={active} onBack={back} backLabel={t("unifiedSearch.back")}

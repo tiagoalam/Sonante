@@ -42,7 +42,7 @@ test("source tabs appear only inside Explore with both configured sources", () =
     ["local", "library", false], ["plex", "library", false], ["plex", "discover", true],
     ["explore", "library", true], ["favorites", "discover", false], ["playlists", "library", false],
   ]) {
-    const isExploreSection = compile(initializer("isExploreSection"), { centralSection, plexArea, navidromeArea: "library" });
+    const isExploreSection = compile(initializer("isExploreSection"), { remoteSection: null, centralSection, plexArea, navidromeArea: "library" });
     assert.equal(isExploreSection, exploring);
     for (const exploreSources of [[], ["local"], ["plex"], ["local", "plex"]]) {
       assert.equal(compile(initializer("showExploreTabs"), { isExploreSection, exploreSources }), exploring && exploreSources.length === 2);
@@ -151,7 +151,7 @@ test("Navidrome Explore uses the shared third tab, routes within Navidrome and r
   preference.restore({first_run:false,plex_token:""});
   compile(initializer("navigateExplore"),{exploreSources:sources,exploreSource:"local",exploreSourceFor,resetAllNavigation(){},setExploreSource:value=>ctx.source=value,setPlexArea:value=>ctx.plexArea=value,setNavidromeArea:value=>ctx.navArea=value,mainSectionPreference:preference})("navidrome");
   assert.equal(ctx.section,"navidrome");assert.equal(ctx.navArea,"explore");assert.equal(ctx.saved,"navidrome");preference.restore({first_run:false,plex_token:""});assert.equal(ctx.section,"navidrome");
-  const isExploreSection=compile(initializer("isExploreSection"),{centralSection:"navidrome",plexArea:"library",navidromeArea:"explore"});assert.equal(isExploreSection,true);
+  const isExploreSection=compile(initializer("isExploreSection"),{remoteSection:"navidrome",centralSection:"navidrome",plexArea:"library",navidromeArea:"explore"});assert.equal(isExploreSection,true);
   assert.equal(compile(initializer("showExploreTabs"),{isExploreSection,exploreSources:sources}),sources.length>1);
  }
  for(const language of ["en","pt-BR"]){const tree=tabs(language,{sources:["local","plex","navidrome"],source:"navidrome",onChange(){}});assert.match(renderToStaticMarkup(tree),/>Subsonic</);assert.equal(React.Children.toArray(tree.props.children.props.children).length,3);}

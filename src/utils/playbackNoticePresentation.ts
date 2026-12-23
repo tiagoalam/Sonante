@@ -1,7 +1,7 @@
 import type { PlaybackDiagnostic } from "../types/audio";
 
 type RouteMode = "shared" | "direct" | null | undefined;
-type MediaKind = "navidrome" | "radio" | string | null | undefined;
+type MediaKind = "navidrome" | "jellyfin" | "radio" | string | null | undefined;
 
 export interface PlaybackNoticePresentation {
   key: string;
@@ -30,6 +30,9 @@ export function playbackNoticePresentation(
   }
   if (diagnostic.code === "format_unsupported" && mediaKind === "navidrome") {
     return { key: "navidrome.streamError", openAudioSettings: false };
+  }
+  if (diagnostic.code === "format_unsupported" && mediaKind === "jellyfin") {
+    return { key: "jellyfin.streamError", openAudioSettings: false };
   }
   if (diagnostic.code === "format_unsupported" && mediaKind === "radio") {
     return { key: "radio.directError", openAudioSettings: false };

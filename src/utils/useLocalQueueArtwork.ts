@@ -11,7 +11,7 @@ import { sqliteLibrary } from "../services/sqliteLibrary";
 import { audioService } from "../services/audio";
 import { logError } from "./frontendDiagnostics";
 
-const localMedia = (item: TrackMetadata) => item.media_locator?.kind === "navidrome" || item.media_locator?.kind === "plex" || item.media_locator?.kind === "radio" || item.media_locator?.kind === "upnp" ? null
+const localMedia = (item: TrackMetadata) => item.media_locator?.kind === "navidrome" || item.media_locator?.kind === "jellyfin" || item.media_locator?.kind === "plex" || item.media_locator?.kind === "radio" || item.media_locator?.kind === "upnp" ? null
   : { kind: "local" as const, uri: item.media_locator?.kind === "local" ? item.media_locator.uri : item.uri ?? "", queue_index: 0 };
 const sqliteArtworkLocator = (uri: string) => uri.startsWith("sqlite-track://") || uri.startsWith("sqlite-cue://") || uri.startsWith("sqlite-sacd://");
 const sqliteSacdLocator = (uri: string) => uri.startsWith("sqlite-sacd://");

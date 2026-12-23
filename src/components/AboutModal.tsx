@@ -1,9 +1,10 @@
 import { LocalDiagnostics } from './LocalDiagnostics';
 import React, { useEffect, useId, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { X, Sparkles, Cpu, HardDrive, Server, ShieldCheck, Heart, ExternalLink } from "lucide-react";
+import { X, Sparkles, Cpu, HardDrive, Server, ShieldCheck, Headphones, Heart, Database, ExternalLink } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { KeyboardShortcutsHelp } from "./KeyboardShortcutsHelp";
+import { MEASUREMENT_AUTHORS } from "../utils/headphones";
 import { updateCheckerService, type UpdateCheckResult, type UpdateStatus, officialReleaseUrl } from "../services/updateChecker";
 
 type AboutTab = "about" | "shortcuts";
@@ -201,6 +202,26 @@ export const AboutModal: React.FC<Props> = ({ onClose, initialTab = "about", app
                   <span className="font-bold text-[color:var(--theme-fg-primary,#ffffff)] block">{t("about.plexTitle")}</span>
                   <span className="text-[color:var(--theme-fg-muted,#888888)] text-[11px] leading-relaxed">
                     {t("about.plexDesc")}
+                  </span>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-[var(--theme-surface-base,#131313)] border border-[color:var(--theme-border-soft,#222222)] flex items-start space-x-3">
+                <Database size={18} className="text-[color:var(--theme-fg-accent,#E5A00D)] shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-bold text-[color:var(--theme-fg-primary,#ffffff)] block">{t("about.serversTitle")}</span>
+                  <span className="text-[color:var(--theme-fg-muted,#888888)] text-[11px] leading-relaxed">
+                    {t("about.serversDesc")}
+                  </span>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-[var(--theme-surface-base,#131313)] border border-[color:var(--theme-border-soft,#222222)] flex items-start space-x-3">
+                <Headphones size={18} className="text-[color:var(--theme-fg-accent,#E5A00D)] shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-bold text-[color:var(--theme-fg-primary,#ffffff)] block">{t("about.headphonesTitle")}</span>
+                  <span className="text-[color:var(--theme-fg-muted,#888888)] text-[11px] leading-relaxed">
+                    {t("about.headphonesDesc", { authors: MEASUREMENT_AUTHORS.join(", ") })}
                   </span>
                 </div>
               </div>

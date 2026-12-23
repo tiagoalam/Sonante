@@ -8,7 +8,7 @@
 
 **Your music collection, all together.**
 
-A modern, open-source music player for enjoying your own albums, Plex and Navidrome in one place.
+A modern, open-source music player for enjoying your own albums, Plex, Jellyfin and Navidrome in one place.
 
 [**Explore the website**](https://tiagoalam.github.io/Sonante/) · [**Download Sonante**](https://github.com/tiagoalam/Sonante/releases/latest) · [**Get started**](docs/GETTING_STARTED.md)
 
@@ -18,11 +18,11 @@ A modern, open-source music player for enjoying your own albums, Plex and Navidr
 
 </div>
 
-**Sonante 0.8.9 is available.** The universal Linux installer is the recommended installation method; direct package downloads remain available below.
+**Sonante 0.9.0 is available.** The universal Linux installer is the recommended installation method; direct package downloads remain available below.
 
 ## More music. Less searching.
 
-Your albums deserve more than a folder list. Sonante brings your collection together, whether it's stored on your computer, a network drive, Plex or Navidrome.
+Your albums deserve more than a folder list. Sonante brings your collection together, whether it's stored on your computer, a network drive, Plex, Jellyfin or Navidrome.
 
 Browse your favorite artists, rediscover forgotten albums and spend more time listening.
 
@@ -31,18 +31,20 @@ Browse your favorite artists, rediscover forgotten albums and spend more time li
 | Explore albums, artists, decades and genres. | Build queues and playlists, save favorites and discover new combinations of music you already own. | Choose your themes, cover layouts, and Now Playing views. |
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/tiagoalam/Sonante/gh-pages/assets/explore.webp" alt="Explore music in Sonante" width="48%" />
-  <img src="https://raw.githubusercontent.com/tiagoalam/Sonante/gh-pages/assets/now-playing.webp" alt="Sonante Now Playing" width="48%" />
+  <img src="https://raw.githubusercontent.com/tiagoalam/Sonante/gh-pages/assets/explore.webp" alt="Explore music in Sonante" width="820" />
 </div>
 
 ## What can Sonante do?
 
-- **Bring your libraries together:** a persistent SQLite catalog for local folders and mounted shares, plus Plex and Navidrome.
+- **Bring your libraries together:** a persistent SQLite catalog for local folders and mounted shares, plus Plex, Jellyfin and Navidrome (or another Subsonic server).
 - **Rediscover your collection:** Explore, suggestions, albums, artists, genres and decades.
 - **Create your own listening experience:** queues, favorites, manual playlists and smart playlists.
 - **Customize your player:** Six themes, library layouts and immersive Now Playing screens.
 - **Look after your music:** local album diagnostics and reviewed FLAC metadata editing.
 - **Choose how to listen:** Shared and Direct audio-output options, EQ, audio-device selection and playback controls.
+- **Tune your headphones:** adjustments calculated from published measurements, downloaded only if you agree, with comparison and a blind test. [How it works](docs/LINUX_GUIDE.md#my-headphones)
+- **Know what reaches your DAC:** a bit-perfect badge in Direct mode, shown only under [measured conditions](docs/LINUX_GUIDE.md#bit-perfect-badge).
+- **Move your playlists:** import and export M3U and M3U8 playlists of local files.
 - **Choose how to use Sonante:** select Desktop or Appliance during first run and switch interfaces later.
 - **Control playback remotely:** opt in to Sonante Remote on a trusted local network. Browse and control playback, playlists, queue, Appliance display and supported Equalizer controls.
 - **Go further when you want:** online radio, Last.fm and ListenBrainz, plus listening sessions and version comparison.
@@ -71,7 +73,7 @@ Use `bash install.sh --dry-run` to check compatibility, release selection and pa
 
 ## Manual package downloads
 
-The 0.8.9 distribution targets are listed below. The download link serves published stable installers.
+The 0.9.0 distribution targets are listed below. The download link serves published stable installers.
 
 [**Browse all release assets and checksums**](https://github.com/tiagoalam/Sonante/releases/latest)
 
@@ -92,7 +94,7 @@ After completing initial setup, open **Local** and use **Import saved folders** 
 
 Existing favorites are preserved, but a Local favorite without an exact safe match may need to be added again from the Local screen. The old queue is not automatically migrated or rebound to SQLite locators. Experimental development profiles are not imported.
 
-[New to Sonante? Start here.](docs/GETTING_STARTED.md) · [Installation requirements](docs/LINUX_GUIDE.md#system-requirements) · [Sonante 0.8.9 release notes](docs/releases/0.8.9/README.md)
+[New to Sonante? Start here.](docs/GETTING_STARTED.md) · [Installation requirements](docs/LINUX_GUIDE.md#system-requirements) · [Sonante 0.9.0 release notes](docs/releases/0.9.0/README.md)
 
 ## Help shape Sonante
 

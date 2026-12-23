@@ -36,7 +36,7 @@ export const NowPlayingQueue: React.FC<{ open: boolean; available: boolean; stat
   const queueActions = useQueueInsertion(queueContext, open && canEdit);
   const selection = useTrackSelection(queueContext, state.items, open && ready, false);
   const queueRequest = (track: TrackMetadata, index: number) => ({ track: track.media_locator ? track : { ...track, media_locator: { kind: "local" as const, uri: track.uri || "" } },
-    editOnly: track.media_locator?.kind === "navidrome",
+    editOnly: track.media_locator?.kind === "navidrome" || track.media_locator?.kind === "jellyfin",
     album: () => loadQueuedAlbum(track, index),
     actions: [
       { id: "move-next", label: t("queueEdit.next"), run: (intent: import("../utils/playbackIntent").PlaybackIntent) => edit({ kind: "next", index }, intent) },
@@ -164,10 +164,10 @@ export const NowPlayingQueue: React.FC<{ open: boolean; available: boolean; stat
           const displayIndex = start + offset;
           const kind = item.media_locator?.kind;
           const showMenu = kind !== "upnp" && kind !== "radio"
-            && (kind !== "navidrome" || (ready && !actionBusy));
+            && (kind !== "navidrome" && kind !== "jellyfin" || (ready && !actionBusy));
           const { playback_index, unavailable } = item as QueuePreviewTrack;
           const current = available && !unavailable && queueItemIsCurrent(item, playback_index ?? index, status?.current_media ?? null);
-          return <li key={index} data-queue-index={index} onContextMenu={!canEdit || item.media_locator?.kind === "upnp" || item.media_locator?.kind === "radio" || item.media_locator?.kind === "navidrome" ? undefined : event => queueActions.open(event, queueRequest(item, index))} aria-current={current ? "true" : undefined} aria-posinset={displayIndex + 1} aria-setsize={entries.length}
+          return <li key={index} data-queue-index={index} onContextMenu={!canEdit || item.media_locator?.kind === "upnp" || item.media_locator?.kind === "radio" || item.media_locator?.kind === "navidrome" || item.media_locator?.kind === "jellyfin" ? undefined : event => queueActions.open(event, queueRequest(item, index))} aria-current={current ? "true" : undefined} aria-posinset={displayIndex + 1} aria-setsize={entries.length}
             onDragOver={event => { if (drag.current?.context === queueContext) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }}
             onDrop={event => { event.preventDefault(); const owner = drag.current; drag.current = null; if (!owner || owner.context !== queueContext) return; const intent = beginPlaybackIntent(); void owner.snapshot.then(snapshot => { if (liveContext.current === owner.context && intent.current()) return edit({ kind: "move", from: owner.from, to: index }, intent, snapshot); }).catch(() => { if (availableRef.current) setActionError("failed"); }); }}
             className={`np-queue-row${selection.checked(index) ? " track-selected" : ""}${current ? " np-queue-current" : ""}`} style={{ top: displayIndex * 64 }}>

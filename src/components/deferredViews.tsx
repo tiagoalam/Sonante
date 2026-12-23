@@ -27,7 +27,7 @@ export function deferredView<P extends object>(load: () => Promise<{
 }
 export const RadioView = deferredView<React.ComponentProps<typeof import('./RadioView').RadioView>>(() => import('./RadioView').then(module => ({ default: module.RadioView })));
 export const HistoryView = deferredView<React.ComponentProps<typeof import('./HistoryView').HistoryView>>(() => import('./HistoryView').then(module => ({ default: module.HistoryView })));
-export const EqualizerView = deferredView<React.ComponentProps<typeof import('./EqualizerView').EqualizerView>>(() => import('./EqualizerView').then(module => ({ default: module.EqualizerView })));
+export const EqualizerView = deferredView<React.ComponentProps<typeof import('./EqualizerPage').EqualizerPage>>(() => import('./EqualizerPage').then(module => ({ default: module.EqualizerPage })));
 export const PlaylistsView = deferredView<React.ComponentProps<typeof import('./PlaylistsView').PlaylistsView>>(() => import('./PlaylistsView').then(module => ({ default: module.PlaylistsView })));
 export const UnifiedSearchView = deferredView<React.ComponentProps<typeof import('./UnifiedSearchView').UnifiedSearchView>>(() => import('./UnifiedSearchView').then(module => ({ default: module.UnifiedSearchView })));
 export const ExploreView = deferredView<React.ComponentProps<typeof import('./ExploreView').ExploreView>>(() => import('./ExploreView').then(module => ({ default: module.ExploreView })));

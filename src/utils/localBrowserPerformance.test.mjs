@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import ts from 'typescript';
 import {sortLocalAlbums} from './localAlbumNavigation.ts';
+import {SOURCE_CAPABILITIES} from './sourceCapabilities.ts';
 import {filterLocalAlbumsByScope} from './localLibraryScope.ts';
 
 // Evaluate the browser's real memo initializer with inert hooks and album data.
@@ -31,10 +32,10 @@ test('default browser opening reuses album order without a second catalog sort',
 });
 
 test('opening order reuse preserves all source, search and alternate sort results',()=>{
-  for(const mode of ['album-asc','album-desc','artist-asc','artist-desc','year-newest','year-oldest'])
+  for(const mode of SOURCE_CAPABILITIES.local.albumSorts)
     for(const source of [null,'source-1','missing'])for(const query of ['','same','Álbum','missing']) {
       const filtered=filterLocalAlbumsByScope(albums,source,query);
-      const result=visibleAlbums({useMemo:fn=>fn(),sortLocalAlbums,filteredAlbums:filtered,openingAlbums,
+      const result=visibleAlbums({useMemo:fn=>fn(),sortLocalAlbums,filteredAlbums:filtered,openingAlbums:sortLocalAlbums(albums,mode),
         albumSortMode:mode,activeSourceId:source,albumSearch:query});
       assert.deepEqual(result,sortLocalAlbums(filtered,mode));
       assert.ok(result.every(album=>albums.includes(album)),'album identities reach playback unchanged');

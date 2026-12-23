@@ -24,7 +24,8 @@ test("source album cards collect only source-scoped identifiers and selection do
   assert.match(local, /album\.id\.startsWith\("sqlite:"\) \|\| album\.id\.startsWith\("sqlite-cue-album:"\)/, "SACD projections stay outside personal Local collection selection");
   assert.match(plex, /album\.server_id && album\.library_id[\s\S]*?ratingKey: album\.rating_key/);
   assert.match(subsonic, /connectionId, accountId: connection\.account_id, albumId: album\.id/);
-  for (const source of [local, plex, subsonic]) assert.match(source, /event\.stopPropagation\(\); collectionSelection\.toggle\(collectionAlbum\)/);
+  for (const source of [local, plex, subsonic]) assert.match(source, /toggle: \(\) => collectionSelection\.toggle\(collectionAlbum\)/);
+  assert.match(read("components/source/SourceBrowser.tsx"), /event\.stopPropagation\(\); collection\.toggle\(\)/);
   assert.match(selection, /personalCollectionAddLocal\(collectionId, album\.albumId\)/);
   assert.match(selection, /personalCollectionAddPlex\(collectionId, album\.serverId, album\.libraryId, album\.ratingKey\)/);
   assert.match(selection, /personalCollectionAddSubsonic\(collectionId, album\.connectionId, album\.accountId, album\.albumId\)/);

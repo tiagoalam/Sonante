@@ -1379,7 +1379,7 @@ mod tests {
         let mut config=AppConfig::default();config.plex_token="fixture-only-token".into();
         let manager=test_manager(&config,"http://127.0.0.1:1/unused".into());
         let before=manager.snapshot().unwrap().generation;
-        config.sources=Some(crate::config::EnabledSources{local:true,plex:false,navidrome:true});
+        config.sources=Some(crate::config::EnabledSources{local:true,plex:false,navidrome:true,jellyfin:false});
         manager.update_config(&config);
         assert!(matches!(manager.snapshot(),Err(PlexError{kind:PlexErrorKind::SourceDisabled,..})));
         assert_eq!(manager.state.lock().unwrap().account_token,"fixture-only-token");
@@ -4683,6 +4683,7 @@ impl PlexClient {
                 MediaLocator::Upnp { session_id } => crate::upnp_bridge::resolve(session_id),
                 MediaLocator::Radio { .. } => Err("RADIO_STATION_EXPIRED".into()),
                 MediaLocator::Navidrome { connection_id, song_id, .. } => crate::navidrome::resolve(connection_id, song_id),
+                MediaLocator::Jellyfin { connection_id, song_id, .. } => crate::jellyfin::resolve(connection_id, song_id),
                 MediaLocator::Plex { .. } => unreachable!(),
             };
         };

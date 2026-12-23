@@ -219,6 +219,32 @@ fn load_from_store(store: &EqualizerStore) -> Result<(EqualizerConfig, String), 
     Ok((config, revision))
 }
 
+/// Filters the Shared EQ should run: the headphone adjustment in use, or the manual preset.
+fn desired_preset(config: &EqualizerConfig) -> Result<EqPreset, crate::equalizer::EqError> {
+    match crate::headphones::preset_in_use() {
+        Some(preset) => Ok(preset),
+        None => config.preset(&config.active_preset),
+    }
+}
+
+/// After a headphone change: updates a running Shared EQ through the same path as the
+/// manual equalizer. In any other mode the choice is only kept; the mode never changes here.
+pub(crate) async fn apply_desired_if_active(app: AppHandle) -> Result<(), String> {
+    let runtime = runtime_snapshot(&app);
+    let running = runtime.in_path == Some(true) && (runtime.applied.is_some() || runtime.comparison.is_some());
+    if !running || shared_config(&app).is_err() { return Ok(()); }
+    let preset = tauri::async_runtime::spawn_blocking(|| load().and_then(|(config, _)| desired_preset(&config).map_err(|_| "EQ_PRESET_INVALID".into())))
+        .await.map_err(|_| "EQ_STORE_UNAVAILABLE")??;
+    // The engine may have lowered the level since; restoring it is a change too.
+    let level = |p: Option<&shared_dsp::safety::Protection>| p.map(|p| (p.effective_preamp_db * 100.).round());
+    // The same headphone filters at the level they already have are not a change.
+    let same = runtime.applied.as_ref().is_some_and(|applied| applied == &preset
+        || shared_dsp::safety::is_headphone(&preset) && EqPreset { preamp_db: preset.preamp_db, ..applied.clone() } == preset);
+    if runtime.comparison.is_none() && same
+        && level(runtime.protection.as_ref()) == level(shared_dsp::safety::assess(&preset, 48000).ok().as_ref()) { return Ok(()); }
+    apply_equalizer_inner(true, Some(preset), None, PreferenceUpdate::SetEnabled(true), app).await.map(|_| ())
+}
+
 fn runtime_snapshot(app: &AppHandle) -> shared_dsp::Snapshot {
     let mut s = app.state::<shared_dsp::State>().snapshot();
     s.in_path = app
@@ -660,6 +686,7 @@ pub(crate) async fn apply_equalizer(
             }),
         );
     }
+    let manual = preset.clone().filter(|_| enabled);
     let result = apply_equalizer_inner(
         enabled,
         preset,
@@ -674,6 +701,9 @@ pub(crate) async fn apply_equalizer(
         .map(|error| shared_dsp::diagnostics::safe_error_code(error))
         .unwrap_or("confirmed");
     attempt.finish(if result.is_ok() { "ok" } else { "error" }, code);
+    if let (Ok(_), Some(preset)) = (&result, manual) {
+        let _ = tauri::async_runtime::spawn_blocking(move || crate::headphones::manual_preset_applied(&preset)).await;
+    }
     result
 }
 
@@ -911,7 +941,7 @@ pub(crate) async fn restore_desired_on_startup(app: AppHandle) -> bool {
             .is_ok_and(|(route, _, _)| route.processing == crate::audio_route::AudioProcessing::Equalizer);
     }
 
-    let preset = match config.preset(&config.active_preset) {
+    let preset = match desired_preset(&config) {
         Ok(value) => value,
         Err(_) => {
             app.state::<shared_dsp::State>().record_failure(shared_dsp::Error::ApplyFailed);
@@ -983,6 +1013,19 @@ pub(crate) async fn compare_equalizer(action:shared_dsp::comparison::Action,toke
         compare_hot_preset(&worker, &_guard, action, token, expected, None)
     }).await.map_err(|_|"EQ_COMPARISON_UNCONFIRMED")??;
     Ok(runtime_snapshot(&app))
+}
+
+/// Temporary filters for a headphone test. Needs a running Shared EQ; the mode never changes.
+pub(crate) fn headphone_trial(app: &AppHandle, action: shared_dsp::trial::Action) -> Result<shared_dsp::trial::Reply, String> {
+    let transactions = app.state::<ConfigTransactionState>();
+    let transaction = if matches!(action, shared_dsp::trial::Action::Finish { .. }) { transactions.operations.begin_dsp_finish()? } else { transactions.begin()? };
+    shared_config(app).map_err(|_| "HEADPHONES_TRIAL_NOT_SHARED")?;
+    if app.state::<SupervisorState>().0.lock().map_err(|_| "EQ_SUPERVISOR_UNAVAILABLE")?.shared_eq_pipe().is_none() { return Err("HEADPHONES_TRIAL_NOT_SHARED".into()); }
+    app.state::<shared_dsp::State>().for_transaction(&transaction).trial(action).map_err(|error| match error {
+        shared_dsp::Error::TrialEnded => "HEADPHONES_TRIAL_ENDED".into(),
+        shared_dsp::Error::TrialNotPlaying => "HEADPHONES_TRIAL_NOT_PLAYING".into(),
+        error => error.to_string(),
+    })
 }
 
 fn compare_hot_preset(
@@ -1554,6 +1597,7 @@ fn live_eq_playback_snapshot_is_usable(state: &str, consistent: bool) -> bool {
 fn playback_queue_index(status: &audio::PlaybackStatus) -> Option<usize> {
     match status.current_media.as_ref()? {
         audio::CurrentMedia::Navidrome { queue_index, .. }
+        | audio::CurrentMedia::Jellyfin { queue_index, .. }
         | audio::CurrentMedia::Radio { queue_index, .. }
         | audio::CurrentMedia::Upnp { queue_index, .. }
         | audio::CurrentMedia::Local { queue_index, .. }
@@ -2011,7 +2055,10 @@ pub(crate) async fn remote_edit_live_equalizer(
                     EqActivationPresetError::Invalid => "EQ_PRESET_INVALID",
                     EqActivationPresetError::UnsafeHeadroom => "EQ_UNSAFE_HEADROOM",
                 })?;
-                crate::remote::authorized_effect(&current, || apply_hot_preset(&app, &transaction, preset))
+                let manual = preset.clone();
+                crate::remote::authorized_effect(&current, || apply_hot_preset(&app, &transaction, preset))?;
+                crate::headphones::manual_preset_applied(&manual);
+                Ok(())
             }
             RemoteLiveEqEdit::Compare { action, token }
                 if compare_revision.as_deref() == Some(expected.as_str()) =>
@@ -2156,7 +2203,7 @@ async fn coordinate_audio_mode_inner(
     let (mut target_config, target_eq, destination) =
         target_mode_configuration(mode, &origin_config, origin_eq.clone())?;
     let target_preset = if mode == CoordinatedAudioMode::Equalizer {
-        let preset = target_eq.preset(&target_eq.active_preset).map_err(|_| "EQ_PRESET_INVALID")?;
+        let preset = desired_preset(&target_eq).map_err(|_| "EQ_PRESET_INVALID")?;
         validate_eq_activation_preset(&preset).map_err(|error| match error {
             EqActivationPresetError::Invalid => "EQ_PRESET_INVALID",
             EqActivationPresetError::UnsafeHeadroom => "EQ_UNSAFE_HEADROOM",
@@ -2357,7 +2404,7 @@ async fn recover_equalizer_without_origin(
     if !engine.supports_coordinated_eq() { return Err("EQ_MPD_COORDINATED_MODE_UNSUPPORTED".into()); }
     let (target_config, target_eq, destination) =
         target_mode_configuration(CoordinatedAudioMode::Equalizer, &origin_config, origin_eq)?;
-    let target_preset = target_eq.preset(&target_eq.active_preset).map_err(|_| "EQ_PRESET_INVALID")?;
+    let target_preset = desired_preset(&target_eq).map_err(|_| "EQ_PRESET_INVALID")?;
     validate_eq_activation_preset(&target_preset).map_err(|error| match error {
         EqActivationPresetError::Invalid => "EQ_PRESET_INVALID",
         EqActivationPresetError::UnsafeHeadroom => "EQ_UNSAFE_HEADROOM",

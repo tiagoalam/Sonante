@@ -46,6 +46,10 @@ impl Admitted<'_>{
   validate_preset(&preset).map_err(|_|Error::ApplyFailed)?;
   self.request(request::Kind::Apply,|r|Command::Apply(preset,r))
  }
+ pub fn trial(&self,action:trial::Action)->Result<trial::Reply,Error>{
+  if let trial::Action::Play{preset,..}=&action{validate_preset(preset).map_err(|_|Error::ApplyFailed)?;}
+  self.request(request::Kind::Apply,|r|Command::Trial(action,r))
+ }
  pub fn compare(&self,action:comparison::Action,token:Option<String>,expected:Option<EqPreset>,watch:Option<crate::audio::EqTransitionWatch>)->Result<Snapshot,Error>{
   self.request(request::Kind::Compare,|r|Command::Compare(action,token,expected,watch,r))
  }

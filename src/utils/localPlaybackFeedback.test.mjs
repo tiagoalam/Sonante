@@ -1,3 +1,4 @@
+import { expandSource } from "../../tests/support/sourceBrowser.mjs";
 import { passiveQueueInsertion } from "../../tests/support/passiveQueueInsertion.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -52,23 +53,24 @@ function load(path){
   if(!name.startsWith('.'))return nativeRequire(name);
   const base=resolve(dirname(path),name);const file=[base,base+'.ts',base+'.tsx',base+'.js'].find(p=>existsSync(p));
   assert.ok(file,`dependency ${name}`);
-  if(extname(file)==='.tsx'&&!file.endsWith('/LibraryActivityPanel.tsx'))return new Proxy({},{get:()=>()=>null});
+  if(extname(file)==='.tsx'&&!file.endsWith('/LibraryActivityPanel.tsx')&&!file.endsWith('/source/SourceBrowser.tsx'))return new Proxy({},{get:()=>()=>null});
   return load(file);
  };
  new Function('require','exports',js)(localRequire,module);return module;
 }
+const sourceBrowser=load(resolve(root,'src/components/source/SourceBrowser.tsx'));
 const {LocalBrowserView,LocalBrowserEntry}=load(resolve(root,'src/components/LocalBrowserView.tsx'));
 const nodes=(tree,p)=>Array.isArray(tree)?tree.flatMap(n=>nodes(n,p)):!tree||typeof tree!=='object'?[]:[...(p(tree)?[tree]:[]),...nodes(tree.props?.children,p)];
 const markup=tree=>renderToStaticMarkup(tree);
 class Harness{
  slots=[];cursor=0;writes=0;effects=[];
  constructor(props,component=LocalBrowserView){this.props=props;this.component=component;}
- render(props=this.props){this.props=props;this.cursor=0;this.effects=[];host=this;let tree=this.component(props);if(tree?.type===LocalBrowserView)tree=LocalBrowserView(tree.props);host=null;this.tree=tree;this.effects.splice(0).forEach(fn=>fn());return tree;}
+ render(props=this.props){this.props=props;this.cursor=0;this.effects=[];host=this;let tree=this.component(props);if(tree?.type===LocalBrowserView)tree=LocalBrowserView(tree.props);host=null;tree=expandSource(tree,sourceBrowser);this.tree=tree;this.effects.splice(0).forEach(fn=>fn());return tree;}
  async settle(){for(let i=0;i<3;i++){this.render();await flush();}return this.render();}
  close(){this.slots.forEach(s=>s?.cleanup?.());}
  click(label){const button=nodes(this.tree,n=>n.type==='button'&&markup(n).includes(label))[0];assert.ok(button,`button ${label}`);return button.props.onClick();}
  alerts(){return nodes(this.render(),n=>n.props?.role==='alert').map(markup);}
- async folders(){this.render({...this.props,initialAlbumId:undefined});this.click(language.t('localBrowser.back'));await this.settle();this.click(language.t('localBrowser.tabFolders'));await this.settle();}
+ async folders(){this.render({...this.props,initialAlbumId:undefined});this.click(language.t('localBrowser.back'));await this.settle();this.click(language.t('sourceBrowser.folders'));await this.settle();}
  folderClick(){const row=nodes(this.tree,n=>n.type==='div'&&n.props?.onClick&&n.props?.className?.includes('justify-between')&&markup(n).includes('Fixture track'))[0];assert.ok(row,'folder file row');return row.props.onClick();}
 }
 

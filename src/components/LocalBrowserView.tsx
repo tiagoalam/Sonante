@@ -25,20 +25,14 @@ import {
   ArrowLeft,
   Disc3,
   Search,
-  Grid,
-  ListTree,
   Users,
-  CalendarDays,
-  Tags,
   Clock,
   Sparkles,
-  RefreshCw,
   Heart,
   ListPlus,
   Pencil,
   Info,
   Stethoscope,
-  Check,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { LocalImportPreviewSection } from "./LocalImportPreviewSection";
@@ -67,7 +61,6 @@ import {
 } from "../utils/localLibraryScope";
 import {
   isTextLocalAlbumSort,
-  LOCAL_ALBUM_INDEX_BUCKETS,
   localAlbumBucketFirstIndices,
   localAlbumNavigationResetKey,
   sortLocalAlbums,
@@ -89,6 +82,9 @@ import {
 import { type VirtualAlbumGridHandle } from "./VirtualAlbumGrid";
 import { VirtualList, type VirtualListHandle } from "./VirtualList";
 import { AlbumArtworkPlaceholder } from "./AlbumArtworkPlaceholder";
+import { SOURCE_CAPABILITIES, sourceViews } from "../utils/sourceCapabilities";
+import { sourceAlbumSort } from "../utils/sourceSort";
+import { SourceAlbumCard, SourceArtistRow, SourceBack, SourceLetterIndex, SourceRefresh, SourceSearch, SourceSort, SourceState, SourceTabs, SourceToolbar, SourceYears } from "./source/SourceBrowser";
 import { ToolbarSelect } from "./ToolbarSelect";
 import { LocalMetadataView } from "./LocalMetadataView";
 import { LocalAlbumTagEditorModal } from "./LocalAlbumTagEditorModal";
@@ -100,6 +96,8 @@ import { LocalFileInfoModal } from "./LocalFileInfoModal";
 import { LocalTagEditorModal } from "./LocalTagEditorModal";
 import type { Source as SqliteSource, SqliteIndexProgress } from "../services/sqliteLibrary";
 import type { LocalTrackTags } from "../types/localTags";
+import { albumAudioOptions, audioFilterActive, audioFormatName, audioRateName, filterAlbumsByAudio, NO_AUDIO_FILTER } from "../utils/albumAudioFilter";
+import { LocalAudioFilterMenu } from "./LocalAudioFilterMenu";
 import { createAlbumTracksLoader, type AlbumTracksState } from "../utils/localAlbumTracks";
 import { artworkReadBlocked, type ArtworkRequest } from "../utils/localArtwork";
 import { validAlbumGenre } from "../utils/albumGenres";
@@ -423,58 +421,15 @@ const LocalAlbumCard: React.FC<{
       onFavorite={event=>onToggleFavorite(event,album,cover)} queueAction={cardQueueAllowed ? cardActions.trigger(albumRequest) : null} />
   </div>;
 
-  return (
-    <div ref={cardRef} data-album-open data-grid-diagnostic-poster={diagnosticMode} onContextMenu={event => { if (cardQueueAllowed) cardActions.open(event, albumRequest); }} onClick={readEnabled ? onClick : undefined} aria-disabled={!readEnabled} className={`group flex flex-col relative ${readEnabled ? "cursor-pointer" : "cursor-default"}`}>
-      {cardQueueAllowed && cardActions.menu}{cardQueueAllowed && cardActions.notice}
-      <div className="relative aspect-square w-full rounded-lg bg-[var(--theme-surface-raised,#202020)] overflow-hidden mb-2.5 shadow-md">
-        <span className="album-queue-trigger">{cardQueueAllowed ? cardActions.trigger(albumRequest) : null}</span>
-        {artwork}
-
-        {collectionSelection.enabled && collectionAlbum && <button type="button" data-theme-surface="contrast"
-          aria-pressed={selectedForCollection} aria-label={t(selectedForCollection ? "collections.deselectAlbum" : "collections.selectAlbum", { title: album.title })}
-          title={t(selectedForCollection ? "collections.deselectAlbum" : "collections.selectAlbum", { title: album.title })}
-          onClick={event => { event.stopPropagation(); collectionSelection.toggle(collectionAlbum); }}
-          className={`absolute left-2 top-2 z-20 rounded-full p-1.5 shadow backdrop-blur-xs ${selectedForCollection ? "bg-[var(--theme-control-accent,#E5A00D)] text-[color:var(--theme-control-on-accent,#000)]" : "bg-black/60 text-white/85 hover:text-white"}`}>
-          {selectedForCollection ? <Check size={14} /> : <ListPlus size={14} />}
-        </button>}
-
-
-        <button data-theme-surface="contrast"
-          onClick={(e) => onToggleFavorite(e, album, cover)}
-          disabled={!readEnabled || sacdAlbum}
-          className={`absolute top-2 right-2 p-1.5 rounded-full backdrop-blur-xs transition-transform active:scale-90 cursor-pointer shadow z-10 ${
-            isFavorite
-              ? "bg-black/60 text-[color:var(--theme-fg-accent,#E5A00D)]"
-              : "bg-[var(--theme-surface-subtle,rgb(0_0_0_/_0.4))] text-[color:var(--theme-fg-secondary,rgb(255_255_255_/_0.7))] hover:text-[color:var(--theme-fg-primary,#ffffff)] opacity-0 group-hover:opacity-100"
-          }`}
-        >
-          <Heart size={14} fill={isFavorite ? "#E5A00D" : "none"} />
-        </button>
-
-        <div data-theme-surface="contrast" className="absolute inset-0 bg-[var(--theme-surface-subtle,rgb(0_0_0_/_0.4))] opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-          <button
-            onClick={onPlayQuick}
-            disabled={!albumCanPlay || !readEnabled}
-            className="w-12 h-12 rounded-full bg-[#E5A00D] hover:bg-[#F5B01D] text-black flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <Play size={20} className="ml-1" fill="black" />
-          </button>
-        </div>
-      </div>
-
-      <span className="album-card-caption text-sm font-semibold text-[color:var(--theme-fg-primary,#ffffff)] truncate" title={album.title}>
-        {album.title}
-      </span>
-      {mediaBadge && <span className="album-card-caption text-[10px] font-semibold text-[color:var(--theme-fg-accent,#E5A00D)] truncate mt-0.5">{mediaBadge}</span>}
-      <span className="album-card-caption text-xs text-[color:var(--theme-fg-secondary,#999999)] truncate mt-0.5" title={album.artist || t("localBrowser.unknownArtist")}>
-        {album.artist || t("localBrowser.unknownArtist")}
-      </span>
-      <span className="album-card-caption album-card-detail text-[11px] text-[color:var(--theme-fg-muted,#666666)] mt-0.5">
-        {album.year ? `${album.year} • ` : ""}
-        {t("localBrowser.trackCount", { count: album.track_count })}
-      </span>
-    </div>
-  );
+  return <SourceAlbumCard rootRef={cardRef} rootProps={{ "data-grid-diagnostic-poster": diagnosticMode }}
+    title={album.title} artist={album.artist || t("localBrowser.unknownArtist")} artwork={artwork} badge={mediaBadge}
+    detail={`${album.year ? `${album.year} • ` : ""}${t("localBrowser.trackCount", { count: album.track_count })}`}
+    favorite={isFavorite} favoriteDisabled={sacdAlbum} readable={readEnabled} playable={albumCanPlay}
+    collection={collectionSelection.enabled && collectionAlbum ? { selected: selectedForCollection, toggle: () => collectionSelection.toggle(collectionAlbum) } : null}
+    queueAction={cardQueueAllowed ? cardActions.trigger(albumRequest) : null}
+    overlays={cardQueueAllowed && <>{cardActions.menu}{cardActions.notice}</>}
+    onContextMenu={event => { if (cardQueueAllowed) cardActions.open(event, albumRequest); }}
+    onOpen={onClick} onPlay={onPlayQuick} onFavorite={event => onToggleFavorite(event, album, cover)} />;
 };
 
 export type LocalSubview = "browser" | "metadata";
@@ -482,6 +437,9 @@ export type LocalBrowserViewMode = "albums" | "artists" | "years" | "genres" | "
 
 export interface LocalBrowserViewProps {
   subview?: LocalSubview;
+  /** Remembered album order; without it the view starts at the default and keeps its own. */
+  albumSort?: string;
+  onAlbumSortChange?: (order: string) => void;
   initialViewMode?: LocalBrowserViewMode;
   onSubviewChange?: (subview: LocalSubview) => void;
   initialAlbumId?: string;
@@ -553,6 +511,8 @@ export const LocalBrowserEntry: React.FC<LocalBrowserEntryProps> = ({ catalogCon
 
 export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   subview = "browser",
+  albumSort,
+  onAlbumSortChange,
   initialViewMode = "albums",
   onSubviewChange,
   initialAlbumId,
@@ -593,12 +553,18 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   applianceSourceNavigation,
   playbackStatus,
 }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const localPlaybackAvailable = isPlaybackAvailable;
   const catalog = useSyncExternalStore(localAlbumCatalog.subscribe, localAlbumCatalog.getSnapshot);
   const artworkStatus = useSyncExternalStore(localArtworkEnrichment.subscribe, localArtworkEnrichment.getSnapshot);
   const albums = localCatalogPresentationAlbums(catalog);
-  const openingAlbums = useMemo(() => sortLocalAlbums(albums, "album-asc"), [albums]);
+  // The main Local screen receives the remembered order; other places keep their own.
+  const [ownAlbumSort, setOwnAlbumSort] = useState<string | null>(null);
+  const albumSortMode: LocalAlbumSortMode = sourceAlbumSort("local", albumSort ?? ownAlbumSort);
+  const setAlbumSortMode = (next: string) => { setOwnAlbumSort(next); onAlbumSortChange?.(next); };
+  // Format and rate narrow the whole Local collection, like the source selection.
+  const [audioFilter, setAudioFilter] = useState(NO_AUDIO_FILTER);
+  const openingAlbums = useMemo(() => sortLocalAlbums(filterAlbumsByAudio(albums, audioFilter), albumSortMode), [albums, audioFilter, albumSortMode]);
   useLayoutEffect(() => { localAlbumThumbnails.setOpeningOrder(openingAlbums); }, [openingAlbums]);
   const initialAlbum = useMemo(() => initialAlbumId ? albums.find(album => album.id === initialAlbumId) ?? null : null, [initialAlbumId, albums]);
   const detailUnavailable = !!initialAlbumId && (!albumNavigationAvailable || !initialAlbum);
@@ -626,7 +592,6 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   const [albumPresentation, setAlbumPresentation] = useState<AlbumPresentation>(()=>readAlbumPresentation("local"));
   const changeAlbumPresentation = (next: AlbumPresentation) => { setAlbumPresentation(next); saveAlbumPresentation("local", next); };
   const gridDiagnosticsEnabled = Boolean(import.meta.env?.DEV && sqliteBacked && !metadataMode);
-  const [albumSortMode, setAlbumSortMode] = useState<LocalAlbumSortMode>("album-asc");
   const [artistSortMode, setArtistSortMode] = useState<LocalArtistSortMode>("artist-asc");
   const [selectedDecade, setSelectedDecade] = useState<number | null>(null);
   const [selectedYear, setSelectedYear] = useState<number | null>(null);
@@ -1081,14 +1046,14 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     }),
   ], [sourceOptions, sqliteBacked, sqliteSources, t]);
   const localAlbumSortOptions = useMemo(() => [
+    { value: "added-newest", label: t("localBrowser.sortAddedNewest") },
+    { value: "added-oldest", label: t("localBrowser.sortAddedOldest") },
     { value: "album-asc", label: t("localBrowser.sortAlbumAsc") },
     { value: "album-desc", label: t("localBrowser.sortAlbumDesc") },
     { value: "artist-asc", label: t("localBrowser.sortArtistAsc") },
     { value: "artist-desc", label: t("localBrowser.sortArtistDesc") },
     { value: "year-newest", label: t("localBrowser.sortYearNewest") },
     { value: "year-oldest", label: t("localBrowser.sortYearOldest") },
-    { value: "added-newest", label: t("localBrowser.sortAddedNewest") },
-    { value: "added-oldest", label: t("localBrowser.sortAddedOldest") },
   ], [t]);
   const localArtistSortOptions = useMemo(() => [
     { value: "artist-asc", label: t("localBrowser.sortArtistAsc") },
@@ -1170,10 +1135,19 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     () => filterImportPreview(importPreviewForCatalog(importPreview, importPreviewRevision, confirmedPreviewRevision), activeSourceId, albumSearch),
     [importPreview, activeSourceId, albumSearch, importPreviewRevision, confirmedPreviewRevision],
   );
-  const scopedAlbums = useMemo(
+  const sourceAlbums = useMemo(
     () => filterLocalAlbumsByScope(albums, activeSourceId, ""),
     [albums, activeSourceId],
   );
+  const scopedAlbums = useMemo(() => filterAlbumsByAudio(sourceAlbums, audioFilter), [sourceAlbums, audioFilter]);
+  const audioOptions = useMemo(() => albumAudioOptions(sourceAlbums), [sourceAlbums]);
+  // A choice that the current source no longer offers would hide everything.
+  useEffect(() => {
+    if (!catalog.loaded || sourceAlbums.length === 0) return;
+    const format = audioOptions.formats.includes(audioFilter.format) ? audioFilter.format : "";
+    const rate = audioOptions.rates.includes(Number(audioFilter.rate)) ? audioFilter.rate : "";
+    if (format !== audioFilter.format || rate !== audioFilter.rate) setAudioFilter({ format, rate });
+  }, [audioOptions, audioFilter, catalog.loaded, sourceAlbums.length]);
   const genreFamilyLabels = useMemo(() => ({
     brazilian: t("localGenreFamilies.brazilian"),
     classical: t("localGenreFamilies.classical"),
@@ -1205,7 +1179,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     [scopedAlbums, albumSearch],
   );
   const sortedAlbums = useMemo(
-    () => albumSortMode === "album-asc" && activeSourceId === null && albumSearch === ""
+    () => activeSourceId === null && albumSearch === ""
       ? openingAlbums
       : sortLocalAlbums(filteredAlbums, albumSortMode),
     [openingAlbums, filteredAlbums, albumSortMode, activeSourceId, albumSearch],
@@ -1321,6 +1295,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
         ? t("localBrowser.albumsCount", { count: yearAlbums.length })
         : selectedDecadeSummary
           ? t("localBrowser.albumsCount", { count: selectedDecadeSummary.albumCount })
+          : (viewMode !== "folders" && scopedAlbums.length === 0 && (!catalog.loaded || catalog.error)) ? null
           : viewMode === "albums"
             ? albumSearch.trim() ? t("common.filteredAlbumsCount", { count: filteredAlbums.length, total: scopedAlbums.length }) : t("localBrowser.albumsCount", { count: filteredAlbums.length })
             : viewMode === "artists"
@@ -1390,22 +1365,33 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
 
   const isApplianceLibraryRoot = appliance && subview === "browser" && !metadataMode && !detailUnavailable
     && !selectedAlbum && !selectedArtist && currentPath === "";
-  const applianceCategories = ([
-    ["albums", Grid, t("localBrowser.tabAlbums")],
-    ["artists", Users, t("localBrowser.tabArtists")],
-    ["years", CalendarDays, t("localBrowser.tabYears")],
-    ["genres", Tags, t("common.genresLabel")],
-    ...(!sqliteBacked ? [["folders", ListTree, t("localBrowser.tabFolders")] as const] : []),
-  ] as const).map(([mode, Icon, label]) => <button key={mode} type="button" aria-pressed={viewMode === mode}
-    onClick={() => selectViewMode(mode)} className="appliance-library-category">
-    <Icon size={17} aria-hidden="true" /><span>{label}{catalog.loaded && !catalog.error && tabCounts[mode] !== null
-      ? <span className="ml-1 tabular-nums opacity-70">{tabCounts[mode]}</span> : null}</span>
-  </button>);
-  const applianceSort = viewMode === "albums" || (viewMode === "genres" && activeGenre !== null)
-    ? <div className="appliance-library-sort"><ToolbarSelect value={albumSortMode} options={localAlbumSortOptions}
-        onChange={nextValue => setAlbumSortMode(nextValue as LocalAlbumSortMode)} label={t("localBrowser.sortLabel")} /></div>
-    : viewMode === "artists" ? <div className="appliance-library-sort"><ToolbarSelect value={artistSortMode} options={localArtistSortOptions}
-        onChange={nextValue => setArtistSortMode(nextValue as LocalArtistSortMode)} label={t("localBrowser.sortLabel")} /></div> : null;
+  const tabTotals = SOURCE_CAPABILITIES.local.totals && catalog.loaded && !catalog.error ? tabCounts : null;
+  const sourceTabs = (forAppliance: boolean) => <SourceTabs appliance={forAppliance} views={sourceViews("local", sqliteBacked ? ["folders"] : [])}
+    value={viewMode} counts={tabTotals} onChange={view => { if (view !== "collections") selectViewMode(view); }} />;
+  const showsAlbumList = viewMode === "albums" || (viewMode === "genres" && activeGenre !== null);
+  const sourceSort = (forAppliance: boolean) => showsAlbumList
+    ? <SourceSort appliance={forAppliance} value={albumSortMode} options={localAlbumSortOptions} onChange={setAlbumSortMode} />
+    : viewMode === "artists" && !selectedArtist
+      ? <SourceSort appliance={forAppliance} value={artistSortMode} options={localArtistSortOptions} onChange={nextValue => setArtistSortMode(nextValue as LocalArtistSortMode)} /> : null;
+  const sourceSearch = (forAppliance: boolean) => showsAlbumList
+    ? <SourceSearch appliance={forAppliance} value={albumSearch} onChange={setAlbumSearch} placeholder={t("localBrowser.filterPlaceholder")} />
+    : viewMode === "artists" && !selectedArtist
+      ? <SourceSearch appliance={forAppliance} value={artistSearch} onChange={setArtistSearch} placeholder={t("localBrowser.artistSearchPlaceholder")} /> : null;
+  const albumViewControls = (viewMode === "albums" || !!selectedArtist || activeGenre !== null || selectedYear !== null || unknownYearSelected)
+    && <AlbumViewControls value={albumPresentation} onChange={changeAlbumPresentation} />;
+  const sourceRefresh = (forAppliance: boolean) => canSelectLibraryCheck && <SourceRefresh appliance={forAppliance} busy={checkingLibrary} disabled={checkDisabled}
+    label={sqliteBacked ? t("sqliteLibrary.refreshLibrary") : t("localBrowser.checkLibrary.button")}
+    title={t(checkingLibrary ? "localBrowser.checkLibrary.checking" : activeSourceId !== null || libraryPresentation.mode === "single" ? "localBrowser.checkLibrary.help" : "localBrowser.checkLibrary.helpAll")}
+    compactLabel={activeSourceId !== null} onRefresh={handleLibraryCheck}>
+    {checkFeedback?.scope === libraryCheckScope && <span role="status"
+      title={checkFeedback.kind === "other-source-unavailable" ? t("localBrowser.checkLibrary.otherSourceUnavailableHelp") : undefined}
+      className={forAppliance ? "text-sm text-[color:var(--theme-fg-secondary,#bbb)]"
+        : "absolute right-0 top-full z-10 max-w-60 truncate whitespace-nowrap rounded bg-[var(--theme-surface-panel,#1A1A1A)] px-1 text-[11px] text-[color:var(--theme-fg-muted,#888888)]"}>
+      {t(checkFeedback.kind === "unconfirmed" ? "windowsPort.errors.windows_library_check_unconfirmed"
+        : checkFeedback.kind === "updated" ? "localBrowser.checkLibrary.updated"
+        : checkFeedback.kind === "unchanged" ? "localBrowser.checkLibrary.unchanged"
+        : checkFeedback.kind === "other-source-unavailable" ? "localBrowser.checkLibrary.otherSourceUnavailable" : "localBrowser.checkLibrary.failed")}</span>}
+  </SourceRefresh>;
   const applianceLibrarySelection = libraryPresentation.mode === "empty" ? null : <div className="appliance-library-selection">
     <span className="appliance-library-selection-label">{t("localBrowser.libraryScope")}</span>
     {libraryPresentation.mode === "single"
@@ -1413,14 +1399,26 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
       : <ToolbarSelect value={activeSourceId ?? ""} options={librarySelectOptions}
           onChange={nextValue => setSelectedSourceId(nextValue || null)} label={t("localBrowser.libraryScope")} className="appliance-library-selection-select" />}
   </div>;
+  const audioFilterControls = viewMode !== "folders" && audioOptions.formats.length > 0
+    && <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+      <ToolbarSelect value={audioFilter.format} label={t("localBrowser.audioFilter.format")} className="max-w-44"
+        options={[{ value: "", label: t("localBrowser.audioFilter.allFormats") },
+          ...audioOptions.formats.map(format => ({ value: format, label: audioFormatName(format) }))]}
+        onChange={format => setAudioFilter(current => ({ ...current, format }))} />
+      {audioOptions.rates.length > 0 && <ToolbarSelect value={audioFilter.rate} label={t("localBrowser.audioFilter.rate")} className="max-w-44"
+        options={[{ value: "", label: t("localBrowser.audioFilter.allRates") },
+          ...audioOptions.rates.map(rate => ({ value: String(rate), label: audioRateName(rate, i18n.resolvedLanguage) }))]}
+        onChange={rate => setAudioFilter(current => ({ ...current, rate }))} />}
+      {audioFilterActive(audioFilter) && <>
+        {scopedAlbums.length === 0 && <span role="status" className="text-[color:var(--theme-fg-muted,#888888)]">{t("localBrowser.audioFilter.empty")}</span>}
+        <button type="button" onClick={() => setAudioFilter(NO_AUDIO_FILTER)}
+          className="shrink-0 rounded px-2 py-1 text-[color:var(--theme-fg-accent,#E5A00D)] hover:text-[color:var(--theme-fg-primary,#ffffff)]">{t("localBrowser.audioFilter.clear")}</button>
+      </>}
+    </div>;
   const applianceFilters = <>
-    {(viewMode === "albums" || (viewMode === "genres" && activeGenre !== null)) && <input type="text" value={albumSearch}
-      onChange={event => setAlbumSearch(event.target.value)} placeholder={t("localBrowser.filterPlaceholder")}
-      aria-label={t("localBrowser.filterPlaceholder")} className="min-h-12 min-w-56 flex-1 rounded-lg border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#1A1A1A)] px-3 text-sm text-[color:var(--theme-fg-primary,#fff)] placeholder-[color:var(--theme-fg-muted,#888)] outline-none focus:border-[color:var(--theme-border-accent,#E5A00D)]" />}
-    {viewMode === "artists" && <input type="text" value={artistSearch} onChange={event => setArtistSearch(event.target.value)}
-      placeholder={t("localBrowser.artistSearchPlaceholder")} aria-label={t("localBrowser.artistSearchPlaceholder")}
-      className="min-h-12 min-w-56 flex-1 rounded-lg border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#1A1A1A)] px-3 text-sm text-[color:var(--theme-fg-primary,#fff)] placeholder-[color:var(--theme-fg-muted,#888)] outline-none focus:border-[color:var(--theme-border-accent,#E5A00D)]" />}
-    {(viewMode === "albums" || !!selectedArtist || activeGenre !== null || selectedYear !== null || unknownYearSelected) && <div className="appliance-library-filter-view-controls"><AlbumViewControls value={albumPresentation} onChange={changeAlbumPresentation} /></div>}
+    {audioFilterControls}
+    {sourceSearch(true)}
+    {albumViewControls && <div className="appliance-library-filter-view-controls">{albumViewControls}</div>}
     {sqliteBacked && legacySqliteSourcesPending > 0 && <button type="button" onClick={onImportLegacySqliteSources} disabled={sqliteIndexing}
       title={t("sqliteLibrary.legacyImportDescription", { count: legacySqliteSourcesPending })} className="min-h-12 rounded-lg border border-[color:var(--theme-border-soft,#383838)] px-4 text-sm text-[color:var(--theme-fg-secondary,#ccc)] disabled:opacity-50">
       {t("sqliteLibrary.legacyImportButton", { count: legacySqliteSourcesPending })}</button>}
@@ -1431,15 +1429,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
       onClick={() => { if (onSqliteReindexSource) void onSqliteReindexSource(activeSourceId).catch(error => logError("sqlite-library.reindex", error)); }}
       className="min-h-12 rounded-lg border border-[color:var(--theme-border-soft,#383838)] px-4 text-sm text-[color:var(--theme-fg-secondary,#ccc)] disabled:opacity-50">
       {t("sqliteLibrary.reindexSource")}</button>}
-    {canSelectLibraryCheck && <button type="button" onClick={handleLibraryCheck} disabled={checkDisabled} aria-busy={checkingLibrary}
-      title={t(checkingLibrary ? "localBrowser.checkLibrary.checking" : activeSourceId !== null || libraryPresentation.mode === "single" ? "localBrowser.checkLibrary.help" : "localBrowser.checkLibrary.helpAll")}
-      className="min-h-12 rounded-lg border border-[color:var(--theme-border-soft,#383838)] px-4 text-sm text-[color:var(--theme-fg-secondary,#ccc)] disabled:opacity-50">
-      <span className="inline-flex items-center gap-2"><RefreshCw size={16} className={checkingLibrary ? "animate-spin" : ""} />{sqliteBacked ? t("sqliteLibrary.refreshLibrary") : t("localBrowser.checkLibrary.button")}</span></button>}
-    {checkFeedback?.scope === libraryCheckScope && <span role="status" className="text-sm text-[color:var(--theme-fg-secondary,#bbb)]">
-      {t(checkFeedback.kind === "unconfirmed" ? "windowsPort.errors.windows_library_check_unconfirmed"
-        : checkFeedback.kind === "updated" ? "localBrowser.checkLibrary.updated"
-        : checkFeedback.kind === "unchanged" ? "localBrowser.checkLibrary.unchanged"
-        : checkFeedback.kind === "other-source-unavailable" ? "localBrowser.checkLibrary.otherSourceUnavailable" : "localBrowser.checkLibrary.failed")}</span>}
+    {sourceRefresh(true)}
   </>;
   const sqliteActivity = <LibraryActivityPanel activity={sqliteProgress} hidden={sqliteActivityHidden}
     onDismiss={onSqliteActivityDismiss} onRetry={onSqliteRetryInitialIndex}
@@ -1469,7 +1459,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
       </div>
       <div className={metadataMode ? "hidden" : "contents"}>
       {isApplianceLibraryRoot && <ApplianceLibraryToolbar title={t("appliance.library")} count={headerCount}
-        sourceNavigation={applianceSourceNavigation} librarySelection={applianceLibrarySelection} categories={applianceCategories} sort={applianceSort}
+        sourceNavigation={applianceSourceNavigation} librarySelection={applianceLibrarySelection} categories={sourceTabs(true)} sort={sourceSort(true)}
         filters={applianceFilters} status={applianceStatus} />}
       <div className={isApplianceLibraryRoot ? "hidden" : sqliteBacked
         ? "grid min-h-[84px] shrink-0 grid-cols-[minmax(0,1fr)] items-center gap-3 px-4 py-3 sm:grid-cols-[minmax(220px,1fr)_minmax(0,1.8fr)_auto] sm:gap-3 sm:px-8"
@@ -1478,14 +1468,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
           : "flex flex-wrap items-center justify-between gap-4 px-8 pt-8 pb-4"}>
         <div data-appliance-artist-hero={appliance && selectedArtist ? "true" : undefined} className="flex min-w-0 flex-1 items-center space-x-3">
           {showContextBack && !(externalBackNavigation && (initialAlbumId && (!selectedAlbum || selectedAlbum.id === initialAlbumId) || initialArtist && !selectedAlbum)) && (
-            <button
-              data-appliance-detail-back={appliance && (selectedAlbum || selectedArtist) ? "true" : undefined}
-              onClick={handleContextBack}
-              className="p-1.5 rounded-lg bg-[var(--theme-surface-raised,#1E1E1E)] border border-[color:var(--theme-border-soft,#333333)] hover:bg-[var(--theme-surface-hover,#2A2A2A)] text-[color:var(--theme-fg-primary,#ffffff)] transition-colors cursor-pointer mr-1"
-              title={t("localBrowser.back")}
-            >
-              <ArrowLeft size={16} />
-            </button>
+            <SourceBack detail={appliance && Boolean(selectedAlbum || selectedArtist)} onBack={handleContextBack} label={t("localBrowser.back")} />
           )}
 
           {appliance && selectedArtist && <div data-appliance-detail-art aria-hidden="true" className="appliance-local-artist-placeholder"><Users size={32} /></div>}
@@ -1520,34 +1503,11 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
         </div>}
       </div>
 
-      {!isApplianceLibraryRoot && !selectedAlbum && !selectedArtist && (
-        <div className="flex flex-wrap gap-1 border-b border-[color:var(--theme-border-soft,#222222)] px-8 pb-3">
-          {([
-            ["albums", Grid, t("localBrowser.tabAlbums")],
-            ["artists", Users, t("localBrowser.tabArtists")],
-            ["years", CalendarDays, t("localBrowser.tabYears")],
-            ["genres", Tags, t("common.genresLabel")],
-            ...(!sqliteBacked ? [["folders", ListTree, t("localBrowser.tabFolders")] as const] : []),
-          ] as const).map(([mode, Icon, label]) => (
-            <button
-              key={mode}
-              type="button"
-              onClick={() => selectViewMode(mode)}
-              className={`flex items-center space-x-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
-                viewMode === mode ? "bg-[#E5A00D] text-black shadow" : "text-[color:var(--theme-fg-secondary,#999999)] hover:bg-[var(--theme-surface-raised,#1E1E1E)] hover:text-[color:var(--theme-fg-primary,#ffffff)]"
-              }`}
-            >
-              <Icon size={14} />
-              <span>{label} {catalog.loaded && !catalog.error && tabCounts[mode] !== null && <span className="tabular-nums opacity-75">({tabCounts[mode]})</span>}</span>
-            </button>
-          ))}
-        </div>
-      )}
+      {!isApplianceLibraryRoot && !selectedAlbum && !selectedArtist && sourceTabs(false)}
 
       {!isApplianceLibraryRoot && !selectedAlbum && viewMode !== "folders" && (
-        <div className="grid grid-cols-1 gap-y-2 border-b border-[color:var(--theme-border-soft,#222222)] px-4 py-3 sm:px-8">
-          <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-          {libraryPresentation.mode !== "empty" && <div className="flex min-w-0 items-center gap-2 text-xs text-[color:var(--theme-fg-muted,#888888)]">
+        <SourceToolbar
+          library={libraryPresentation.mode !== "empty" && <div className="flex min-w-0 items-center gap-2 text-xs text-[color:var(--theme-fg-muted,#888888)]">
             <span className="shrink-0">{t("localBrowser.libraryScope")}</span>
             {libraryPresentation.mode === "single" ? (
               <span className="max-w-44 truncate text-[color:var(--theme-fg-primary,#ffffff)]" title={libraryPresentation.label}>{libraryPresentation.label}</span>
@@ -1556,7 +1516,8 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
               options={librarySelectOptions}
               onChange={(nextValue) => setSelectedSourceId(nextValue || null)}
               label={t("localBrowser.libraryScope")}
-              className="max-w-44"
+              className="w-28"
+              minWidthClass="min-w-[7rem]"
             />}
             {sqliteBacked && activeSourceId && <span className="ml-1 inline-flex shrink-0 items-center gap-1">
               <button type="button" disabled={sqliteIndexing || !onSqliteReindexSource} onClick={() => {
@@ -1566,104 +1527,23 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                 title={t("sqliteLibrary.reindexSource")} aria-label={t("sqliteLibrary.reindexSource")}>{t("sqliteLibrary.reindexShort")}</button>
             </span>}
           </div>}
-          {(viewMode === "albums" || (viewMode === "genres" && activeGenre !== null)) && (
-            <>
-              <div className="relative flex min-w-0 w-full max-w-64 flex-1 items-center sm:w-auto sm:flex-none">
-                <Search size={14} className="absolute left-3 text-[color:var(--theme-fg-muted,#666666)]" />
-                <input type="text" value={albumSearch} onChange={(event) => setAlbumSearch(event.target.value)} placeholder={t("localBrowser.filterPlaceholder")} className="w-full rounded-lg border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#1A1A1A)] py-1.5 pl-9 pr-3 text-xs text-[color:var(--theme-fg-primary,#ffffff)] placeholder-[color:var(--theme-fg-muted,#666666)] outline-none focus:border-[color:var(--theme-border-accent,#E5A00D)]" />
-              </div>
-              <div className="flex min-w-0 items-center gap-2 text-xs text-[color:var(--theme-fg-muted,#888888)]">
-                <span>{t("localBrowser.sortLabel")}</span>
-                <ToolbarSelect
-                  value={albumSortMode}
-                  options={localAlbumSortOptions}
-                  onChange={(nextValue) => setAlbumSortMode(nextValue as LocalAlbumSortMode)}
-                  label={t("localBrowser.sortLabel")}
-                  className="max-w-44"
-                />
-              </div>
-            </>
-          )}
-          {viewMode === "artists" && !selectedArtist && (
-            <>
-              <div className="relative flex min-w-0 w-full max-w-64 flex-1 items-center sm:w-auto sm:flex-none">
-                <Search size={14} className="absolute left-3 text-[color:var(--theme-fg-muted,#666666)]" />
-                <input type="text" value={artistSearch} onChange={(event) => setArtistSearch(event.target.value)} placeholder={t("localBrowser.artistSearchPlaceholder")} className="w-full rounded-lg border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#1A1A1A)] py-1.5 pl-9 pr-3 text-xs text-[color:var(--theme-fg-primary,#ffffff)] placeholder-[color:var(--theme-fg-muted,#666666)] outline-none focus:border-[color:var(--theme-border-accent,#E5A00D)]" />
-              </div>
-              <div className="flex min-w-0 items-center gap-2 text-xs text-[color:var(--theme-fg-muted,#888888)]">
-                <span>{t("localBrowser.sortLabel")}</span>
-                <ToolbarSelect
-                  value={artistSortMode}
-                  options={localArtistSortOptions}
-                  onChange={(nextValue) => setArtistSortMode(nextValue as LocalArtistSortMode)}
-                  label={t("localBrowser.sortLabel")}
-                  className="max-w-44"
-                />
-              </div>
-            </>
-          )}
-          {(viewMode === 'albums' || !!selectedArtist || activeGenre !== null || selectedYear !== null || unknownYearSelected) && <AlbumViewControls value={albumPresentation} onChange={changeAlbumPresentation} />}
-                {canSelectLibraryCheck && <div className="ml-auto flex min-w-0 shrink-0 items-center gap-2">
-            <button type="button" onClick={handleLibraryCheck} disabled={checkDisabled} aria-busy={checkingLibrary}
-              title={t(checkingLibrary ? "localBrowser.checkLibrary.checking" : activeSourceId !== null || libraryPresentation.mode === "single"
-                ? "localBrowser.checkLibrary.help" : "localBrowser.checkLibrary.helpAll")}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded px-2 py-1 text-xs text-[color:var(--theme-fg-muted,#888888)] hover:text-[color:var(--theme-fg-primary,#ffffff)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-default disabled:opacity-50">
-              <RefreshCw size={12} aria-hidden="true" className={checkingLibrary ? "animate-spin motion-reduce:animate-none" : ""} />
-              {sqliteBacked ? t("sqliteLibrary.refreshLibrary") : t("localBrowser.checkLibrary.button")}
-            </button>
-            {checkFeedback?.scope === libraryCheckScope && <span role="status"
-              title={checkFeedback.kind === "other-source-unavailable" ? t("localBrowser.checkLibrary.otherSourceUnavailableHelp") : undefined}
-              className="max-w-40 truncate text-[11px] text-[color:var(--theme-fg-muted,#888888)]">
-              {t(checkFeedback.kind === "unconfirmed" ? "windowsPort.errors.windows_library_check_unconfirmed"
-                : checkFeedback.kind === "updated" ? "localBrowser.checkLibrary.updated"
-                : checkFeedback.kind === "unchanged" ? "localBrowser.checkLibrary.unchanged"
-                : checkFeedback.kind === "other-source-unavailable" ? "localBrowser.checkLibrary.otherSourceUnavailable" : "localBrowser.checkLibrary.failed")}
-            </span>}
+          search={sourceSearch(false)}
+          sort={sourceSort(false)}
+          filters={SOURCE_CAPABILITIES.local.audioFilter && audioOptions.formats.length > 0 && <LocalAudioFilterMenu value={audioFilter} options={audioOptions} onChange={setAudioFilter} />}
+          view={albumViewControls}
+          refresh={sourceRefresh(false)}>
+          {audioFilterActive(audioFilter) && scopedAlbums.length === 0 && <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span role="status" className="text-[color:var(--theme-fg-muted,#888888)]">{t("localBrowser.audioFilter.empty")}</span>
+            <button type="button" onClick={() => setAudioFilter(NO_AUDIO_FILTER)}
+              className="rounded px-2 py-1 text-[color:var(--theme-fg-accent,#E5A00D)] hover:text-[color:var(--theme-fg-primary,#ffffff)]">{t("localBrowser.audioFilter.clear")}</button>
           </div>}
-          </div>
-        </div>
+        </SourceToolbar>
       )}
 
-      {!selectedAlbum && !selectedArtist && viewMode === "albums" && isTextLocalAlbumSort(albumSortMode) && (
-        <nav
-          aria-label={t("localBrowser.albumIndex")}
-          className={isApplianceLibraryRoot ? "appliance-library-index flex items-center gap-1 overflow-x-auto px-8 py-1" : "flex flex-wrap items-center gap-1 border-b border-[color:var(--theme-border-soft,#222222)] px-8 py-2"}
-        >
-          {LOCAL_ALBUM_INDEX_BUCKETS.map((bucket) => {
-            const index = albumBucketIndices.get(bucket);
-            const available = index !== undefined;
-            const label = t("localBrowser.jumpToBucket", { bucket });
-            return (
-              <button
-                key={bucket}
-                type="button"
-                disabled={!available}
-                title={label}
-                aria-label={label}
-                onClick={() => {
-                  if (index !== undefined) albumGridRef.current?.scrollToIndex(index);
-                }}
-                className={`${isApplianceLibraryRoot ? "min-h-10 min-w-10" : "h-6 min-w-6"} rounded px-1 text-[11px] font-semibold text-[color:var(--theme-fg-secondary,#999999)] transition-colors hover:bg-[var(--theme-surface-hover,#282828)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-default disabled:text-[color:var(--theme-fg-faint,#444444)] disabled:hover:bg-transparent`}
-              >
-                {bucket}
-              </button>
-            );
-          })}
-        </nav>
-      )}
-      {!selectedAlbum && !selectedArtist && viewMode === "artists" && (
-        <nav aria-label={t("localBrowser.artistIndex")} className={isApplianceLibraryRoot ? "appliance-library-index flex items-center gap-1 overflow-x-auto px-8 py-1" : "flex flex-wrap items-center gap-1 border-b border-[color:var(--theme-border-soft,#222222)] px-8 py-2"}>
-          {LOCAL_ALBUM_INDEX_BUCKETS.map((bucket) => {
-            const index = artistBucketIndices.get(bucket);
-            const label = t("localBrowser.jumpToArtistBucket", { bucket });
-            return (
-              <button key={bucket} type="button" disabled={index === undefined} title={label} aria-label={label} onClick={() => index !== undefined && artistListRef.current?.scrollToIndex(index)} className={`${isApplianceLibraryRoot ? "min-h-10 min-w-10" : "h-6 min-w-6"} rounded px-1 text-[11px] font-semibold text-[color:var(--theme-fg-secondary,#999999)] transition-colors hover:bg-[var(--theme-surface-hover,#282828)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-default disabled:text-[color:var(--theme-fg-faint,#444444)] disabled:hover:bg-transparent`}>
-                {bucket}
-              </button>
-            );
-          })}
-        </nav>
-      )}
+      {!selectedAlbum && !selectedArtist && viewMode === "albums" && isTextLocalAlbumSort(albumSortMode) && <SourceLetterIndex
+        appliance={isApplianceLibraryRoot} label={t("localBrowser.albumIndex")} indices={albumBucketIndices} onJump={index => albumGridRef.current?.scrollToIndex(index)} />}
+      {!selectedAlbum && !selectedArtist && viewMode === "artists" && <SourceLetterIndex
+        appliance={isApplianceLibraryRoot} label={t("localBrowser.artistIndex")} indices={artistBucketIndices} onJump={index => artistListRef.current?.scrollToIndex(index)} />}
 
       {!sqliteBacked && <div aria-hidden={!catalogActivity} className={`${hideWindowsCatalogActivity ? "hidden" : "h-9 min-w-0 shrink-0 px-8 text-xs text-[color:var(--theme-fg-accent,#E5A00D)] flex items-center gap-2 border-b border-[color:var(--theme-border-soft,#222222)]"}`}>
         {catalogActivity && <><Disc3 aria-hidden="true" size={14} className="animate-spin shrink-0" />
@@ -1713,7 +1593,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
               <div data-appliance-detail-info className="space-y-3">
                 <span className="text-xs font-bold text-[color:var(--theme-fg-accent,#E5A00D)] uppercase tracking-wider flex items-center space-x-1">
                   <Sparkles size={13} />
-                  <span>{t("localBrowser.albumsTitle")}</span>
+                  <span>{t("localBrowser.album")}</span>
                 </span>
                 <h1 className="text-3xl font-black text-[color:var(--theme-fg-primary,#ffffff)]">{selectedAlbum.title}</h1>
                 {selectedAlbumAreaLabel && <p role="status" className="text-xs font-semibold text-[color:var(--theme-fg-accent,#E5A00D)]">
@@ -1800,7 +1680,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                     disabled={selectedAlbumIsSacd}
                     onClick={(e) => handleToggleFavoriteLocal(e, selectedAlbum, albumCover)}
                     className="p-2.5 rounded-xl bg-[var(--theme-surface-raised,#1E1E1E)] border border-[color:var(--theme-border-soft,#2B2B2B)] hover:bg-[var(--theme-surface-hover,#282828)] text-[color:var(--theme-fg-primary,#ffffff)] transition-colors cursor-pointer"
-                    title={isLocalAlbumFavorite(selectedAlbum) ? t("favorites.removeFavorite") : t("favorites.title")}
+                    title={isLocalAlbumFavorite(selectedAlbum) ? t("favorites.removeFavorite") : t("common.addFavorite")}
                   >
                     <Heart
                       size={16}
@@ -1924,14 +1804,9 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
         ) : selectedArtist ? (
           <div className="space-y-6 animate-in fade-in duration-100">
             {artistAlbums.length === 0 && emptyCatalogState === "indexing" ? (
-              <div className="h-60 flex items-center justify-center text-xs text-[color:var(--theme-fg-muted,#666666)]">
-                {t(catalogActivity === "indexing" ? "sidebar.indexingTooltip" : "localBrowser.organizing")}
-              </div>
+              <SourceState kind="loading" message={t(catalogActivity === "indexing" ? "sidebar.indexingTooltip" : "localBrowser.organizing")} />
             ) : emptyCatalogState === "error" ? null : artistAlbums.length === 0 ? (
-              <div className="h-60 flex flex-col items-center justify-center text-[color:var(--theme-fg-muted,#666666)] space-y-2">
-                <Disc3 size={40} className="opacity-40" />
-                <span className="text-xs">{t("localBrowser.emptyAlbums")}</span>
-              </div>
+              <SourceState kind="empty" message={t("localBrowser.emptyAlbums")} />
             ) : (
               <AlbumCatalog sourceLabel={t("sources.names.local")} presentation={albumPresentation} applianceGrid={isApplianceLibraryRoot || (appliance && Boolean(selectedArtist))}
                 items={artistAlbums}
@@ -1961,15 +1836,10 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
         ) : viewMode === "albums" ? (
           <>
             {filteredAlbums.length === 0 && visibleImportPreview.length > 0 ? null : emptyCatalogState === "indexing" ? (
-              <div className="h-60 flex items-center justify-center text-xs text-[color:var(--theme-fg-muted,#666666)]">
-                {t(catalogActivity === "indexing" ? "sidebar.indexingTooltip" : "localBrowser.organizing")}
-              </div>
+              <SourceState kind="loading" message={t(catalogActivity === "indexing" ? "sidebar.indexingTooltip" : "localBrowser.organizing")} />
             ) : emptyCatalogState === "error" ? null
             : filteredAlbums.length === 0 ? (
-              <div className="h-60 flex flex-col items-center justify-center text-[color:var(--theme-fg-muted,#666666)] space-y-2">
-                <Disc3 size={40} className="opacity-40" />
-                <span className="text-xs">{t("localBrowser.emptyAlbums")}</span>
-              </div>
+              <SourceState kind="empty" message={t("localBrowser.emptyAlbums")} />
             ) : (
               <AlbumCatalog sourceLabel={t("sources.names.local")} presentation={albumPresentation} applianceGrid={isApplianceLibraryRoot}
                 ref={albumGridRef}
@@ -2002,15 +1872,10 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
           </>
         ) : viewMode === "artists" ? (
           emptyCatalogState === "indexing" ? (
-            <div className="h-60 flex items-center justify-center text-xs text-[color:var(--theme-fg-muted,#666666)]">
-              {t(catalogActivity === "indexing" ? "sidebar.indexingTooltip" : "localBrowser.organizing")}
-            </div>
+            <SourceState kind="loading" message={t(catalogActivity === "indexing" ? "sidebar.indexingTooltip" : "localBrowser.organizing")} />
           ) : emptyCatalogState === "error" ? null
           : visibleArtists.length === 0 ? (
-            <div className="h-60 flex flex-col items-center justify-center text-[color:var(--theme-fg-muted,#666666)] space-y-2">
-              <Users size={40} className="opacity-40" />
-              <span className="text-xs">{t("localBrowser.emptyArtists")}</span>
-            </div>
+            <SourceState kind="empty" message={t("localBrowser.emptyArtists")} />
           ) : (
             <VirtualList
               ref={artistListRef}
@@ -2020,23 +1885,14 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
               scrollContainer={scrollContainer}
               resetKey={JSON.stringify([activeSourceId, artistSearch, artistSortMode])}
               renderItem={(artist) => (
-                <button
-                  type="button"
-                  onClick={() => setSelectedArtist(artist.name)}
-                  className="flex h-full w-full items-center justify-between border-b border-[color:var(--theme-border-soft,#1D1D1D)] px-4 text-left transition-colors hover:bg-[var(--theme-surface-raised,#1E1E1E)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]"
-                >
-                  <span className="truncate pr-4 text-sm font-semibold text-[color:var(--theme-fg-primary,#ffffff)]">{artist.name}</span>
-                  <span className="shrink-0 text-xs text-[color:var(--theme-fg-muted,#777777)]">{t("localBrowser.albumsCount", { count: artist.albumCount })}</span>
-                </button>
+                <SourceArtistRow name={artist.name} albumCount={artist.albumCount} onOpen={() => setSelectedArtist(artist.name)} />
               )}
             />
           )
         ) : viewMode === "genres" ? (
           activeGenre !== null ? (
             genreAlbums.length === 0 ? (
-              <div className="h-60 flex items-center justify-center text-xs text-[color:var(--theme-fg-muted,#666666)]">
-                {t("localBrowser.emptyAlbums")}
-              </div>
+              <SourceState kind="empty" message={t("localBrowser.emptyAlbums")} />
             ) : (
               <AlbumCatalog sourceLabel={t("sources.names.local")} presentation={albumPresentation} applianceGrid={isApplianceLibraryRoot}
                 items={genreAlbums}
@@ -2063,9 +1919,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
               />
             )
           ) : emptyCatalogState === "indexing" ? (
-            <div className="h-60 flex items-center justify-center text-xs text-[color:var(--theme-fg-muted,#666666)]">
-              {t(catalogActivity === "indexing" ? "sidebar.indexingTooltip" : "localBrowser.organizing")}
-            </div>
+            <SourceState kind="loading" message={t(catalogActivity === "indexing" ? "sidebar.indexingTooltip" : "localBrowser.organizing")} />
           ) : emptyCatalogState === "error" ? null : (
             <AlbumGenreGrid genres={genreOptions} onSelect={setSelectedGenre}
               albumCountLabel={count => t("localBrowser.albumsCount", { count })} />
@@ -2073,10 +1927,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
         ) : viewMode === "years" ? (
           selectedYear !== null || unknownYearSelected ? (
             yearAlbums.length === 0 ? (
-              <div className="h-60 flex flex-col items-center justify-center text-[color:var(--theme-fg-muted,#666666)] space-y-2">
-                <Disc3 size={40} className="opacity-40" />
-                <span className="text-xs">{t("localBrowser.emptyAlbums")}</span>
-              </div>
+              <SourceState kind="empty" message={t("localBrowser.emptyAlbums")} />
             ) : (
               <AlbumCatalog sourceLabel={t("sources.names.local")} presentation={albumPresentation} applianceGrid={isApplianceLibraryRoot}
                 items={yearAlbums}
@@ -2102,54 +1953,12 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                 )}
               />
             )
-          ) : selectedDecadeSummary ? (
-            <div className="grid grid-cols-[repeat(auto-fill,minmax(130px,1fr))] gap-4">
-              {selectedDecadeSummary.years.map((year) => (
-                <button
-                  key={year.year}
-                  type="button"
-                  onClick={() => setSelectedYear(year.year)}
-                  className="rounded-xl border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#181818)] p-5 text-left transition-colors hover:border-[color:var(--theme-border-accent,#E5A00D)] hover:bg-[var(--theme-surface-raised,#1E1E1E)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]"
-                >
-                  <span className="block text-xl font-bold text-[color:var(--theme-fg-primary,#ffffff)]">{year.year}</span>
-                  <span className="mt-1 block text-xs text-[color:var(--theme-fg-muted,#777777)]">{t("localBrowser.albumsCount", { count: year.albumCount })}</span>
-                </button>
-              ))}
-            </div>
           ) : emptyCatalogState === "indexing" ? (
-            <div className="h-60 flex items-center justify-center text-xs text-[color:var(--theme-fg-muted,#666666)]">
-              {t(catalogActivity === "indexing" ? "sidebar.indexingTooltip" : "localBrowser.organizing")}
-            </div>
+            <SourceState kind="loading" message={t(catalogActivity === "indexing" ? "sidebar.indexingTooltip" : "localBrowser.organizing")} />
           ) : emptyCatalogState === "error" ? null : scopedAlbums.length === 0 ? (
-            <div className="h-60 flex flex-col items-center justify-center text-[color:var(--theme-fg-muted,#666666)] space-y-2">
-              <Disc3 size={40} className="opacity-40" />
-              <span className="text-xs">{t("localBrowser.emptyAlbums")}</span>
-            </div>
+            <SourceState kind="empty" message={t("localBrowser.emptyAlbums")} />
           ) : (
-            <div className="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-4">
-              {yearNavigation.decades.map((decade) => (
-                <button
-                  key={decade.decade}
-                  type="button"
-                  onClick={() => setSelectedDecade(decade.decade)}
-                  aria-label={t("localBrowser.decadeLabel", { decade: decade.decade })}
-                  className="rounded-xl border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#181818)] p-5 text-left transition-colors hover:border-[color:var(--theme-border-accent,#E5A00D)] hover:bg-[var(--theme-surface-raised,#1E1E1E)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]"
-                >
-                  <span className="block text-xl font-bold text-[color:var(--theme-fg-primary,#ffffff)]">{t("localBrowser.decadeShort", { decade: decade.decade })}</span>
-                  <span className="mt-1 block text-xs text-[color:var(--theme-fg-muted,#777777)]">{t("localBrowser.albumsCount", { count: decade.albumCount })}</span>
-                </button>
-              ))}
-              {yearNavigation.unknownCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setUnknownYearSelected(true)}
-                  className="rounded-xl border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-panel,#181818)] p-5 text-left transition-colors hover:border-[color:var(--theme-border-accent,#E5A00D)] hover:bg-[var(--theme-surface-raised,#1E1E1E)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]"
-                >
-                  <span className="block text-lg font-bold text-[color:var(--theme-fg-primary,#ffffff)]">{t("localBrowser.unknownYear")}</span>
-                  <span className="mt-1 block text-xs text-[color:var(--theme-fg-muted,#777777)]">{t("localBrowser.albumsCount", { count: yearNavigation.unknownCount })}</span>
-                </button>
-              )}
-            </div>
+            <SourceYears navigation={yearNavigation} decade={selectedDecade} onDecade={setSelectedDecade} onYear={setSelectedYear} onUnknown={() => setUnknownYearSelected(true)} />
           )
         ) : (
           <div className="space-y-4">

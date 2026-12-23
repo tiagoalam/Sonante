@@ -1,3 +1,5 @@
+import { SOURCE_CAPABILITIES } from "../../../src/utils/sourceCapabilities.ts";
+import { sourceAlbumSort } from "../../../src/utils/sourceSort.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -29,8 +31,9 @@ test("Local 'all libraries' (no source id) offers the same sorts as one library"
 test("Subsonic offers the desktop's two server-side sorts, newest first by default", () => {
   const view = readFileSync(new URL("../../../src/components/NavidromeView.tsx", import.meta.url), "utf8");
   assert.deepEqual(albumSortModesFor("navidrome"), ["recent", "name"]);
-  for (const mode of albumSortModesFor("navidrome")) assert.ok(view.includes(`value:'${mode}'`), mode);
-  assert.ok(view.includes("useState<NavidromeSort>('recent')"));
+  assert.deepEqual(albumSortModesFor("navidrome"), [...SOURCE_CAPABILITIES.navidrome.albumSorts]);
+  assert.ok(view.includes("SOURCE_CAPABILITIES[favoritesOnly ? 'navidrome' : kind].albumSorts.map("));
+  assert.ok(view.includes("sourceAlbumSort(kind, albumSort ?? ownSort)") && sourceAlbumSort("navidrome", undefined) === "recent");
   assert.equal(validAlbumSort("navidrome", "album-asc"), "recent");
   assert.equal(albumSortLabelKey.recent, "sortAddedRecent");
   assert.equal(albumSortLabelKey.name, "sortAlbumAsc");

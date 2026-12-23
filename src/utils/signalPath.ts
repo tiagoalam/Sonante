@@ -1,6 +1,7 @@
 import type { AppConfig } from "../types/config";
-import type { ConfiguredSignalRoute, MpdHealth, PlaybackStatus } from "../types/audio";
+import type { BitPerfectPortNotice, ConfiguredSignalRoute, MpdHealth, PlaybackStatus } from "../types/audio";
 import { interpretLegacyAudioRoute } from "./audioRoute.ts";
+import { currentMediaKey } from "./playerNavigation.ts";
 
 function isPhysicalSignalAlsaEndpoint(endpoint: unknown): boolean {
   if (typeof endpoint !== "string") return false;
@@ -69,7 +70,7 @@ export function signalPathInformation(status: PlaybackStatus, health: MpdHealth)
     : status.state === "pause" ? "paused" : "stopped";
   return {
     state,
-    source: available && (mediaKind === "local" || mediaKind === "plex" || mediaKind === "navidrome"
+    source: available && (mediaKind === "local" || mediaKind === "plex" || mediaKind === "navidrome" || mediaKind === "jellyfin"
       || mediaKind === "upnp" || mediaKind === "radio") ? mediaKind : null,
     format: available && state !== "stopped" ? parseReportedMpdFormat(status.audio_format) : { kind: "absent" } as ReportedMpdFormat,
     volumeBackend: available ? status.volume.backend : "unavailable",
@@ -91,6 +92,27 @@ export function observedAlsaOutput(route: ConfiguredSignalRoute | null, status: 
     || typeof output.format !== "string" || output.format.length === 0) return null;
   return output;
 }
+
+// The backend decides; this only drops its answer the moment anything the
+// interface already knows (track, route, output, volume, mute) has moved on.
+function currentBitPerfect<T extends BitPerfectPortNotice>(evidence: T | null | undefined, route: ConfiguredSignalRoute | null, status: PlaybackStatus, health: MpdHealth) {
+  const output = observedAlsaOutput(route, status, health);
+  const volume = status.volume;
+  if (!evidence || !output || status.playback_error || !status.current_media
+    || currentMediaKey(evidence.media) !== currentMediaKey(status.current_media)
+    || evidence.audio_format !== status.audio_format
+    || evidence.rate !== output.rate || evidence.output_format !== output.format
+    || volume.backend !== "direct_equipment" || !volume.available || volume.muted || volume.value !== 100
+    || volume.direct_gain !== "unity") return null;
+  return evidence;
+}
+
+export const bitPerfectEvidence = (route: ConfiguredSignalRoute | null, status: PlaybackStatus, health: MpdHealth) =>
+  currentBitPerfect(status.bit_perfect, route, status, health);
+
+/** Everything holds but the USB controller: say that another port may bring the badge. */
+export const suggestsOtherUsbPort = (route: ConfiguredSignalRoute | null, status: PlaybackStatus, health: MpdHealth) =>
+  !status.bit_perfect && currentBitPerfect(status.bit_perfect_port, route, status, health) !== null;
 
 export function observedDsdTransport(status: PlaybackStatus, output: NonNullable<ReturnType<typeof observedAlsaOutput>>) {
   const input = parseReportedMpdFormat(status.audio_format);

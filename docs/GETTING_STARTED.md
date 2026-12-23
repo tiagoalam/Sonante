@@ -31,7 +31,8 @@ The welcome wizard helps you choose a source. You can also visit **Preferences â
 
 - **Local:** choose one or more folders containing your music, including mounted network shares.
 - **Plex:** connect your Plex account, then choose the server and library you want.
-- **Navidrome:** enter your server address and account details to browse that library.
+- **Navidrome or another Subsonic server:** enter your server address and account details to browse that library.
+- **Jellyfin:** enter your server address, user name and password. The password is used once and not stored.
 
 You can use more than one source, and Sonante keeps track of where albums come from.
 
@@ -41,7 +42,7 @@ Sonante offers three audio experiences:
 
 - **Shared:** a convenient starting point that uses your system audio setup and can coexist with other apps.
 - **Direct:** lets you choose a hardware audio endpoint when available.
-- **Equalizer:** adds DSP processing to Shared output. PipeWire and a stereo output are required; it does not change Direct playback.
+- **Equalizer:** adds DSP processing to Shared output. PipeWire and a stereo output are required; it does not change Direct playback. Its **My headphones** tab keeps adjustments for your headphones; their measurements are downloaded from the AutoEq project only after you agree.
 
 Start with **Shared** if you're unsure. You can change the output in Preferences later. Available devices and features depend on your Linux setup.
 
@@ -53,7 +54,7 @@ Add tracks to your queue or create a playlist when you want to save a selection.
 
 ## 5. Make it yours
 
-In 0.8.5, choose Desktop for a conventional window or Appliance for a larger player that you can operate at a distance. Appliance also offers a Lyrics view. Enable Sonante Remote explicitly to pair from a trusted local network. The browser controls the player while audio stays on the Sonante device.
+Choose Desktop for a conventional window or Appliance for a larger player that you can operate at a distance. Appliance also offers a Lyrics view. Enable Sonante Remote explicitly to pair from a trusted local network. The browser controls the player while audio stays on the Sonante device.
 
 ## Need help?
 

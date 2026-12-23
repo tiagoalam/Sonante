@@ -1,11 +1,20 @@
 /* The EQ page owns its scroll area; the player remains the App's flex sibling. */
 .eq-page { padding: 12px 20px 28px; scroll-padding-block: 104px 24px; }
 .eq-content { max-width: 1200px; margin-inline: auto; display: flex; flex-direction: column; gap: 10px; }
-.eq-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.eq-heading { min-width: 0; display: grid; grid-template-columns: auto auto; gap: 2px 14px; align-items: center; }
-.eq-heading :is(h1, h2) { grid-row: 1; grid-column: 1; }
-.eq-return { grid-column: 2; grid-row: 1; }
-.eq-subtitle { grid-column: 1 / -1; }
+.eq-header { display: flex; align-items: center; justify-content: space-between; gap: 4px 20px; flex-wrap: wrap; }
+.eq-heading { min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; }
+.eq-return { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; margin-left: -12px; border-radius: 8px; color: var(--theme-fg-secondary, #b2b4b9); }
+.eq-return:hover { background: var(--theme-surface-raised, #252525); color: var(--theme-fg-primary, #fff); }
+.eq-route { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 20px; margin-left: auto; }
+.eq-route .eq-route-summary { align-items: center; }
+.eq-notice { padding: 10px 14px; border-radius: 10px; font-size: 13px; line-height: 1.5; border: 1px solid var(--theme-border-soft, rgb(255 255 255 / .15)); background: var(--theme-surface-panel, #1a1b1c); }
+.eq-tabs { display: flex; gap: 4px; }
+.eq-tabs button { min-height: 44px; padding: 8px 14px; font-size: 14px; border-bottom: 2px solid transparent; color: var(--theme-fg-secondary, #b2b4b9); }
+.eq-tabs button[aria-selected="true"] { border-color: var(--theme-border-accent, #E5A00D); color: var(--theme-fg-accent, #E5A00D); font-weight: 600; }
+.hp-quick { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 13px; color: var(--theme-fg-secondary, #b2b4b9); }
+.hp-quick strong { font-weight: 600; color: var(--theme-fg-primary, #fff); }
+.hp-quick select { width: auto; max-width: min(420px, 100%); }
+.eq-subtitle { flex-basis: 100%; }
 .eq-route-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
 .eq-state { font-size: 12px; font-weight: 600; }
 .eq-route-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 20px; color: var(--theme-fg-secondary, #b2b4b9); font-size: 11px; }

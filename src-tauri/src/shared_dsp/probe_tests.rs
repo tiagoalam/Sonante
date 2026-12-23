@@ -365,3 +365,203 @@ fn isolated_comparison_probe() {
   }}thread::sleep(Duration::from_millis(15));
  }
 }
+
+fn probe_root() -> PathBuf {
+    let root = PathBuf::from(std::env::var("SONANTE_EQ_TEST_ROOT").expect("private root"));
+    assert_eq!(root.parent(), Some(std::path::Path::new("/tmp")));
+    assert!(root.file_name().unwrap().to_string_lossy().starts_with("seq-"));
+    assert_eq!(std::env::var("XDG_RUNTIME_DIR").unwrap(), root.to_string_lossy());
+    assert_eq!(std::env::var("PIPEWIRE_REMOTE").unwrap(), "sonante-eq-isolated");
+    root
+}
+fn play_loop(root: &std::path::Path, pipe: PathBuf) {
+    let source = root.join("in.raw");
+    thread::spawn(move || {
+        let signal = fs::read(source).unwrap();
+        let Ok(mut out) = OpenOptions::new().write(true).open(pipe) else { return };
+        while out.write_all(&signal).is_ok() {}
+    });
+}
+
+/// A headphone test from start to end, and each way it can be interrupted, on the real engine.
+#[test]
+#[ignore = "explicit private PipeWire runtime only; never the personal session"]
+fn isolated_headphone_trial_probe() {
+    use trial::Action;
+    let root = probe_root();
+    let used: crate::equalizer::EqPreset = serde_json::from_slice(&fs::read(root.join("preset.json")).unwrap()).unwrap();
+    let mut none = used.clone();
+    none.id = "hp-none".into();
+    for b in &mut none.bands { b.enabled = false; }
+    let state = State::new();
+    let failed = Arc::new(AtomicBool::new(false));
+    let flag = failed.clone();
+    let prepared = state.prepare(used.clone(), Arc::new(move |_, _| flag.store(true, Ordering::Release))).unwrap();
+    play_loop(&root, prepared.pipe.clone());
+    state.commit().unwrap();
+    let play = |token: Option<String>, preset: &crate::equalizer::EqPreset, sound| state.trial(Action::Play { token, preset: preset.clone(), sound, blind: true });
+    // Nothing plays: refused, and nothing changed.
+    assert_eq!(play(None, &none, 1).unwrap_err(), Error::TrialNotPlaying);
+    assert!(state.snapshot().trial.is_none());
+    state.observe_playing(true);
+    fs::write(root.join("playing"), b"").unwrap();
+    thread::sleep(Duration::from_secs(8));
+    let heard: Vec<_> = state.trial(Action::Listen).unwrap().heard.into_iter().collect();
+    assert_eq!(heard.len(), 1);
+    let before = state.snapshot();
+    let sides = crate::headphones::matching::matched([&used, &none], None, &heard).unwrap();
+    let blind = crate::headphones::matching::matched([&used, &none], None, &[]).unwrap();
+    let mut times = Vec::new();
+    let mut token = None;
+    for turn in 0..4 {
+        let at = Instant::now();
+        token = play(token, &sides[turn % 2], (turn % 2) as u8 + 1).unwrap().token;
+        times.push(at.elapsed().as_millis() as u64);
+        // Only the number of the sound is published: not the filters, not the level.
+        let now = state.snapshot();
+        assert_eq!((now.applied.as_ref(), now.trial.as_ref().map(|t| t.sound)), (Some(&used), Some((turn % 2) as u8 + 1)));
+        assert_eq!(serde_json::to_value(&now.protection).unwrap(), serde_json::to_value(&before.protection).unwrap());
+        thread::sleep(Duration::from_secs(3));
+        assert!(state.snapshot().verified && !failed.load(Ordering::Acquire), "{:?}", state.snapshot());
+    }
+    assert_eq!(play(Some("other".into()), &none, 1).unwrap_err(), Error::TrialEnded);
+    // Between two songs the player may stop for a moment: same sound, same level, same test.
+    let level_before = state.snapshot().trial;
+    state.observe_playing(false);
+    thread::sleep(Duration::from_millis(700));
+    state.observe_playing(true);
+    assert_eq!(state.snapshot().trial, level_before);
+    token = play(token, &sides[0], 1).unwrap().token;
+    // Paused, or the queue ended: the test waits, and can still be ended.
+    state.observe_playing(false);
+    assert_eq!(play(token.clone(), &none, 1).unwrap_err(), Error::TrialNotPlaying);
+    assert!(state.snapshot().trial.is_some());
+    state.trial(Action::Finish { token: token.unwrap() }).unwrap();
+    let after = state.snapshot();
+    assert_eq!((after.trial.is_none(), after.applied.as_ref()), (true, Some(&used)));
+    state.observe_playing(true);
+    thread::sleep(Duration::from_secs(3)); // The periodic check confirms the filters in use.
+    assert!(state.snapshot().verified && !failed.load(Ordering::Acquire));
+    // Another choice, in the Remote for instance, replaces the test.
+    let token = play(None, &none, 1).unwrap().token.unwrap();
+    let mut other = used.clone();
+    other.id = "hp-other".into();
+    state.apply(other.clone()).unwrap();
+    assert_eq!((state.snapshot().trial.is_none(), state.snapshot().applied), (true, Some(other)));
+    assert_eq!(state.trial(Action::Finish { token }).unwrap_err(), Error::TrialEnded);
+    // Direct and closing the app stop the session in the middle of a test.
+    let token = play(None, &none, 1).unwrap().token.unwrap();
+    state.stop().unwrap();
+    let end = state.snapshot();
+    assert!(end.trial.is_none() && end.applied.is_none());
+    assert!(state.trial(Action::Finish { token }).is_err());
+    // The next session starts with what is in use. The output disappears in the middle of a test.
+    let flag = failed.clone();
+    let prepared = state.prepare(used.clone(), Arc::new(move |_, _| flag.store(true, Ordering::Release))).unwrap();
+    play_loop(&root, prepared.pipe.clone());
+    state.commit().unwrap();
+    assert_eq!((state.snapshot().trial.is_none(), state.snapshot().applied.as_ref()), (true, Some(&used)));
+    state.observe_playing(true);
+    play(None, &none, 1).unwrap();
+    fs::write(root.join("unplug"), b"").unwrap();
+    let until = Instant::now() + Duration::from_secs(8);
+    while !failed.load(Ordering::Acquire) && Instant::now() < until { thread::sleep(Duration::from_millis(50)); }
+    assert!(failed.load(Ordering::Acquire), "{:?}", state.snapshot());
+    assert!(state.snapshot().trial.is_none() && state.snapshot().applied.is_none());
+    let level = |p: &crate::equalizer::EqPreset| p.preamp_db;
+    fs::write(root.join("level.json"), json!({"heard_db": heard[0].1, "levels": sides.each_ref().map(level), "levels_without_listening": blind.each_ref().map(level), "transition_ms": times}).to_string()).unwrap();
+}
+
+/// The mode the screen is told, made by the same functions as the status snapshot.
+fn confirmed_mode(snapshot: &Snapshot) -> Option<&'static str> {
+    use crate::audio_route::{project_audio_route, RouteProjectionInput, RoutePlatform, RouteOperationState, RouteSupervisorState, AudioProcessing};
+    let mut config = crate::AppConfig::default();
+    config.first_run = false;
+    config.audio_output_type = "pipewire".into();
+    let route = crate::configured_audio_route(&config, AudioProcessing::Off).unwrap();
+    let dsp = crate::route_dsp_state_from_snapshot(snapshot);
+    let operation = crate::dsp_route_operation(dsp, RouteOperationState::Stable);
+    let projection = project_audio_route(RouteProjectionInput {
+        persisted: Some(crate::audio_route::interpret_legacy_route(&config.audio_output_type, &config.alsa_device)),
+        applied: Some(route), supervisor: RouteSupervisorState::Available, playback_consistent: true, playing: true,
+        direct_pcm_observed: false, dsp, operation, diagnostic: None, operation_id: None, generation: 1,
+        platform: RoutePlatform::Linux, null_output_test: false,
+    });
+    (projection.operation == RouteOperationState::Stable
+        && projection.route.and_then(|r| r.confirmed).is_some_and(|r| r.processing == AudioProcessing::Equalizer))
+        .then_some("equalizer")
+}
+
+/// The screen drives the real engine: one request per line on stdin, one answer per line.
+#[test]
+#[ignore = "explicit private PipeWire runtime only; never the personal session"]
+fn isolated_trial_bridge() {
+    use std::io::BufRead;
+    use trial::Action;
+    let root = probe_root();
+    let used: crate::equalizer::EqPreset = serde_json::from_slice(&fs::read(root.join("preset.json")).unwrap()).unwrap();
+    let mut none = used.clone();
+    none.id = "hp-none".into();
+    for b in &mut none.bands { b.enabled = false; }
+    let state = Arc::new(State::new());
+    let prepared = state.prepare(used.clone(), Arc::new(|_, _| {})).unwrap();
+    play_loop(&root, prepared.pipe.clone());
+    state.commit().unwrap();
+    state.observe_playing(true);
+    fs::write(root.join("playing"), b"").unwrap();
+    let sides = Arc::new(crate::headphones::matching::matched([&used, &none], None, &[]).unwrap());
+    for line in std::io::stdin().lock().lines() {
+        let line = line.unwrap();
+        let words: Vec<String> = line.split(' ').map(String::from).collect();
+        let (state, sides) = (state.clone(), sides.clone());
+        thread::spawn(move || {
+            let id = &words[0];
+            let result = match words[1].as_str() {
+                "play" => state.trial(Action::Play { token: words.get(4).cloned(), preset: sides[usize::from(words[2] == "2")].clone(), sound: words[2].parse().unwrap(), blind: words[3] == "true" }).map(|r| r.token),
+                "finish" => state.trial(Action::Finish { token: words[2].clone() }).map(|_| None),
+                "stop" => state.stop().map(|_| None),
+                _ => Ok(None),
+            };
+            let snapshot = state.snapshot();
+            let in_path = !matches!(snapshot.phase, Phase::Off | Phase::Stopping);
+            let mut value = serde_json::to_value(&snapshot).unwrap();
+            value["in_path"] = json!(in_path);
+            let mut judged = snapshot.clone();
+            judged.in_path = Some(in_path);
+            println!("BRIDGE {}", json!({"id": id, "token": result.as_ref().ok().cloned().flatten(), "error": result.err(), "snapshot": value, "confirmed": confirmed_mode(&judged)}));
+        });
+    }
+}
+
+/// Real engine, real actor, synthetic signal, null output. See scripts/dev/headphone_level_probe.py.
+#[test]
+#[ignore = "explicit private PipeWire runtime only; never the personal session"]
+fn isolated_headphone_level_probe() {
+    let root = probe_root();
+    let seconds: u64 = std::env::var("SONANTE_LEVEL_SECONDS").unwrap().parse().unwrap();
+    let mut preset: crate::equalizer::EqPreset = serde_json::from_slice(&fs::read(root.join("preset.json")).unwrap()).unwrap();
+    let state = State::new();
+    let started = Instant::now();
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let seen = steps.clone();
+    state.on_level_lowered(Arc::new(move |_, level| seen.lock().unwrap().push(json!({"at": started.elapsed().as_secs_f64(), "level_db": level}))));
+    let failed = Arc::new(AtomicBool::new(false));
+    let flag = failed.clone();
+    let prepared = state.prepare(preset.clone(), Arc::new(move |_, _| flag.store(true, Ordering::Release))).unwrap();
+    play_loop(&root, prepared.pipe.clone());
+    state.commit().unwrap();
+    state.observe_playing(true);
+    fs::write(root.join("playing"), b"").unwrap();
+    let begin = state.snapshot().protection.unwrap();
+    while started.elapsed() < Duration::from_secs(seconds) {
+        assert!(!failed.load(Ordering::Acquire), "{:?}", state.snapshot());
+        thread::sleep(Duration::from_millis(200));
+    }
+    let end = state.snapshot();
+    // Restoring applies the same filters again, back at the starting level.
+    preset.name = "Restored".into();
+    state.apply(preset).unwrap();
+    let restored = state.snapshot().protection.unwrap();
+    fs::write(root.join("level.json"), json!({"start": begin, "end": end.protection, "verified": end.verified, "restored": restored, "steps": *steps.lock().unwrap()}).to_string()).unwrap();
+    state.stop().unwrap();
+}

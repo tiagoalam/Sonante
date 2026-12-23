@@ -243,6 +243,10 @@ pub(crate) fn connect(path: &Path, expected_pid: u32, deadline: Instant) -> Resu
     Ok(stream)
 }
 fn query_output_lines(path: &Path, pid: u32) -> Result<Vec<String>, ReadFailure> {
+    query_lines(path, pid, "outputs")
+}
+/// One read-only command (or command list) against the owned engine.
+pub(crate) fn query_lines(path: &Path, pid: u32, command: &str) -> Result<Vec<String>, ReadFailure> {
     let deadline = Instant::now() + Duration::from_millis(150);
     let mut stream = connect(path, pid, deadline)?;
     stream
@@ -296,7 +300,7 @@ fn query_output_lines(path: &Path, pid: u32) -> Result<Vec<String>, ReadFailure>
         .set_write_timeout(Some(remaining(deadline)?))
         .map_err(io_error)?;
     stream
-        .write_all(b"outputs\n")
+        .write_all(format!("{command}\n").as_bytes())
         .map_err(io_error)?;
     let mut lines = Vec::new();
     for _ in 0..128 {

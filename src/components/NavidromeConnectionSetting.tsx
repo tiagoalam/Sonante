@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import { useTranslation } from 'react-i18next';
-import { navidromeService, navidromeError } from '../services/navidrome';
+import { navidromeError } from '../services/navidrome';
+import { useRemoteSource } from './source/RemoteSource';
 import type { NavidromeAuthMethod, NavidromeStatus } from '../types/navidrome';
 import { isWindowsPreview } from '../utils/platform';
 
 const control = 'rounded-lg border border-[color:var(--theme-border-soft,#333)] bg-[var(--theme-surface-base,#121212)] px-3 py-2 text-sm disabled:opacity-50';
 
 export function NavidromeConnectionSetting({ onBusyChange, onConfiguredChange }: { onBusyChange?: (busy: boolean) => void; onConfiguredChange?: (configured: boolean) => void }) {
-  const { t } = useTranslation();
+  const { kind, service: navidromeService, t } = useRemoteSource();
   const windowsPreview = isWindowsPreview();
   const [status, setStatus] = useState<NavidromeStatus | null>(null);
   const [server, setServer] = useState('');
@@ -105,14 +105,14 @@ export function NavidromeConnectionSetting({ onBusyChange, onConfiguredChange }:
         <input className={control + ' w-full'} type="url" autoComplete="url" value={server} disabled={busy}
           maxLength={2048} onChange={event => setServer(event.target.value)} />
       </label>
-      <label className="block space-y-1">
+      {kind === 'navidrome' && <label className="block space-y-1">
         <span>{t('navidrome.authMethod')}</span>
         <select className={control + ' w-full'} value={authMethod} disabled={busy}
           onChange={event => setAuthMethod(event.target.value as NavidromeAuthMethod)}>
           <option value="password">{t('navidrome.passwordAuth')}</option>
           {!windowsPreview && <option value="api_key">{t('navidrome.apiKeyAuth')}</option>}
         </select>
-      </label>
+      </label>}
       <label className="block space-y-1">
         <span>{t(authMethod === 'password' ? 'navidrome.username' : 'navidrome.accountLabel')}</span>
         <input className={control + ' w-full'} type="text" autoComplete={authMethod === 'password' ? 'username' : 'off'}

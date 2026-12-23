@@ -50,6 +50,9 @@ pub(crate) struct UsbDeviceIdentity {
     vendor_id: String,
     product_id: String,
     model: String,
+    /// Kernel driver of the host controller the device is plugged into now.
+    #[serde(skip)]
+    controller: Option<String>,
 }
 #[derive(Debug, PartialEq, Eq)]
 struct UsbIdentity {
@@ -57,6 +60,15 @@ struct UsbIdentity {
     vendor: String,
     product: String,
     model: String,
+    controller: Option<String>,
+}
+impl UsbDeviceIdentity {
+    pub(crate) fn model(&self) -> &str { &self.model }
+    pub(crate) fn controller(&self) -> Option<&str> { self.controller.as_deref() }
+    #[cfg(test)]
+    pub(crate) fn synthetic(model: &str, controller: Option<&str>) -> Self {
+        Self { vendor_id: "152a".into(), product_id: "8750".into(), model: model.into(), controller: controller.map(Into::into) }
+    }
 }
 impl UsbIdentity {
     fn evidence(&self) -> UsbDeviceIdentity {
@@ -64,8 +76,20 @@ impl UsbIdentity {
             vendor_id: self.vendor.clone(),
             product_id: self.product.clone(),
             model: self.model.clone(),
+            controller: self.controller.clone(),
         }
     }
+}
+/// The driver bound to the parent of the root hub (`usbN`) above this interface:
+/// `xhci_hcd` on PCI, `xhci-hcd` or `ehci-platform` on a board. Two link reads.
+fn usb_controller(sys: &Path, interface: &Path) -> Option<String> {
+    let root_hub = interface.ancestors().take_while(|path| path.starts_with(sys.join("devices"))).find(|path| {
+        path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_prefix("usb"))
+            .is_some_and(|bus| number(bus, 1023).is_some())
+    })?;
+    let driver = fs::read_link(root_hub.parent()?.join("driver")).ok()?;
+    let name = driver.file_name()?.to_str()?;
+    (name.len() <= 64 && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))).then(|| name.to_owned())
 }
 fn usb_identity(
     sys: &Path, card: u32,
@@ -83,7 +107,8 @@ fn usb_identity(
     let model = read(&path.join("product")).ok()?.trim().to_owned();
     if ![&vendor, &product].iter().all(|v| v.len() == 4 && v.bytes().all(|b| b.is_ascii_hexdigit()))
         || model.is_empty() || model.len() > 128 || model.chars().any(char::is_control) { return None; }
-    Some(UsbIdentity { path: interface, vendor, product, model })
+    let controller = usb_controller(sys, &interface);
+    Some(UsbIdentity { path: interface, vendor, product, model, controller })
 }
 
 fn kernel_release(value: &str) -> Option<String> {

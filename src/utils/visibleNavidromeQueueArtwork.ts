@@ -1,10 +1,10 @@
 import type { TrackMetadata } from '../types/audio';
 
-type Source = { connection_id: string; song_id: string };
+type Source = { kind: 'navidrome' | 'jellyfin'; connection_id: string; song_id: string };
 type Entry = { source: Source; started: boolean; thumb: string | null };
 export function navidromeQueueArtworkKey(item: TrackMetadata): string | null {
     const media = item.media_locator;
-    return media?.kind === 'navidrome' && media.connection_id && media.song_id
+    return (media?.kind === 'navidrome' || media?.kind === 'jellyfin') && media.connection_id && media.song_id
         ? JSON.stringify([media.connection_id, media.song_id]) : null;
 }
 
@@ -14,9 +14,9 @@ export class VisibleNavidromeQueueArtwork {
     private session: object | null = null;
     private entries = new Map<string, Entry>();
     private running = 0;
-    private readonly load: (connection: string, song: string, current: () => boolean) => Promise<string | null>;
+    private readonly load: (connection: string, song: string, current: () => boolean, kind: Source['kind']) => Promise<string | null>;
     private readonly changed: () => void;
-    constructor(load: (connection: string, song: string, current: () => boolean) => Promise<string | null>, changed: () => void) {
+    constructor(load: (connection: string, song: string, current: () => boolean, kind: Source['kind']) => Promise<string | null>, changed: () => void) {
         this.load = load;
         this.changed = changed;
     }
@@ -29,7 +29,7 @@ export class VisibleNavidromeQueueArtwork {
         const visible = new Map<string, Source>();
         for (const item of items) {
             const key = navidromeQueueArtworkKey(item), media = item.media_locator;
-            if (key && media?.kind === 'navidrome' && !item.thumb && !item.plex_image)
+            if (key && (media?.kind === 'navidrome' || media?.kind === 'jellyfin') && !item.thumb && !item.plex_image)
                 visible.set(key, media);
         }
         for (const key of this.entries.keys()) if (!visible.has(key)) this.entries.delete(key);
@@ -51,7 +51,7 @@ export class VisibleNavidromeQueueArtwork {
             entry.started = true;
             this.running++;
             void Promise.resolve().then(() => current()
-                ? this.load(entry.source.connection_id, entry.source.song_id, current) : null)
+                ? this.load(entry.source.connection_id, entry.source.song_id, current, entry.source.kind) : null)
                 .then(thumb => { if (current() && thumb) { entry.thumb = thumb; this.changed(); } })
                 // Artwork is optional; the caller logs only live, sanitized failures.
                 .catch(() => {})

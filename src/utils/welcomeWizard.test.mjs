@@ -1,3 +1,4 @@
+import { remoteSource } from "../../tests/support/remoteSource.mjs";
 import * as usageMode from "./usageMode.ts";
 import * as musicSources from "./musicSources.ts";
 import * as appearanceModel from './appearance.ts';
@@ -115,7 +116,7 @@ function wizard(overrides = {}) {
   new Function("require","exports",cardJs)(id=>id==="../utils/musicSources"?musicSources:dependencies[id],cardExports);
   dependencies["./SourceCards"]=cardExports;
   dependencies["../utils/musicSources"]=musicSources;
-  dependencies["./NavidromeConnectionSetting"]={NavidromeConnectionSetting:()=>null};
+  dependencies["./source/RemoteSource"]=remoteSource();dependencies["./NavidromeConnectionSetting"]={NavidromeConnectionSetting:()=>null};
   const js = ts.transpileModule(source, { compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
   const exports = {};
   new Function("require", "exports", js)(id => { assert.ok(id in dependencies, `Unexpected import ${id}`); return dependencies[id]; }, exports);
@@ -685,6 +686,16 @@ test("Navidrome-only setup waits for a saved connection and saves the actual sou
   setting.props.onConfiguredChange(true);setting.props.onBusyChange(false);f.render();next(f);
   assert.equal(button(f,"wizard.start").props.disabled,false);await button(f,"wizard.start").props.onClick();
   assert.deepEqual(f.calls.saves[0].sources,{local:false,plex:false,navidrome:true});assert.equal(f.calls.servers,0);assert.equal(f.calls.pins,0);
+});
+
+test("Jellyfin-only setup waits for a saved connection, and an untouched wizard never writes the source", async () => {
+  const f=audioWizard();next(f);sourceButton(f,"local").props.onClick();f.render();sourceButton(f,"jellyfin").props.onClick();f.render();next(f);
+  assert.equal(button(f,"wizard.next").props.disabled,true);
+  const setting=find(f.tree,node=>typeof node.props.onConfiguredChange==="function");
+  setting.props.onBusyChange(true);f.render();assert.equal(button(f,"wizard.back").props.disabled,true);
+  setting.props.onConfiguredChange(true);setting.props.onBusyChange(false);f.render();next(f);
+  assert.equal(button(f,"wizard.start").props.disabled,false);await button(f,"wizard.start").props.onClick();
+  assert.deepEqual(f.calls.saves[0].sources,{local:false,plex:false,navidrome:false,jellyfin:true});assert.equal(f.calls.servers,0);assert.equal(f.calls.pins,0);
 });
 
 

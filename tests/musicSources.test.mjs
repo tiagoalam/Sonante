@@ -33,3 +33,9 @@ test('disabled source navigation selects its body notice without opening Setting
   new Function(...Object.keys(env),code+'; return handler;')(...Object.values(env))();assert.deepEqual(calls,[name]);
  }
 });
+test('all four sources stay in the sidebar and say when they are off',()=>{
+ const app=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');
+ for(const name of MUSIC_SOURCES)assert.ok(app.includes(`diagnosticAction="${name}" sourceEnabled={sourceEnabled(config, "${name}")} disabledNote={t("sources.disabledNotice")}`),name);
+ assert.match(app,/availableMusicSources\(isWindowsPreview\(\)\)\.includes\("jellyfin"\) && <SidebarNavItem/);
+ assert.match(app,/applianceLibrarySources = .*filter\(source => sourceEnabled\(config, source\)\)/);
+});

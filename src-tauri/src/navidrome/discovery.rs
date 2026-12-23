@@ -142,6 +142,72 @@ pub(super) async fn artist_detail(
     current(&connection_id)?;
     Ok(ArtistDetail { artist, albums })
 }
+/// Every artist of the library. An entry without an identity or a name cannot be
+/// opened, so it is left out instead of hiding all the others.
+fn artist_list(root: &Value) -> Result<Vec<Artist>, String> {
+    let index = root.get("artists").filter(|v| v.is_object()).ok_or(PROTOCOL)?;
+    let mut list = Vec::new();
+    for group in rows(index, "index", 2048)? {
+        list.extend(rows(group, "artist", 50_000)?.iter().filter_map(|row| artist(row).ok()));
+    }
+    if list.len() > 50_000 { return Err(PROTOCOL.into()); }
+    Ok(list)
+}
+pub(super) async fn artists(connection_id: String) -> Result<Vec<Artist>, String> {
+    let root = current(&connection_id)?.request("getArtists", &[]).await?;
+    current(&connection_id)?;
+    artist_list(&root)
+}
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct Genre { name: String, album_count: Option<u32> }
+/// Genres with at least one album, as far as the server says.
+fn genre_list(root: &Value) -> Result<Vec<Genre>, String> {
+    let group = root.get("genres").filter(|v| v.is_object()).ok_or(PROTOCOL)?;
+    Ok(rows(group, "genre", 8192)?.iter().filter_map(|row| {
+        let name = row["value"].as_str().filter(|name| !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control))?;
+        let album_count = row["albumCount"].as_u64().filter(|n| *n <= 1_000_000).map(|n| n as u32);
+        (album_count != Some(0)).then(|| Genre { name: name.into(), album_count })
+    }).collect())
+}
+pub(super) async fn genres(connection_id: String) -> Result<Vec<Genre>, String> {
+    let root = current(&connection_id)?.request("getGenres", &[]).await?;
+    current(&connection_id)?;
+    genre_list(&root)
+}
+/// The protocol has no list of years. Each decade, or each year of one decade,
+/// is asked for a single album, four questions at a time. Newest first.
+pub(super) async fn years(connection_id: String, decade: Option<u32>) -> Result<Vec<u32>, String> {
+    let c = current(&connection_id)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |v| v.as_secs());
+    let last = 1970 + (now / 31_556_952) as u32 + 1;
+    let found = years_until(&c, decade, last).await?;
+    current(&connection_id)?;
+    Ok(found)
+}
+pub(super) async fn years_until(c: &std::sync::Arc<super::Connection>, decade: Option<u32>, last: u32) -> Result<Vec<u32>, String> {
+    let (starts, span): (Vec<u32>, u32) = match decade {
+        None => ((1900..=last).step_by(10).collect(), 9),
+        Some(decade) if decade % 10 == 0 && (1900..=last).contains(&decade) => ((decade..=last.min(decade + 9)).collect(), 0),
+        _ => return Err(INVALID.into()),
+    };
+    let mut found = Vec::new();
+    for group in starts.chunks(4) {
+        let mut questions = tokio::task::JoinSet::new();
+        for &from in group {
+            let c = c.clone();
+            questions.spawn(async move {
+                let params = [("type", "byYear".into()), ("fromYear", from.to_string()), ("toYear", (from + span).to_string()), ("size", "1".into())];
+                let root = c.request("getAlbumList2", &params).await?;
+                Ok::<_, String>((!super::album_rows(&root, "albumList2")?.is_empty()).then_some(from))
+            });
+        }
+        while let Some(answer) = questions.join_next().await {
+            found.extend(answer.map_err(|_| super::UNAVAILABLE)??);
+        }
+    }
+    found.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(found)
+}
 #[derive(Serialize)]
 pub(crate) struct Explore {
     suggested: Vec<Album>,
@@ -172,6 +238,18 @@ mod tests {
         let playable = starred_ids(&root).unwrap();
         assert_eq!(window(&playable,1,8).unwrap(),(vec![("real".into(),"second".into())],2));
         assert!(window(&playable,3,8).is_err());
+    }
+    #[test]
+    fn artists_and_genres_skip_what_cannot_be_opened_and_refuse_another_shape() {
+        let root = serde_json::json!({"artists":{"index":[{"name":"A","artist":[{"id":"a","name":"Ana","albumCount":2},{"id":"x","name":""}]},{"name":"B","artist":[{"id":"b","name":"Bia"}]}]}});
+        let names: Vec<_> = artist_list(&root).unwrap().into_iter().map(|a| (a.id, a.name, a.album_count)).collect();
+        assert_eq!(names, vec![("a".into(), "Ana".into(), Some(2)), ("b".into(), "Bia".into(), None)]);
+        assert!(artist_list(&serde_json::json!({"artists":{}})).unwrap().is_empty());
+        let genres = serde_json::json!({"genres":{"genre":[{"value":"Samba","albumCount":3},{"value":"Vazio","albumCount":0},{"value":" "},{"value":"Rock"}]}});
+        assert_eq!(genre_list(&genres).unwrap(), vec![Genre { name: "Samba".into(), album_count: Some(3) }, Genre { name: "Rock".into(), album_count: None }]);
+        for wrong in [serde_json::json!({}), serde_json::json!({"artists":[],"genres":[]})] {
+            assert!(artist_list(&wrong).is_err() && genre_list(&wrong).is_err());
+        }
     }
     #[test]
     fn remote_navidrome_metadata_rejects_literal_and_escaped_secrets() {

@@ -1,5 +1,5 @@
 //! Loopback-only media bridge. MPD receives no server address or credentials.
-use super::{api, Connection, UNAVAILABLE};
+use super::{api, UNAVAILABLE};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::{
@@ -7,6 +7,13 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Notify, Semaphore},
 };
+/// A server whose original files this bridge delivers. The secret and the
+/// authentication stay on this side.
+pub(crate) trait Upstream: Send + Sync + 'static {
+    fn active(&self) -> bool;
+    fn secret(&self) -> &str;
+    fn original(&self, song: &str) -> Result<reqwest::RequestBuilder, String>;
+}
 pub fn bind() -> Result<(std::net::TcpListener, u16), String> {
     let listener =
         std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(|_| UNAVAILABLE)?;
@@ -14,7 +21,7 @@ pub fn bind() -> Result<(std::net::TcpListener, u16), String> {
     let port = listener.local_addr().map_err(|_| UNAVAILABLE)?.port();
     Ok((listener, port))
 }
-pub fn start(listener: std::net::TcpListener, connection: Weak<Connection>, stop: Arc<Notify>) {
+pub(crate) fn start<C: Upstream>(listener: std::net::TcpListener, connection: Weak<C>, stop: Arc<Notify>) {
     tauri::async_runtime::spawn(async move {
         let Ok(listener) = TcpListener::from_std(listener) else {
             return;
@@ -35,7 +42,7 @@ pub fn start(listener: std::net::TcpListener, connection: Weak<Connection>, stop
             };
             tokio::spawn(async move {
                 let _slot = slot;
-                let _ = serve(stream, &connection).await;
+                let _ = serve(stream, &*connection).await;
             });
         }
     });
@@ -96,7 +103,7 @@ async fn reject(stream: &mut TcpStream, status: &str) -> Result<(), String> {
         .await
         .map_err(|_| UNAVAILABLE.into())
 }
-async fn serve(mut stream: TcpStream, connection: &Connection) -> Result<(), String> {
+async fn serve<C: Upstream>(mut stream: TcpStream, connection: &C) -> Result<(), String> {
     let mut buffer = Vec::new();
     let request = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -121,21 +128,13 @@ async fn serve(mut stream: TcpStream, connection: &Connection) -> Result<(), Str
     })
     .await
     .map_err(|_| UNAVAILABLE)??;
-    let Some((song, range, head)) = parse(&request, &connection.secret) else {
+    let Some((song, range, head)) = parse(&request, connection.secret()) else {
         return reject(&mut stream, "404 Not Found").await;
     };
     if !connection.active() {
         return reject(&mut stream, "410 Gone").await;
     }
-    let url = connection.credentials.url(
-        "stream",
-        &[
-            ("id", song.into()),
-            ("format", "raw".into()),
-            ("maxBitRate", "0".into()),
-        ],
-    )?;
-    let mut request = connection.client.get(url);
+    let mut request = connection.original(&song)?;
     if let Some(range) = range {
         request = request.header(reqwest::header::RANGE, range)
     }

@@ -1,6 +1,6 @@
 import type { MusicSource } from "../types/config";
 
-const MUSIC_SOURCES: readonly MusicSource[] = ["local", "plex", "navidrome"];
+const MUSIC_SOURCES: readonly MusicSource[] = ["local", "plex", "navidrome", "jellyfin"];
 
 /** Keeps a current library source, or chooses the first configured source when returning from a collection view. */
 export function applianceLibrarySourceFor(

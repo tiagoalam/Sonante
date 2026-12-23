@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { Disc3 } from 'lucide-react';
-import { navidromeAlbumCover as cover } from '../utils/navidromeArtwork';
+import { remoteAlbumCover } from '../utils/navidromeArtwork';
+import { useRemoteSource } from './source/RemoteSource';
 
 export function Artwork({ connection, id, className, onLoaded, onLoadError, mosaic = false }: {
     connection: string; id: string | null; className?: string; onLoaded?: () => void; onLoadError?: () => void; mosaic?: boolean;
 }) {
+    const cover = remoteAlbumCover[useRemoteSource().kind];
     const ref = useRef<HTMLDivElement>(null);
     const [near, setNear] = useState(false);
     const [src, setSrc] = useState<string | null>(null);

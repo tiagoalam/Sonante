@@ -305,7 +305,7 @@ test('actual style card opens a bilingual selector and reuses save/change withou
 test('actual Discover album play buttons have translated titles and accessible names without key fallback',async()=>{
  const props={...await fixture(),isPlaybackAvailable:true,onPlayAlbum:async()=>assert.fail('render must not play')};
  try {
-  for(const [language,label] of [['en','Play Album'],['pt-BR','Tocar Álbum']]){
+  for(const [language,label] of [['en','Play album'],['pt-BR','Tocar álbum']]){
    await i18n.changeLanguage(language);
    assert.equal(i18n.exists('common.playAlbum'),true);assert.equal(i18n.t('common.playAlbum'),label);
    const buttons=nodes(View(props),n=>n.type==='button'&&n.props.title===label,true);

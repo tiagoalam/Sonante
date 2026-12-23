@@ -1,6 +1,10 @@
 //! Preventive gain budget for the pinned consumer-clock PCM48k pipeline.
 //! Bounds impulse absolute sums (including tails), NOT a sampled magnitude curve.
 //! No clipping/limiting, no makeup gain. Settings beyond the budget are refused.
+//!
+//! Headphone adjustments ("Meus fones") are the approved exception: they start 3 dB above
+//! what the peak of their frequency response allows, and `level.rs` lowers them if the
+//! signal really saturates. Manual presets keep the strict bound.
 use crate::equalizer::{EqBand, EqFilterType, EqPreset};
 use serde::Serialize;
 #[derive(Clone, Debug, Serialize)]
@@ -160,9 +164,68 @@ fn cascade_bound(p:&EqPreset,rate:u32,product:f64)->f64 {
     if candidate.is_finite(){candidate.max(1.).min(product)}else{product}
 }
 
+pub(crate) const HEADPHONE_PREFIX: &str = "hp-";
+const HEADPHONE_START_DB: f64 = 3.;
+const HEADPHONE_FLOOR_DB: f64 = -1.;
+pub(crate) fn is_headphone(p: &EqPreset) -> bool { p.id.starts_with(HEADPHONE_PREFIX) }
+
+/// Highest point of the frequency response of the whole cascade, in dB, without preamp.
+/// A dense grid with extra points around every filter finds each local maximum, which is
+/// then refined.
+pub(crate) fn response_peak_db(p: &EqPreset, rate: u32) -> f64 {
+    let filters: Vec<_> = p.bands.iter().filter(|b| b.enabled && b.gain_db != 0.).map(|b| coefficients(b, rate)).collect();
+    if filters.is_empty() { return 0.; }
+    let nyquist = f64::from(rate) / 2.;
+    let db = |hz: f64| {
+        let w = std::f64::consts::PI * hz / nyquist;
+        let (s, c, s2, c2) = (w.sin(), w.cos(), (2. * w).sin(), (2. * w).cos());
+        filters.iter().map(|[b0, b1, b2, a1, a2]| {
+            let n = (b0 + b1 * c + b2 * c2).powi(2) + (b1 * s + b2 * s2).powi(2);
+            let d = (1. + a1 * c + a2 * c2).powi(2) + (a1 * s + a2 * s2).powi(2);
+            10. * (n.max(1e-30) / d.max(1e-30)).log10()
+        }).sum::<f64>()
+    };
+    let mut hz: Vec<f64> = (0..).map(|i| 2f64.powf(f64::from(i) / 48.)).take_while(|v| *v < nyquist).collect();
+    for b in p.bands.iter().filter(|b| b.enabled && b.gain_db != 0.) {
+        hz.extend((-16..=16).map(|k| b.frequency_hz * 2f64.powf(f64::from(k) / (8. * b.q.max(1.)))).filter(|v| *v < nyquist));
+    }
+    hz.push(nyquist);
+    hz.sort_by(f64::total_cmp);
+    let values: Vec<f64> = hz.iter().map(|v| db(*v)).collect();
+    let mut peak = values.iter().copied().fold(db(0.), f64::max);
+    for i in 1..hz.len() - 1 {
+        if values[i] < values[i - 1] || values[i] < values[i + 1] || values[i] < peak - 3. { continue; }
+        let (mut low, mut high) = (hz[i - 1], hz[i + 1]);
+        for _ in 0..40 {
+            let (a, b) = (low + (high - low) * 0.381966, low + (high - low) * 0.618034);
+            if db(a) < db(b) { low = a } else { high = b }
+        }
+        peak = peak.max(db((low + high) / 2.));
+    }
+    peak
+}
+
+/// The lowest level the watch may reach: 1 dB below what the response peak allows.
+pub(crate) fn headphone_floor(p: &EqPreset) -> f64 {
+    let start = assess_headphone(p, 48_000).map_or(0., |v| v.effective_preamp_db);
+    start.min(HEADPHONE_FLOOR_DB - response_peak_db(p, 48_000))
+}
+
+fn assess_headphone(p: &EqPreset, rate: u32) -> Result<Protection, ()> {
+    let peak = response_peak_db(p, rate);
+    let effective = p.preamp_db.min((HEADPHONE_START_DB - peak).min(0.));
+    let attenuation = p.preamp_db - effective;
+    if !attenuation.is_finite() || attenuation > MAX_ATTENUATION_DB { return Err(()); }
+    Ok(Protection {
+        requested_preamp_db: p.preamp_db, effective_preamp_db: effective, attenuation_db: attenuation,
+        filter_bound_db: peak, resampler_bound_db: 0., ceiling_db: HEADPHONE_START_DB,
+    })
+}
+
 pub(crate) fn assess(p: &EqPreset, rate: u32) -> Result<Protection, ()> {
     crate::equalizer::validate_preset(p).map_err(|_| ())?;
     if rate==0{return Err(());}
+    if is_headphone(p) { return assess_headphone(p, rate); }
     let mut product=1.;
     for b in &p.bands {product*=impulse_bound(b,rate)?;}
     let filter_bound_db=20.*cascade_bound(p,rate,product).log10();
@@ -224,6 +287,53 @@ mod tests {
                 }
             }
         }
+    }
+    fn headphone(bands: &[(EqFilterType, f64, f64, f64)]) -> EqPreset {
+        let mut p = crate::equalizer::flat_preset();
+        p.id = "hp-test".into();
+        for (b, (kind, hz, gain, q)) in p.bands.iter_mut().zip(bands) {
+            (b.enabled, b.filter_type, b.frequency_hz, b.gain_db, b.q) = (true, *kind, *hz, *gain, *q);
+        }
+        p
+    }
+    #[test]
+    fn the_response_peak_matches_a_brute_force_scan() {
+        use EqFilterType::{HighShelf, LowShelf, Peak};
+        for bands in [
+            vec![(Peak, 1000., 6., 1.)],
+            vec![(Peak, 20., 9., 30.), (Peak, 20000., 7., 30.)],
+            vec![(LowShelf, 105., 6., 0.7), (Peak, 180., -3., 0.9), (Peak, 3200., 5.5, 2.1), (HighShelf, 10000., 4., 0.7)],
+            vec![(HighShelf, 3000., 12., 2.)],
+            vec![(Peak, 997., 6., 30.), (Peak, 1003., 6., 30.), (Peak, 6100., 8., 5.)],
+            vec![(Peak, 500., -6., 1.), (LowShelf, 100., -4., 0.7)],
+        ] {
+            let p = headphone(&bands);
+            let one = |hz: f64| p.bands.iter().filter(|b| b.enabled).map(|b| {
+                let [b0, b1, b2, a1, a2] = coefficients(b, 48000);
+                let w = 2. * std::f64::consts::PI * hz / 48000.;
+                let n = (b0 + b1 * w.cos() + b2 * (2. * w).cos()).powi(2) + (b1 * w.sin() + b2 * (2. * w).sin()).powi(2);
+                let d = (1. + a1 * w.cos() + a2 * (2. * w).cos()).powi(2) + (a1 * w.sin() + a2 * (2. * w).sin()).powi(2);
+                10. * (n / d).log10()
+            }).sum::<f64>();
+            let brute = (0..240_000).map(|i| one(f64::from(i) / 10.)).fold(f64::NEG_INFINITY, f64::max);
+            let peak = response_peak_db(&p, 48000);
+            assert!((peak - brute).abs() < 0.001 && peak >= brute - 1e-6, "{bands:?}: {peak} {brute}");
+        }
+    }
+    #[test]
+    fn a_headphone_starts_three_db_above_its_peak_and_the_same_manual_preset_keeps_the_strict_bound() {
+        let mut p = headphone(&[(EqFilterType::Peak, 1000., 6., 1.)]);
+        let level = assess(&p, 48000).unwrap();
+        assert!((level.filter_bound_db - 6.).abs() < 1e-6 && (level.effective_preamp_db + 3.).abs() < 1e-6);
+        assert!((headphone_floor(&p) + 7.).abs() < 1e-6);
+        p.preamp_db = -9.; // asked for in an imported file: never raised
+        assert_eq!((assess(&p, 48000).unwrap().effective_preamp_db, headphone_floor(&p)), (-9., -9.));
+        p.preamp_db = 0.;
+        p.bands[0].gain_db = 2.; // never above 0 dB
+        assert_eq!(assess(&p, 48000).unwrap().effective_preamp_db, 0.);
+        p.bands[0].gain_db = 6.;
+        p.id = "user_test".into();
+        assert!(assess(&p, 48000).unwrap().effective_preamp_db < -7.);
     }
     #[test]
     fn bound_dominates_long_impulses_and_transients() {

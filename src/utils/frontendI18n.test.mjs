@@ -386,8 +386,7 @@ test("track, folder and artist counts use singular, plural and explicit zero for
     const instance = i18next.createInstance();
     await instance.init({ lng, resources, fallbackLng: false });
     for (const [key, forms] of Object.entries(expected)) forms.forEach((text, count) => assert.equal(instance.t(key, { count }), text));
-    assert.equal(instance.t("plex.decadeShort", { decade: 1990 }), lng === "en" ? "1990s" : "1990");
-    assert.equal(instance.t("localBrowser.decadeShort", { decade: 1990 }), lng === "en" ? "1990s" : "1990");
+    assert.equal(instance.t("sourceBrowser.decade", { decade: 1990 }), lng === "en" ? "1990s" : "1990");
     assert.equal(instance.t("nowPlaying.analyzerReason.unknown", { defaultValue: instance.t("nowPlaying.vuUnavailable") }), lng === "en" ? "Inactive" : "Inativo");
   }
 });

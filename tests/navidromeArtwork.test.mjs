@@ -19,7 +19,7 @@ function mount(readCover=async()=>image) {
     const slots=[],effects=[],calls=[],errors=[];let cursor=0,disposed=false;
     const react={useState(initial){const n=cursor++;if(!(n in slots))slots[n]=initial;return[slots[n],value=>{assert.equal(disposed,false,'no state writes after unmount');slots[n]=value}]},useLayoutEffect(fn,deps){const n=cursor++,prior=slots[n];if(!prior||deps.some((item,index)=>!Object.is(item,prior.deps[index])))effects.push(()=>{prior?.cleanup?.();slots[n]={deps,cleanup:fn()}})}};
     const {useNavidromePlaybackArtwork}=compile('utils/useNavidromePlaybackArtwork.ts',{
-        react,'./playerNavigation':{currentMediaKey},'./navidromeArtwork':{navidromeSongCover:async(...args)=>{calls.push(args.slice(0,2));return readCover(...args)}},'./frontendDiagnostics':{logError:(...args)=>errors.push(args)},
+        react,'./playerNavigation':{currentMediaKey},'./navidromeArtwork':{remoteSongCover:{navidrome:async(...args)=>{calls.push(args.slice(0,2));return readCover(...args)}}},'./frontendDiagnostics':{logError:(...args)=>errors.push(args)},
     });
     const f={status:raw(),available:true,active:true,calls,errors,render(){cursor=0;const result=useNavidromePlaybackArtwork(f.status,f.available,f.active);effects.splice(0).forEach(run=>run());return result},dispose(){slots.forEach(slot=>slot?.cleanup?.());disposed=true}};
     return f;
@@ -41,7 +41,7 @@ test('missing or failed artwork remains optional and cannot change playback or r
 });
 test('catalog and player share the bounded image cache, while pending song-reference reads are deduplicated',async()=>{
     const {navidromeCovers}=compile('utils/navidromeCovers.ts',{});const calls=[];const reference=deferred();let live=true;
-    const {navidromeAlbumCover,navidromeSongCover}=compile('utils/navidromeArtwork.ts',{'./navidromeCovers':{navidromeCovers},'../services/navidrome':{navidromeService:{cover:async(...args)=>{calls.push(['image',...args]);return image},songCoverId:async(...args)=>{calls.push(['reference',...args]);return reference.promise}}}});
+    const {navidromeAlbumCover,remoteSongCover:{navidrome:navidromeSongCover}}=compile('utils/navidromeArtwork.ts',{'./navidromeCovers':{navidromeCovers},'../services/navidrome':{navidromeService:{cover:async(...args)=>{calls.push(['image',...args]);return image},songCoverId:async(...args)=>{calls.push(['reference',...args]);return reference.promise}},jellyfinService:{}}});
     await navidromeAlbumCover('one','art');
     const first=navidromeSongCover('one','song',()=>live),second=navidromeSongCover('one','song',()=>true);assert.equal(calls.filter(item=>item[0]==='reference').length,1);live=false;reference.resolve('art');assert.equal(await first,null);assert.equal(await second,image);assert.equal(calls.filter(item=>item[0]==='image').length,1);
     await navidromeAlbumCover('two','art');assert.equal(calls.filter(item=>item[0]==='image').length,2);

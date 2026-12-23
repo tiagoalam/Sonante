@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState} from 'react';
 import {LoaderCircle,RefreshCw} from 'lucide-react';
-import {useTranslation} from 'react-i18next';
-import {navidromeService,navidromeError} from '../services/navidrome';
+import {navidromeError} from '../services/navidrome';
+import {useRemoteSource} from './source/RemoteSource';
 import type {NavidromeAlbum,NavidromeExplore,NavidromeStatus} from '../types/navidrome';
 import {NavidromeView} from './NavidromeView';
 import {NavidromeArtistView} from './deferredViews';
@@ -11,7 +11,7 @@ import {PlaybackRequestNotice} from './PlaybackRequestNotice';
 import {ApplianceExploreToolbar,type ApplianceExploreNavigation} from './appliance/ApplianceExploreToolbar';
 import type {PlaybackStatus} from '../types/audio';
 export function NavidromeExploreView({available,active=true,revision=0,onConfigure,applianceNavigation,playbackStatus}:{available:boolean;active?:boolean;revision?:number;onConfigure:()=>void;applianceNavigation?:ApplianceExploreNavigation;playbackStatus?:PlaybackStatus}){
- const {t}=useTranslation();const [connection,setConnection]=useState<NavidromeStatus|null>(null),[data,setData]=useState<NavidromeExplore|null>(null),[favorites,setFavorites]=useState<NavidromeAlbum[]>([]),[favoriteError,setFavoriteError]=useState(false),[error,setError]=useState<string|null>(null),[loading,setLoading]=useState(true),[retry,setRetry]=useState(0),[album,setAlbum]=useState<string|null>(null);
+ const {service:navidromeService,t}=useRemoteSource();const [connection,setConnection]=useState<NavidromeStatus|null>(null),[data,setData]=useState<NavidromeExplore|null>(null),[favorites,setFavorites]=useState<NavidromeAlbum[]>([]),[favoriteError,setFavoriteError]=useState(false),[error,setError]=useState<string|null>(null),[loading,setLoading]=useState(true),[retry,setRetry]=useState(0),[album,setAlbum]=useState<string|null>(null);
  const [artistTarget,setArtistTarget]=useState<{account_id:string;id:string}|null>(null);
  const loaded=useRef<string|null>(null);const position=useRef(0);const [container,setContainer]=useState<HTMLDivElement|null>(null);
  const request=usePlaybackAttempt(String(active)+String(available)+String(album)+String(retry)+String(revision),'player.request',connection);

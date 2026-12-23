@@ -128,9 +128,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<CueSheet, String> {
             "PERFORMER" => {
                 let value = parse_text_value(rest)?;
                 if let Some(track) = tracks.last_mut() {
-                    push_unique(&mut track.tags.performers, value);
+                    track.tags.performers.push(value);
                 } else {
-                    push_unique(&mut global.performers, value);
+                    global.performers.push(value);
                 }
             }
             "REM" => parse_rem(
@@ -145,6 +145,11 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<CueSheet, String> {
             "CATALOG" | "FLAGS" | "ISRC" | "PREGAP" | "POSTGAP" => {}
             _ => return Err("CUE sheet contains an unsupported directive".into()),
         }
+    }
+
+    keep_first_of_each(&mut global.performers);
+    for track in &mut tracks {
+        keep_first_of_each(&mut track.tags.performers);
     }
 
     if files.is_empty() {
@@ -338,15 +343,28 @@ fn parse_rem_value(value: Option<&str>) -> Result<String, String> {
     parse_text_value(value)
 }
 
-fn push_unique(values: &mut Vec<String>, value: String) {
-    if !values.contains(&value) {
-        values.push(value);
-    }
+/// Removes repeats keeping the order. One pass over the whole list: comparing
+/// each new line with all the previous ones is quadratic on a hostile sheet.
+fn keep_first_of_each(values: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::with_capacity(values.len());
+    values.retain(|value| seen.insert(value.clone()));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_performers_keep_the_first_order_and_many_distinct_ones_stay_linear() {
+        let lines: String = (0..100_000).map(|number| format!("PERFORMER p{number}\n")).collect();
+        let sheet = format!("FILE \"a.flac\" WAVE\nPERFORMER B\nPERFORMER A\nPERFORMER B\n{lines}TRACK 01 AUDIO\nINDEX 01 00:00:00\n");
+        let started = std::time::Instant::now();
+        let parsed = parse(sheet.as_bytes()).unwrap();
+        // The quadratic version took about ten seconds in release for this sheet.
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert_eq!(parsed.tracks[0].performers.len(), 100_002);
+        assert_eq!(&parsed.tracks[0].performers[..3], ["B", "A", "p0"]);
+    }
 
     #[test]
     fn parses_single_image_multitrack_and_unicode_metadata() {

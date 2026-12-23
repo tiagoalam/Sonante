@@ -7,7 +7,8 @@ import type { PlayerSourceInfo } from "../../types/sourceAudio";
 import { audioModeForRoute, equalizerIsActive } from "../../utils/audioExperience";
 import { logError } from "../../utils/frontendDiagnostics";
 import { currentMediaKey } from "../../utils/playerNavigation";
-import { observedAlsaOutput, observedDsdTransport } from "../../utils/signalPath";
+import { observedAlsaOutput, observedDsdTransport, bitPerfectEvidence, suggestsOtherUsbPort } from "../../utils/signalPath";
+import { BitPerfectBadge } from "../SignalPath";
 import { APPLIANCE_INSTRUMENT_MODELS, readApplianceInstrument, saveApplianceInstrument, applianceAnalyzerDemand as getAnalyzerDemand, formatApplianceMpdAudio, formatApplianceObservedOutput, formatApplianceSourceAudio, type AppliancePlayerView } from "../../utils/appliancePlayerPresentation";
 import { repeatMode } from "../PlaybackOptionsControls";
 import { TrackArtwork } from "../TrackArtwork";
@@ -125,6 +126,7 @@ export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, 
     })
     : null;
   const observedOutput = observedAlsaOutput(route, status, health);
+  const bitPerfect = bitPerfectEvidence(route, status, health);
   const observedTransport = observedOutput ? observedDsdTransport(status, observedOutput) : undefined;
   const observedFacts = observedOutput
     ? formatApplianceObservedOutput(observedOutput, observedTransport, i18n.resolvedLanguage || i18n.language, {
@@ -226,8 +228,11 @@ export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, 
         {observedFacts && <div data-audio-format="observed"><span>{t("signalPath.observation.observedTitle")}</span><strong>{observedFacts.primary}</strong>{observedFacts.secondary && <small>{observedFacts.secondary}</small>}</div>}
         {deviceName && <div><span>{t("appliance.output")}</span><strong>{deviceName}</strong></div>}
         {route?.mode === "direct" && route.endpoint && <div data-audio-format="endpoint"><span>{t("signalPath.endpointShort")}</span><strong>{route.endpoint}</strong></div>}
+        {bitPerfect && <BitPerfectBadge evidence={bitPerfect} />}
+        {suggestsOtherUsbPort(route, status, health) && <div data-bitperfect-port><span>{t("signalPath.bitPerfect.label")}</span><small>{t("signalPath.bitPerfect.otherPort")}</small></div>}
       </div> : <div className={`appliance-immersive-facts${analyzerView ? " appliance-analyzer-facts" : ""}`}>
         {mode && <span>{mode}</span>}{deviceName && <span>{deviceName}</span>}
+        {bitPerfect && <BitPerfectBadge evidence={bitPerfect} />}
         {engineFacts && <span>{engineFacts.primary}{engineFacts.secondary ? ` · ${engineFacts.secondary}` : ""}</span>}
       </div>}
     </section>}

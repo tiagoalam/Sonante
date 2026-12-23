@@ -96,7 +96,8 @@ fn queue_track_has_artwork(track: &audio::TrackMetadata) -> bool {
     match &track.media_locator {
         Some(audio::MediaLocator::Local { uri }) => !uri.is_empty(),
         Some(audio::MediaLocator::Navidrome { connection_id, song_id, .. }) => !connection_id.is_empty() && !song_id.is_empty(),
-        Some(audio::MediaLocator::Plex { .. } | audio::MediaLocator::Upnp { .. } | audio::MediaLocator::Radio { .. }) => false,
+        // Jellyfin browsing and covers are not part of the Remote yet.
+        Some(audio::MediaLocator::Jellyfin { .. } | audio::MediaLocator::Plex { .. } | audio::MediaLocator::Upnp { .. } | audio::MediaLocator::Radio { .. }) => false,
         None => !track.uri.is_empty() && !track.uri.starts_with("http://") && !track.uri.starts_with("https://"),
     }
 }
@@ -157,6 +158,7 @@ fn index(media: &Option<CurrentMedia>) -> Option<usize> {
             CurrentMedia::Local { queue_index, .. }
             | CurrentMedia::Plex { queue_index, .. }
             | CurrentMedia::Navidrome { queue_index, .. }
+            | CurrentMedia::Jellyfin { queue_index, .. }
             | CurrentMedia::Radio { queue_index, .. }
             | CurrentMedia::Upnp { queue_index, .. },
         ) => Some(*queue_index),
@@ -195,6 +197,7 @@ fn public(status: &PlaybackStatus) -> Snapshot {
             Some(CurrentMedia::Local { .. }) => "Local",
             Some(CurrentMedia::Plex { .. }) => "Plex",
             Some(CurrentMedia::Navidrome { .. }) => "Subsonic",
+            Some(CurrentMedia::Jellyfin { .. }) => "Jellyfin",
             Some(CurrentMedia::Radio { .. }) => "Radio",
             Some(CurrentMedia::Upnp { .. }) => "UPnP",
             _ => "",
@@ -965,6 +968,7 @@ fn playlist_track_source(item: &playlists::PlaylistItem) -> &'static str {
         MediaLocator::Local { .. } => "Local",
         MediaLocator::Plex { .. } => "Plex",
         MediaLocator::Navidrome { .. } => "Subsonic",
+        MediaLocator::Jellyfin { .. } => "Jellyfin",
         MediaLocator::Radio { .. } => "Radio",
         MediaLocator::Upnp { .. } => "UPnP",
     }
@@ -1233,7 +1237,7 @@ fn navidrome_album_page(
     if limit != 36 { return Err("REMOTE_INVALID".into()); }
     let page = tauri::async_runtime::block_on(navidrome::navidrome_albums(
         connection_id.to_owned(), String::new(),
-        if sort == Some("recent") { navidrome::Sort::Recent } else { navidrome::Sort::Name }, offset, Some(36),
+        if sort == Some("recent") { navidrome::Sort::Recent } else { navidrome::Sort::Name }, offset, Some(36), None,
     ))?;
     let value = navidrome::remote_data(&connection_id, page)?;
     let albums = value.get("albums").and_then(serde_json::Value::as_array).ok_or("REMOTE_UNAVAILABLE")?;
@@ -2888,7 +2892,7 @@ mod tests {
             media_kind: None,
             area_slot: None,
             channel_count: None,
-            playback_available: true,
+            formats: Vec::new(), playback_available: true,
         }
     }
 

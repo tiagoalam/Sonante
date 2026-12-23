@@ -58,9 +58,14 @@ pub enum CoordinatedAudioMode {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
-pub struct EnabledSources { pub local: bool, pub plex: bool, pub navidrome: bool }
+pub struct EnabledSources {
+    pub local: bool, pub plex: bool, pub navidrome: bool,
+    /// Off until chosen; while off the file keeps the shape older versions wrote.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub jellyfin: bool,
+}
 impl Default for EnabledSources {
-    fn default() -> Self { Self { local: true, plex: true, navidrome: true } }
+    fn default() -> Self { Self { local: true, plex: true, navidrome: true, jellyfin: false } }
 }
 #[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -73,6 +78,57 @@ fn is_full_mode(value: &UsageMode) -> bool { *value == UsageMode::Full }
 #[serde(rename_all = "snake_case")]
 pub enum InterfaceMode { Desktop, Appliance }
 
+/// Order of the albums last chosen in each source. An absent, unknown or
+/// malformed value means the default order and never refuses the configuration.
+#[derive(Debug, Serialize, Clone, Default, PartialEq, Eq)]
+pub struct LibrarySort {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub navidrome: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jellyfin: Option<String>,
+}
+
+impl LibrarySort {
+    /// The same lists as `albumSorts` in src/utils/sourceCapabilities.ts.
+    fn accepted(source: &str) -> &'static [&'static str] {
+        match source {
+            "local" => &["added-newest", "added-oldest", "album-asc", "album-desc", "artist-asc", "artist-desc", "year-newest", "year-oldest"],
+            "plex" => &["added_recent", "album_asc", "album_desc", "artist_asc", "artist_desc", "year_desc", "year_asc"],
+            "navidrome" => &["recent", "name"],
+            "jellyfin" => &["recent", "name", "artist", "year"],
+            _ => &[],
+        }
+    }
+
+    fn is_empty(&self) -> bool { *self == Self::default() }
+
+    fn set(&mut self, source: &str, order: &str) -> Result<(), String> {
+        if !Self::accepted(source).contains(&order) {
+            return Err("LIBRARY_SORT_INVALID".into());
+        }
+        let field = match source { "local" => &mut self.local, "plex" => &mut self.plex, "jellyfin" => &mut self.jellyfin, _ => &mut self.navidrome };
+        *field = Some(order.into());
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for LibrarySort {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let mut sort = Self::default();
+        for source in ["local", "plex", "navidrome", "jellyfin"] {
+            if let Some(order) = value.get(source).and_then(serde_json::Value::as_str) {
+                let _ = sort.set(source, order);
+            }
+        }
+        Ok(sort)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct AppConfig {
     #[serde(default, skip_serializing_if = "is_full_mode")]
@@ -80,6 +136,8 @@ pub struct AppConfig {
     // Omitted when absent so legacy recovery fingerprints keep their shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interface_mode: Option<InterfaceMode>,
+    #[serde(default, skip_serializing_if = "LibrarySort::is_empty")]
+    pub library_sort: LibrarySort,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub equipment_name: Option<String>,
     // Omission preserves the serialized shape of legacy recovery fingerprints.
@@ -162,6 +220,7 @@ impl Default for AppConfig {
         Self {
             usage_mode: UsageMode::Full,
             interface_mode: None,
+            library_sort: LibrarySort::default(),
             equipment_name: None,
             first_run: true,
             sources: None,
@@ -277,6 +336,28 @@ impl AppConfig {
             next.save_to_path(path).map_err(ConfigSaveError::into_cause)?;
         }
         Ok(next)
+    }
+
+    /// Writes only the album order of one source, under the same conditions as
+    /// the interface mode.
+    pub(crate) fn save_library_sort_to_path(&self, path: &Path, source: &str, order: &str) -> Result<AppConfig, String> {
+        if self.first_run {
+            return Err("LIBRARY_SORT_FIRST_RUN".into());
+        }
+        let mut next = self.clone();
+        next.library_sort.set(source, order)?;
+        if &Self::load_from_path(path)? != self {
+            return Err("LIBRARY_SORT_CONFIG_CHANGED".into());
+        }
+        if next != *self {
+            next.save_to_path(path).map_err(ConfigSaveError::into_cause)?;
+        }
+        Ok(next)
+    }
+
+    /// The order has its own command; an ordinary Save never changes it.
+    pub(crate) fn keep_library_sort_from(&mut self, observed: &AppConfig) {
+        self.library_sort = observed.library_sort.clone();
     }
 
     pub(crate) fn keep_interface_mode_from(&mut self, observed: &AppConfig) {
@@ -685,6 +766,52 @@ mod tests {
         let bytes = fs::read(&stale).unwrap();
         assert_eq!(current.save_interface_mode_to_path(&stale, InterfaceMode::Appliance).unwrap_err(), "INTERFACE_MODE_CONFIG_CHANGED");
         assert_eq!(fs::read(&stale).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_missing_or_invalid_library_sort_means_the_default_and_never_refuses_the_config() {
+        let legacy: AppConfig = serde_json::from_str(LEGACY_CONFIG).unwrap();
+        assert!(legacy.library_sort.is_empty());
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("library_sort"), "the legacy shape and fingerprint stay");
+        for invalid in ["null", "7", "\"album-asc\"", "[]", "{}", r#"{"local":"by-size","plex":3,"navidrome":null}"#, r#"{"emby":"name"}"#, r#"{"jellyfin":"album-asc"}"#] {
+            let text = LEGACY_CONFIG.replacen('{', &format!("{{\"library_sort\":{invalid},"), 1);
+            let loaded: AppConfig = serde_json::from_str(&text).unwrap();
+            assert_eq!(loaded, legacy, "{invalid}");
+        }
+        // One bad value does not lose the good ones.
+        let text = LEGACY_CONFIG.replacen('{', r#"{"library_sort":{"local":"year-newest","plex":"nope"},"#, 1);
+        let loaded: AppConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(loaded.library_sort, LibrarySort { local: Some("year-newest".into()), ..Default::default() });
+    }
+
+    #[test]
+    fn saving_a_library_sort_changes_only_that_source_and_survives_a_reopen() {
+        let path = test_path();
+        let mut start = finished_config();
+        start.apply_legacy_migrations();
+        start.save_to_path(&path).unwrap();
+        let config = AppConfig::load_from_path(&path).unwrap();
+        let before: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let saved = config.save_library_sort_to_path(&path, "local", "album-asc").unwrap();
+        let saved = saved.save_library_sort_to_path(&path, "navidrome", "name").unwrap();
+        assert_eq!(AppConfig::load_from_path(&path).unwrap(), saved);
+        let mut after: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(after.as_object_mut().unwrap().remove("library_sort"), Some(serde_json::json!({"local":"album-asc","navidrome":"name"})));
+        assert_eq!(after, before);
+        let bytes = fs::read(&path).unwrap();
+        for (source, order) in [("local", "name"), ("plex", "album-asc"), ("emby", "name"), ("jellyfin", "album-asc"), ("local", "")] {
+            assert_eq!(saved.save_library_sort_to_path(&path, source, order).unwrap_err(), "LIBRARY_SORT_INVALID");
+        }
+        assert_eq!(config.save_library_sort_to_path(&path, "plex", "album_asc").unwrap_err(), "LIBRARY_SORT_CONFIG_CHANGED");
+        let mut wizard = saved.clone();
+        wizard.first_run = true;
+        assert_eq!(wizard.save_library_sort_to_path(&path, "plex", "album_asc").unwrap_err(), "LIBRARY_SORT_FIRST_RUN");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        // An ordinary save from a draft opened earlier keeps the orders.
+        let mut stale_draft = finished_config();
+        stale_draft.library_sort.set("local", "year-newest").unwrap();
+        stale_draft.keep_library_sort_from(&saved);
+        assert_eq!(stale_draft.library_sort, saved.library_sort);
     }
 
     #[test]

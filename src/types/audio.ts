@@ -46,6 +46,7 @@ export interface AudioRouteProjection {
 
 export type MediaLocator =
   | { kind: "navidrome"; connection_id: string; song_id: string; account_id?: string | null }
+  | { kind: "jellyfin"; connection_id: string; song_id: string; account_id?: string | null }
   | { kind: "radio"; station_id: string }
   | { kind: "upnp"; session_id: string }
   | { kind: "local"; uri: string }
@@ -59,6 +60,7 @@ export type MediaLocator =
 
 export type CurrentMedia =
   | { kind: "navidrome"; connection_id: string; song_id: string; queue_index: number }
+  | { kind: "jellyfin"; connection_id: string; song_id: string; queue_index: number }
   | { kind: "radio"; station_id: string; queue_index: number }
   | { kind: "upnp"; session_id: string; queue_index: number }
   | { kind: "local"; uri: string; queue_index: number }
@@ -129,8 +131,28 @@ export interface EngineEvidence {
   pcm_eof_flush: boolean;
 }
 
+/** Computed by the backend for one track; see src-tauri/src/bit_perfect.rs. */
+export interface BitPerfectEvidence {
+  media: CurrentMedia;
+  audio_format: string;
+  bits: number;
+  rate: number;
+  channels: number;
+  output_format: string;
+  device_model: string;
+  usb_controller: string;
+  engine_sha256: string;
+  capture: string;
+  capture_with_analyzer: boolean;
+}
+
+/** Only the USB controller is missing for the badge. */
+export type BitPerfectPortNotice = Pick<BitPerfectEvidence, "media" | "audio_format" | "rate" | "output_format">;
+
 export interface PlaybackStatus {
   snapshot_consistent?: boolean;
+  bit_perfect?: BitPerfectEvidence | null;
+  bit_perfect_port?: BitPerfectPortNotice | null;
   processing?: SignalProcessing | null;
   output_observation?: OutputObservation | null;
   engine_evidence?: EngineEvidence | null;
@@ -171,6 +193,8 @@ export interface MpdStatusSnapshot {
   queue_cache_notice?: "preserved";
   manual_check_playback?: boolean;
   manual_check_artwork?: boolean;
+  bit_perfect?: BitPerfectEvidence | null;
+  bit_perfect_port?: BitPerfectPortNotice | null;
   output_observation?: OutputObservation | null;
   engine_evidence?: EngineEvidence | null;
   shared_dsp?: DspSnapshot | null;

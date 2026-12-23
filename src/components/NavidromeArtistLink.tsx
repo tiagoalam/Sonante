@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { useTranslation } from 'react-i18next';
-import { navidromeService, navidromeError } from '../services/navidrome';
+import { navidromeError } from '../services/navidrome';
+import { useRemoteSource } from './source/RemoteSource';
 export function NavidromeArtistLink({artist,albumId,connectionId,accountId,onOpen,disabled=false,className=''}:{
  artist:string;albumId:string;connectionId:string;accountId:string;onOpen:(artist:{account_id:string;id:string})=>void;disabled?:boolean;className?:string;
 }) {
- const {t}=useTranslation();const [pending,setPending]=useState(false),[error,setError]=useState<string|null>(null);
+ const {service:navidromeService,t}=useRemoteSource();const [pending,setPending]=useState(false),[error,setError]=useState<string|null>(null);
  const sequence=useRef(0),busy=useRef(false),alive=useRef(true);
  const identity=JSON.stringify([connectionId,accountId,albumId]);const current=useRef(identity);current.current=identity;const blocked=useRef(disabled);blocked.current=disabled;
  useEffect(()=>{alive.current=true;sequence.current++;busy.current=false;setPending(false);setError(null);return()=>{alive.current=false;sequence.current++;};},[identity,disabled]);

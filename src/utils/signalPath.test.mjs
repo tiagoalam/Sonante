@@ -8,7 +8,7 @@ import * as icons from "lucide-react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import i18next from "i18next";
-import { configuredSignalRoute, parseReportedMpdFormat, signalPathInformation, observedAlsaOutput, observedDsdTransport, requiresDeviceVolumeControl } from "./signalPath.ts";
+import { configuredSignalRoute, parseReportedMpdFormat, signalPathInformation, observedAlsaOutput, observedDsdTransport, requiresDeviceVolumeControl, bitPerfectEvidence, suggestsOtherUsbPort } from "./signalPath.ts";
 import { currentMediaKey } from "./playerNavigation.ts";
 import * as playbackNoticeHelpers from "./playbackNoticePresentation.ts";
 
@@ -22,7 +22,7 @@ function signalComponent(t, view="SignalPath") {
   const exports = {};
   const dependencies = {
     react: { ...React, default: React }, "react/jsx-runtime": jsx, "lucide-react": icons,
-    "react-i18next": { useTranslation: () => ({ t }) }, "../utils/signalPath": { signalPathInformation, observedAlsaOutput, observedDsdTransport, requiresDeviceVolumeControl },
+    "react-i18next": { useTranslation: () => ({ t }) }, "../utils/signalPath": { signalPathInformation, observedAlsaOutput, observedDsdTransport, requiresDeviceVolumeControl, bitPerfectEvidence, suggestsOtherUsbPort },
   };
   new Function("require", "exports", js)(id => { assert.ok(id in dependencies, id); return dependencies[id]; }, exports);
   return exports[view];
@@ -451,6 +451,7 @@ test("actual App polling carries route evidence and clears it when a newer snaps
   }; visit(ast); assert.ok(effect);
   const observation = { state: "observed", configured_endpoint: config.alsa_device, card: 2, device: 0, subdevice: 0, format: "S32_LE", rate: 96000, channels: 2 };
   const identified = { state: "identified", evidence_id: "mpd-pcm-eof-20261017", scope: "pcm24_96000_stereo_gapless", pcm_eof_flush: true };
+  const badge = { media: { kind: "local", uri: "a.flac", queue_index: 0 }, bits: 24, rate: 96000 };
   const audioRoute = { generation: 7, operationId: "mpd:3", operation: "stable", route: null, applied: null, evidence: [], diagnostic: null, pcmAcquired: null, exclusiveAccessConfirmed: null, legacyIssues: [] };
   for (const terminal of ["missing-route", "unavailable", "missing-playback", "rejected", "restoring", "recovery_required", "stale-route"]) {
     let requests = 0, current = status;
@@ -458,7 +459,7 @@ test("actual App polling carries route evidence and clears it when a newer snaps
     const dsp = { phase: "active", verified: true, in_path: true };
     const vars = {
       audioService: { async getMpdStatusSnapshot() {
-        if (requests++ === 0) return { health, playback: status, output_observation: observation, engine_evidence: identified, shared_dsp: dsp, audio_route: audioRoute };
+        if (requests++ === 0) return { health, playback: status, output_observation: observation, engine_evidence: identified, bit_perfect: badge, bit_perfect_port: badge, shared_dsp: dsp, audio_route: audioRoute };
         if (terminal === "stale-route") return {
           health: { state: "unavailable", reason: "socket_unavailable" }, playback: null,
           audio_route: { ...audioRoute, generation: audioRoute.generation - 1, operation: "transitioning" },
@@ -485,7 +486,7 @@ test("actual App polling carries route evidence and clears it when a newer snaps
     const cleanup = new Function(...Object.keys(vars), `${effectJs}; return effect();`)(...Object.values(vars));
     for (let i = 0; i < 10; i++) await Promise.resolve();
     assert.equal(requests, 1); assert.equal(timerCallbacks.length, 1);
-    assert.deepEqual(values[0], { ...status, output_observation: observation, engine_evidence: identified, shared_dsp: dsp, audio_route: audioRoute });
+    assert.deepEqual(values[0], { ...status, output_observation: observation, engine_evidence: identified, bit_perfect: badge, bit_perfect_port: badge, shared_dsp: dsp, audio_route: audioRoute });
     assert.equal(vars.audioRouteGenerationRef.current, audioRoute.generation);
     assert.equal(vars.audioRouteSnapshotRef.current, audioRoute);
     assert.equal(typeof vars.refreshAudioStatusRef.current, "function");
@@ -500,7 +501,7 @@ test("actual App polling carries route evidence and clears it when a newer snaps
       cleanup();
       continue;
     }
-    assert.deepEqual(values[1], { ...status, output_observation: null, engine_evidence: null, shared_dsp: null, audio_route: null }, terminal);
+    assert.deepEqual(values[1], { ...status, output_observation: null, engine_evidence: null, bit_perfect: null, bit_perfect_port: null, shared_dsp: null, audio_route: null }, terminal);
     assert.equal(vars.audioRouteSnapshotRef.current, null);
     assert.equal(healthStates.at(-1).state, terminal === "missing-route" ? "available" : terminal === "restoring" ? "starting" : "unavailable");
     assert.equal(startupStates.at(-1), ["restoring", "recovery_required"].includes(terminal) ? terminal : "ready");
@@ -608,4 +609,84 @@ test("labels keep the word 'observed' for ALSA samples and never say confirmed, 
   // The same words as the Desktop's own observation title.
   assert.equal(resource("en").signalPath.observation.observedTitle, "Observed ALSA output");
   assert.equal(resource("pt-BR").signalPath.observation.observedTitle, "Saída ALSA observada");
+});
+
+const bitPerfectRoute = { mode: "direct", endpoint: "hw:CARD=Fixture,DEV=0" };
+const bitPerfectStatus = () => ({
+  state: "play", snapshot_consistent: true, audio_format: "44100:16:2", playback_error: null,
+  current_media: { kind: "local", uri: "a/01.flac", queue_index: 0 },
+  volume: { backend: "direct_equipment", available: true, muted: false, value: 100, direct_gain: "unity", writable: false },
+  output_observation: { state: "observed", configured_endpoint: "hw:CARD=Fixture,DEV=0", card: 4, device: 0, subdevice: 0, format: "S32_LE", rate: 44100, channels: 2 },
+  bit_perfect: { media: { kind: "local", uri: "a/01.flac", queue_index: 0 }, audio_format: "44100:16:2", bits: 16, rate: 44100, channels: 2,
+    output_format: "S32_LE", device_model: "Fixture DAC", usb_controller: "xhci_hcd", engine_sha256: "63b9906909ee", capture: "x/16-44100", capture_with_analyzer: true },
+});
+
+test("the bit-perfect badge shows with matching evidence, in Portuguese and English, and says it stops at the USB output", async () => {
+  for (const [language, limit] of [["pt-BR", /saída USB/], ["en", /USB output/]]) {
+    const instance = i18next.createInstance();
+    await instance.init({ lng: language, resources: { [language]: { translation: resource(language) } } });
+    const t = instance.t.bind(instance);
+    for (const compact of [true, false]) {
+      const html = renderToStaticMarkup(React.createElement(signalComponent(t), { route: bitPerfectRoute, status: bitPerfectStatus(), health, compact }));
+      assert.match(html, /data-bitperfect/);
+      assert.match(html, limit);
+      assert.match(t("signalPath.bitPerfect.controller", { controller: "xhci_hcd" }), /USB.*xhci_hcd/);
+      assert.doesNotMatch(html, /signalPath\.bitPerfect/);
+    }
+  }
+});
+
+const otherPortStatus = () => {
+  const { bit_perfect: { media, audio_format, rate, output_format }, ...status } = bitPerfectStatus();
+  return { ...status, bit_perfect: null, bit_perfect_port: { media, audio_format, rate, output_format } };
+};
+
+test("when only the USB controller is missing, the technical details suggest another port, discreetly, in both languages", async () => {
+  for (const [language, text] of [["pt-BR", /A reprodução é normal\..*outra porta USB pode habilitá-lo/], ["en", /Playback is normal\..*another USB port may enable it/]]) {
+    const instance = i18next.createInstance();
+    await instance.init({ lng: language, resources: { [language]: { translation: resource(language) } } });
+    const t = instance.t.bind(instance), SignalPath = signalComponent(t);
+    const render = (status, props) => renderToStaticMarkup(React.createElement(SignalPath, { route: bitPerfectRoute, status, health, ...props }));
+    for (const horizontal of [true, false]) {
+      const html = render(otherPortStatus(), { horizontal });
+      assert.match(html, /<p data-bitperfect-port/);
+      assert.match(html, text);
+      assert.doesNotMatch(html, /data-bitperfect="|data-bitperfect class|role="(alert|status|dialog)"|<dialog/);
+      assert.doesNotMatch(render(bitPerfectStatus(), { horizontal }), /data-bitperfect-port/, "never together with the badge");
+      assert.doesNotMatch(render({ ...otherPortStatus(), bit_perfect_port: null }, { horizontal }), /data-bitperfect-port/);
+    }
+    assert.doesNotMatch(render(otherPortStatus(), { compact: true }), /data-bitperfect-port/, "not in the player bar");
+  }
+});
+
+test("every change the interface already knows removes the badge and the port notice at once", () => {
+  assert.ok(suggestsOtherUsbPort(bitPerfectRoute, otherPortStatus(), health));
+  assert.ok(bitPerfectEvidence(bitPerfectRoute, bitPerfectStatus(), health));
+  const changes = {
+    "previous track's evidence": s => { s.current_media = { kind: "local", uri: "a/02.flac", queue_index: 1 }; },
+    "format changed": s => { s.audio_format = "96000:24:2"; },
+    "paused": s => { s.state = "pause"; },
+    "incoherent snapshot": s => { s.snapshot_consistent = false; },
+    "playback error": s => { s.playback_error = { code: "playback_error" }; },
+    "muted": s => { s.volume = { ...s.volume, muted: true, value: 0, direct_gain: "muted" }; },
+    "volume 99": s => { s.volume.value = 99; },
+    "gain pending": s => { s.volume.direct_gain = "pending"; },
+    "other volume backend": s => { s.volume.backend = "mpd_software"; },
+    "S16 DAC": s => { s.output_observation.format = "S16_LE"; },
+    "other rate": s => { s.output_observation.rate = 48000; },
+    "other DAC": s => { s.output_observation.configured_endpoint = "hw:CARD=Other,DEV=0"; },
+    "observation lost": s => { s.output_observation = { state: "unverified", reason: "changed" }; },
+    "no evidence": s => { s.bit_perfect = null; },
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    const changed = bitPerfectStatus(); change(changed);
+    assert.equal(bitPerfectEvidence(bitPerfectRoute, changed, health), null, name);
+    if (name === "no evidence") continue;
+    const noticed = otherPortStatus(); change(noticed);
+    assert.equal(suggestsOtherUsbPort(bitPerfectRoute, noticed, health), false, name);
+  }
+  assert.equal(suggestsOtherUsbPort({ mode: "shared", endpoint: "default" }, otherPortStatus(), health), false, "shared");
+  assert.equal(suggestsOtherUsbPort(bitPerfectRoute, { ...otherPortStatus(), bit_perfect_port: null }, health), false, "no notice");
+  assert.equal(bitPerfectEvidence({ mode: "shared", endpoint: "default" }, bitPerfectStatus(), health), null, "shared");
+  assert.equal(bitPerfectEvidence(bitPerfectRoute, bitPerfectStatus(), { state: "starting" }), null, "engine unavailable");
 });

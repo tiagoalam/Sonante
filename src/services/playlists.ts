@@ -4,6 +4,8 @@ import { beginPlaybackIntent, playbackIntentToken, type PlaybackIntent } from ".
 import { invoke } from "@tauri-apps/api/core";
 
 import type {
+  M3uExportReport,
+  M3uImportReport,
   NewPlaylistItem,
   Playlist,
   PlaylistItemAvailability,
@@ -28,6 +30,8 @@ export const playlistsService = {
     invoke<Playlist>("remove_playlist_item", { playlistId, itemId }),
   reorderItems: (playlistId: string, orderedItemIds: string[]): Promise<Playlist> =>
     invoke<Playlist>("reorder_playlist_items", { playlistId, orderedItemIds }),
+  importM3u: (): Promise<M3uImportReport | null> => invoke<M3uImportReport | null>("import_playlist_m3u"),
+  exportM3u: (id: string): Promise<M3uExportReport | null> => invoke<M3uExportReport | null>("export_playlist_m3u", { id }),
   resolveItems: (playlistId: string): Promise<PlaylistItemAvailability[]> =>
     invoke<PlaylistItemAvailability[]>("resolve_playlist_items", { playlistId }),
   play: async (playlistId: string, startItemId?: string, shuffle = false, intent: PlaybackIntent = beginPlaybackIntent()): Promise<{ skipped_count: number }> =>

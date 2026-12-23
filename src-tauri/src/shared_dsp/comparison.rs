@@ -21,6 +21,7 @@ pub(super) struct Active { view:Comparison, watch:EqTransitionWatch }
 impl Session {
  pub(super) fn comparison_view(&self)->Option<Comparison>{self.comparison.as_ref().map(|a|{let mut v=a.view.clone();v.interrupted=!a.watch.current();v})}
  pub(super) fn compare(&mut self,old:&Snapshot,action:Action,token:Option<String>,expected:Option<EqPreset>,watch:Option<EqTransitionWatch>)->Result<Snapshot,Error>{
+  if self.trial.is_some(){return Err(Error::ComparisonUnavailable)}
   if !old.verified||old.error.is_some()||self.current.load(Ordering::Acquire)!=self.id{return Err(Error::ComparisonUnavailable)}
   let (mut view,watch)=if let Some(active)=&self.comparison {
    if token.as_deref()!=Some(active.view.token.as_str()){return Err(Error::ComparisonStale)}
@@ -28,7 +29,7 @@ impl Session {
   }else{
    if token.is_some()||action!=Action::Reference||expected.as_ref()!=Some(&self.preset)||old.applied.as_ref()!=Some(&self.preset){return Err(Error::ComparisonStale)}
    let watch=watch.ok_or(Error::ComparisonStale)?;
-   let gain=safety::assess(&self.preset,48000).map_err(|_|Error::ApplyFailed)?.effective_preamp_db;
+   let gain=safety::assess(&self.preset,48000).map_err(|_|Error::ApplyFailed)?.effective_preamp_db+self.controller.rest();
    static NEXT_COMPARISON:AtomicU64=AtomicU64::new(1);
    (Comparison{token:format!("cmp_{}_{}",self.id,NEXT_COMPARISON.fetch_add(1,Ordering::Relaxed)),source:self.preset.clone(),side:Side::Equalized,effective_gain_db:gain,interrupted:false},watch)
   };
@@ -44,6 +45,8 @@ impl Session {
    })?;
   }
   self.reference=reference;
+  self.sounding_since=Instant::now();
+  self.level=level::Watch::new(Instant::now());
   self.health()?; // Do not publish a changed side on a lost or replaced route.
   view.side=if reference{Side::Reference}else{Side::Equalized};
   view.interrupted=!watch.current();

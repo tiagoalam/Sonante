@@ -27,13 +27,13 @@ function fixture(options={}){
  useEffect(fn,deps){const i=host.cursor++,old=host.slots[i];if(!same(old?.deps,deps))host.effects.push(()=>{old?.cleanup?.();host.slots[i]={deps,cleanup:fn()}})}};
  hooks.useCallback=(fn,deps)=>hooks.useMemo(()=>fn,deps);
  const connection={connection_id:'connection',account_id:'account'};
- const mod=compile('utils/useSourceReadiness.ts',{react:hooks,'./sourceReadiness':helpers,'./musicSources':{sourceEnabled:(cfg,source)=>!!cfg?.sources[source]},'./localAlbumCatalogSession':{localAlbumCatalog:{ensureLoaded:(...args)=>calls.push(['local',...args]),requestRefresh:()=>calls.push(['retry-local'])}},'../services/navidrome':{navidromeService:{status:async()=>{calls.push(['status']);return options.status?options.status():connection},albums:async(...args)=>{calls.push(['albums',...args]);return options.albums?options.albums(...args):{albums:[],offset:0,more:false,total:0}}}}});
+ const mod=compile('utils/useSourceReadiness.ts',{react:hooks,'./sourceReadiness':helpers,'./musicSources':{sourceEnabled:(cfg,source)=>!!cfg?.sources[source]},'./localAlbumCatalogSession':{localAlbumCatalog:{ensureLoaded:(...args)=>calls.push(['local',...args]),requestRefresh:()=>calls.push(['retry-local'])}},'../services/navidrome':{remoteLibraries:{jellyfin:{status:async()=>{calls.push(['jelly-status']);return connection},albums:async(...args)=>{calls.push(['jelly-albums',...args]);if(options.jellyAlbums)await options.jellyAlbums();}},navidrome:{status:async()=>{calls.push(['status']);return options.status?options.status():connection},albums:async(...args)=>{calls.push(['albums',...args]);return options.albums?options.albums(...args):{albums:[],offset:0,more:false,total:0}}}}}});
  host={slots:[],effects:[],cursor:0,closed:false,input:{config:{first_run:false,sources:{local:true,plex:true,navidrome:true},local_folders:['fixture'],plex_server_id:'server',plex_token:'fixture'},available:true,unavailable:false,updating:false,catalog,plexIdentity:{},plexCurrent:true,plexLoading:false,plexError:false,plexAttempt:0,retryPlex:()=>calls.push(['retry-plex']),navConfigured:true,navRevision:0,...options.input},paint(){for(let n=0;n<3;n++){host.cursor=0;host.effects=[];host.result=mod.useSourceReadiness(host.input);host.effects.splice(0).forEach(fn=>fn())}return host.result},async settle(){await flush();host.paint();await flush();return host.paint()},close(){host.slots.forEach(s=>s?.cleanup?.());host.closed=true}};
  host.paint();return{host,calls};
 }
 test('disabled sources and the initial wizard perform no readiness I/O',async()=>{
  for(const config of [{first_run:false,sources:{local:false,plex:false,navidrome:false},local_folders:['fixture']},{first_run:true,sources:{local:true,plex:true,navidrome:true},local_folders:['fixture']}]){
- const f=fixture({input:{config}});await f.host.settle();assert.deepEqual(f.calls,[]);assert.deepEqual(Object.values(f.host.result.statuses),['disabled','disabled','disabled']);f.host.close();}
+ const f=fixture({input:{config}});await f.host.settle();assert.deepEqual(f.calls,[]);assert.deepEqual(Object.values(f.host.result.statuses),['disabled','disabled','disabled','disabled']);f.host.close();}
 });
 test('Navidrome readiness observes one bounded catalog page and rechecks the account before green; retries are explicit',async()=>{
  const f=fixture();assert.equal(f.host.result.statuses.navidrome,'checking');await f.host.settle();assert.equal(f.host.result.statuses.navidrome,'ready');assert.deepEqual(f.calls.filter(c=>c[0]==='albums'),[['albums','connection','','name',0,18]]);
@@ -53,4 +53,13 @@ test('a successful library retry clears the source error, while a stale account 
  f.host.result.report('plex','error');f.host.paint();assert.equal(f.host.result.statuses.plex,'error');f.host.result.report('plex','ready');f.host.paint();assert.equal(f.host.result.statuses.plex,'ready');
  const stale=f.host.result.report;f.host.input={...f.host.input,navRevision:1,plexIdentity:{},plexLoading:true};await f.host.settle();
  stale('navidrome','ready');stale('plex','ready');f.host.paint();assert.equal(f.host.result.statuses.navidrome,'error');assert.equal(f.host.result.statuses.plex,'checking');f.host.close();
+});
+
+test('Jellyfin readiness is its own: one bounded page, its own failure and its own retry',async()=>{
+ const sources={local:false,plex:false,navidrome:true,jellyfin:true},input={config:{first_run:false,sources,local_folders:[]},jellyfinConfigured:true,jellyfinRevision:0};
+ let offline=true;const f=fixture({input,jellyAlbums:async()=>{if(offline)throw 'OFFLINE'}});await f.host.settle();
+ assert.equal(f.host.result.statuses.jellyfin,'error');assert.equal(f.host.result.statuses.navidrome,'ready');
+ offline=false;f.host.result.retry('jellyfin');await f.host.settle();assert.equal(f.host.result.statuses.jellyfin,'ready');
+ assert.deepEqual(f.calls.filter(c=>c[0]==='jelly-albums'),Array(2).fill(['jelly-albums','connection','','name',0,18]));assert.equal(f.calls.filter(c=>c[0]==='albums').length,1);f.host.close();
+ const off=fixture({input:{...input,config:{...input.config,sources:{...sources,jellyfin:false}}}});await off.host.settle();assert.equal(off.calls.some(c=>c[0].startsWith('jelly')),false);off.host.close();
 });

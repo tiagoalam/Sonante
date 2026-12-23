@@ -1,6 +1,6 @@
 [package]
 name = "sonante"
-version = "0.8.9"
+version = "0.9.0"
 description = "Linux audio player for Local, Plex and Subsonic/OpenSubsonic libraries"
 authors = ["Tiago Alam"]
 license = "GPL-3.0-only"
@@ -27,6 +27,8 @@ rpm-runtime-profile = []
 custom-protocol = ["tauri/custom-protocol"]
 # Disposable, x86_64 Linux-only profile for controlled CachyOS homologation.
 homologation-package = ["custom-protocol"]
+# ARM64 homologation with the engines of the published package, the ones captured over USB.
+homologation-distribution-engines = ["homologation-package"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

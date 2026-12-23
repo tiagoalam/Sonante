@@ -69,3 +69,11 @@ test("only an actually disabled action is attenuated and non-interactive", () =>
   assert.match(html, /cursor-not-allowed opacity-55 disabled:hover:bg-transparent/);
   assert.match(html, /focus-visible:ring-1 focus-visible:ring-/);
 });
+
+test("a disabled source is announced to screen readers, stays focusable, and an enabled one says nothing", () => {
+  const off = renderItem({ sourceEnabled: false, disabledNote: "This source is disabled." });
+  assert.match(off, /<span class="sr-only">This source is disabled\.<\/span>/);
+  assert.match(off, /title="This source is disabled\."/);
+  assert.doesNotMatch(off, /tabindex|\sdisabled=/i);
+  assert.doesNotMatch(renderItem({ sourceEnabled: true, disabledNote: "This source is disabled." }), /This source is disabled/);
+});

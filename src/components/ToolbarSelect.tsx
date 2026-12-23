@@ -13,6 +13,8 @@ interface ToolbarSelectProps {
   label: string;
   disabled?: boolean;
   className?: string;
+  /** Replaced where a toolbar has to stay on one line. */
+  minWidthClass?: string;
 }
 
 export const ToolbarSelect: React.FC<ToolbarSelectProps> = ({
@@ -22,6 +24,7 @@ export const ToolbarSelect: React.FC<ToolbarSelectProps> = ({
   label,
   disabled = false,
   className = "",
+  minWidthClass = "min-w-[180px]",
 }) => {
   const rootRef = useRef<HTMLDivElement>(null);
   const listboxId = useId();
@@ -104,7 +107,7 @@ export const ToolbarSelect: React.FC<ToolbarSelectProps> = ({
   };
 
   return (
-    <div ref={rootRef} className={`relative min-w-[180px] max-w-[280px] ${className}`}>
+    <div ref={rootRef} className={`relative ${minWidthClass} max-w-[280px] ${className}`}>
       <button
         type="button"
         aria-label={label}

@@ -2,6 +2,9 @@
 compile_error!("experimental-package must be built with `tauri build` so it embeds the production frontend");
 #[cfg(all(feature = "homologation-package", not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
 compile_error!("homologation-package requires x86_64 or aarch64 Linux");
+// On x86_64 the homologation Direct engine already is the published one.
+#[cfg(all(feature = "homologation-distribution-engines", not(target_arch = "aarch64")))]
+compile_error!("homologation-distribution-engines requires aarch64");
 #[cfg(all(feature = "arch-runtime-profile", not(all(target_os = "linux", target_arch = "x86_64"))))]
 compile_error!("arch-runtime-profile requires x86_64 Linux");
 
@@ -26,6 +29,7 @@ mod equalizer_portable;
 mod music_sources;
 mod playback_options;
 mod signal_processing;
+mod bit_perfect;
 // The isolated OPRA reader is intentionally not wired to networking or EQ
 // application yet; AUTOEQ-071-03 validates its parsing contract only.
 mod album_file_sizes;
@@ -38,6 +42,7 @@ mod energy_inhibition;
 #[cfg(feature = "homologation-package")]
 mod homologation_control;
 mod equalizer_commands;
+mod headphones;
 mod favorites;
 mod first_run_managed;
 mod index_coverage;
@@ -68,6 +73,7 @@ mod mpd_engine;
 mod mpris;
 mod mpris_shutdown;
 mod navidrome;
+mod jellyfin;
 mod online_artwork;
 mod online_lyrics;
 mod online_metadata;
@@ -79,6 +85,7 @@ mod opra_online;
 mod persistence;
 mod portable_backup;
 mod player_source_info;
+mod m3u;
 mod playlists;
 mod plex;
 mod profile_lease;
@@ -3915,6 +3922,10 @@ pub struct MpdStatusSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) engine_evidence: Option<mpd_engine::EngineEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) bit_perfect: Option<bit_perfect::Badge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) bit_perfect_port: Option<bit_perfect::PortNotice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) shared_dsp: Option<shared_dsp::Snapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) audio_route: Option<crate::audio_route::AudioRouteProjection>,
@@ -4148,6 +4159,11 @@ async fn get_mpd_status_snapshot(app: AppHandle, diagnostic_id: Option<u64>,
                         evidence
                     },
                 );
+                match sample_bit_perfect(&app, before.as_ref(), &snapshot) {
+                    Some(bit_perfect::Outcome::Badge(badge)) => snapshot.bit_perfect = Some(badge),
+                    Some(bit_perfect::Outcome::OtherPort(notice)) => snapshot.bit_perfect_port = Some(notice),
+                    None => {}
+                }
                 if let Some(playback) = &snapshot.playback { listening_history::observe(&app, playback); upnp_bridge::publish(&app, playback, true); }
                 snapshot.audio_route = Some(project_linux_audio_route(
                     &app,
@@ -4171,6 +4187,32 @@ async fn get_mpd_status_snapshot(app: AppHandle, diagnostic_id: Option<u64>,
         diagnostic.result(&result);
         result
     }).await.map_err(|_| "Consulta de saúde indisponível.".to_string())?
+}
+
+fn sample_bit_perfect(app: &AppHandle, before: Option<&alsa_observation::Context>,
+    snapshot: &MpdStatusSnapshot,
+) -> Option<bit_perfect::Outcome> {
+    let context = before?;
+    let playback = snapshot.playback.as_ref()?;
+    // A busy lock is missing evidence: no badge rather than a wait.
+    let socket = app.state::<AudioState>().0.try_lock().ok().map(|audio| audio.local_album_socket_path());
+    let engine_sha = app.state::<SupervisorState>().0.try_lock().ok()
+        .and_then(|supervisor| supervisor.verified_engine_sha_for_pid(context.pid));
+    let outcome = bit_perfect::sample(bit_perfect::Request {
+        pid: context.pid,
+        direct: !context.shared,
+        socket: socket.as_deref().map(Path::new),
+        library: &MpdSupervisor::library_dir(),
+        engine_sha,
+        playing: snapshot.health == MpdHealth::Available && playback.state == "play"
+            && playback.snapshot_consistent && playback.playback_error.is_none(),
+        output: snapshot.output_observation.as_ref(),
+        media: playback.current_media.as_ref(),
+        audio_format: &playback.audio_format,
+        volume: &playback.volume,
+    });
+    // A route, device or engine change during the reading discards it.
+    outcome.filter(|_| output_observation_context(app).as_ref() == Some(context))
 }
 
 // Snapshot only, no I/O under application locks, no new IPC or transport work.
@@ -4221,6 +4263,8 @@ fn unavailable_snapshot(health: MpdHealth) -> MpdStatusSnapshot {
         playback: None,
         output_observation: None,
         engine_evidence: None,
+        bit_perfect: None,
+        bit_perfect_port: None,
         shared_dsp: None,
         audio_route: None,
     }
@@ -4332,13 +4376,7 @@ fn project_linux_audio_route(
             operation = value;
         }
     }
-    if matches!(dsp_state, RouteDspState::Preparing | RouteDspState::Ready | RouteDspState::Updating | RouteDspState::Stopping) {
-        operation = RouteOperationState::Transitioning;
-    } else if dsp_state == RouteDspState::Failed {
-        operation = RouteOperationState::Failed;
-    } else if dsp_state == RouteDspState::ActiveUnverified {
-        operation = RouteOperationState::Uncertain;
-    }
+    operation = dsp_route_operation(dsp_state, operation);
     let operation_id = config_operation
         .filter(|_| route_differs)
         .map(|value| format!("config:{}", value.id))
@@ -4436,6 +4474,17 @@ fn project_linux_audio_route(
         }
     }
     projection
+}
+
+/// What the state of the DSP says about the route.
+fn dsp_route_operation(dsp: crate::audio_route::RouteDspState, operation: crate::audio_route::RouteOperationState) -> crate::audio_route::RouteOperationState {
+    use crate::audio_route::{RouteDspState, RouteOperationState};
+    match dsp {
+        RouteDspState::Preparing | RouteDspState::Ready | RouteDspState::Updating | RouteDspState::Stopping => RouteOperationState::Transitioning,
+        RouteDspState::Failed => RouteOperationState::Failed,
+        RouteDspState::ActiveUnverified => RouteOperationState::Uncertain,
+        _ => operation,
+    }
 }
 
 fn route_dsp_state_from_snapshot(dsp: &shared_dsp::Snapshot) -> crate::audio_route::RouteDspState {
@@ -4606,6 +4655,8 @@ fn collect_mpd_status_snapshot_with_diagnostic(
                 playback: Some(playback),
                 output_observation: None,
         engine_evidence: None,
+        bit_perfect: None,
+        bit_perfect_port: None,
         shared_dsp: None,
         audio_route: None,
             })
@@ -4793,7 +4844,7 @@ fn initial_queue_uris(audio: &AudioEngine, context: &initial_plex_playback::Sess
     let queue = audio.get_queue();
     if (!allow_empty && queue.is_empty()) || audio.startup_queue_pending()
         || queue.iter().any(|track| match &track.media_locator {
-            Some(MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. },
+            Some(MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. } | MediaLocator::Jellyfin { .. },
             ) => true,
             Some(MediaLocator::Plex { server_id, part_key, .. }) => server_id.is_empty() || part_key.is_empty(),
             Some(MediaLocator::Local { uri }) => !context.accepts_local(uri),
@@ -5150,7 +5201,7 @@ fn is_individual_media_unavailable(error: &str) -> bool {
         STARTUP_SOURCE_UNCONFIRMED | source_quarantine::BLOCKED | "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED" | "SQLITE_TRACK_NOT_INDEXED"
         | "SQLITE_CUE_UNAVAILABLE_OR_CHANGED" | "SQLITE_CUE_AUDIO_UNAVAILABLE_OR_CHANGED"
         | "SQLITE_CUE_TRACK_NOT_INDEXED" | "SQLITE_CUE_AUDIO_NOT_INDEXED"
-        | "SACD_IMAGE_UNAVAILABLE_OR_CHANGED" | "PLEX_TRACK_UNAVAILABLE" | "NAVIDROME_DATA_NOT_FOUND")
+        | "SACD_IMAGE_UNAVAILABLE_OR_CHANGED" | "PLEX_TRACK_UNAVAILABLE" | "NAVIDROME_DATA_NOT_FOUND" | "JELLYFIN_DATA_NOT_FOUND")
 }
 
 async fn resolve_playback_selection(
@@ -5186,6 +5237,7 @@ async fn resolve_playback_selection(
                     Err(error) => return Err(error),
                 }
             }
+            if let Some(locator @ MediaLocator::Jellyfin { .. }) = &track.media_locator { jellyfin::available(locator).await?; }
             let mut sacd = false;
             if let Some(MediaLocator::Local { uri }) = &track.media_locator {
                 if SqliteLibraryState::is_sqlite_sacd_locator(uri) {
@@ -5724,6 +5776,11 @@ async fn restore_cached_queue_after_ready(
             local_diagnostics::timed(local_diagnostics::Stage::QueueResolveNavidromeBinding,
                 || navidrome::bind_tracks(&mut rebound))?;
         }
+        if rebound.iter().any(|track| matches!(track.media_locator, Some(MediaLocator::Jellyfin { .. }))) {
+            music_sources::require_tracks(&rebound)?;
+            jellyfin::jellyfin_status(app.clone()).await?;
+            jellyfin::bind_tracks(&mut rebound)?;
+        }
         // An SACD image that is individually unavailable is dropped before the
         // playback session is prepared, like any other individual item.
         let sacd_kept = retain_available_sacd_items(&rebound, |uri| sqlite_library.verify_sacd_playback_locator(uri).map(drop))?;
@@ -5793,7 +5850,7 @@ async fn restore_cached_queue_after_ready(
                         let result = sqlite_library.with_playback_generation_guard(&source_generations, || {
                             local_diagnostics::timed(local_diagnostics::Stage::QueueApplySqliteValidation,
                                 || revalidate_sqlite_playback_bindings(&rebound, &uris, &sqlite_library, &configured_roots))?;
-                            navidrome::with_bound_tracks(rebound, |tracks| {
+                            music_sources::with_bound_tracks(rebound, |tracks| {
                                 audio.restore_startup_queue_subset_with_recovery(
                                     &queue, &kept, tracks, &uris, expected.pid, total_deadline, allow_mutation,
                                 ).map_err(|failure| {
@@ -6263,7 +6320,7 @@ async fn enqueue_tracks_impl(app: AppHandle, mut tracks: Vec<TrackMetadata>, pla
     let token = admit_or_validate_playback(&app.state::<AudioState>().0, &app.state::<ConfigTransactionState>(), intent,
     )?;
     if initial_playback_context(&app.state::<ConfigTransactionState>(), Some(&token))?.is_some() { return Err(initial_plex_playback::WAIT.into()); }
-    if music_sources::navidrome() && tracks.iter().any(|t|matches!(t.media_locator,Some(MediaLocator::Navidrome{..}))) { navidrome::navidrome_status(app.clone()).await?; navidrome::bind_tracks(&mut tracks)?; }
+    music_sources::bind_accounts(&app, &mut tracks).await?;
     let client = app.state::<PlexState>().0
         .lock().map_err(|_| "QUEUE_INSERT_UNAVAILABLE")?.clone();
     let sqlite_library = app.state::<SqliteLibraryState>().inner().clone();
@@ -6301,7 +6358,7 @@ async fn enqueue_tracks_impl(app: AppHandle, mut tracks: Vec<TrackMetadata>, pla
         if sacd_session.is_some() { audio.ensure_queue_media_capacity(false)?; }
         let result = sqlite_library.with_playback_generation_guard(&source_generations, || {
             revalidate_sqlite_playback_bindings(&tracks, &uris, &sqlite_library, &configured_roots)?;
-            navidrome::with_bound_tracks(tracks, |tracks| {
+            music_sources::with_bound_tracks(tracks, |tracks| {
                 if let Some((revision, current)) = remote_request.as_ref() {
                     let snapshot = audio.queue_edit_snapshot()?;
                     if remote_bridge::queue_wire_revision(&snapshot.revision) != *revision { return Err("QUEUE_EDIT_CHANGED".into()); }
@@ -6383,7 +6440,7 @@ async fn listening_history(app: AppHandle, enabled: Option<bool>, clear: Option<
 }
 #[tauri::command]
 async fn listening_activity(app: AppHandle, start: u64, end: u64, source: Option<String>) -> Result<listening_history::ActivitySummary, String> {
-    if source.as_deref().is_some_and(|value| !matches!(value, "local" | "plex" | "navidrome")) { return Err("HISTORY_UNAVAILABLE".into()); }
+    if source.as_deref().is_some_and(|value| !matches!(value, "local" | "plex" | "navidrome" | "jellyfin")) { return Err("HISTORY_UNAVAILABLE".into()); }
     tauri::async_runtime::spawn_blocking(move || listening_history::activity_summary(&app, start, end, source.as_deref()))
         .await.map_err(|_| "HISTORY_UNAVAILABLE".to_string())?
 }
@@ -6489,7 +6546,7 @@ async fn play_tracks_impl<'a>(
     let context = initial_playback_context(&transactions, Some(&token))?;
     let initial = context.is_some();
     if context.as_ref().is_some_and(|scope| !scope.accepts_tracks(&tracks, &plex_client)) { return Err(initial_plex_playback::WAIT.into()); }
-    if music_sources::navidrome() && tracks.iter().any(|t|matches!(t.media_locator,Some(MediaLocator::Navidrome{..}))) { navidrome::navidrome_status(app.clone()).await?; navidrome::bind_tracks(&mut tracks)?; }
+    music_sources::bind_accounts(&app, &mut tracks).await?;
     let sqlite_library = app.state::<SqliteLibraryState>().clone();
     let configured_roots = app.state::<ConfigState>().0
         .lock().map_err(|_| "LOCAL_PLAYBACK_UNAVAILABLE")?.local_folders.clone();
@@ -6543,7 +6600,7 @@ async fn play_tracks_impl<'a>(
                 if remote_guard.as_ref().is_some_and(|current| !current()) { return Err("REMOTE_CHANGED".into()); }
                 revalidate_sqlite_playback_bindings(&tracks, &uris, &sqlite_library, &configured_roots,
             )?;
-                navidrome::with_bound_tracks(tracks, |tracks| {
+                music_sources::with_bound_tracks(tracks, |tracks| {
                     let play = || audio.play_tracks(tracks, uris, start_index);
                     if let Some(current) = remote_guard.as_ref() {
                         remote::authorized_effect(current, play)
@@ -6829,6 +6886,24 @@ async fn set_interface_mode(app: AppHandle, mode: config::InterfaceMode) -> Resu
         let current = app.state::<ConfigState>().0
             .lock().map_err(|_| "CONFIG_UNAVAILABLE")?.clone();
         let saved = current.save_interface_mode_to_path(&config::AppConfig::config_path_for_commands(), mode)?;
+        *app.state::<ConfigState>().0.lock().map_err(|_| "CONFIG_UNAVAILABLE")? = saved;
+        Ok(())
+    }).await.map_err(|_| "CONFIG_UNAVAILABLE".to_string())?
+}
+
+// Persists only the album order of one source. When it is refused the screen
+// keeps the chosen order until the app closes.
+#[tauri::command]
+async fn set_library_sort(app: AppHandle, source: String, order: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let transactions = app.state::<ConfigTransactionState>();
+        let _transaction = begin_volume_transaction(&transactions)?;
+        let owner = app.state::<profile_lease::State>().lease()?;
+        owner.validate()?;
+        managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
+        let current = app.state::<ConfigState>().0
+            .lock().map_err(|_| "CONFIG_UNAVAILABLE")?.clone();
+        let saved = current.save_library_sort_to_path(&config::AppConfig::config_path_for_commands(), &source, &order)?;
         *app.state::<ConfigState>().0.lock().map_err(|_| "CONFIG_UNAVAILABLE")? = saved;
         Ok(())
     }).await.map_err(|_| "CONFIG_UNAVAILABLE".to_string())?
@@ -7644,6 +7719,47 @@ async fn toggle_favorite(album: FavoriteAlbum, diagnostic_id: Option<u64>) -> Re
     ).await
 }
 
+/// Picks an M3U file and creates a playlist from the entries found in the library.
+#[tauri::command]
+async fn import_playlist_m3u(app: AppHandle) -> Result<Option<m3u::ImportReport>, String> {
+    let library = app.state::<SqliteLibraryState>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(path) = rfd::FileDialog::new().add_filter("M3U", &["m3u", "m3u8"]).pick_file() else { return Ok(None) };
+        let bytes = m3u::read(&path)?;
+        let folder = path.parent().ok_or("M3U_READ_FAILED")?;
+        let found = m3u::matching(&bytes, folder, &library.playlist_files()?);
+        let state = app.state::<PlaylistState>();
+        let store = state.0.lock().map_err(|_| "PLAYLISTS_UNAVAILABLE")?;
+        let matched = found.items.len();
+        let playlist = if matched == 0 { None } else {
+            let taken = store.list()?.into_iter().map(|playlist| playlist.name).collect::<Vec<_>>();
+            Some(store.create_with_items(&m3u::free_name(&path, &taken), found.items)?)
+        };
+        Ok(Some(m3u::ImportReport { playlist, matched, not_found: found.not_found, urls: found.urls }))
+    }).await.map_err(|_| "M3U_READ_FAILED")?
+}
+
+/// Writes the local files of a playlist as M3U8 where the user chooses.
+#[tauri::command]
+async fn export_playlist_m3u(app: AppHandle, id: String) -> Result<Option<m3u::ExportReport>, String> {
+    let library = app.state::<SqliteLibraryState>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let playlist = app.state::<PlaylistState>().0.lock().map_err(|_| "PLAYLISTS_UNAVAILABLE")?.get(&id)?;
+        let name = playlist.name.replace(['/', '\\', '\0'], "_");
+        let Some(path) = rfd::FileDialog::new().add_filter("M3U8", &["m3u8"])
+            .set_file_name(format!("{name}.m3u8")).save_file() else { return Ok(None) };
+        let folder = path.parent().ok_or("M3U_WRITE_FAILED")?;
+        let folder = std::fs::canonicalize(folder).map_err(|_| "M3U_WRITE_FAILED")?;
+        let items = playlist.items.into_iter().map(|item| (item.media_locator, item.metadata)).collect::<Vec<_>>();
+        let (text, report) = m3u::render(&items, &folder, &library.playlist_files()?);
+        // Nothing to write: no empty file replaces what the user chose.
+        if report.exported > 0 {
+            std::fs::write(&path, text).map_err(|_| "M3U_WRITE_FAILED")?;
+        }
+        Ok(Some(report))
+    }).await.map_err(|_| "M3U_WRITE_FAILED")?
+}
+
 #[tauri::command]
 fn list_playlists(state: State<PlaylistState>) -> Result<Vec<Playlist>, String> {
     state
@@ -7832,7 +7948,8 @@ async fn resolve_playlist_items(
         .lock()
         .map(|client| client.clone())
         .map_err(|_| "O estado da conexão Plex está indisponível.".to_string());
-    if music_sources::navidrome() && playlist.items.iter().any(|t|matches!(t.media_locator,MediaLocator::Navidrome{..})) { let _ = navidrome::navidrome_status(app).await; }
+    if music_sources::navidrome() && playlist.items.iter().any(|t|matches!(t.media_locator,MediaLocator::Navidrome{..})) { let _ = navidrome::navidrome_status(app.clone()).await; }
+    if music_sources::jellyfin() && playlist.items.iter().any(|t| matches!(t.media_locator, MediaLocator::Jellyfin { .. })) { let _ = jellyfin::jellyfin_status(app).await; }
     let mut statuses = Vec::with_capacity(playlist.items.len());
     for item in playlist.items {
         if music_sources::require_locator(&item.media_locator).is_err() { continue; }
@@ -7841,6 +7958,7 @@ async fn resolve_playlist_items(
                 local_playlist_item_availability(item.id, Err("UPNP_SESSION_EXPIRED".into()))}
             MediaLocator::Navidrome { .. } => local_playlist_item_availability(item.id, navidrome::available(&item.media_locator).await,
             ),
+            MediaLocator::Jellyfin { .. } => local_playlist_item_availability(item.id, jellyfin::available(&item.media_locator).await),
             MediaLocator::Local { uri } => {
                 let result = if SqliteLibraryState::is_sqlite_track_locator(uri) {
                     sqlite_library.resolve_playback_locator_with_roots(uri, &configured_roots).map(|_| true)
@@ -7916,7 +8034,7 @@ fn prepare_playlist_playback(
                     // For SQLite CUE this is the transient range token, not
                     // the persisted opaque locator.
                     MediaLocator::Local { .. } => uri.clone(),
-                    MediaLocator::Plex { .. } | MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. } => String::new(),
+                    MediaLocator::Plex { .. } | MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. } | MediaLocator::Jellyfin { .. } => String::new(),
                 },
                 duration: item.metadata.duration,
             });
@@ -8024,12 +8142,20 @@ async fn play_saved_playlist(
         }).collect::<Vec<_>>();
     if context.as_ref().is_some_and(|scope| !scope.accepts_tracks(&reference_tracks, &plex_client)) { return Err(initial_plex_playback::WAIT.into()); }
     if music_sources::navidrome() && playlist.items.iter().any(|t|matches!(t.media_locator,MediaLocator::Navidrome{..})) { navidrome::navidrome_status(app.clone()).await?; }
+    if music_sources::jellyfin() && playlist.items.iter().any(|t| matches!(t.media_locator, MediaLocator::Jellyfin { .. })) { jellyfin::jellyfin_status(app.clone()).await?; }
     let mut resolved_uris = Vec::with_capacity(playlist.items.len());
     for item in &mut playlist.items {
         check_remote()?;
         music_sources::require_locator(&item.media_locator)?;
         let uri = match &item.media_locator {
             MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } => None,
+            MediaLocator::Jellyfin { .. } => {
+                match jellyfin::resolve_saved(&item.media_locator).await {
+                    Ok((uri, locator)) => { item.media_locator = locator; Some((uri, None)) },
+                    Err(error) if is_individual_media_unavailable(&error) => None,
+                    Err(error) => return Err(error),
+                }
+            }
             MediaLocator::Navidrome { .. } => {
                 match navidrome::resolve_saved(&item.media_locator).await {
                     Ok((uri, locator)) => { item.media_locator=locator; Some((uri,None)) },
@@ -8137,7 +8263,7 @@ async fn play_saved_playlist(
             sqlite_library.with_playback_generation_guard(&source_generations, || {
                 revalidate_sqlite_playback_bindings(&prepared.tracks, &prepared.playback_uris, &sqlite_library, &configured_roots,
             )?;
-                let result = navidrome::with_bound_tracks(prepared.tracks, |tracks| {
+                let result = music_sources::with_bound_tracks(prepared.tracks, |tracks| {
                     check_remote()?;
                     audio.play_tracks(tracks, prepared.playback_uris, prepared.start_index)
                 });
@@ -8882,6 +9008,7 @@ async fn save_config_inner(
     // The mode has its own command; an ordinary Save (possibly from a stale
     // Settings draft) never changes it. Only the first-run wizard carries its choice.
     new_config.keep_interface_mode_from(&observed_cfg);
+    new_config.keep_library_sort_from(&observed_cfg);
     new_config.validate_direct_choice()?;
     new_config.direct_muted=observed_cfg.direct_muted;
     validate_config_save_scope(&observed_cfg, &new_config)?;
@@ -9446,6 +9573,7 @@ async fn save_config_inner(
     plex_guard.update_config(&new_config);
     music_sources::install(&new_config);
     if !music_sources::navidrome() { navidrome::suspend(); }
+    if !music_sources::jellyfin() { jellyfin::suspend(); }
     let target_shared=is_shared_output(&new_config);
     *config_guard = new_config;
     drop(plex_guard);
@@ -10112,6 +10240,7 @@ fn shutdown_controlled_resources(app_handle: &AppHandle) -> shutdown_attempt::Ev
     let progress=&app_handle.state::<ConfigTransactionState>().shutdown_attempt;
     if !progress.done(1){
         navidrome::shutdown();
+        jellyfin::shutdown();
         app_handle.state::<remote::State>().shutdown();
         app_handle.state::<upnp::State>().shutdown();
         mpris::shutdown(app_handle);
@@ -10676,6 +10805,7 @@ mod sqlite_profile_initialization_tests {
             local: true,
             plex: false,
             navidrome: false,
+            jellyfin: false,
         });
         configured.local_folders = vec!["/synthetic/music".into()];
         let configured_bytes = serde_json::to_vec_pretty(&configured).unwrap();
@@ -11079,6 +11209,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build(),
         )
         .setup(move |app| {
+            let level_app = app.handle().clone();
+            app.state::<shared_dsp::State>().on_level_lowered(Arc::new(move |preset, level| headphones::remember_level(level_app.clone(), preset, level)));
             let setup_span = local_diagnostics::begin_span(local_diagnostics::Stage::StartupTauriSetup);
             #[cfg(feature = "homologation-package")]
             if let Err(error) = homologation_control::start(app.handle().clone()) {
@@ -11175,6 +11307,7 @@ pub fn run() {
             remote_bridge::publish_appliance_screen,
             remote_bridge::publish_remote_interface,
             set_interface_mode,
+            set_library_sort,
             remote_bridge::set_remote_control,
             remote_bridge::pair_remote_control,
             remote_bridge::revoke_remote_control,
@@ -11189,12 +11322,36 @@ pub fn run() {
             listening_activity,
             listening_event_recent,
             navidrome::navidrome_status,
+            jellyfin::jellyfin_status,
+            jellyfin::jellyfin_configuration,
+            jellyfin::jellyfin_connect,
+            jellyfin::jellyfin_disconnect,
+            jellyfin::jellyfin_albums,
+            jellyfin::jellyfin_artists,
+            jellyfin::jellyfin_artist,
+            jellyfin::jellyfin_genres,
+            jellyfin::jellyfin_years,
+            jellyfin::jellyfin_search,
+            jellyfin::jellyfin_explore,
+            jellyfin::jellyfin_favorites,
+            jellyfin::jellyfin_set_favorite,
+            jellyfin::jellyfin_album,
+            jellyfin::jellyfin_song_file,
+            jellyfin::jellyfin_player_navigation,
+            jellyfin::jellyfin_song_navigation,
+            jellyfin::jellyfin_song_cover_id,
+            jellyfin::jellyfin_cover,
+            jellyfin::jellyfin_play_album,
             navidrome::navidrome_configuration,
             navidrome::navidrome_search,
             navidrome::navidrome_artist,
+            navidrome::navidrome_artists,
+            navidrome::navidrome_genres,
+            navidrome::navidrome_years,
             navidrome::navidrome_explore,
             navidrome::navidrome_song_navigation,
             navidrome::navidrome_player_navigation,
+            navidrome::navidrome_song_file,
             navidrome::navidrome_favorites,
             navidrome::navidrome_set_favorite,
             navidrome::navidrome_connect,
@@ -11280,6 +11437,8 @@ pub fn run() {
             remove_playlist_item,
             reorder_playlist_items,
             resolve_playlist_items,
+            import_playlist_m3u,
+            export_playlist_m3u,
             play_playlist,
             pick_directory,
             check_local_library,
@@ -11302,6 +11461,14 @@ pub fn run() {
             equalizer_commands::apply_equalizer,
             equalizer_commands::coordinate_audio_mode,
             equalizer_commands::compare_equalizer,
+            headphones::get_headphones,
+            headphones::search_headphones,
+            headphones::edit_headphones,
+            headphones::fetch_headphone_measurements,
+            headphones::headphone_graph,
+            headphones::pick_headphone_file,
+            headphones::trial::start_headphone_trial,
+            headphones::trial::headphone_trial,
             save_config,
             get_config_save_operation,
             get_local_import_preview,

@@ -1,3 +1,4 @@
+import { expandSource, loadSourceBrowser } from "../../tests/support/sourceBrowser.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -208,6 +209,7 @@ test("quota/access failures do not affect normal display or erase the last store
   assert.doesNotThrow(() => unavailable.flush());
 });
 
+const sourceBrowser = loadSourceBrowser({ t: key => key });
 const cardSource = readFileSync(new URL("../components/LocalBrowserView.tsx", import.meta.url), "utf8");
 const cardBody = ts.transpileModule(cardSource.slice(cardSource.indexOf("const LocalAlbumCard:"), cardSource.indexOf("export type LocalSubview")),
   { compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2020 } }).outputText;
@@ -218,14 +220,14 @@ function renderCard({ confirmed, resolved, thumbnail, layout = "grid", sqliteBac
     subscribe: async () => () => {}, cancel: async () => {} };
   const state = { albums: confirmed ? [a] : [], loaded: confirmed, loading: false, error: null, mpdBusy: false, saveBlocked: false };
   let stateIndex = 0;
-  const component = new Function("canPlayLocalAlbum", "useMemo", "useQueueInsertion", "loadLocalAlbumQueue", "React", "useTranslation", "useState", "useRef", "useEffect", "usePersonalCollectionSelection", "localArtworkResolver", "localAlbumThumbnails", "sqliteArtworkThumbnails", "localAlbumCatalog", "artworkReadBlocked", "getLocalAlbumCover", "logError", "AlbumArtworkPlaceholder", "Heart", "Play", "CheckCircle2", "ListPlus", "AlbumCatalogRow", "IntersectionObserver", cardBody + "return LocalAlbumCard;")(
+  const component = new Function("canPlayLocalAlbum", "useMemo", "useQueueInsertion", "loadLocalAlbumQueue", "React", "useTranslation", "useState", "useRef", "useEffect", "usePersonalCollectionSelection", "localArtworkResolver", "localAlbumThumbnails", "sqliteArtworkThumbnails", "localAlbumCatalog", "artworkReadBlocked", "getLocalAlbumCover", "logError", "AlbumArtworkPlaceholder", "Heart", "Play", "CheckCircle2", "ListPlus", "AlbumCatalogRow", "IntersectionObserver", "SourceAlbumCard", cardBody + "return LocalAlbumCard;")(
     canPlayLocalAlbum, fn => fn(), () => ({ open() {}, trigger: () => null, menu: null, notice: null }), async () => { throw new Error("unexpected album load"); }, React, () => ({ t: key => key }), initial => { const index = stateIndex++; return [index === 3 ? true : typeof initial === "function" ? initial() : initial, next => stateUpdates.push({ index, next })]; }, () => ({ current: null }), task => effects.push(task),
     () => ({ enabled: collectionSelectionEnabled, isSelected: () => false, toggle: item => collectionAdds.push(item) }),
     { get: () => { lookups++; return currentResolved; }, seedPersistedLocal: (_id, cover) => { currentResolved = cover; }, subscribe: () => () => {} },
     { get: () => thumbnail, capture: (_album, _image, current, trigger) => { captures++; triggers.push(trigger); if (current()) reductions++; }, observeInitialCard() {}, forget: (_album, current) => { if (current()) forgotten++; } },
-    sqliteClient, { getSnapshot: () => state }, artworkReadBlocked, (...args) => { reads++; coverRequests.push(args); const request = Promise.resolve(localCoverResult); request.cancel = () => {}; return request; }, () => {}, () => null, icons.Heart, icons.Play, icons.CheckCircle2, icons.ListPlus, function AlbumCatalogRow() { return null; }, FakeIntersectionObserver);
-  const tree = component({ layout, album: a, isFavorite: false, readEnabled: confirmed, isPlaybackAvailable: confirmed,
-    isLibraryUpdating: false, onlineArtworkEnabled: false, sqliteBacked, preferFullArtwork, onClick() {}, onPlayQuick() {}, onToggleFavorite() {} });
+    sqliteClient, { getSnapshot: () => state }, artworkReadBlocked, (...args) => { reads++; coverRequests.push(args); const request = Promise.resolve(localCoverResult); request.cancel = () => {}; return request; }, () => {}, () => null, icons.Heart, icons.Play, icons.CheckCircle2, icons.ListPlus, function AlbumCatalogRow() { return null; }, FakeIntersectionObserver, sourceBrowser.SourceAlbumCard);
+  const tree = expandSource(component({ layout, album: a, isFavorite: false, readEnabled: confirmed, isPlaybackAvailable: confirmed,
+    isLibraryUpdating: false, onlineArtworkEnabled: false, sqliteBacked, preferFullArtwork, onClick() {}, onPlayQuick() {}, onToggleFavorite() {} }), sourceBrowser);
   const elements = [];
   function visit(node) { if (!React.isValidElement(node)) return; elements.push(node); React.Children.forEach(node.props.children, visit); }
   visit(tree);

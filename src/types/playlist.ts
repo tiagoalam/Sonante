@@ -31,3 +31,15 @@ export interface Playlist {
   updated_at: number;
   items: PlaylistItem[];
 }
+
+export interface M3uImportReport {
+  playlist: Playlist | null;
+  matched: number;
+  not_found: string[];
+  urls: string[];
+}
+
+export interface M3uExportReport {
+  exported: number;
+  not_exported: string[];
+}

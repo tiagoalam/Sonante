@@ -1,3 +1,4 @@
+import { expandSource, loadSourceBrowser } from "./support/sourceBrowser.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -8,7 +9,7 @@ import * as icons from 'lucide-react';
 import i18next from 'i18next';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {PlexCatalogCoordinator} from '../src/utils/plexCatalogCoordinator.ts';
-import {plexBrowserLoadState} from '../src/utils/plexBrowserLoadState.ts';
+import {isPlexConnectionFailure,plexBrowserLoadState} from '../src/utils/plexBrowserLoadState.ts';
 const app=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');
 const ast=ts.createSourceFile('App.tsx',app,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
 let handler,notice,contentGate;
@@ -28,16 +29,16 @@ function scope(){
   selectedLibrary:{key:'1',title:'One'},plexBrowserIdentity:identity,plexBrowserIdentityRef:{current:identity},plexCatalogRetryRef:{current:null},
   plexAlbumLoad:{identity,phase:'error'},plexLibraryRequestGenerationRef:{current:0},plexCatalog:null,albums:[],attempt:0,
   sourceReadiness:{report:(source,phase)=>{assert.equal(source,'plex');events.push(['source',phase])}},
-  setPlexDiscoveryAttempt(fn){s.attempt=fn(s.attempt)},setPlexAlbumLoad(value){events.push(['load',value.phase]);s.plexAlbumLoad=value},setAlbums(value){events.push(['albums']);s.albums=value},logError(operation){events.push(['error',operation])}};
+  setPlexDiscoveryAttempt(fn){s.attempt=fn(s.attempt)},setPlexAlbumLoad(value){events.push(['load',value.phase]);s.plexAlbumLoad=value},setAlbums(value){events.push(['albums']);s.albums=value},isPlexConnectionFailure,setPlexOffline(value){s.offline=value},logError(operation){events.push(['error',operation])}};
  return{s,events};
 }
 const phase=s=>plexBrowserLoadState({loadingLibraries:s.loadingLibraries,librariesError:s.plexLibrariesError,librariesIdentity:s.plexLibrariesIdentity,connectionIdentity:s.plexConnectionIdentity,selectedLibrary:s.selectedLibrary,browserIdentity:s.plexBrowserIdentity,albumLoad:s.plexAlbumLoad});
 const nodes=(tree,p)=>Array.isArray(tree)?tree.flatMap(n=>nodes(n,p)):!React.isValidElement(tree)?[]:[...(p(tree)?[tree]:[]),...nodes(tree.props.children,p)];
 async function view(language){
  const i18n=i18next.createInstance();await i18n.init({lng:language,resources:{[language]:{translation:JSON.parse(readFileSync(new URL('../src/locales/'+language+'.json',import.meta.url)))}}});
- const deps={react:React,'react/jsx-runtime':jsx,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'lucide-react':icons};
+ const deps={react:React,'react/jsx-runtime':jsx,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'lucide-react':icons,'./source/SourceBrowser':loadSourceBrowser({t:i18n.t.bind(i18n)})};
  const exports={};new Function('require','exports',ts.transpileModule(readFileSync(new URL('../src/components/PlexBrowserLoadNotice.tsx',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2020}}).outputText)(id=>{assert.ok(id in deps,id);return deps[id]},exports);
- return{Notice:exports.PlexBrowserLoadNotice,t:i18n.t.bind(i18n)};
+ return{Notice:props=>expandSource(exports.PlexBrowserLoadNotice(props),deps['./source/SourceBrowser']),t:i18n.t.bind(i18n)};
 }
 test('Plex browser distinguishes slow requests, discovery failures and confirmed empty libraries, without showing an old account error',()=>{
  const{s}=scope();s.loadingLibraries=true;s.selectedLibrary=null;assert.equal(phase(s),'libraries_loading');
@@ -77,10 +78,10 @@ test('late success/error cannot overwrite a different library/account, and an ol
 for(const language of ['en','pt-BR'])test(`real notice has a loading status and an actionable, localized error without raw backend data (${language})`,async()=>{
  const{Notice,t}=await view(language);let clicks=0;
  for(const state of ['libraries_loading','libraries_error','no_libraries','catalog_loading','catalog_error']){
-  const tree=Notice({state,compact:false,onRetry:()=>clicks++}),loading=state.endsWith('_loading');
+  const notice=Notice({state,compact:false,onRetry:()=>clicks++}),tree=notice.props.children,loading=state.endsWith('_loading');
   assert.equal(tree.props['aria-busy'],loading);assert.equal(tree.props.role,state.endsWith('_error')?'alert':'status');
   const buttons=nodes(tree,n=>n.type==='button');assert.equal(buttons.length,loading?0:1);
-  if(!loading){assert.ok(renderToStaticMarkup(tree).includes(t('plex.retryLoad')));buttons[0].props.onClick()}
+  if(!loading){assert.ok(renderToStaticMarkup(tree).includes(t('sourceBrowser.retry')));buttons[0].props.onClick()}
   assert.doesNotMatch(renderToStaticMarkup(tree),/plex\.(?:loading|catalog|libraries|retry|noLibraries)|PRIVATE/);
  }
  assert.equal(clicks,3);assert.equal(Notice({state:null,compact:true,onRetry(){}}),null);
@@ -94,4 +95,12 @@ test('the real browser retry invokes its handler, while confirmed inventory and 
   assert.equal(blocked(state,{key:'1'},[],'search in progress'),false);
  }
  assert.equal(blocked('libraries_loading',null,[{rating_key:'old-account'}],'query'),true);
+});
+
+test('a connection failure is told apart from another error, and the words match the ones the backend writes',async()=>{
+ const rust=readFileSync(new URL('../src-tauri/src/plex.rs',import.meta.url),'utf8');
+ for(const kind of ['Timeout','Transport']){const message=rust.match(new RegExp(`PlexErrorKind::${kind} => \\{\\s*format!\\("([^"]+)"`))[1].replace('{}','listar álbuns');assert.equal(isPlexConnectionFailure(message),true,message);assert.equal(isPlexConnectionFailure(Error(message)),true);}
+ const refused=rust.match(/PlexErrorKind::Unauthorized => \{\s*format!\("([^"]+)"/)[1].replace('{}','listar álbuns');assert.equal(isPlexConnectionFailure(refused),false);assert.equal(isPlexConnectionFailure(null),false);
+ const{Notice,t}=await view('pt-BR');const html=offline=>renderToStaticMarkup(Notice({state:'catalog_error',offline,compact:false,onRetry(){}}));
+ assert.ok(html(true).includes(t('sourceBrowser.offline')));assert.match(html(true),/data-source-state="offline"/);assert.ok(html(false).includes(t('plex.catalogUnavailable')));assert.match(html(false),/data-source-state="error"/);
 });

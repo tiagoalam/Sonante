@@ -37,6 +37,10 @@ async function fixture(language = "en", storage, hooks = {}) {
     "../../utils/frontendDiagnostics": { logError: (...args) => diagnostics.push(args) },
     "../../utils/playerNavigation": playerNavigation,
     "../../utils/signalPath": signalPath,
+    "../SignalPath": compile("SignalPath", {
+      react: { ...React, ...hooks, default: React, __esModule: true }, "react/jsx-runtime": jsx, "lucide-react": icons,
+      "react-i18next": { useTranslation: () => ({ t: i18n.t.bind(i18n), i18n }) }, "../utils/signalPath": signalPath,
+    }),
     "../../utils/appliancePlayerPresentation": {
       ...presentation,
       readApplianceInstrument: view => presentation.readApplianceInstrument(view, storage),
@@ -308,6 +312,38 @@ test("source facts and an observed ALSA output remain separate from MPD's decode
 
   const paused = renderWithView("technical", { status: { ...props.status, state: "pause", output_observation: observation }, sourceInfo });
   assert.ok(!paused.includes("data-audio-format=\"observed\""), "an output observation is not presented as live while paused");
+});
+
+test("the bit-perfect badge appears in the Appliance only while its evidence matches the screen", async () => {
+  const { renderWithView, props } = await fixture();
+  const status = {
+    ...props.status, snapshot_consistent: true,
+    volume: { backend: "direct_equipment", available: true, muted: false, value: 100, direct_gain: "unity", writable: false },
+    output_observation: { state: "observed", configured_endpoint: "hw:CARD=Fixture,DEV=0", card: 1, device: 0, subdevice: 0, format: "S32_LE", rate: 44100, channels: 2 },
+    bit_perfect: { media: props.status.current_media, audio_format: "44100:16:2", bits: 16, rate: 44100, channels: 2, output_format: "S32_LE",
+      device_model: "Fixture DAC", usb_controller: "xhci_hcd", engine_sha256: "63b9906909ee", capture: "x/16-44100", capture_with_analyzer: true },
+  };
+  for (const view of ["cover", "technical"]) {
+    assert.match(renderWithView(view, { status }), /data-bitperfect/, view);
+    assert.doesNotMatch(renderWithView(view, { status: { ...status, state: "pause" } }), /data-bitperfect/, view);
+    assert.doesNotMatch(renderWithView(view, { status: { ...status, current_media: { kind: "local", uri: "next.flac", queue_index: 1 } } }), /data-bitperfect/, view);
+  }
+});
+
+test("the Appliance suggests another USB port only in the technical view, when nothing else is missing", async () => {
+  const { renderWithView, props } = await fixture();
+  const port = { media: props.status.current_media, audio_format: "44100:16:2", rate: 44100, output_format: "S32_LE" };
+  const status = {
+    ...props.status, snapshot_consistent: true, bit_perfect: null, bit_perfect_port: port,
+    volume: { backend: "direct_equipment", available: true, muted: false, value: 100, direct_gain: "unity", writable: false },
+    output_observation: { state: "observed", configured_endpoint: "hw:CARD=Fixture,DEV=0", card: 1, device: 0, subdevice: 0, format: "S32_LE", rate: 44100, channels: 2 },
+  };
+  const html = renderWithView("technical", { status });
+  assert.match(html, /data-bitperfect-port/);
+  assert.match(html, /another USB port may enable it|outra porta USB pode habilitá-lo/);
+  assert.doesNotMatch(renderWithView("cover", { status }), /data-bitperfect-port/);
+  for (const change of [{ state: "pause" }, { bit_perfect_port: null }, { volume: { ...status.volume, value: 99 } }, { current_media: { kind: "local", uri: "next.flac", queue_index: 1 } }])
+    assert.doesNotMatch(renderWithView("technical", { status: { ...status, ...change } }), /data-bitperfect-port/);
 });
 
 test("the player labels DSD source and observed DoP transport only with matching engine evidence", async () => {

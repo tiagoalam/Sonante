@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import type { PlaybackStatus, TrackMetadata } from '../types/audio';
-import { navidromeSongCover } from './navidromeArtwork';
+import { remoteSongCover } from './navidromeArtwork';
 import { logError } from './frontendDiagnostics';
 import { queueItemArtwork } from './nowPlayingPresentation';
 import { navidromeQueueArtworkKey, VisibleNavidromeQueueArtwork } from './visibleNavidromeQueueArtwork';
@@ -10,8 +10,8 @@ export function useNavidromeQueueArtwork(items: TrackMetadata[], visibleIndices:
     const queueKey = JSON.stringify(items.map(navidromeQueueArtworkKey));
     const session = useMemo(() => active ? {} : null, [active, queueKey]);
     const [, redraw] = useState(0);
-    const controller = useMemo(() => new VisibleNavidromeQueueArtwork(async (connection, song, current) => {
-        try { return await navidromeSongCover(connection, song, current); }
+    const controller = useMemo(() => new VisibleNavidromeQueueArtwork(async (connection, song, current, kind) => {
+        try { return await remoteSongCover[kind](connection, song, current); }
         catch (error) { if (current()) logError('artwork.album-load', error); return null; }
     }, () => redraw(value => value + 1)), []);
     useLayoutEffect(() => {

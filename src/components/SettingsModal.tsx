@@ -1006,7 +1006,7 @@ export const SettingsModal: React.FC<Props> = ({
             </div>
           </>}
           sources={<SourcesSettings config={config} onChange={setConfig} disabled={readOnly || saving || connectionBusy || scanning !== null || (!sqliteExperimental && isLibraryUpdating)}
-            initialSource={initialPage === 'local' || initialPage === 'plex' || initialPage === 'navidrome' ? initialPage : undefined}
+            initialSource={initialPage === 'local' || initialPage === 'plex' || initialPage === 'navidrome' || initialPage === 'jellyfin' ? initialPage : undefined}
           localCommitted={sqliteExperimental || sourceEnabled(originalConfigRef.current, "local")} onConnectionBusy={setConnectionBusy} local={sqliteExperimental ? <SqliteSourcesSettings
               sources={sqliteSources} progress={sqliteProgress} busy={sqliteIndexing || saving || connectionBusy}
               onlineArtworkEnabled={config.online_artwork_enabled}

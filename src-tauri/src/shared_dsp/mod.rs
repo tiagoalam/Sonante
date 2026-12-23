@@ -11,6 +11,8 @@ pub(crate) mod request;
 mod admitted;
 mod peq;
 mod runtime;
+mod level;
+pub(crate) mod trial;
 pub(crate) mod safety;
 use crate::equalizer::{validate_preset, EqPreset};
 use io::{Environment, Node};
@@ -64,6 +66,8 @@ pub(crate) enum Error {
     ComparisonStale,
     ComparisonInterrupted,
     ComparisonUnavailable,
+    TrialEnded,
+    TrialNotPlaying,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -84,6 +88,8 @@ pub(crate) enum Phase {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Snapshot {
     pub comparison: Option<comparison::Comparison>,
+    /// Temporary filters of a headphone test; `applied` is what comes back afterwards.
+    pub trial: Option<trial::Trial>,
     pub protection: Option<safety::Protection>,
     pub transition: Option<String>,
     pub in_path: Option<bool>,
@@ -99,6 +105,7 @@ impl Default for Snapshot {
     fn default() -> Self {
         Self {
             comparison: None,
+            trial: None,
             protection: None,
             transition: None,
             in_path: None,
@@ -146,12 +153,15 @@ impl<T: Clone + Send + Sync + 'static> Drop for Reply<T> {
         }
     }
 }
+/// Told when a headphone adjustment had to come down: the preset in the engine and its new level.
+pub(crate) type LevelCallback = Arc<dyn Fn(EqPreset, f64) + Send + Sync>;
 pub(crate) type FailureCallback = Arc<dyn Fn(u64, Error) + Send + Sync>;
 enum Command {
     Prepare(EqPreset, FailureCallback, Reply<Prepared>),
     Commit(Reply<()>),
     Apply(EqPreset, Reply<()>),
     Compare(comparison::Action,Option<String>,Option<EqPreset>,Option<crate::audio::EqTransitionWatch>,Reply<Snapshot>),
+    Trial(trial::Action, Reply<trial::Reply>),
     Stop(Reply<()>),
     Reserve(u64, u64, Reply<Arc<fifo::Lease>>),
     Shutdown,
@@ -166,6 +176,7 @@ impl Command {
             Self::Prepare(_,_,r)=>{refuse!(r);},
             Self::Commit(r)|Self::Apply(_,r)|Self::Stop(r)=>{refuse!(r);},
             Self::Compare(_,_,_,_,r)=>{refuse!(r);},
+            Self::Trial(_,r)=>{refuse!(r);},
             Self::Reserve(_,_,r)=>{refuse!(r);},
             Self::Shutdown=>{},
             #[cfg(test)] Self::OwnTestSetup(_,r)=>{refuse!(r);},
@@ -176,6 +187,7 @@ impl Command {
         match self {
             Self::Commit(r)|Self::Apply(_,r)|Self::Stop(r)=>r.record.identity.session,
             Self::Compare(_,_,_,_,r)=>r.record.identity.session,
+            Self::Trial(_,r)=>r.record.identity.session,
             Self::Reserve(_,_,r)=>r.record.identity.session,
             _=>None,
         }
@@ -185,6 +197,7 @@ impl Command {
             Self::Prepare(_,_,r)=>r.record.cancelled(),
             Self::Commit(r)|Self::Apply(_,r)=>r.record.cancelled(),
             Self::Compare(_,_,_,_,r)=>r.record.cancelled(),
+            Self::Trial(_,r)=>r.record.cancelled(),
             Self::Reserve(_,_,r)=>r.record.cancelled(),
             _=>false, // Stop must finish even after its caller expires.
         }
@@ -194,6 +207,7 @@ impl Command {
             Self::Prepare(_, _, r) => r.record.running(),
             Self::Commit(r) | Self::Stop(r) | Self::Apply(_, r) => r.record.running(),
             Self::Compare(_, _, _, _, r) => r.record.running(),
+            Self::Trial(_, r) => r.record.running(),
             Self::Reserve(_, _, r) => r.record.running(),
             Self::Shutdown => {},
             #[cfg(test)] Self::OwnTestSetup(_, r) | Self::OwnTestSession(_,r) => r.record.running(),
@@ -224,6 +238,7 @@ pub(crate) struct State {
     last_cleanup: Arc<Mutex<Option<CleanupOutcome>>>,
     reservation: Arc<Mutex<Option<Arc<fifo::Lease>>>>,
     worker_running: Arc<AtomicBool>,
+    level_callback: Arc<std::sync::OnceLock<LevelCallback>>,
     #[cfg(test)] preparation_fixture: Arc<Mutex<Option<PreparationFixture>>>,
 }
 impl State {
@@ -240,9 +255,11 @@ impl State {
             last_cleanup: Arc::new(Mutex::new(None)),
             reservation: Arc::new(Mutex::new(None)),
             worker_running: Arc::new(AtomicBool::new(false)),
+            level_callback: Arc::default(),
             #[cfg(test)] preparation_fixture: Arc::new(Mutex::new(None)),
         }
     }
+    pub fn on_level_lowered(&self, callback: LevelCallback) { let _ = self.level_callback.set(callback); }
     pub fn snapshot(&self) -> Snapshot {
         let mut snapshot=self.snapshot.lock().map(|s| s.clone()).unwrap_or(Snapshot {
             phase: Phase::Error,
@@ -334,6 +351,7 @@ impl State {
         let last_cleanup=self.last_cleanup.clone();
         let reservation=self.reservation.clone();
         #[cfg(test)] let preparation_fixture=self.preparation_fixture.clone();
+        let level_callback = self.level_callback.clone();
         let running = self.worker_running.clone();
         running.store(true, Ordering::Release);
         let worker = thread::Builder::new()
@@ -493,6 +511,10 @@ impl State {
                                         s.preset = preset.clone();
                                         s.reference=false;
                                         s.comparison=None;
+                                        trial::dropped(Some(s), "another sound was applied");
+                                        s.trial=None;
+                                        s.sounding_since=Instant::now();
+                                        s.level=level::Watch::new(Instant::now());
                                         set(
                                             &status,
                                             Snapshot {
@@ -585,8 +607,34 @@ impl State {
                                 }
                             }
                         }
+                        Ok(Command::Trial(action, reply)) => {
+                            if cleanup_pending { let _ = reply.send(Err(Error::CleanupFailed)); continue; }
+                            let old = snapshot_of(&status);
+                            let playing = transport.load(Ordering::Acquire) != 0;
+                            if session.is_some() && !matches!(action, trial::Action::Listen) { set(&status, Snapshot { phase: Phase::Updating, ..old.clone() }); }
+                            let result = session.as_mut().ok_or(Error::TrialEnded).and_then(|s| s.trial(&old, action, playing));
+                            let answer = match result {
+                                Ok((mut value, answer)) => {
+                                    value.phase = if playing { Phase::Active } else { Phase::Ready };
+                                    set(&status, value);
+                                    if shutdown.load(Ordering::Acquire) { Err(Error::Cancelled) } else { Ok(answer) }
+                                }
+                                Err(error) if trial::harmless(error) => {
+                                    set(&status, Snapshot { trial: session.as_ref().and_then(|s| s.trial_view()), ..old });
+                                    Err(error)
+                                }
+                                Err(error) => {
+                                    fail_health_check(&mut session, &mut committed, &status, error, session_failure.as_ref());
+                                    cleanup_pending = session.is_some();
+                                    if session.is_none() { session_failure = None; }
+                                    Err(error)
+                                }
+                            };
+                            let _ = reply.send(answer);
+                        }
                         Ok(Command::Stop(reply)) => {
                             let stop_started = Instant::now();
+                            trial::dropped(session.as_ref(), "the Shared EQ was stopped (Direct, output change or app closing)");
                             committed = false;
                             set(
                                 &status,
@@ -634,6 +682,30 @@ impl State {
                                         Phase::Ready
                                     };
                                     publish_health(&status, phase, s.comparison_view());
+                                    // The A/B holds its level, so both sides stay comparable.
+                                    if phase != Phase::Active { s.sounding_since = Instant::now(); }
+                                    if let Some(finish) = s.trial.as_ref().filter(|t| t.abandoned(Instant::now())).map(|t| t.finish()) {
+                                        trial::dropped(Some(s), "no answer for 15 minutes");
+                                        let old = snapshot_of(&status);
+                                        match s.trial(&old, finish, false) {
+                                            Ok((value, _)) => set(&status, value),
+                                            Err(error) if trial::harmless(error) => {}
+                                            Err(error) => {
+                                                fail_health_check(&mut session, &mut committed, &status, error, session_failure.as_ref());
+                                                cleanup_pending = session.is_some();
+                                                if session.is_none() { session_failure = None; }
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    if phase == Phase::Active && s.comparison.is_none() && s.trial.is_none() {
+                                        if let Some(level) = s.level.tick(&s.controller, &s.preset, Instant::now()) {
+                                            s.sounding_since = Instant::now();
+                                            publish_level(&status, level);
+                                            diagnostics::event("dsp.headphone_level", "lowered", None, json!({"level_db": level}));
+                                            if let Some(callback) = level_callback.get() { callback(s.preset.clone(), level); }
+                                        }
+                                    }
                                 }
                                 Err(error) => {
                                     fail_health_check(
@@ -738,6 +810,8 @@ impl State {
         self.request(request::Kind::Apply, |r| Command::Apply(preset, r))
     }
     #[cfg(test)]
+    pub fn trial(&self, action: trial::Action) -> Result<trial::Reply, Error> { self.request(request::Kind::Apply, |r| Command::Trial(action, r)) }
+    #[cfg(test)]
     pub fn compare(&self,action:comparison::Action,token:Option<String>,expected:Option<EqPreset>,watch:Option<crate::audio::EqTransitionWatch>)->Result<Snapshot,Error>{
         if self.shutdown.load(Ordering::Acquire){return Err(Error::Cancelled)}
         // Cleanup must not create an actor with an empty failure callback before
@@ -828,6 +902,7 @@ fn fail_health_check(
     failure: Option<&FailureCallback>,
 ) {
     diagnostics::event("dsp.health", "error", Some(0), json!({"error": error}));
+    trial::dropped(session.as_ref(), &format!("the Shared EQ failed: {error}"));
     let failed_generation = session.as_ref().map(|s| s.id);
     stop_owned(session);
     *committed = false;
@@ -860,6 +935,16 @@ fn publish_health(status: &Mutex<Snapshot>, phase: Phase, comparison: Option<com
             current.phase = phase;
             current.verified = true;
             current.comparison = comparison;
+            current.revision = current.revision.saturating_add(1);
+        }
+    }
+}
+
+fn publish_level(status: &Mutex<Snapshot>, level: f64) {
+    if let Ok(mut current) = status.lock() {
+        if let Some(protection) = current.protection.as_mut() {
+            protection.attenuation_db += protection.effective_preamp_db - level;
+            protection.effective_preamp_db = level;
             current.revision = current.revision.saturating_add(1);
         }
     }
@@ -970,6 +1055,9 @@ struct Session {
     sink: Node,
     env: Environment,
     preset: EqPreset,
+    level: level::Watch,
+    trial: Option<trial::Active>,
+    sounding_since: Instant,
 }
 #[derive(Clone, Default)]
 struct CamillaStderrSummary {
@@ -1337,6 +1425,9 @@ impl Session {
             sink,
             env,
             preset,
+            level: level::Watch::new(Instant::now()),
+            trial: None,
+            sounding_since: Instant::now(),
         };
         setup.armed = false;
         setup_owner.take();
@@ -1468,7 +1559,7 @@ impl Session {
     fn health(&mut self) -> Result<bool, Error> {
         self.live()?;
         let control_started = Instant::now();
-        if self.controller.confirm_rendered(&self.preset, pcm(), self.reference).is_err() {
+        if self.controller.confirm_rendered(self.sounding(), pcm(), self.reference).is_err() {
             diagnostics::event("camilla.rendered_config_confirmation", "error", Some(control_started.elapsed().as_millis()), json!({"controller_health": format!("{:?}", self.controller.health())}));
             return Err(Error::ControlFailed);
         }
@@ -1700,6 +1791,9 @@ fn graph_health_failure_uncommits_eq_and_reaps_only_the_owned_camilla_child() {
         },
         env: Environment::default(),
         preset: crate::equalizer::flat_preset(),
+        level: level::Watch::new(Instant::now()),
+            trial: None,
+            sounding_since: Instant::now(),
     });
     let status = Mutex::new(Snapshot {
         phase: Phase::Active,

@@ -39,6 +39,7 @@ pub struct AudioDevice {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MediaLocator {
     Navidrome { connection_id: String, song_id: String, #[serde(default, skip_serializing_if = "Option::is_none")] account_id: Option<String> },
+    Jellyfin { connection_id: String, song_id: String, #[serde(default, skip_serializing_if = "Option::is_none")] account_id: Option<String> },
     Radio { station_id: String },
     Upnp { session_id: String },
     Local {
@@ -58,6 +59,7 @@ pub enum MediaLocator {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CurrentMedia {
     Navidrome { connection_id: String, song_id: String, queue_index: usize },
+    Jellyfin { connection_id: String, song_id: String, queue_index: usize },
     Radio { station_id: String, queue_index: usize },
     Upnp { session_id: String, queue_index: usize },
     Local {
@@ -2121,6 +2123,7 @@ impl AudioEngine {
 
         match &track.media_locator {
             Some(MediaLocator::Navidrome { connection_id, song_id, .. }) => Some(CurrentMedia::Navidrome { connection_id: connection_id.clone(), song_id: song_id.clone(), queue_index }),
+            Some(MediaLocator::Jellyfin { connection_id, song_id, .. }) => Some(CurrentMedia::Jellyfin { connection_id: connection_id.clone(), song_id: song_id.clone(), queue_index }),
             Some(MediaLocator::Radio { station_id }) => Some(CurrentMedia::Radio { station_id: station_id.clone(), queue_index }),
             Some(MediaLocator::Upnp { session_id }) => Some(CurrentMedia::Upnp { session_id: session_id.clone(), queue_index }),
             Some(MediaLocator::Plex {
@@ -3226,7 +3229,7 @@ impl AudioEngine {
         unavailable: &[usize],
     ) -> Result<Vec<u8>, String> {
         if queue.iter().any(|track| match &track.media_locator {
-            Some(MediaLocator::Plex { .. } | MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. }) => false,
+            Some(MediaLocator::Plex { .. } | MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. } | MediaLocator::Jellyfin { .. }) => false,
             Some(MediaLocator::Local { uri }) => {
                 Self::contains_plex_token(uri) || Self::contains_plex_token(&track.uri)
             }
@@ -3260,13 +3263,14 @@ impl AudioEngine {
         let media_locator = match &track.media_locator {
             Some(MediaLocator::Upnp { .. } | MediaLocator::Radio { .. }) => return None,
             Some(locator @ MediaLocator::Navidrome { .. }) => Some(Cow::Owned(crate::navidrome::storage_locator(locator)?)),
+            Some(locator @ MediaLocator::Jellyfin { .. }) => Some(Cow::Owned(crate::jellyfin::storage_locator(locator)?)),
             other => other.as_ref().map(Cow::Borrowed),
         };
-        let remote = matches!(track.media_locator, Some(MediaLocator::Plex { .. } | MediaLocator::Navidrome { .. }));
+        let remote = matches!(track.media_locator, Some(MediaLocator::Plex { .. } | MediaLocator::Navidrome { .. } | MediaLocator::Jellyfin { .. }));
         let sqlite_local = matches!(&track.media_locator, Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri) || crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri));
         Some(PersistedTrackRef {
             title: &track.title, artist: &track.artist, album: &track.album,
-            plex_image: if matches!(track.media_locator, Some(MediaLocator::Navidrome { .. })) { None } else { track.plex_image.as_ref() },
+            plex_image: if matches!(track.media_locator, Some(MediaLocator::Navidrome { .. } | MediaLocator::Jellyfin { .. })) { None } else { track.plex_image.as_ref() },
             // Persist the opaque catalog identity, not its current absolute path.
             // On restart the URI is resolved again against the indexed generation.
             media_locator, uri: if remote || sqlite_local { "" } else { &track.uri }, duration: track.duration,
@@ -3312,8 +3316,8 @@ impl AudioEngine {
                 changed |= track.thumb.take().is_some();
                 let track = match &track.media_locator {
                     Some(MediaLocator::Upnp { .. } | MediaLocator::Radio { .. }) => { changed = true; None },
-                    Some(locator @ MediaLocator::Navidrome { .. }) => {
-                        match crate::navidrome::storage_locator(locator) {
+                    Some(locator @ (MediaLocator::Navidrome { .. } | MediaLocator::Jellyfin { .. })) => {
+                        match crate::navidrome::storage_locator(locator).or_else(|| crate::jellyfin::storage_locator(locator)) {
                             Some(saved) => {
                                 changed |= track.media_locator.as_ref() != Some(&saved) || !track.uri.is_empty();
                                 track.media_locator = Some(saved);
@@ -5207,6 +5211,8 @@ impl AudioEngine {
             && captured.iter().zip(&rebound).all(|(before, after)| match &before.media_locator {
                 Some(locator @ MediaLocator::Navidrome { .. }) => crate::navidrome::storage_locator(locator)
                     .is_some_and(|saved| after.media_locator.as_ref().and_then(crate::navidrome::storage_locator) == Some(saved)),
+                Some(locator @ MediaLocator::Jellyfin { .. }) => crate::jellyfin::storage_locator(locator)
+                    .is_some_and(|saved| after.media_locator.as_ref().and_then(crate::jellyfin::storage_locator) == Some(saved)),
                 Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri) =>
                     after.media_locator.as_ref() == before.media_locator.as_ref() && is_sqlite_mpd_uri_for_locator(uri, &after.uri),
                 Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri) =>
@@ -5308,6 +5314,8 @@ impl AudioEngine {
             && kept_captured.iter().copied().zip(&rebound).all(|(before, after)| match &before.media_locator {
                 Some(locator @ MediaLocator::Navidrome { .. }) => crate::navidrome::storage_locator(locator)
                     .is_some_and(|saved| after.media_locator.as_ref().and_then(crate::navidrome::storage_locator) == Some(saved)),
+                Some(locator @ MediaLocator::Jellyfin { .. }) => crate::jellyfin::storage_locator(locator)
+                    .is_some_and(|saved| after.media_locator.as_ref().and_then(crate::jellyfin::storage_locator) == Some(saved)),
                 Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri) =>
                     after.media_locator.as_ref() == before.media_locator.as_ref() && is_sqlite_mpd_uri_for_locator(uri, &after.uri),
                 Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri) =>
@@ -6051,6 +6059,7 @@ impl AudioEngine {
         for track in tracks {
             match &track.media_locator {
                 Some(locator @ MediaLocator::Navidrome { .. }) if crate::navidrome::storage_locator(locator).is_some() => {}
+                Some(locator @ MediaLocator::Jellyfin { .. }) if crate::jellyfin::storage_locator(locator).is_some() => {}
                 Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri)
                     && (track.uri.is_empty() || is_sqlite_mpd_uri_for_locator(uri, &track.uri)) => {}
                 Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri)
@@ -7063,7 +7072,7 @@ impl AudioEngine {
                     if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri)
                         || crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri));
             if track.thumb.is_none() && !artwork_is_resolved_on_demand
-                && !matches!(track.media_locator, Some(MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. })) {
+                && !matches!(track.media_locator, Some(MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. } | MediaLocator::Jellyfin { .. })) {
                 track.thumb = self.resolve_cover(playback_uri);
             }
         }
@@ -8074,7 +8083,7 @@ impl AudioEngine {
             let track = &item.track;
             let entry = Self::durable_queue_entry(track)?;
             let mut saved = track.clone();
-            if matches!(track.media_locator, Some(MediaLocator::Navidrome { .. })) {
+            if matches!(track.media_locator, Some(MediaLocator::Navidrome { .. } | MediaLocator::Jellyfin { .. })) {
                 saved.media_locator = entry.media_locator.map(|locator| locator.into_owned());
                 saved.uri.clear(); saved.thumb = None; saved.plex_image = None;
             }
@@ -8536,7 +8545,7 @@ impl AudioEngine {
                     let track = &self.queue[resume.queue_index];
                     let local_uri = match &track.media_locator {
                         Some(MediaLocator::Local { uri }) => Some(uri.as_str()),
-                        Some(MediaLocator::Plex { .. } | MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. }) => None,
+                        Some(MediaLocator::Plex { .. } | MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. } | MediaLocator::Jellyfin { .. }) => None,
                         None if !track.uri.starts_with("http://") && !track.uri.starts_with("https://") => Some(track.uri.as_str()),
                         None => None,
                     };

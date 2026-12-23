@@ -453,6 +453,101 @@ fn changing_selected_usb_identity_during_proc_observation_invalidates_the_sample
     assert_eq!(result, Err(Reason::Changed));
 }
 
+/// A DAC interface below `controller/usbN/N-1`, as on the Orange Pi: the port decides the driver.
+fn usb_port(f: &Fixture, bus: u32, controller: &str, driver: Option<&str>) -> PathBuf {
+    use std::os::unix::fs::symlink;
+    let device = format!("sys/devices/platform/{controller}/usb{bus}/{bus}-1");
+    for (name, value) in [("idVendor", "152a"), ("idProduct", "8750"), ("product", "E70")] {
+        f.write(&format!("{device}/{name}"), value);
+    }
+    let interface = f.root.join(format!("{device}/{bus}-1:1.0"));
+    fs::create_dir_all(&interface).unwrap();
+    symlink("/sys/bus/usb/drivers/snd-usb-audio", interface.join("driver")).unwrap();
+    // The root hub has its own driver link, which is not the controller's.
+    symlink("/sys/bus/usb/drivers/usb", f.root.join(format!("sys/devices/platform/{controller}/usb{bus}/driver"))).unwrap();
+    if let Some(driver) = driver {
+        symlink(format!("/sys/bus/platform/drivers/{driver}"), f.root.join(format!("sys/devices/platform/{controller}/driver"))).unwrap();
+    }
+    interface
+}
+fn plug(f: &Fixture, interface: &Path) {
+    let card = f.root.join("sys/class/sound/card2");
+    fs::create_dir_all(&card).unwrap();
+    let _ = fs::remove_file(card.join("device"));
+    std::os::unix::fs::symlink(interface, card.join("device")).unwrap();
+}
+fn controller(f: &Fixture) -> Option<String> {
+    match f.observe() {
+        Ok(Observation::Observed { usb_device: Some(usb), .. }) => usb.controller().map(str::to_owned),
+        other => panic!("{other:?}"),
+    }
+}
+#[test]
+fn the_host_controller_driver_is_read_from_the_port_in_use() {
+    let f = Fixture::new();
+    let white = usb_port(&f, 7, "xhci-hcd.7.auto", Some("xhci-hcd"));
+    let black = usb_port(&f, 6, "fc880000.usb", Some("ehci-platform"));
+    let unbound = usb_port(&f, 5, "fc8c0000.usb", None);
+    let odd = usb_port(&f, 4, "fc840000.usb", Some("bad name"));
+    plug(&f, &white);
+    assert_eq!(controller(&f).as_deref(), Some("xhci-hcd"));
+    plug(&f, &black);
+    assert_eq!(controller(&f).as_deref(), Some("ehci-platform"));
+    for unreadable in [&unbound, &odd] {
+        plug(&f, unreadable);
+        assert_eq!(controller(&f), None);
+    }
+}
+/// Hubs sit between the DAC and the root hub, and have a driver link of their own.
+#[test]
+fn a_hub_does_not_hide_the_host_controller() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let behind_hubs = |controller: &str, driver: &str, bus: u32, ports: &[&str]| {
+        let root = format!("sys/devices/{controller}");
+        let mut device = format!("{root}/usb{bus}");
+        fs::create_dir_all(f.root.join(&device)).unwrap();
+        symlink("/sys/bus/usb/drivers/usb", f.root.join(format!("{device}/driver"))).unwrap();
+        symlink(format!("/sys/bus/pci/drivers/{driver}"), f.root.join(format!("{root}/driver"))).unwrap();
+        for port in ports {
+            device = format!("{device}/{port}");
+            fs::create_dir_all(f.root.join(&device)).unwrap();
+            symlink("/sys/bus/usb/drivers/usb", f.root.join(format!("{device}/driver"))).unwrap();
+        }
+        for (name, value) in [("idVendor", "152a"), ("idProduct", "8750"), ("product", "E70")] { f.write(&format!("{device}/{name}"), value); }
+        let interface = f.root.join(format!("{device}/{}:1.0", ports.last().unwrap()));
+        fs::create_dir_all(&interface).unwrap();
+        symlink("/sys/bus/usb/drivers/snd-usb-audio", interface.join("driver")).unwrap();
+        interface
+    };
+    for (path, driver, bus, ports) in [
+        ("pci0000:00/0000:00:08.1/0000:07:00.3", "xhci_hcd", 3, &["3-2", "3-2.2"][..]),
+        ("pci0000:00/0000:00:14.0", "xhci_hcd", 1, &["1-4", "1-4.1", "1-4.1.3"][..]),
+        ("pci0000:00/0000:00:1d.0", "ehci-pci", 2, &["2-1", "2-1.2"][..]),
+        ("platform/fd5c0000.usb", "ohci-platform", 5, &["5-1", "5-1.4"][..]),
+        ("platform/soc/3f980000.usb", "dwc_otg", 6, &["6-1", "6-1.1", "6-1.1.2"][..]),
+        // A dock with its own controller behind another bridge: the nearest one counts.
+        ("pci0000:00/0000:00:1c.0/0000:05:00.0/0000:06:02.0", "xhci_hcd", 8, &["8-1", "8-1.1"][..]),
+    ] {
+        plug(&f, &behind_hubs(path, driver, bus, ports));
+        assert_eq!(controller(&f).as_deref(), Some(driver), "{path}");
+    }
+}
+#[test]
+fn moving_the_same_dac_to_another_port_during_the_reading_discards_it() {
+    let f = Fixture::new();
+    let white = usb_port(&f, 7, "xhci-hcd.7.auto", Some("xhci-hcd"));
+    let black = usb_port(&f, 6, "fc880000.usb", Some("ehci-platform"));
+    plug(&f, &white);
+    let mut moved = false;
+    let result = observe_in(&f.root, &f.root.join("sys"), &f.context, &mut |p| {
+        if !moved && p.ends_with("110/stat") { plug(&f, &black); moved = true; }
+        f.read(p)
+    });
+    assert_eq!(result, Err(Reason::Changed));
+    assert_eq!(controller(&f).as_deref(), Some("ehci-platform"));
+}
+
 #[test]
 fn kernel_release_is_bounded_and_only_reported_with_owned_current_observation() {
     for value in ["6.12.108-1-MANJARO", "7.1.0-custom_1+test"] {

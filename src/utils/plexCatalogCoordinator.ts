@@ -64,17 +64,18 @@ export class PlexCatalogCoordinator {
     this.state = { ...this.state, libraries };
     this.emit();
   }
-  loadLibrary(library: PlexLibrary, retry = false): Promise<PlexAlbum[]> {
+  /** `refresh` asks the server again even when the library is loaded; its albums stay until the answer arrives. */
+  loadLibrary(library: PlexLibrary, retry = false, refresh = false): Promise<PlexAlbum[]> {
     if (this.state.identity === null) return Promise.reject(new Error("Contexto Plex indisponível."));
     const pending = this.requests.get(library.key); if (pending) return pending.promise;
     const existing = this.state.libraries.find(item => item.library.key === library.key);
-    if (existing?.phase === "complete") return Promise.resolve(existing.albums);
+    if (existing?.phase === "complete" && !refresh) return Promise.resolve(existing.albums);
     if (existing?.phase === "error" && !retry) return Promise.reject(new Error("Biblioteca Plex não carregada."));
     let resolve!: Request["resolve"], reject!: Request["reject"];
     const promise = new Promise<PlexAlbum[]>((a, b) => { resolve = a; reject = b; });
     const request = { library, generation: this.generation, promise, resolve, reject };
     this.requests.set(library.key, request);
-    const record: PlexLibraryCatalog = { library, phase: "queued", albums: [] };
+    const record: PlexLibraryCatalog = { library, phase: "queued", albums: refresh ? existing?.albums ?? [] : [] };
     this.publish(existing ? this.state.libraries.map(item => item.library.key === library.key ? record : item) : [...this.state.libraries, record]);
     this.queue.push(request); this.pump(); return promise;
   }

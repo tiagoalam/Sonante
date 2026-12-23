@@ -149,7 +149,7 @@ test('focused carousel arrows are consumed before App playback shortcuts while s
      const closePlayerNavigation=()=>{}, closeExploreAlbum=()=>{}, closeDiscoverArtist=()=>{};
      const setDiscoverAlbum=()=>{}, setShowAbout=()=>{}, setShowSettings=()=>{}, setShowQueue=()=>{};
      const setLocalFoldersDraft=()=>{}, setSearchQuery=()=>{}, mainSectionPreference={navigate(){}};
-     const resetAllNavigation=()=>{}, searchInputRef={current:null}, canToggleMute=()=>false;
+     const resetAllNavigation=()=>{}, focusSourceSearch=()=>false, canToggleMute=()=>false;
      const directMuteRequest=()=>null, sharedMuteRequest=()=>null, t=value=>value;
      ${globalCode}; return handleKeyDown;`
   )(
@@ -236,5 +236,6 @@ test('carousel sizing uses the available scroll area and preserves responsive ov
   assert.match(css,/min-height: 450px/);
   assert.doesNotMatch(css,/\.album-carousel \{[^}]*overflow:\s*hidden/);
   assert.match(css,/\.album-carousel:focus-visible/);
-  for (const file of ['App.tsx','components/LocalBrowserView.tsx','components/NavidromeView.tsx','components/PersonalCollectionsView.tsx']) assert.match(readFileSync(new URL('../src/'+file,import.meta.url),'utf8'),/data-album-open/);
+  for (const file of ['App.tsx','components/LocalBrowserView.tsx','components/NavidromeView.tsx']) assert.match(readFileSync(new URL('../src/'+file,import.meta.url),'utf8'),/<SourceAlbumCard /);
+  for (const file of ['components/source/SourceBrowser.tsx','components/PersonalCollectionsView.tsx']) assert.match(readFileSync(new URL('../src/'+file,import.meta.url),'utf8'),/data-album-open/);
 });

@@ -9,7 +9,7 @@ Library browsing and audio-reactive visualizers are outside this first phase.
 
 ## Enable and pair
 
-In 0.8.5, enable **Remote control** in Preferences and apply an unprivileged port (default 8787). Open the displayed IPv4 address from a device on the same trusted local network. Sonante must remain running.
+In Sonante, enable **Remote control** in Preferences and apply an unprivileged port (default 8787). Open the displayed IPv4 address from a device on the same trusted local network. Sonante must remain running.
 
 Generate a pairing code on the desktop. It lasts 120 seconds, permits one pairing,
 and closes after five incorrect guesses. The QR code contains the access URL and

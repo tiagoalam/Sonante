@@ -291,9 +291,13 @@ test("Local UI keeps saved cards inert, and configuration binding precedes React
   const call = toggle(false, { getSnapshot: () => ({ loaded: false, albums: [album("old")] }) }, { toggleFavorite: () => { writes++; } }, () => {}, () => {});
   void call({ stopPropagation() {} }, album("old"), null);
   assert.equal(writes, 0);
-  assert.match(source, /disabled=\{!albumCanPlay \|\| !readEnabled\}/);
+  assert.match(source, /readable=\{readEnabled\} playable=\{albumCanPlay\}/);
   assert.match(source, /const albums = localCatalogPresentationAlbums\(catalog\)/);
-  assert.match(source, /onClick=\{readEnabled \? onClick : undefined\}/);
+  assert.match(source, /onOpen=\{onClick\}/);
+  const card = readFileSync(new URL("../components/source/SourceBrowser.tsx", import.meta.url), "utf8");
+  assert.match(card, /onClick=\{readable \? onOpen : undefined\}/);
+  assert.match(card, /disabled=\{!playable \|\| !readable\}/);
+  assert.match(card, /disabled=\{!readable \|\| favoriteDisabled\}/);
   assert.equal((source.match(/readEnabled=\{!metadataMode && catalog.loaded\}/g) ?? []).length, 4);
   assert.match(source, /if \(sqliteBacked \|\| !selectedAlbum \|\| !catalog.loaded \|\| metadataMode/);
   const app = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");

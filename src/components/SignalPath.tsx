@@ -2,7 +2,7 @@ import React from "react";
 import { ArrowRight, AudioLines, CircleHelp, Cpu, Music2, Speaker, Volume2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { ConfiguredSignalRoute, MpdHealth, PlaybackStatus } from "../types/audio";
-import { signalPathInformation, observedAlsaOutput, observedDsdTransport, requiresDeviceVolumeControl } from "../utils/signalPath";
+import { signalPathInformation, observedAlsaOutput, observedDsdTransport, requiresDeviceVolumeControl, bitPerfectEvidence, suggestsOtherUsbPort } from "../utils/signalPath";
 
 interface Props {
   route: ConfiguredSignalRoute | null;
@@ -14,8 +14,9 @@ interface Props {
 
 // Native dialog uses the browser top layer (also inside fullscreen/container
 // layouts), traps focus and makes the background inert without global timers.
-export function SignalPathInfo({ children, title, openLabel, closeLabel }: {
+export function SignalPathInfo({ children, title, openLabel, closeLabel, trigger: content, triggerClassName }: {
   children: React.ReactNode; title: string; openLabel: string; closeLabel: string;
+  trigger?: React.ReactNode; triggerClassName?: string;
 }) {
   const [open, setOpen] = React.useState(false);
   const dialog = React.useRef<HTMLDialogElement>(null);
@@ -31,10 +32,10 @@ export function SignalPathInfo({ children, title, openLabel, closeLabel }: {
     return () => { if (element.open) element.close(); trigger.current?.focus(); };
   }, [open]);
   return <>
-    <button ref={trigger} type="button" data-signal-info aria-label={openLabel}
+    <button ref={trigger} type="button" data-signal-info aria-label={openLabel} title={content ? openLabel : undefined}
       aria-haspopup="dialog" aria-expanded={open} onKeyDown={event => { if (event.key === " " || event.key === "Enter") event.stopPropagation(); }} onClick={event => { event.stopPropagation(); setOpen(true); }}
-      className="shrink-0 rounded-full p-1.5 text-[color:var(--theme-fg-secondary,rgb(255_255_255_/_0.6))] hover:bg-[var(--theme-surface-subtle,rgb(255_255_255_/_0.1))] hover:text-[color:var(--theme-fg-primary,#ffffff)] focus-visible:outline focus-visible:outline-[color:var(--theme-border-accent,#E5A00D)]">
-      <CircleHelp size={18} aria-hidden="true" />
+      className={triggerClassName ?? "shrink-0 rounded-full p-1.5 text-[color:var(--theme-fg-secondary,rgb(255_255_255_/_0.6))] hover:bg-[var(--theme-surface-subtle,rgb(255_255_255_/_0.1))] hover:text-[color:var(--theme-fg-primary,#ffffff)] focus-visible:outline focus-visible:outline-[color:var(--theme-border-accent,#E5A00D)]"}>
+      {content ?? <CircleHelp size={18} aria-hidden="true" />}
     </button>
     {open && <dialog ref={dialog} aria-label={title} aria-modal="true" tabIndex={-1}
       className="m-auto max-h-[85dvh] w-11/12 max-w-2xl overflow-y-auto rounded-xl border border-[color:var(--theme-border-soft,rgb(255_255_255_/_0.15))] bg-[var(--theme-surface-panel,#181818)] p-0 text-[color:var(--theme-fg-primary,rgb(255_255_255_/_0.85))] shadow-2xl backdrop:bg-black/75"
@@ -53,11 +54,40 @@ export function SignalPathInfo({ children, title, openLabel, closeLabel }: {
   </>;
 }
 
+// Shown only while the backend's evidence matches what is on screen. There is no
+// "not bit-perfect" state: the technical details only suggest another USB port when
+// the controller is all that is missing.
+export function BitPerfectBadge({ evidence }: { evidence: NonNullable<PlaybackStatus["bit_perfect"]> }) {
+  const { t } = useTranslation();
+  const checks = [
+    t("signalPath.bitPerfect.route", { device: evidence.device_model }),
+    t("signalPath.bitPerfect.controller", { controller: evidence.usb_controller }),
+    t("signalPath.bitPerfect.engine", { engine: evidence.engine_sha256.slice(0, 8) }),
+    t("signalPath.bitPerfect.source", { bits: evidence.bits, rate: evidence.rate / 1000 }),
+    t("signalPath.bitPerfect.output", { format: evidence.output_format, rate: evidence.rate / 1000 }),
+    t("signalPath.bitPerfect.volume"),
+    t("signalPath.bitPerfect.processing"),
+    t("signalPath.bitPerfect.capture"),
+  ];
+  return <span data-bitperfect className="inline-flex shrink-0">
+    <SignalPathInfo title={t("signalPath.bitPerfect.title")} openLabel={t("signalPath.bitPerfect.open")} closeLabel={t("signalPath.bitPerfect.close")}
+      trigger={t("signalPath.bitPerfect.label")}
+      triggerClassName="inline-flex h-6 shrink-0 items-center rounded-md border border-[color:var(--theme-border-accent,#E5A00D)]/40 bg-[var(--theme-surface-accent,var(--color-amber-950))] px-1.5 text-[10px] font-semibold leading-none text-[color:var(--theme-fg-accent,#E5A00D)] focus-visible:outline focus-visible:outline-[color:var(--theme-border-accent,#E5A00D)]">
+      <p className="text-sm">{t("signalPath.bitPerfect.help")}</p>
+      <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-[color:var(--theme-fg-secondary,rgb(255_255_255_/_0.75))]">
+        {checks.map(check => <li key={check}>{check}</li>)}
+      </ul>
+    </SignalPathInfo>
+  </span>;
+}
+
 export const SignalPath: React.FC<Props> = ({ route, status, health, compact = false, horizontal = false }) => {
   const { t } = useTranslation();
   const information = signalPathInformation(status, health);
   const observedOutput = observedAlsaOutput(route, status, health);
   const transport = observedOutput && observedDsdTransport(status, observedOutput);
+  const bitPerfect = bitPerfectEvidence(route, status, health);
+  const otherPort = suggestsOtherUsbPort(route, status, health);
   const format = information.format;
   const formatLabel = format.kind === "pcm"
     ? t("signalPath.pcm", { rate: format.rateKhz, bits: format.bits, channels: format.channels })
@@ -89,6 +119,7 @@ export const SignalPath: React.FC<Props> = ({ route, status, health, compact = f
     className="flex min-w-0 flex-wrap items-center gap-1 text-[10px] leading-none">
     <span data-signal-route className="inline-flex h-6 min-w-0 max-w-full items-center truncate rounded-md border border-[color:var(--theme-border-soft,rgb(255_255_255_/_0.15))] bg-[var(--theme-surface-raised,rgb(255_255_255_/_0.05))] px-1.5 font-medium text-[color:var(--theme-fg-secondary,rgb(255_255_255_/_0.75))]" title={`${mode} · ${formatLabel} · ${state}`}>{compactMode}</span>
     <span data-signal-state title={state} className="inline-flex h-6 shrink-0 items-center rounded-md border border-[color:var(--theme-border-soft,rgb(255_255_255_/_0.15))] px-1.5 font-medium text-[color:var(--theme-fg-primary,rgb(255_255_255_/_0.85))]">{compactState}</span>
+    {bitPerfect && <BitPerfectBadge evidence={bitPerfect} />}
   </section>;
   return <>
   <section aria-label={t("signalPath.title")} data-signal-summary
@@ -97,6 +128,7 @@ export const SignalPath: React.FC<Props> = ({ route, status, health, compact = f
       <h3 className="text-xs font-semibold text-[color:var(--theme-fg-primary,rgb(255_255_255_/_0.85))]">{t("signalPath.title")}</h3>
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <span className="text-[11px] text-[color:var(--theme-fg-secondary,rgb(255_255_255_/_0.7))]">{mode} · {state}</span>
+        {bitPerfect && <BitPerfectBadge evidence={bitPerfect} />}
       </div>
     </div>
       {route && (
@@ -156,6 +188,7 @@ export const SignalPath: React.FC<Props> = ({ route, status, health, compact = f
         <span className="font-medium">{t("signalPath.observation.observedTitle")}: </span>
         <span>hw:{observedOutput.card},{observedOutput.device} · {observedOutput.format} · {observedOutput.rate / 1000} kHz · {t("signalPath.observation.channelCount", { count: observedOutput.channels })}</span>
       </p>}
+      {otherPort && <p data-bitperfect-port className={`${horizontal ? "np-signal-observation" : "mt-2"} min-w-0 break-words text-[11px] leading-relaxed text-[color:var(--theme-fg-secondary,rgb(255_255_255_/_0.7))]`}>{t("signalPath.bitPerfect.otherPort")}</p>}
   </section>
   </>;
 };

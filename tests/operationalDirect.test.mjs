@@ -262,6 +262,14 @@ test("App: the Appliance Direct shortcut and the Equalizer screen use the same r
   shortcut("direct");
   shortcut("equalizer"); // already Shared EQ: just opens its page
   assert.deepEqual(events, [["request", "direct"], "open-eq"]);
+  // In Direct it opens too: only the button on the page changes the mode.
+  const inDirect = [];
+  compileApp("handleApplianceShortcut", {
+    coordinatedAudio: { confirmed: "direct" }, routeRecoveryOpen: false, configSaveInProgressRef: { current: false },
+    setSettingsInitialPage: () => {}, setShowSettings: () => {},
+    requestAudioMode: mode => inDirect.push(["request", mode]), openApplianceEqualizer: () => inDirect.push("open-eq"),
+  })("equalizer");
+  assert.deepEqual(inDirect, ["open-eq"]);
   // The Equalizer screen asks for Direct through the same function.
   assert.match(source, /switchMode: \(\) => void requestAudioMode\(equalizerActive \? "direct" : "equalizer"\)/);
   // Preferences keep their own cards and Save for conventional edits.

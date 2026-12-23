@@ -1,3 +1,4 @@
+import { remoteSource } from "./support/remoteSource.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
@@ -203,7 +204,7 @@ test("FavoritesView passes exact SQLite identity and keeps Plex artwork on its e
     "../utils/frontendDiagnostics": { logError: assert.fail },
     "../utils/favoriteTracks": {},
     "../services/audio": { audioService: {} }, "../services/plex": { plexService: {} },
-    "../services/navidrome": { navidromeService: {} }, "../services/favorites": { favoritesService: {} },
+    "./source/RemoteSource": remoteSource(), "../services/navidrome": { remoteLibraries: {} }, "../services/favorites": { favoritesService: {} },
   };
   const js = ts.transpileModule(view, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2020 } }).outputText;
   new Function("require", "exports", js)(name => {

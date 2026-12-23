@@ -2,8 +2,8 @@ import type { ThumbnailDiagnostic } from "./localAlbumThumbnails";
 
 // DevTools diagnostics only. UI errors remain unchanged.
 const operations = [
-  "player.request", "plex.album-play", "search.local", "search.plex", "search.navidrome",
-  "libraryRecovery.cancel", "navidrome.catalog", "navidrome.play", "app.bootstrap", "app.view-load", "app.now-playing-listener", "app.window-title",
+  "player.request", "plex.album-play", "search.local", "search.plex", "search.navidrome", "search.jellyfin",
+  "libraryRecovery.cancel", "navidrome.catalog", "navidrome.play", "jellyfin.catalog", "jellyfin.play", "app.bootstrap", "app.view-load", "app.now-playing-listener", "app.window-title",
   "artist.load", "artist.play", "artwork.album-load", "artwork.search-album",
   "artwork.folder-load", "artwork.local-enrich", "audio.health",
   "favorites.load", "favorites.load-tracks", "favorites.quick-play",
@@ -14,7 +14,7 @@ const operations = [
   "now-playing.open", "player.next", "player.previous", "player.options",
   "player.seek", "player.toggle", "player.volume", "library.check-changes",
   "playlists.add-tracks", "playlists.create", "playlists.create-with-tracks",
-  "playlists.delete", "playlists.item-unavailable", "playlists.list",
+  "playlists.delete", "playlists.export", "playlists.import", "playlists.item-unavailable", "playlists.list",
   "playlists.load", "playlists.play", "playlists.remove-item",
   "playlists.rename", "playlists.reorder", "playlists.resolve-items",
   "plex.album-favorite", "plex.album-tracks", "plex.albums-load",
@@ -26,7 +26,7 @@ const operations = [
   "sqlite-library.initial-index-refresh", "sqlite-library.initial-index-status", "sqlite-library.initial-index-retry", "sqlite-library.migration-backups",
   "sqlite-library.legacy-import", "sqlite-library.legacy-migration-status",
   "settings.pick-folder", "settings.reload", "settings.reload-confirmed",
-  "remote.screen-listener", "remote.screen-publish", "remote.interface-publish", "interface-mode.migrate", "interface-mode.change",
+  "remote.screen-listener", "remote.screen-publish", "remote.interface-publish", "interface-mode.migrate", "interface-mode.change", "library-sort.save",
   "settings.save", "settings.save-status", "sqlite-library.progress-listener", "sqlite-library.verify", "sqlite-library.shortcut-refresh", "sqlite-library.trash", "sqlite-library.purge-trash", "sqlite-library.trash-refresh",
   "sqlite-library.reindex", "sqlite-library.remove-source", "wizard.pick-folder", "wizard.save"
 ] as const;
@@ -37,7 +37,8 @@ const safeCodes = new Set([
   "FIRST_RUN_PREPARATION_INCOMPLETE", "FIRST_RUN_DATABASE_UNCONFIRMED", "FIRST_RUN_CONFIG_CHANGED",
   "SQLITE_WIZARD_SOURCE_REQUIRED", "SQLITE_WIZARD_SOURCE_DISABLED", "SQLITE_WIZARD_SOURCE_DUPLICATE", "SQLITE_WIZARD_SOURCE_OVERLAP", "SQLITE_WIZARD_SOURCE_CHANGED", "FOLDER_SELECTION_EXPIRED",
   "SQLITE_WIZARD_SOURCE_UNAVAILABLE", "SQLITE_WIZARD_SOURCE_NOT_INDEXED", "SOURCE_AVAILABILITY_BUSY",
-  "NAVIDROME_DETAILS_EXPIRED", "NAVIDROME_INVALID", "NAVIDROME_AUTH", "NAVIDROME_PROTOCOL", "NAVIDROME_UNAVAILABLE", "NAVIDROME_CONTEXT_CHANGED", "NAVIDROME_STORAGE", "NAVIDROME_RATE_LIMITED",
+  "NAVIDROME_DETAILS_EXPIRED", "NAVIDROME_INVALID", "NAVIDROME_AUTH", "NAVIDROME_PROTOCOL", "NAVIDROME_UNAVAILABLE", "NAVIDROME_OFFLINE", "NAVIDROME_CONTEXT_CHANGED", "NAVIDROME_STORAGE", "NAVIDROME_RATE_LIMITED",
+  "JELLYFIN_DETAILS_EXPIRED", "JELLYFIN_INVALID", "JELLYFIN_AUTH", "JELLYFIN_SESSION", "JELLYFIN_PERMISSION", "JELLYFIN_PROTOCOL", "JELLYFIN_DATA_NOT_FOUND", "JELLYFIN_UNAVAILABLE", "JELLYFIN_OFFLINE", "JELLYFIN_TLS", "JELLYFIN_REDIRECT", "JELLYFIN_NOT_JELLYFIN", "JELLYFIN_VERSION_UNSUPPORTED", "JELLYFIN_CONTEXT_CHANGED", "JELLYFIN_STORAGE", "JELLYFIN_RATE_LIMITED",
   "LOCAL_SEARCH_QUERY_INVALID", "LOCAL_SEARCH_RESPONSE_INVALID", "LOCAL_SEARCH_UPDATING", "LOCAL_SEARCH_UNAVAILABLE",
   "SEARCH_CONTEXT_CHANGED", "SEARCH_CONTEXT_UNAVAILABLE",
   "LOCAL_INCREMENTAL_CHECK_OTHER_SOURCE_UNAVAILABLE",
@@ -256,7 +257,7 @@ export function exploreDiagnosticText(value: string): string {
 
 const correlatedCommands = ["get_playback_status", "get_mpd_status_snapshot", "get_queue", "set_window_title",
   "list_local_directory", "get_local_album_tracks", "get_local_cover", "get_local_albums", "get_favorites", "toggle_favorite"] as const;
-const actionTargets = ["navidrome", "search", "local", "plex", "explore", "favorites", "playlists", "settings", "about"] as const;
+const actionTargets = ["navidrome", "jellyfin", "search", "local", "plex", "explore", "favorites", "playlists", "settings", "about"] as const;
 export type InteractionAction = typeof actionTargets[number];
 export interface InteractionState {
   section: string | null; health: string; bootstrap: boolean; settings: boolean; about: boolean;

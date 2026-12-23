@@ -52,18 +52,23 @@ fn load(path: &Path) -> Result<Store, String> {
     }
     Ok(store)
 }
-pub(super) fn portable_snapshot(path:&Path)->Result<Vec<u8>,String>{
-    serde_json::to_vec(&load(path)?).map_err(|_|STORAGE.into())
+/// The favorites for the portable backup and how many could not go in.
+pub(crate) fn portable_snapshot(path:&Path)->Result<(Vec<u8>,u64),String>{
+    let mut store=load(path)?;let mut omitted=0;
+    for albums in store.accounts.values_mut() {
+        let before=albums.len();albums.retain(|album|!crate::portable_backup::is_sensitive(album));omitted+=(before-albums.len()) as u64;
+    }
+    serde_json::to_vec(&store).map(|bytes|(bytes,omitted)).map_err(|_|STORAGE.into())
 }
-pub(super) fn validate_portable(bytes:&[u8])->Result<(),String>{
+pub(crate) fn validate_portable(bytes:&[u8])->Result<(),String>{
     let temp=tempfile::NamedTempFile::new().map_err(|_|STORAGE)?;
     std::fs::write(temp.path(),bytes).map_err(|_|STORAGE)?;
     load(temp.path()).map(|_|())
 }
-pub(super) fn read(path: &Path, scope: &str) -> Result<Vec<Album>, String> {
+pub(crate) fn read(path: &Path, scope: &str) -> Result<Vec<Album>, String> {
     Ok(load(path)?.accounts.remove(scope).unwrap_or_default())
 }
-pub(super) fn set(path: &Path, scope: &str, id: &str, album: Option<Album>) -> Result<Vec<Album>, String> {
+pub(crate) fn set(path: &Path, scope: &str, id: &str, album: Option<Album>) -> Result<Vec<Album>, String> {
     let mut store = load(path)?;
     let albums = store.accounts.entry(scope.to_owned()).or_default();
     albums.retain(|a| a.id != id);

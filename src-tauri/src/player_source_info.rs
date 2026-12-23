@@ -43,7 +43,7 @@ impl SourcePermit {
 
 fn queued_locator(queue: &[TrackMetadata], media: &CurrentMedia) -> Option<MediaLocator> {
     match media {
-        CurrentMedia::Upnp { .. } | CurrentMedia::Radio { .. } | CurrentMedia::Navidrome { .. } => None,
+        CurrentMedia::Upnp { .. } | CurrentMedia::Radio { .. } | CurrentMedia::Navidrome { .. } | CurrentMedia::Jellyfin { .. } => None,
         CurrentMedia::Local { uri, queue_index } => {
             let track = queue.get(*queue_index)?;
             match &track.media_locator {
@@ -66,7 +66,7 @@ async fn acquire_player_source_info(media: CurrentMedia, audio_state: State<'_, 
     let permit = SourcePermit::acquire().await?;
     let locator = snapshot(&audio_state, &media)?;
     let info = match &locator {
-        MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. } => return None,
+        MediaLocator::Upnp { .. } | MediaLocator::Radio { .. } | MediaLocator::Navidrome { .. } | MediaLocator::Jellyfin { .. } => return None,
         MediaLocator::Local { uri } if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri) => {
             let _permit = permit;
             sqlite_library.player_source_facts(uri).ok()??

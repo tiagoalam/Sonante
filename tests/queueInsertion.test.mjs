@@ -1,3 +1,4 @@
+import { remoteSource } from "./support/remoteSource.mjs";
 import * as musicSources from "../src/utils/musicSources.ts";
 import { passiveTrackSelection } from "./support/passiveQueueInsertion.mjs";
 import test from 'node:test';
@@ -246,7 +247,7 @@ async function historyFixture(f, initial) {
   '../utils/musicInsights':{activityWindow, dailyActivity,dailyActivityCounts,summarizeActivity},
   '../utils/queueAlbumLoader':{loadQueuedAlbum:async()=>{throw Error('unexpected album queue action');},resolveSqliteAlbumForTrack:async()=>{throw Error('unexpected SQLite album resolution');}},
   '../utils/playerNavigation':{localAlbumForMedia},'../utils/usePlaybackAttempt':playback,'./PlaybackRequestNotice':{PlaybackRequestNotice:()=>null},'./QueueInsertionMenu':{useQueueInsertion:f.useQueueInsertion},
-  './LocalBrowserView':{LocalBrowserEntry:LocalEntry,LocalBrowserView:()=>null},'./AlbumView':{AlbumView:()=>null},'./NavidromeView':{NavidromeView:()=>null},'../services/navidrome':{navidromeService:{songNavigation:async locator=>{calls.push(['navNavigate',locator]);return{account_id:'a'.repeat(64),album_id:'nav-album'};}}},
+  './LocalBrowserView':{LocalBrowserEntry:LocalEntry,LocalBrowserView:()=>null},'./AlbumView':{AlbumView:()=>null},'./NavidromeView':{NavidromeView:()=>null},'./source/RemoteSource':remoteSource(),'../services/navidrome':{remoteLibraries:{navidrome:{songNavigation:async locator=>{calls.push(['navNavigate',locator]);return{account_id:'a'.repeat(64),album_id:'nav-album'};}}}},
  });
  const props={config:{local_folders:['synthetic'],plex_token:'configured',online_artwork_enabled:false},plexIdentity:{},status:{state:'stop',is_updating:false},active:true,isPlaybackAvailable:true,catalogRefreshRevision:0,localBrowserCatalogContext};
  const host=new f.Harness(()=>HistoryView(props));host.paint();await flush();host.paint();return{host,service,calls,props,LocalEntry,paint:()=>host.paint()};

@@ -8,7 +8,8 @@ import type { AppConfig } from "../../types/config";
 import type { LocalAlbum } from "../../types/local";
 import type { PlaybackStatus } from "../../types/audio";
 import { plexService } from "../../services/plex";
-import { navidromeService } from "../../services/navidrome";
+import { remoteLibraries, type RemoteKind } from "../../services/navidrome";
+import { logRemoteError, RemoteSource } from "../source/RemoteSource";
 import { navidromeQueueTrack } from "../../utils/navidromeTracks";
 import { plexQueueTrack } from "../../utils/queueActions";
 import { logError } from "../../utils/frontendDiagnostics";
@@ -144,7 +145,7 @@ export function ApplianceHome({ config, localAlbums, localReady, localCatalogErr
     let current = true;
     if (!history) { setRecentlyHeard([]); return () => { current = false; }; }
     const sqliteAlbums = new Map<string, Promise<import("../../types/local").LocalAlbum | null>>();
-    let navidromeStatus: ReturnType<typeof navidromeService.status> | null = null;
+    const remoteStatus = new Map<RemoteKind, ReturnType<typeof remoteLibraries.navidrome.status>>();
     const resolveAlbum = async (entry: import("../../services/history").HistoryEntry, albums: readonly LocalAlbum[]) => {
       const locator = entry.track.media_locator;
       if (!locator) return null;
@@ -173,15 +174,17 @@ export function ApplianceHome({ config, localAlbums, localReady, localCatalogErr
             return { album: { kind: "plex" as const, album,
               identity: JSON.stringify(["plex", album.server_id, album.library_id, album.rating_key]) } };
           }
-          if (locator.kind === "navidrome") {
-            const navigation = await navidromeService.songNavigation(locator);
-            navidromeStatus ??= navidromeService.status();
-            const status = await navidromeStatus;
+          if (locator.kind === "navidrome" || locator.kind === "jellyfin") {
+            const service = remoteLibraries[locator.kind];
+            const navigation = await service.songNavigation(locator);
+            let reading = remoteStatus.get(locator.kind);
+            if (!reading) { reading = service.status(); remoteStatus.set(locator.kind, reading); }
+            const status = await reading;
             if (!status.connection_id || status.account_id !== navigation.account_id) return null;
-            const detail = await navidromeService.album(status.connection_id, navigation.album_id);
-            return { album: { kind: "navidrome" as const, album: detail.album, connectionId: status.connection_id,
+            const detail = await service.album(status.connection_id, navigation.album_id);
+            return { album: { kind: locator.kind, album: detail.album, connectionId: status.connection_id,
               accountId: navigation.account_id,
-              identity: JSON.stringify(["navidrome", navigation.account_id, detail.album.id]) } };
+              identity: JSON.stringify([locator.kind, navigation.account_id, detail.album.id]) } };
           }
           return null;
         })();
@@ -226,18 +229,18 @@ export function ApplianceHome({ config, localAlbums, localReady, localCatalogErr
           }
         } catch (error) { failed = true; logError("favorites.load", error); }
       }
-      if (resolved.length < APPLIANCE_HOME_ALBUM_LIMIT && sourceEnabled(config, "navidrome")) {
+      for (const kind of ["navidrome", "jellyfin"] as const) if (resolved.length < APPLIANCE_HOME_ALBUM_LIMIT && sourceEnabled(config, kind)) {
         try {
-          const status = await navidromeService.status();
+          const status = await remoteLibraries[kind].status();
           if (status.connection_id && status.account_id) {
-            const albums = await navidromeService.favorites(status.connection_id);
+            const albums = await remoteLibraries[kind].favorites(status.connection_id);
             for (const album of albums) {
               if (resolved.length >= APPLIANCE_HOME_ALBUM_LIMIT) break;
-              resolved.push({ kind: "navidrome", album, connectionId: status.connection_id, accountId: status.account_id,
-                identity: JSON.stringify(["navidrome", status.account_id, album.id]) });
+              resolved.push({ kind, album, connectionId: status.connection_id, accountId: status.account_id,
+                identity: JSON.stringify([kind, status.account_id, album.id]) });
             }
           }
-        } catch (error) { failed = true; logError("navidrome.catalog", error); }
+        } catch (error) { failed = true; logRemoteError(kind, "catalog", error); }
       }
       if (current) {
         setFavoriteAlbums(resolved);
@@ -317,9 +320,9 @@ export function ApplianceHome({ config, localAlbums, localReady, localCatalogErr
   const loadHeardAlbumQueue = async (heard: HeardAlbum) => {
     if (heard.kind === "local") return loadLocalAlbumQueue(heard.album);
     if (heard.kind === "plex") return (await plexService.getAlbumTracks(heard.album.rating_key)).map(track => plexQueueTrack(track, heard.album));
-    const detail = await navidromeService.album(heard.connectionId, heard.album.id);
+    const detail = await remoteLibraries[heard.kind].album(heard.connectionId, heard.album.id);
     return detail.songs.map(song => navidromeQueueTrack({ connection_id: heard.connectionId, account_id: heard.accountId,
-      server: null, username: null }, song));
+      server: null, username: null }, song, heard.kind));
   };
   const openHeardAlbum = (heard: HeardAlbum) => {
     if (!isPlaybackAvailable) return;
@@ -329,7 +332,7 @@ export function ApplianceHome({ config, localAlbums, localReady, localCatalogErr
   const playHeardAlbum = (heard: HeardAlbum) => {
     if (!isPlaybackAvailable || (heard.kind === "local" && heard.album.playback_available === false)) return;
     void request.run(async intent => {
-      if (heard.kind === "navidrome") await navidromeService.play(heard.connectionId, heard.album.id, 0, intent);
+      if (heard.kind === "navidrome" || heard.kind === "jellyfin") await remoteLibraries[heard.kind].play(heard.connectionId, heard.album.id, 0, intent);
       else await audioService.playTracks(await loadHeardAlbumQueue(heard), 0, intent);
     });
   };
@@ -402,8 +405,8 @@ export function ApplianceHome({ config, localAlbums, localReady, localCatalogErr
           const artwork = heard.kind === "local"
             ? <LocalSearchAlbumArtwork album={heard.album} active localReady={localReady} sqliteBacked={sqliteBacked} onlineArtworkEnabled={onlineArtworkEnabled} isLibraryUpdating={isLibraryUpdating} className="appliance-favorite-artwork" />
             : heard.kind === "plex" && heard.album.thumb ? <PlexImage image={heard.album.thumb} alt="" className="appliance-favorite-artwork" fallback={<Disc3 size={40} />} />
-              : heard.kind === "navidrome" ? <NavidromeArtwork connection={heard.connectionId} id={heard.album.cover_id} className="appliance-favorite-artwork" /> : <Disc3 size={40} />;
-          const origin = heard.kind === "local" ? t("history.local") : heard.kind === "plex" ? t("history.plex") : t("history.navidrome");
+              : heard.kind === "navidrome" || heard.kind === "jellyfin" ? <RemoteSource kind={heard.kind}><NavidromeArtwork connection={heard.connectionId} id={heard.album.cover_id} className="appliance-favorite-artwork" /></RemoteSource> : <Disc3 size={40} />;
+          const origin = heard.kind === "local" ? t("history.local") : t(`history.${heard.kind}`);
           return <div key={heard.identity} className="appliance-favorite-card" onContextMenu={event => favoriteAlbumActions.open(event, request)}>
             <div className="appliance-favorite-art" data-carousel-art><button type="button" className="appliance-favorite-cover" onClick={() => openHeardAlbum(heard)} aria-label={t("appliance.openRecentAlbum", { title: album.title })}>{artwork}</button>
               <span className="appliance-favorite-queue">{favoriteAlbumActions.trigger(request)}</span>
@@ -428,10 +431,10 @@ export function ApplianceHome({ config, localAlbums, localReady, localCatalogErr
                 onlineArtworkEnabled={onlineArtworkEnabled} isLibraryUpdating={isLibraryUpdating} className="appliance-heard-artwork" />
             : heard.kind === "plex" && heard.album.thumb
               ? <PlexImage image={heard.album.thumb} alt="" className="appliance-heard-artwork" fallback={<TrackArtwork track={entry.track} alt="" />} />
-              : heard.kind === "navidrome"
-                ? <NavidromeArtwork connection={heard.connectionId} id={heard.album.cover_id} className="appliance-heard-artwork" />
+              : heard.kind === "navidrome" || heard.kind === "jellyfin"
+                ? <RemoteSource kind={heard.kind}><NavidromeArtwork connection={heard.connectionId} id={heard.album.cover_id} className="appliance-heard-artwork" /></RemoteSource>
                 : <TrackArtwork track={entry.track} alt="" />;
-          const origin = heard.kind === "local" ? t("history.local") : heard.kind === "plex" ? t("history.plex") : t("history.navidrome");
+          const origin = heard.kind === "local" ? t("history.local") : t(`history.${heard.kind}`);
           return <div key={heard.identity} className="appliance-heard-item" role="link" tabIndex={0}
             aria-label={t("appliance.openRecentAlbum", { title: album.title })} onClick={() => openHeardAlbum(heard)}
             onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openHeardAlbum(heard); } }}>

@@ -1,5 +1,6 @@
-export type MusicSource = "local" | "plex" | "navidrome";
-export type EnabledSources = Record<MusicSource, boolean>;
+export type MusicSource = "local" | "plex" | "navidrome" | "jellyfin";
+/** Jellyfin starts off: a file without it is the file of a version without it. */
+export type EnabledSources = Record<Exclude<MusicSource, "jellyfin">, boolean> & { jellyfin?: boolean };
 
 export type CoordinatedAudioMode = "direct" | "equalizer";
 
@@ -8,6 +9,8 @@ export interface AppConfig {
   dsd_to_pcm_authorized?: boolean | null;
   equipment_name?: string | null;
   interface_mode?: import("../utils/interfaceMode").InterfaceMode | null;
+  /** Changed only through set_library_sort; an ordinary save keeps what is stored. */
+  library_sort?: import("../utils/sourceSort").LibrarySort | null;
   usage_mode?: import("../utils/usageMode").UsageMode;
   experimental_features?: boolean;
   sources?: EnabledSources | null;

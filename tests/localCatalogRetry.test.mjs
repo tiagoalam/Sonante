@@ -1,3 +1,4 @@
+import { expandSource, loadSourceBrowser } from "./support/sourceBrowser.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -13,17 +14,18 @@ const nodes=(tree,p)=>Array.isArray(tree)?tree.flatMap(n=>nodes(n,p)):!tree||typ
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 async function view(language){
  const i18n=i18next.createInstance();await i18n.init({lng:language,resources:{[language]:{translation:JSON.parse(read('locales/'+language+'.json'))}}});
- const deps={'react/jsx-runtime':jsx,'lucide-react':icons,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'../utils/localAlbumCatalog':catalogUtils},exports={};
+ const deps={'react/jsx-runtime':jsx,'lucide-react':icons,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'../utils/localAlbumCatalog':catalogUtils,'./source/SourceBrowser':loadSourceBrowser({t:i18n.t.bind(i18n)})},exports={};
  new Function('require','exports',ts.transpileModule(read('components/LocalCatalogReadError.tsx'),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2022}}).outputText)(name=>{assert.ok(name in deps,name);return deps[name]},exports);
- return{Notice:exports.LocalCatalogReadError,t:i18n.t.bind(i18n)};
+ return{Notice:props=>expandSource(exports.LocalCatalogReadError(props),deps['./source/SourceBrowser']),t:i18n.t.bind(i18n)};
 }
 const state={albums:[],loading:false,loaded:false,error:'SOURCE_AVAILABILITY_CHANGED',mpdBusy:false,saveBlocked:false};
 for(const language of ['en','pt-BR'])test(`Local read failures offer a retry, never an empty collection or a recovery action (${language})`,async()=>{
  const{Notice,t}=await view(language);let clicked=0;
  const tree=Notice({catalog:state,available:true,updating:false,onRetry:()=>clicked++});const html=renderToStaticMarkup(tree);
- assert.match(html,/role="alert"/);assert.ok(html.includes(t('localBrowser.catalogReadUnavailable')));assert.ok(html.includes(t('localBrowser.retryCatalog')));assert.doesNotMatch(html,/localBrowser\./);
+ assert.match(html,/role="alert"/);assert.ok(html.includes(t('localBrowser.catalogReadUnavailable')));assert.ok(html.includes(t('sourceBrowser.retry')));assert.doesNotMatch(html,/localBrowser\./);
  const button=nodes(tree,n=>n.type==='button')[0];assert.equal(button.props.disabled,false);button.props.onClick();assert.equal(clicked,1);
  assert.equal(Notice({catalog:{...state,error:null},available:true,updating:false,onRetry:()=>assert.fail()}),null);
+ const raw=renderToStaticMarkup(Notice({catalog:{...state,error:'os error 5: /private/path'},available:true,updating:false,onRetry:()=>assert.fail()}));assert.ok(raw.includes(t('localBrowser.catalogReadUnavailable')));assert.doesNotMatch(raw,/os error|private/);
  const unsupported=Notice({catalog:{...state,error:'SOURCE_AVAILABILITY_UNSUPPORTED_FORMAT'},available:true,updating:false,onRetry:()=>assert.fail()});assert.equal(nodes(unsupported,n=>n.type==='button').length,0);
 });
 test('Local retry is blocked by each exclusive state, including manual check admission and unavailable engine',()=>{

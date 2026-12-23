@@ -12,7 +12,8 @@ import { PlaybackRequestNotice } from "./PlaybackRequestNotice";
 import { useQueueInsertion } from "./QueueInsertionMenu";
 import { LocalBrowserEntry, type LocalBrowserCatalogContext } from "./LocalBrowserView";
 import { NavidromeView } from "./NavidromeView";
-import { navidromeService } from "../services/navidrome";
+import { remoteLibraries, type RemoteKind } from "../services/navidrome";
+import { RemoteSource } from "./source/RemoteSource";
 import { AlbumView } from "./AlbumView";
 import { activityWindow, dailyActivity, dailyActivityCounts, summarizeActivity, type ActivityPeriod } from "../utils/musicInsights";
 import type { AppConfig } from "../types/config";
@@ -24,12 +25,12 @@ export function HistoryView({ config, plexIdentity, status, active, isPlaybackAv
 }) {
   const { t, i18n } = useTranslation();
   const [data, setData] = useState<HistoryFile | null>(null), [error, setError] = useState(false), [busy, setBusy] = useState(false);
-  const [source, setSource] = useState<"all" | "local" | "plex" | "navidrome">("all");
+  const [source, setSource] = useState<"all" | "local" | "plex" | "navidrome" | "jellyfin">("all");
   const [period, setPeriod] = useState<ActivityPeriod>("thirtyDays");
   const [eventActivity, setEventActivity] = useState<ActivitySummary | null>(null), [eventActivityError, setEventActivityError] = useState(false);
   const [monthEventActivity, setMonthEventActivity] = useState<ActivitySummary | null>(null), [yearEventActivity, setYearEventActivity] = useState<ActivitySummary | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
-  const [detail, setDetail] = useState<{ context: object; local?: string; plex?: PlexAlbum; navidrome?: {account_id:string;id:string} } | null>(null);
+  const [detail, setDetail] = useState<{ context: object; local?: string; plex?: PlexAlbum; remote?: {kind:RemoteKind;account_id:string;id:string} } | null>(null);
   const context = useMemo(() => ({}), [plexIdentity, JSON.stringify(config.local_folders), config.sources, active]);
   const live = useRef<object | null>(context); live.current = context;
   const owner = useRef(false);
@@ -91,9 +92,9 @@ export function HistoryView({ config, plexIdentity, status, active, isPlaybackAv
         }
         if (!albumId) throw "HISTORY_UNAVAILABLE";
         if (live.current === context) setDetail({ context, local: albumId });
-      } else if (locator?.kind === "navidrome") {
-        const navigation = await navidromeService.songNavigation(locator);
-        if (live.current === context) setDetail({context,navidrome:{account_id:navigation.account_id,id:navigation.album_id}});
+      } else if (locator?.kind === "navidrome" || locator?.kind === "jellyfin") {
+        const navigation = await remoteLibraries[locator.kind].songNavigation(locator);
+        if (live.current === context) setDetail({context,remote:{kind:locator.kind,account_id:navigation.account_id,id:navigation.album_id}});
       } else if (locator?.kind === "plex") {
         const navigation = await historyService.plexNavigation(entry.id);
         if (live.current === context) setDetail({ context, plex: navigation.album });
@@ -106,7 +107,7 @@ export function HistoryView({ config, plexIdentity, status, active, isPlaybackAv
     {currentDetail.local ? <><button type="button" className="px-8 py-3 text-left text-sm" onClick={() => setDetail(null)}><ArrowLeft className="inline mr-2" size={16} />{t("history.title")}</button>
       <LocalBrowserEntry catalogContext={localBrowserCatalogContext} initialAlbumId={currentDetail.local} onAlbumNavigationBack={() => setDetail(null)} catalogRefreshRevision={catalogRefreshRevision}
         isPlaybackAvailable={isPlaybackAvailable && active} isLibraryUpdating={status.is_updating} onlineArtworkEnabled={config.online_artwork_enabled} configuredLocalFolders={config.local_folders} /></>
-      : currentDetail.navidrome ? <NavidromeView available={isPlaybackAvailable && active} embedded initialAlbum={currentDetail.navidrome} onAlbumBack={() => setDetail(null)} />
+      : currentDetail.remote ? <RemoteSource kind={currentDetail.remote.kind}><NavidromeView available={isPlaybackAvailable && active} embedded initialAlbum={currentDetail.remote} onAlbumBack={() => setDetail(null)} /></RemoteSource>
       : currentDetail.plex && <AlbumView album={currentDetail.plex} active={active} onBack={() => setDetail(null)} isPlaybackAvailable={isPlaybackAvailable} />}
   </div>;
   const entries = data?.entries.filter(entry => sourceLocatorEnabled(config, entry.track.media_locator) && (visibleSource === "all" || entry.track.media_locator?.kind === visibleSource)) ?? [];
@@ -150,7 +151,7 @@ export function HistoryView({ config, plexIdentity, status, active, isPlaybackAv
         </aside>
       </div>
     </section>}
-    <nav aria-label={t("history.sources")} className="flex gap-3 px-8 py-5">{(["all", "local", "plex", "navidrome"] as const).filter(item => item === "all" || sourceEnabled(config, item)).map(item => <button key={item} type="button" aria-pressed={visibleSource === item} onClick={() => setSource(item)} className={`rounded-lg border px-5 py-2 text-sm ${visibleSource === item ? "border-[color:var(--theme-border-accent,#e5a00d)] bg-[var(--theme-surface-accent,#332b15)]" : "border-[color:var(--theme-border-soft,#333)]"}`}>{t(`history.${item}`)}</button>)}</nav>
+    <nav aria-label={t("history.sources")} className="flex gap-3 px-8 py-5">{(["all", "local", "plex", "navidrome", "jellyfin"] as const).filter(item => item === "all" || sourceEnabled(config, item)).map(item => <button key={item} type="button" aria-pressed={visibleSource === item} onClick={() => setSource(item)} className={`rounded-lg border px-5 py-2 text-sm ${visibleSource === item ? "border-[color:var(--theme-border-accent,#e5a00d)] bg-[var(--theme-surface-accent,#332b15)]" : "border-[color:var(--theme-border-soft,#333)]"}`}>{t(`history.${item}`)}</button>)}</nav>
     {!data && !error && <p role="status" className="px-8 text-sm">{t("plex.loading")}</p>}
     {data && !entries.length && <p className="px-8 py-10 text-sm text-[color:var(--theme-fg-muted,#888)]">{t("history.empty")}</p>}
     <ol className="px-8 pb-8">{entries.map(entry => <li key={entry.id} onContextMenu={event => actions.open(event, {

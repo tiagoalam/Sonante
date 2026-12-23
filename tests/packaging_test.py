@@ -87,8 +87,31 @@ class PackagingTests(unittest.TestCase):
         self.assertTrue(all(re.fullmatch(r'[0-9]+', run) for run in runs))
         for number in runs:
             self.assertEqual(self.run_gate(chain, source, number), 'BRANCH3')
-        self.assertEqual(self.run_gate(chain, source, '60000000009'), 'BRANCH7')
-        self.assertEqual(self.run_gate(chain, 'b' * 40, runs[0]), 'BRANCH7')
+        self.assertEqual(self.run_gate(chain, source, '60000000009'), 'BRANCH8')
+        self.assertEqual(self.run_gate(chain, 'b' * 40, runs[0]), 'BRANCH8')
+
+    def test_source_gate_090_branch_is_bound_to_the_approved_source_and_runs(self):
+        chain = self.source_gate_chain()
+        self.assertEqual(subprocess.run(['bash', '-n', '-c', chain]).returncode, 0)
+        lines = chain.splitlines()
+        source = 'd23c98002d31363a23c709d363c7e30079dca19c'
+        runs = ['51440892266', '51440898352', '51440904133', '51440909879']
+        last = max(index for index, line in enumerate(lines) if line.lstrip().startswith('elif '))
+        self.assertIn('else', lines[last + 2], '0.9.0 branch must be the last elif before the default')
+        self.assertEqual(lines[last - 1].lstrip()[:1], '#', 'the 0.9.0 branch is documented')
+        match = re.fullmatch(r'\s*elif \[\[ "\$source" == (\S+) && "\$BUILD_RUN" =~ \^\(([^)]*)\)\$ \]\]; then', lines[last])
+        self.assertIsNotNone(match)
+        self.assertEqual((match.group(1), match.group(2).split('|')), (source, runs))
+        body = lines[last + 1]
+        self.assertIn("':(exclude)packaging/distribution-0.9.0/redistribution.json'", body)
+        self.assertIn("':(exclude).github/workflows/distribution-candidates.yml'", body)
+        self.assertIn("':(exclude)tests/packaging_test.py'", body)
+        self.assertEqual(body.count('(exclude)'), 3)
+        self.assertNotIn('PLACEHOLDER', chain)
+        for number in runs:
+            self.assertEqual(self.run_gate(chain, source, number), 'BRANCH7')
+        self.assertEqual(self.run_gate(chain, source, '60000000009'), 'BRANCH8')
+        self.assertEqual(self.run_gate(chain, 'b' * 40, runs[0]), 'BRANCH8')
 
     def test_source_gate_089_branch_is_bound_to_the_approved_source_and_runs(self):
         chain = self.source_gate_chain()
@@ -96,8 +119,7 @@ class PackagingTests(unittest.TestCase):
         lines = chain.splitlines()
         source = 'f8cfba73b845541f2442f284c6bce3ee9490e87f'
         runs = ['51133853154', '51133887774', '51133924712', '51133960627']
-        last = max(index for index, line in enumerate(lines) if line.lstrip().startswith('elif '))
-        self.assertIn('else', lines[last + 2], '0.8.9 branch must be the last elif before the default')
+        last = max(index for index, line in enumerate(lines) if line.lstrip().startswith(f'elif [[ "$source" == {source}'))
         self.assertEqual(lines[last - 1].lstrip()[:1], '#', 'the 0.8.9 branch is documented')
         match = re.fullmatch(r'\s*elif \[\[ "\$source" == (\S+) && "\$BUILD_RUN" =~ \^\(([^)]*)\)\$ \]\]; then', lines[last])
         self.assertIsNotNone(match)
@@ -107,11 +129,11 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("':(exclude).github/workflows/distribution-candidates.yml'", body)
         self.assertIn("':(exclude)tests/packaging_test.py'", body)
         self.assertEqual(body.count('(exclude)'), 3)
-        self.assertNotIn('PLACEHOLDER', chain)
+        self.assertNotIn('PLACEHOLDER', lines[last])
         for number in runs:
             self.assertEqual(self.run_gate(chain, source, number), 'BRANCH6')
-        self.assertEqual(self.run_gate(chain, source, '60000000009'), 'BRANCH7')
-        self.assertEqual(self.run_gate(chain, 'b' * 40, runs[0]), 'BRANCH7')
+        self.assertEqual(self.run_gate(chain, source, '60000000009'), 'BRANCH8')
+        self.assertEqual(self.run_gate(chain, 'b' * 40, runs[0]), 'BRANCH8')
 
     def test_source_gate_088_branch_is_bound_to_the_approved_source_and_runs(self):
         chain = self.source_gate_chain()
@@ -132,11 +154,11 @@ class PackagingTests(unittest.TestCase):
         self.assertNotIn('PLACEHOLDER', lines[last])
         for number in runs:
             self.assertEqual(self.run_gate(chain, source, number), 'BRANCH5')
-        self.assertEqual(self.run_gate(chain, source, '60000000009'), 'BRANCH7')
-        self.assertEqual(self.run_gate(chain, 'b' * 40, runs[0]), 'BRANCH7')
+        self.assertEqual(self.run_gate(chain, source, '60000000009'), 'BRANCH8')
+        self.assertEqual(self.run_gate(chain, 'b' * 40, runs[0]), 'BRANCH8')
         # The 0.8.7 branch still selects only its own source and runs.
         self.assertEqual(self.run_gate(chain, '104eb015a8744a25024c3f9f425a8c0b79e5890b', '50699489349'), 'BRANCH4')
-        self.assertEqual(self.run_gate(chain, '104eb015a8744a25024c3f9f425a8c0b79e5890b', runs[0]), 'BRANCH7')
+        self.assertEqual(self.run_gate(chain, '104eb015a8744a25024c3f9f425a8c0b79e5890b', runs[0]), 'BRANCH8')
 
     def test_source_gate_087_branch_is_bound_to_the_approved_source_and_runs(self):
         chain = self.source_gate_chain()
@@ -162,17 +184,17 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('select(test("^[a-f0-9]{40}$"))', official)
         for number in runs:
             self.assertEqual(self.run_gate(chain, source, number), 'BRANCH4')
-        self.assertEqual(self.run_gate(chain, source, '60000000009'), 'BRANCH7')
-        self.assertEqual(self.run_gate(chain, 'b' * 40, runs[0]), 'BRANCH7')
+        self.assertEqual(self.run_gate(chain, source, '60000000009'), 'BRANCH8')
+        self.assertEqual(self.run_gate(chain, 'b' * 40, runs[0]), 'BRANCH8')
         # The 0.8.6 branch still selects only its own source and runs.
         self.assertEqual(self.run_gate(chain, '85be6ab1dc4a417510cb39cfed9635680aea7934', '50519474340'), 'BRANCH3')
-        self.assertEqual(self.run_gate(chain, '85be6ab1dc4a417510cb39cfed9635680aea7934', runs[0]), 'BRANCH7')
+        self.assertEqual(self.run_gate(chain, '85be6ab1dc4a417510cb39cfed9635680aea7934', runs[0]), 'BRANCH8')
 
     def test_source_gate_keeps_the_published_085_branch(self):
         chain = self.source_gate_chain()
         sha = 'cafed90470c14224085f95d0686ec9b514e7cfc3'
         self.assertEqual(self.run_gate(chain, sha, '50195223266'), 'BRANCH2')
-        self.assertEqual(self.run_gate(chain, sha, '50195223267'), 'BRANCH7')
+        self.assertEqual(self.run_gate(chain, sha, '50195223267'), 'BRANCH8')
         self.assertIn("':(exclude)packaging/distribution-0.8.5/redistribution.json' "
                       "':(exclude)packaging/distribution-0.8.5/deb-runtime-preinst'", chain)
 

@@ -1,11 +1,11 @@
 //! Optional first-phase source. Initialized only on explicit Navidrome navigation.
-mod api;
+pub(crate) mod api;
 mod discovery;
 pub(crate) use discovery::{remote_categories, remote_filtered_albums, remote_starred};
 mod library;
 pub(crate) use library::{bind_tracks, with_bound_tracks, storage_locator, valid_account, account, smart_catalog, smart_favorites, available, resolve_saved};
-mod favorites;
-mod proxy;
+pub(crate) mod favorites;
+pub(crate) mod proxy;
 mod store;
 use crate::audio::{MediaLocator, TrackMetadata};
 use api::{Album, Credentials, Song};
@@ -24,8 +24,10 @@ pub const PERMISSION: &str = "NAVIDROME_PERMISSION";
 pub const PROTOCOL: &str = "NAVIDROME_PROTOCOL";
 pub const DATA_NOT_FOUND: &str = "NAVIDROME_DATA_NOT_FOUND";
 pub const UNAVAILABLE: &str = "NAVIDROME_UNAVAILABLE";
+/// The server did not answer at all: network, address or time limit.
+pub const OFFLINE: &str = "NAVIDROME_OFFLINE";
 pub const STORAGE: &str = "NAVIDROME_STORAGE";
-pub(crate) fn portable_favorites_snapshot(config_dir:&std::path::Path)->Result<Vec<u8>,String>{favorites::portable_snapshot(&config_dir.join("navidrome-favorites.json"))}
+pub(crate) fn portable_favorites_snapshot(config_dir:&std::path::Path)->Result<(Vec<u8>,u64),String>{favorites::portable_snapshot(&config_dir.join("navidrome-favorites.json"))}
 pub(crate) fn validate_portable_favorites(bytes:&[u8])->Result<(),String>{favorites::validate_portable(bytes)}
 const API_KEY_UNSUPPORTED: &str = "NAVIDROME_API_KEY_UNSUPPORTED";
 const CHANGED: &str = "NAVIDROME_CONTEXT_CHANGED";
@@ -120,6 +122,14 @@ impl Connection {
             return Err(CHANGED.into());
         }
         value
+    }
+}
+impl proxy::Upstream for Connection {
+    fn active(&self) -> bool { Connection::active(self) }
+    fn secret(&self) -> &str { &self.secret }
+    fn original(&self, song: &str) -> Result<reqwest::RequestBuilder, String> {
+        let params = [("id", song.to_owned()), ("format", "raw".into()), ("maxBitRate", "0".into())];
+        Ok(self.client.get(self.credentials.url("stream", &params)?))
     }
 }
 impl Drop for Connection {
@@ -332,6 +342,24 @@ pub(crate) enum Sort {
     Name,
     Recent,
 }
+/// Narrows the album list. The server decides the order inside it.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Filter {
+    Genre(String),
+    Years { from: u32, to: u32 },
+}
+impl Filter {
+    fn params(&self) -> Result<Vec<(&'static str, String)>, String> {
+        match self {
+            Filter::Genre(name) if !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control) =>
+                Ok(vec![("type", "byGenre".into()), ("genre", name.clone())]),
+            Filter::Years { from, to } if from <= to && *to <= 9999 =>
+                Ok(vec![("type", "byYear".into()), ("fromYear", from.to_string()), ("toYear", to.to_string())]),
+            _ => Err(INVALID.into()),
+        }
+    }
+}
 #[derive(Serialize)]
 pub(crate) struct Page {
     albums: Vec<Album>,
@@ -356,20 +384,24 @@ pub(crate) async fn navidrome_albums(
     sort: Sort,
     offset: usize,
     page_size: Option<usize>,
+    filter: Option<Filter>,
 ) -> Result<Page, String> {
     let size = page_size.unwrap_or(36);
     if !matches!(size, 18 | 36 | 72) { return Err(INVALID.into()); }
     if offset > 1_000_000 || query.len() > 256 || query.chars().any(char::is_control) {
         return Err(INVALID.into());
     }
+    if filter.is_some() && !query.trim().is_empty() { return Err(INVALID.into()); }
+    let mut params = match &filter {
+        Some(filter) => filter.params()?,
+        None => vec![("type", match sort { Sort::Name => "alphabeticalByName", Sort::Recent => "newest" }.into())],
+    };
     let c = current(&connection_id)?;
     let (root, key, total) = if query.trim().is_empty() {
-        if offset == 0 { if let Ok(mut cache) = c.catalog.try_lock() { *cache = None; } }
+        if offset == 0 && filter.is_none() { if let Ok(mut cache) = c.catalog.try_lock() { *cache = None; } }
         if !c.active() { return Err(CHANGED.into()); }
-        let (root, total) = api::request_counted(&c.client, &c.credentials, "getAlbumList2", &[
-            ("type", match sort { Sort::Name => "alphabeticalByName", Sort::Recent => "newest" }.into()),
-            ("size", size.to_string()), ("offset", offset.to_string()),
-        ]).await?;
+        params.extend([("size", size.to_string()), ("offset", offset.to_string())]);
+        let (root, total) = api::request_counted(&c.client, &c.credentials, "getAlbumList2", &params).await?;
         if !c.active() { return Err(CHANGED.into()); }
         (root, "albumList2", total)
     } else {
@@ -539,6 +571,20 @@ pub(crate) struct PlayerNavigation {
     connection_id: String, song_id: String, account_id: String,
     album_id: String, artist_id: Option<String>,
 }
+async fn song_file(c: &Connection, id: &str) -> Result<api::SongFile, String> {
+    if !api::id(id) { return Err(INVALID.into()); }
+    let root = c.request("getSong", &[("id", id.to_owned())]).await?;
+    let song = root.get("song").filter(|v| v["id"].as_str() == Some(id)).ok_or(PROTOCOL)?;
+    Ok(api::song_file(song))
+}
+/// Read only when the file information of one track is opened.
+#[tauri::command]
+pub(crate) async fn navidrome_song_file(connection_id: String, id: String) -> Result<api::SongFile, String> {
+    let c = current(&connection_id)?;
+    let value = song_file(&c, &id).await?;
+    current(&connection_id)?;
+    Ok(value)
+}
 async fn player_navigation(c:&Connection,song_id:&str)->Result<PlayerNavigation,String> {
     if !c.active() {return Err(CHANGED.into());}
     if !api::id(song_id) {return Err(INVALID.into());}
@@ -707,10 +753,10 @@ mod tests {
     #[tokio::test]
     async fn album_page_sizes_are_validated_before_any_connection_or_server_access() {
         for size in [None,Some(18),Some(36),Some(72)] {
-            assert_eq!(navidrome_albums("missing-page-fixture".into(),"".into(),Sort::Name,0,size).await.err().as_deref(),Some(CHANGED));
+            assert_eq!(navidrome_albums("missing-page-fixture".into(),"".into(),Sort::Name,0,size,None).await.err().as_deref(),Some(CHANGED));
         }
         for size in [0,1,19,60,73,500,usize::MAX] {
-            assert_eq!(navidrome_albums("missing-page-fixture".into(),"".into(),Sort::Name,0,Some(size)).await.err().as_deref(),Some(INVALID));
+            assert_eq!(navidrome_albums("missing-page-fixture".into(),"".into(),Sort::Name,0,Some(size),None).await.err().as_deref(),Some(INVALID));
         }
         let album = serde_json::json!({"id":"album","name":"Album"});
         assert!(album_rows(&serde_json::json!({"albumList2":{"album":vec![album;73]}}),"albumList2").is_err());
@@ -1020,13 +1066,56 @@ mod lifetime_tests {
         c.retire();
         assert_eq!(song_cover_id(&c,"song").await.err().as_deref(),Some(CHANGED));
     }
+    #[test]
+    fn album_filters_become_the_matching_server_lists_and_refuse_bad_values() {
+        let read = |value: serde_json::Value| serde_json::from_value::<Filter>(value).unwrap().params();
+        assert_eq!(read(serde_json::json!({"genre":"Samba & Choro"})).unwrap(), vec![("type", "byGenre".into()), ("genre", "Samba & Choro".into())]);
+        assert_eq!(read(serde_json::json!({"years":{"from":1990,"to":1999}})).unwrap(), vec![("type", "byYear".into()), ("fromYear", "1990".into()), ("toYear", "1999".into())]);
+        for wrong in [serde_json::json!({"genre":" "}), serde_json::json!({"genre":"a\nb"}), serde_json::json!({"years":{"from":2000,"to":1999}}), serde_json::json!({"years":{"from":1,"to":10000}})] {
+            assert_eq!(read(wrong).unwrap_err(), INVALID);
+        }
+    }
+    #[tokio::test]
+    async fn years_come_from_one_album_questions_and_a_failure_is_never_an_empty_list() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // 13 decades until 2027, 10 years of 1990, and one refused question.
+        let peer = std::thread::spawn(move || {
+            let mut asked = 0;
+            for _ in 0..23 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
+                    let mut byte = [0]; if stream.read(&mut byte).unwrap_or(0) != 1 { break; } request.push(byte[0]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let url = reqwest::Url::parse(&format!("http://fixture{}", request.split_whitespace().nth(1).unwrap())).unwrap();
+                let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+                assert_eq!((query["type"].as_str(), query["size"].as_str()), ("byYear", "1"));
+                let (from, to): (u32, u32) = (query["fromYear"].parse().unwrap(), query["toYear"].parse().unwrap());
+                let albums = if [1991, 1997, 2024].iter().any(|year| (from..=to).contains(year)) { serde_json::json!([{"id":"a","name":"A","artist":"B"}]) } else { serde_json::json!([]) };
+                let body = serde_json::json!({"subsonic-response":{"status":"ok","albumList2":{"album":albums}}}).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                asked += 1;
+            }
+            asked
+        });
+        let c = Connection::open(credentials("years-http", format!("http://{address}/"))).unwrap();
+        assert_eq!(discovery::years_until(&c, None, 2027).await.unwrap(), vec![2020, 1990]);
+        assert_eq!(discovery::years_until(&c, Some(1990), 2027).await.unwrap(), vec![1997, 1991]);
+        for wrong in [1995, 1890, 2030] { assert_eq!(discovery::years_until(&c, Some(wrong), 2027).await.unwrap_err(), INVALID); }
+        assert_eq!(peer.join().unwrap(), 23);
+        assert_eq!(discovery::years_until(&c, None, 2027).await.unwrap_err(), OFFLINE);
+    }
     #[tokio::test]
     async fn playback_cover_resolves_exact_evicted_song_and_preserves_missing_or_malformed_results() {
         use std::io::{Read,Write};
         let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address=listener.local_addr().unwrap();
         let peer=std::thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..6 {
                 let (mut stream,_)=listener.accept().unwrap();
                 stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
                 let mut request=Vec::new();
@@ -1039,7 +1128,7 @@ mod lifetime_tests {
                 assert!(url.path().ends_with("/getSong.view"));
                 let song=url.query_pairs().find(|(key,_)|key=="id").unwrap().1.into_owned();
                 let item=match song.as_str() {
-                    "present"=>serde_json::json!({"id":"present","coverArt":"song-art"}),
+                    "present"=>serde_json::json!({"id":"present","coverArt":"song-art","suffix":"flac","contentType":"audio/flac","samplingRate":96000,"bitDepth":24,"channelCount":2,"bitRate":3000,"size":1048576,"duration":60,"path":"/private/track.flac"}),
                     "absent"=>serde_json::json!({"id":"absent"}),
                     "wrong"=>serde_json::json!({"id":"another-song","coverArt":"wrong-art"}),
                     _=>panic!("unexpected fixture song"),
@@ -1052,6 +1141,12 @@ mod lifetime_tests {
         assert_eq!(song_cover_id(&c,"present").await.unwrap().as_deref(),Some("song-art"));
         assert!(song_cover_id(&c,"absent").await.unwrap().is_none());
         assert_eq!(song_cover_id(&c,"wrong").await.err().as_deref(),Some(PROTOCOL));
+        let file=song_file(&c,"present").await.unwrap();
+        assert_eq!(serde_json::to_value(&file).unwrap(),serde_json::json!({"container":"FLAC","content_type":"audio/flac","sample_rate":96000,
+            "bit_depth":24,"channels":2,"bitrate_kbps":3000,"size":1048576,"duration":60.0}));
+        assert_eq!(song_file(&c,"absent").await.unwrap(),api::SongFile::default());
+        assert_eq!(song_file(&c,"wrong").await.err().as_deref(),Some(PROTOCOL));
+        assert_eq!(song_file(&c,"bad\0id").await.err().as_deref(),Some(INVALID));
         c.retire();peer.join().unwrap();
     }
     #[tokio::test]
@@ -1135,6 +1230,12 @@ pub(crate) async fn navidrome_configuration(app: AppHandle) -> Result<bool,Strin
 pub(crate) async fn navidrome_search(connection_id:String,query:String)->Result<discovery::SearchResults,String>{discovery::search(connection_id,query).await}
 #[tauri::command]
 pub(crate) async fn navidrome_artist(connection_id:String,id:String)->Result<discovery::ArtistDetail,String>{discovery::artist_detail(connection_id,id).await}
+#[tauri::command]
+pub(crate) async fn navidrome_artists(connection_id:String)->Result<Vec<discovery::Artist>,String>{discovery::artists(connection_id).await}
+#[tauri::command]
+pub(crate) async fn navidrome_genres(connection_id:String)->Result<Vec<discovery::Genre>,String>{discovery::genres(connection_id).await}
+#[tauri::command]
+pub(crate) async fn navidrome_years(connection_id:String,decade:Option<u32>)->Result<Vec<u32>,String>{discovery::years(connection_id,decade).await}
 #[tauri::command]
 pub(crate) async fn navidrome_explore(connection_id:String)->Result<discovery::Explore,String>{discovery::explore(connection_id).await}
 

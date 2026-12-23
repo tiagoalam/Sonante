@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.0 — stable release
+
+Sonante 0.9.0 adds a "My headphones" tab to the Equalizer, Jellyfin as a source, a bit-perfect badge in Direct shown only under measured conditions, the same screens for every source, a local filter by format and sample rate, and M3U playlist import and export. See the [release notes](docs/releases/0.9.0/README.md).
+
 ## 0.8.9 — stable release
 
 Sonante 0.8.9 resumes the music after an audio mode, DAC or equalizer change, lets you edit a queue that has unavailable items, keeps local favorites and playlists available after a file is edited, and makes the Remote more reliable with large libraries. See the [release notes](docs/releases/0.8.9/README.md).

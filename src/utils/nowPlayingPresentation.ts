@@ -3,7 +3,7 @@ import type { CurrentMedia, TrackMetadata, PlaybackStatus } from "../types/audio
 
 export const queueItemIsCurrent = (item: TrackMetadata, index: number, current: CurrentMedia | null): boolean => {
   if (!current || current.queue_index !== index) return false;
-  if (current.kind === "navidrome") return item.media_locator?.kind === "navidrome" && current.connection_id === item.media_locator.connection_id && current.song_id === item.media_locator.song_id;
+  if (current.kind === "navidrome" || current.kind === "jellyfin") return item.media_locator?.kind === current.kind && current.connection_id === item.media_locator.connection_id && current.song_id === item.media_locator.song_id;
   if (current.kind === "radio") return item.media_locator?.kind === "radio" && current.station_id === item.media_locator.station_id;
   if (current.kind === "upnp") return item.media_locator?.kind === "upnp" && current.session_id === item.media_locator.session_id;
   if (current.kind === "plex") return item.media_locator?.kind === "plex" &&
@@ -11,10 +11,10 @@ export const queueItemIsCurrent = (item: TrackMetadata, index: number, current: 
   return (item.media_locator?.kind === "local" ? item.media_locator.uri : item.uri) === current.uri;
 };
 
-// Decorate only the exact current Local/Navidrome row; other identities and queue data stay intact.
+// Decorate only the exact current Local/Subsonic/Jellyfin row; other identities and queue data stay intact.
 export function queueItemArtwork(item: TrackMetadata, index: number, status?: PlaybackStatus): TrackMetadata {
   const { playback_index, unavailable } = item as Partial<QueuePreviewTrack>;
-  return !unavailable && (status?.current_media?.kind === "local" || status?.current_media?.kind === "navidrome") && item.media_locator?.kind !== "plex"
+  return !unavailable && (status?.current_media?.kind === "local" || status?.current_media?.kind === "navidrome" || status?.current_media?.kind === "jellyfin") && item.media_locator?.kind !== "plex"
     && !item.thumb && !item.plex_image && status.thumb && queueItemIsCurrent(item, playback_index ?? index, status.current_media)
     ? { ...item, thumb: status.thumb } : item;
 }
@@ -118,8 +118,8 @@ export const nowPlayingWindowBounds = (area: WorkArea, scaleFactor: number) => {
     minWidth: Math.min(640, innerWidth), minHeight: Math.min(480, innerHeight) };
 };
 
-const trackIdentity = (item: TrackMetadata) => item.media_locator?.kind === "navidrome"
-  ? JSON.stringify(["navidrome", item.media_locator.connection_id, item.media_locator.song_id]) : item.media_locator?.kind === "radio"
+const trackIdentity = (item: TrackMetadata) => item.media_locator?.kind === "navidrome" || item.media_locator?.kind === "jellyfin"
+  ? JSON.stringify([item.media_locator.kind, item.media_locator.connection_id, item.media_locator.song_id]) : item.media_locator?.kind === "radio"
   ? JSON.stringify(["radio", item.media_locator.station_id]) : item.media_locator?.kind === "upnp"
   ? JSON.stringify(["upnp", item.media_locator.session_id]) : item.media_locator?.kind === "plex"
   ? JSON.stringify(["plex", item.media_locator.server_id, item.media_locator.part_key])

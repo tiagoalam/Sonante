@@ -2033,6 +2033,11 @@ pub(crate) fn validate_queue_capture(
                         return Err("LIBRARY_RECOVERY_QUEUE_INVALID".into());
                     }
                 },
+                crate::audio::MediaLocator::Jellyfin { .. } => {
+                    if !track.uri.is_empty() || crate::jellyfin::storage_locator(&locator).as_ref() != Some(&locator) {
+                        return Err("LIBRARY_RECOVERY_QUEUE_INVALID".into());
+                    }
+                },
                 crate::audio::MediaLocator::Local { uri } => {
                     if !crate::local_media::is_safe_relative_mpd_uri(uri) {
                         return Err(INCOMPLETE.into());

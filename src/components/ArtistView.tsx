@@ -10,6 +10,10 @@ import { ArrowLeft, Play, Pause, Disc3, ChevronDown, ChevronUp, User, ListPlus }
 import { useTranslation } from "react-i18next";
 import { PlexAlbum, PlexTrack, SelectedArtist } from "../types/plex";
 import { PlaybackStatus } from "../types/audio";
+import { playPlexAlbum } from "../utils/plexAlbumPlayback";
+import { AlbumCatalogRow } from "./AlbumCatalogRow";
+import { SourceAlbumCard } from "./source/SourceBrowser";
+import { SourceArtistAlbums, type SourceAlbumLayout, type SourceArtistLibrary } from "./source/SourceArtistAlbums";
 import { plexService } from "../services/plex";
 import { audioService } from "../services/audio";
 import { PlexImage } from "./PlexImage";
@@ -26,6 +30,8 @@ interface Props {
   requestIdentity?: object;
   active?: boolean;
   appliance?: boolean;
+  /** The view and the card of the Plex library, with the favorites. */
+  library?: SourceArtistLibrary<PlexAlbum>;
   loadContent?: (artist: SelectedArtist) => Promise<{ albums: PlexAlbum[]; topTracks: PlexTrack[] }>;
 }
 
@@ -40,6 +46,7 @@ export const ArtistView: React.FC<Props> = ({
   active = true,
   appliance = false,
   loadContent,
+  library,
 }) => {
   const { t } = useTranslation();
   const [loadedAlbums, setAlbums] = useState<PlexAlbum[]>([]);
@@ -60,6 +67,10 @@ export const ArtistView: React.FC<Props> = ({
   const albums = current ? loadedAlbums : [], topTracks = current ? loadedTracks : [];
   const selection = useTrackSelection(queueContext, topTracks.slice(0, visibleTracksCount).map(track => plexQueueTrack(track)), active && current && isPlaybackAvailable, false);
   const viewport = useRef<HTMLElement>(null), scroll = useRef(0), returnAlbum = useRef<HTMLButtonElement | null>(null);
+  // The button that opened an album, focused again on return.
+  const opener = useRef<HTMLButtonElement | null>(null);
+  const [container, setContainer] = useState<HTMLElement | null>(null);
+  useLayoutEffect(() => { setContainer(viewport.current); }, []);
   const lastContext = useRef({ key, identity: requestIdentity });
   useLayoutEffect(() => {
     if (lastContext.current.key !== key || lastContext.current.identity !== requestIdentity) { scroll.current = 0; returnAlbum.current = null; lastContext.current = { key, identity: requestIdentity }; }
@@ -128,6 +139,23 @@ export const ArtistView: React.FC<Props> = ({
     }));
 
     await request.run(intent => audioService.playTracks(metaTracks, index, intent, true));
+  };
+
+  const albumCard = (album: PlexAlbum, layout: SourceAlbumLayout) => {
+    const onOpen = () => { if (!active || !current) return; returnAlbum.current = opener.current; onSelectAlbum(album); };
+    const onPlay = () => { if (active && current && isPlaybackAvailable) void request.run(intent => playPlexAlbum(album, plexService.getAlbumTracks,
+      async (tracks, index, own) => { await audioService.playTracks(tracks, index, own); }, () => true, intent)); };
+    const queued = { track: { title: album.title, artist: album.artist, album: album.title }, scope: "album" as const,
+      load: async () => (await plexService.getAlbumTracks(album.rating_key)).map(track => plexQueueTrack(track, album)) };
+    const image = album.thumb ? <PlexImage image={album.thumb} cacheScope={requestIdentity} alt={album.title} className="w-full h-full object-cover" loading="lazy" />
+      : <div className="w-full h-full flex items-center justify-center text-[color:var(--theme-fg-faint,#444444)]"><Disc3 size={layout === "grid" ? 40 : 24} /></div>;
+    return <div data-artist-album={album.rating_key} className="h-full min-w-0" onClickCapture={event => { opener.current = (event.target as HTMLElement).closest("button") ?? event.currentTarget.querySelector("button.album-card-caption"); }}>
+      {library ? library.renderAlbum(album, { onOpen, onPlay }, layout)
+        : layout === "grid" ? <SourceAlbumCard title={album.title} artist={album.artist} artwork={image} detail={album.year} playable={isPlaybackAvailable}
+          queueAction={queueActions.trigger(queued)} onContextMenu={event => queueActions.open(event, queued)} onOpen={onOpen} onPlay={onPlay} />
+        : <AlbumCatalogRow title={album.title} artist={album.artist} year={album.year ? String(album.year) : undefined} genres={album.genres} detailed={layout === "details"}
+          artwork={layout === "list" ? image : undefined} readable playable={isPlaybackAvailable} queueAction={queueActions.trigger(queued)} onOpen={onOpen} onPlay={onPlay} />}
+    </div>;
   };
 
   const toPlaylistItem = (track: PlexTrack): NewPlaylistItem => ({
@@ -306,45 +334,9 @@ export const ArtistView: React.FC<Props> = ({
 
           {/* Discografia com Cards Clicáveis e Links Reativos */}
           <div data-appliance-artist-discography>
-            <h3 className="text-lg font-bold text-[color:var(--theme-fg-primary,#ffffff)] tracking-tight mb-4">
-              {t("artistView.discography")}
-            </h3>
-            <div className="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-6">
-              {albums.map((alb) => (
-                <button type="button" data-artist-album={alb.rating_key} data-appliance-album-card
-                  key={alb.rating_key}
-                  disabled={!active || !current}
-                  onContextMenu={event => queueActions.open(event, { track: { title: alb.title, artist: alb.artist, album: alb.title }, scope: "album", load: async () => (await plexService.getAlbumTracks(alb.rating_key)).map(track => plexQueueTrack(track, alb)) })}
-                  onClick={event => { if (!active || !current) return; returnAlbum.current = event.currentTarget; onSelectAlbum(alb); }}
-                  className="group flex flex-col cursor-pointer text-left rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]"
-                >
-                  <div className="relative aspect-square w-full rounded-lg bg-[var(--theme-surface-raised,#202020)] overflow-hidden mb-2.5 shadow-md border border-[color:var(--theme-border-soft,#262626)] group-hover:border-[color:var(--theme-border-accent,#E5A00D)]/50 transition-all">
-                    {alb.thumb ? (
-                      <PlexImage
-                        image={alb.thumb}
-                        cacheScope={requestIdentity}
-                        alt={alb.title}
-                        className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
-                        loading="lazy"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center text-[color:var(--theme-fg-faint,#444444)]">
-                        <Disc3 size={40} />
-                      </div>
-                    )}
-                  </div>
-                  <span
-                    className="text-sm font-semibold text-[color:var(--theme-fg-primary,#ffffff)] truncate group-hover:text-[color:var(--theme-fg-accent,#E5A00D)] transition-colors"
-                    title={alb.title}
-                  >
-                    {alb.title}
-                  </span>
-                  {alb.year && (
-                    <span className="text-[11px] text-[color:var(--theme-fg-muted,#666666)] mt-0.5">{alb.year}</span>
-                  )}
-                </button>
-              ))}
-            </div>
+            <SourceArtistAlbums source="plex" sourceLabel={t("sources.names.plex")} items={albums} getItemKey={album => album.rating_key} library={library}
+              scrollContainer={container} resetKey={key} appliance={appliance} renderItem={albumCard}
+              title={<h3 className="text-lg font-bold text-[color:var(--theme-fg-primary,#ffffff)] tracking-tight">{t("artistView.discography")}</h3>} />
           </div>
         </div>
       )}

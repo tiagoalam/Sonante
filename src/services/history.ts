@@ -10,7 +10,7 @@ export const historyService = {
   subscribe: (changed: () => void) => listen<void>("listening-history-changed", changed),
   list: () => invoke<HistoryFile>("listening_history"),
   configure: (enabled?: boolean, clear = false) => invoke<HistoryFile>("listening_history", { enabled, clear }),
-  activity: (start: number, end: number, source?: "local" | "plex" | "navidrome") => invoke<ActivitySummary>("listening_activity", { start, end, source }),
+  activity: (start: number, end: number, source?: "local" | "plex" | "navidrome" | "jellyfin") => invoke<ActivitySummary>("listening_activity", { start, end, source }),
   recentEvents: (limit = 1000) => invoke<HistoryEntry[]>("listening_event_recent", { limit }),
   plexNavigation: (id: string) => invoke<PlayerPlexNavigation["navigation"]>("history_plex_navigation", { id }),
 };

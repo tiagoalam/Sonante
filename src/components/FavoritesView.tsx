@@ -1,4 +1,4 @@
-import type { AppConfig } from "../types/config";
+import type { AppConfig, MusicSource } from "../types/config";
 import { sourceEnabled, MUSIC_SOURCES } from "../utils/musicSources";
 import { useTrackSelection } from "./TrackSelection";
 import { useQueueInsertion } from "./QueueInsertionMenu";
@@ -22,7 +22,8 @@ import { useTranslation } from "react-i18next";
 import { FavoriteAlbum } from "../types/favorite";
 import type { PlaybackIntent } from "../utils/playbackIntent";
 import { guardFavoritePlayback, isFavoriteFilesMissing } from "../utils/favoriteAvailability";
-import { navidromeService } from "../services/navidrome";
+import { remoteLibraries, type RemoteKind } from "../services/navidrome";
+import { logRemoteError, RemoteSource } from "./source/RemoteSource";
 import { NavidromeView } from "./deferredViews";
 import { favoritesService } from "../services/favorites";
 import { audioService } from "../services/audio";
@@ -49,10 +50,14 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
   sqliteBacked = false, localAlbums = [], sqliteArtworkReady = false }) => {
   const { t } = useTranslation();
   const [favorites, setFavorites] = useState<FavoriteAlbum[]>([]);
-  const [activeTab, setActiveTab] = useState<"local" | "plex" | "navidrome">(() => MUSIC_SOURCES.find(source => sourceEnabled(config, source)) ?? "local");
+  const [activeTab, setActiveTab] = useState<MusicSource>(() => MUSIC_SOURCES.find(source => sourceEnabled(config, source)) ?? "local");
   const [search, setSearch] = useState("");
-  const [navidromeConfigured, setNavidromeConfigured] = useState(false);
-  const [navidromeCount, setNavidromeCount] = useState<number | null>(null);
+  // Subsonic and Jellyfin keep their favorites per account and draw their own list.
+  const [remoteConfigured, setRemoteConfigured] = useState<Partial<Record<RemoteKind, boolean>>>({});
+  const [remoteCount, setRemoteCount] = useState<Partial<Record<RemoteKind, number>>>({});
+  const remoteTab: RemoteKind | null = activeTab === "navidrome" || activeTab === "jellyfin" ? activeTab : null;
+  const shownSources = MUSIC_SOURCES.filter(source => sourceEnabled(config, source) && (source !== "navidrome" && source !== "jellyfin" || remoteConfigured[source]));
+  const remoteLabel = (kind: RemoteKind) => remoteConfigured[kind] ? { [kind]: `${t(`sources.names.${kind}`)}${remoteCount[kind] === undefined ? "" : ` (${remoteCount[kind]})`}` } : {};
   const [loading, setLoading] = useState(true);
 
   const [selectedAlbum, setSelectedAlbum] = useState<FavoriteAlbum | null>(null);
@@ -100,10 +105,11 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
   };
 
   useEffect(() => {
-    let live=true;alive.current=true;setLoading(true);setNavidromeConfigured(false);setNavidromeCount(null);
+    let live=true;alive.current=true;setLoading(true);setRemoteConfigured({});setRemoteCount({});
     void loadFavorites(() => live);
-    if (sourceEnabled(config, "navidrome")) void navidromeService.status().then(status => { if (live) setNavidromeConfigured(!!status.connection_id); })
-      .catch(error => { if (live) logError("navidrome.catalog", error); });
+    for (const kind of ["navidrome", "jellyfin"] as const) if (sourceEnabled(config, kind)) void remoteLibraries[kind].status()
+      .then(status => { if (live) setRemoteConfigured(previous => ({ ...previous, [kind]: !!status.connection_id })); })
+      .catch(error => { if (live) logRemoteError(kind, "catalog", error); });
     return()=>{live=false;alive.current=false;albumGeneration.current++;};
   }, [config.sources]);
 
@@ -246,12 +252,12 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
             <p className="text-xs text-[color:var(--theme-fg-muted,#888888)] mt-0.5">
               {selectedAlbum
                 ? selectedAlbum.artist
-                : activeTab === "navidrome" && navidromeCount === null ? t("navidrome.subtitle") : t("favorites.count", { count: activeTab === "navidrome" ? navidromeCount : filtered.length })}
+                : remoteTab && remoteCount[remoteTab] === undefined ? t(`${remoteTab}.subtitle`) : t("favorites.count", { count: remoteTab ? remoteCount[remoteTab] : filtered.length })}
             </p>
           </div>
         </div>
 
-        {!selectedAlbum && activeTab !== "navidrome" && (
+        {!selectedAlbum && !remoteTab && (
           <div className="flex items-center space-x-4">
             <div className="relative flex items-center w-64">
               <Search size={14} className="absolute left-3 text-[color:var(--theme-fg-muted,#666666)]" />
@@ -267,15 +273,15 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
         )}
       </div>
 
-      {!selectedAlbum && MUSIC_SOURCES.some(source => sourceEnabled(config, source) && (source !== "navidrome" || navidromeConfigured)) && <LibrarySourceTabs source={activeTab} idPrefix="favorites-source"
-        label={t("favorites.sourceTabs")} sources={MUSIC_SOURCES.filter(source => sourceEnabled(config, source) && (source !== "navidrome" || navidromeConfigured))}
-        labels={{ ...(navidromeConfigured ? { navidrome: `${t("navidrome.title")}${navidromeCount === null ? "" : ` (${navidromeCount})`}` } : {}), local: `${t("favorites.tabLocal")}${loading ? "" : ` (${favorites.filter(item => item.source === "local" && item.id).length})`}`, plex: `${t("favorites.tabPlex")}${loading ? "" : ` (${favorites.filter(item => item.source === "plex" && item.id).length})`}` }}
+      {!selectedAlbum && shownSources.length > 0 && <LibrarySourceTabs source={activeTab} idPrefix="favorites-source"
+        label={t("favorites.sourceTabs")} sources={shownSources}
+        labels={{ ...remoteLabel("navidrome"), ...remoteLabel("jellyfin"), local: `${t("favorites.tabLocal")}${loading ? "" : ` (${favorites.filter(item => item.source === "local" && item.id).length})`}`, plex: `${t("favorites.tabPlex")}${loading ? "" : ` (${favorites.filter(item => item.source === "plex" && item.id).length})`}` }}
         onChange={source => { setActiveTab(source); closeAlbum(); }} />}
 
       <div id={!selectedAlbum ? "favorites-source-panel" : undefined} role={!selectedAlbum ? "tabpanel" : undefined}
         aria-labelledby={!selectedAlbum ? `favorites-source-${activeTab}` : undefined}
-        className={activeTab === "navidrome" ? "min-h-0 flex-1 flex flex-col overflow-hidden" : "flex-1 overflow-y-auto p-8"}>
-        {activeTab === "navidrome" && navidromeConfigured ? <NavidromeView available={isPlaybackAvailable} favoritesOnly embedded onFavoritesChange={setNavidromeCount} /> : selectedAlbum ? (
+        className={remoteTab ? "min-h-0 flex-1 flex flex-col overflow-hidden" : "flex-1 overflow-y-auto p-8"}>
+        {remoteTab && remoteConfigured[remoteTab] ? <RemoteSource key={remoteTab} kind={remoteTab}><NavidromeView available={isPlaybackAvailable} favoritesOnly embedded onFavoritesChange={count => setRemoteCount(previous => ({ ...previous, [remoteTab]: count }))} /></RemoteSource> : selectedAlbum ? (
           <div className="space-y-8 animate-in fade-in duration-100">
             <div className="flex items-end space-x-6">
               <div className="relative w-52 h-52 rounded-xl bg-[var(--theme-surface-raised,#202020)] border border-[color:var(--theme-border-soft,#2B2B2B)] overflow-hidden shrink-0 shadow-2xl flex items-center justify-center">

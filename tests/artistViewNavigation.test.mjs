@@ -23,9 +23,11 @@ const hooks={
  useEffect(fn,deps){effect(fn,deps,false);},useLayoutEffect(fn,deps){effect(fn,deps,true);}
 };
 function effect(fn,deps,layout){const index=host.cursor++,h=host,slot=h.slots[index]??={};if(!equal(slot.deps,deps)){(layout?h.layouts:h.effects).push(()=>{slot.cleanup?.();slot.deps=deps;slot.cleanup=fn();});}}
+const Card=({title,artwork,onOpen})=>React.createElement('button',{'data-library-card':title,onClick:onOpen},title,artwork),Row=Card,Albums=({items,renderItem,title})=>React.createElement('section',null,title,items.map(item=>React.createElement(React.Fragment,{key:item.rating_key},renderItem(item,'grid'))));
 const deps={...passiveQueueInsertion,'../utils/plexTrackMetadata':plexMetadata,react:{__esModule:true,...React,...hooks,default:React},'react/jsx-runtime':await import('react/jsx-runtime'),'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'lucide-react':icons,
   '../utils/usePlaybackAttempt':{usePlaybackAttempt:()=>({failure:null,run:action=>action({current:()=>true})})},'./PlaybackRequestNotice':{PlaybackRequestNotice:()=>null},
  '../utils/frontendDiagnostics':{logError(){}},'../services/plex':{plexService:service},'../services/audio':{audioService:{playTracks:async(...args)=>{plays++;playPayloads.push(args)},togglePlay:async()=>plays++}},
+ '../utils/plexAlbumPlayback':{playPlexAlbum:async(album,load,play,current,intent)=>{if(current())await play(await load(album.rating_key),0,intent);}},'./AlbumCatalogRow':{AlbumCatalogRow:Row},'./source/SourceBrowser':{SourceAlbumCard:Card},'./source/SourceArtistAlbums':{SourceArtistAlbums:Albums},
  './PlexImage':{PlexImage:()=>React.createElement('div',{'data-synthetic-image':true})},'./PlaylistPickerModal':{PlaylistPickerModal:()=>null}};
 const compile=source=>ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2020}}).outputText;
 const exports={};new Function('require','exports',compile(readFileSync(new URL('../src/components/ArtistView.tsx',import.meta.url),'utf8')))(name=>deps[name],exports);
@@ -36,6 +38,7 @@ class Harness{
  unmount(){this.slots.forEach(slot=>slot.cleanup?.());}
 }
 const nodes=(tree,predicate)=>Array.isArray(tree)?tree.flatMap(n=>nodes(n,predicate)):!tree||typeof tree!=='object'?[]:[...(predicate(tree)?[tree]:[]),...nodes(tree.props?.children,predicate)];
+const section=tree=>nodes(tree,n=>n.type===Albums)[0],albumNode=(tree,layout='grid')=>section(tree).props.renderItem(section(tree).props.items[0],layout);
 const props=()=>({artist:{rating_key:'88',name:'Synthetic artist',server_id:'server-a',library_id:'2'},requestIdentity:{},active:true,onBack(){},onSelectAlbum(){},status:{state:'pause',current_media:null},isPlaybackAvailable:true});
 
 test('shared ArtistView discards stale artist/account replies, resets old metadata before effects, and suppresses post-unmount writes',async()=>{
@@ -47,7 +50,7 @@ test('shared ArtistView discards stale artist/account replies, resets old metada
 test('ArtistView keeps browser features and preserves artist → album → artist scroll/focus without playback or refetch',async()=>{
  calls.length=0;plays=0;const h=new Harness(),opened=[];let p={...props(),onSelectAlbum:a=>opened.push(a)};let tree=h.render(p);await flush();tree=h.render(p);assert.deepEqual(calls,[['albums','88'],['tracks','88']]);
  const focus=[],target={focus:options=>focus.push(options)};const main={scrollTop:0};const viewport=h.slots.find(slot=>slot.current===null);viewport.current=main;
- tree.props.onScroll({currentTarget:{scrollTop:440}});nodes(tree,n=>n.props?.['data-artist-album'])[0].props.onClick({currentTarget:target});assert.equal(opened[0].library_id,'2');assert.equal(plays,0);
+ tree.props.onScroll({currentTarget:{scrollTop:440}});const wrapped=albumNode(tree);wrapped.props.onClickCapture({target:{closest:()=>target},currentTarget:{querySelector(){assert.fail('the button itself was used');}}});nodes(wrapped,n=>n.type===Card)[0].props.onOpen();assert.equal(opened[0].library_id,'2');assert.equal(plays,0);
  p={...p,active:false};h.render(p);main.scrollTop=0;p={...p,active:true};tree=h.render(p);assert.equal(main.scrollTop,440);assert.deepEqual(focus,[{preventScroll:true}]);assert.equal(calls.length,2);
  let stopped=false;tree.props.onKeyDown({target:{closest:()=>target},stopPropagation(){stopped=true;}});assert.ok(stopped);
  assert.match(renderToStaticMarkup(tree),/Popular Tracks|Discography/);nodes(tree,n=>n.type==='button'&&renderToStaticMarkup(n).includes('Show more'))[0].props.onClick();tree=h.render(p);assert.match(renderToStaticMarkup(tree),/Synthetic track 9/);assert.equal(plays,0);h.unmount();
@@ -65,7 +68,7 @@ test('App uses the same ArtistView for Discover and retains it across album navi
  const app=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8'),source=ts.createSourceFile('App.tsx',app,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);let element;
  const visit=node=>{if(ts.isJsxElement(node)&&node.openingElement.tagName.getText(source)==='div'&&node.openingElement.attributes.properties.some(p=>p.name?.getText(source)==='data-plex-discover'))element??=node;ts.forEachChild(node,visit);};visit(source);assert.ok(element);
  const code=compile(`export function Scene(){return (${element.getText(source)});}`);
- const context={discoverIdentity:{},discoverScope:{serverId:'server-a'},discoverAlbum:null,discoverArtist:null,discoverPages:[],playerTarget:null,showCollectionWizard:false,discoverSelectionId:'all',libraries:[],loadingLibraries:false,plexLibrariesError:false,playbackStatus:{},isPlaybackAvailable:true,applianceExploreNavigation:undefined,interfaceMode:'desktop'};
+ const context={plexArtistLibrary:{},discoverIdentity:{},discoverScope:{serverId:'server-a'},discoverAlbum:null,discoverArtist:null,discoverPages:[],playerTarget:null,showCollectionWizard:false,discoverSelectionId:'all',libraries:[],loadingLibraries:false,plexLibrariesError:false,playbackStatus:{},isPlaybackAvailable:true,applianceExploreNavigation:undefined,interfaceMode:'desktop'};
  const update=pages=>{context.discoverPages=pages;const top=pages.at(-1);context.discoverAlbum=top?.album?top:null;context.discoverArtist=top?.artist?top:null;};
  const setArtist=value=>update(discoverPush(context.discoverPages,value)),setAlbum=value=>update(value?discoverPush(context.discoverPages,value):context.discoverPages.slice(0,-1));const plexDiscover={isScope:value=>value===context.discoverScope};const ArtistView=()=>null,PlexDiscoverView=()=>null,AlbumView=()=>null;
  const build=()=>{const out={};const bindings={...context,plexDiscover,ArtistView,PlexDiscoverView,AlbumView,setDiscoverArtist:setArtist,setDiscoverAlbum:setAlbum,closeDiscoverArtist:()=>update(context.discoverPages.slice(0,-1)),loadDiscoverArtist:()=>assert.fail('render is not a fetch'),refreshPlexFavorites(){},setPlexDiscoveryAttempt(){},setDiscoverSelection(){},setPlexArea(){}};new Function('require','exports',...Object.keys(bindings),code)(name=>deps[name],out,...Object.values(bindings));return out.Scene();};
@@ -99,4 +102,21 @@ test('ArtistView carries duration in seconds into the real playback payload',asy
  playPayloads.length=0;const h=new Harness(),p=props();h.render(p);await flush();const tree=h.render(p);
  const row=nodes(tree,n=>n.type==='div'&&n.props.onClick&&n.props['aria-disabled']!==undefined&&nodes(n,x=>x.props.children==='Synthetic track 0').length)[0];assert(row);await row.props.onClick();
  assert.equal(playPayloads[0][0][0].duration,1);assert.equal(playPayloads[0][0][0].media_locator.part_key,'/library/parts/1/file');h.unmount();
+});
+
+test('ArtistView hands its albums to the shared views with the library card, and opens or plays only while the screen is current',async()=>{
+ const h=new Harness(),opened=[],made=[];const library={renderAlbum:(item,actions,layout)=>{made.push([item.rating_key,actions,layout]);return React.createElement('i',{'data-from-library':true});}};
+ let p={...props(),appliance:true,onSelectAlbum:a=>opened.push(a),library};h.render(p);await flush();let tree=h.render(p);
+ const shown=section(tree).props;assert.equal(shown.source,'plex');assert.equal(shown.library,library);assert.equal(shown.appliance,true);assert.equal(shown.items.length,1);
+ for(const layout of['grid','list','details']){const node=albumNode(tree,layout);assert.equal(node.props['data-artist-album'],'12');assert.equal(nodes(node,n=>n.props?.['data-from-library']).length,1);}
+ assert.deepEqual(made.map(m=>[m[0],m[2]]),[['12','grid'],['12','list'],['12','details']]);
+ made[0][1].onOpen();assert.equal(opened[0].rating_key,'12');made.length=0;tree=h.render({...p,active:false});albumNode(tree);made[0][1].onOpen();assert.equal(opened.length,1);h.unmount();
+ const app=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');assert.equal(app.match(/library=\{plexArtistLibrary\}/g).length,3);assert.match(app,/const plexArtistLibrary[\s\S]{0,260}<PlexAlbumCard album=\{album\} layout=\{layout\}/);
+});
+test('without the library ArtistView still offers card, list and details, plays on request and shows no favorite',async()=>{
+ const h=new Harness();service.getAlbumTracks=async key=>[{rating_key:key}];const p=props();h.render(p);await flush();const tree=h.render(p);
+ const [grid,list,details]=['grid','list','details'].map(layout=>nodes(albumNode(tree,layout),n=>n.type===Card)[0].props);
+ assert.equal(list.detailed,false);assert.ok(list.artwork);assert.equal(details.detailed,true);assert.equal(details.artwork,undefined);for(const item of[grid,list,details])assert.equal(item.onFavorite,undefined);
+ plays=0;grid.onPlay();await flush();assert.equal(plays,1);h.unmount();
+ const off=new Harness(),q={...props(),isPlaybackAvailable:false};off.render(q);await flush();nodes(albumNode(off.render(q)),n=>n.type===Card)[0].props.onPlay();await flush();assert.equal(plays,1);off.unmount();
 });

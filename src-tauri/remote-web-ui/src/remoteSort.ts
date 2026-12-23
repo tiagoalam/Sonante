@@ -4,10 +4,13 @@ import {
 } from "../../../src/utils/albumSortOptions.ts";
 import type { NavidromeSort } from "../../../src/types/navidrome.ts";
 
-export type RemoteAlbumSort = LocalAlbumSortMode | PlexAlbumSortMode | NavidromeSort;
+/** The shared type also names the orders of Jellyfin, which the Remote does not browse. */
+type SubsonicSort = Extract<NavidromeSort, "recent" | "name">;
+
+export type RemoteAlbumSort = LocalAlbumSortMode | PlexAlbumSortMode | SubsonicSort;
 
 /** The desktop's Subsonic choices; the server pages both (`getAlbumList2`). */
-const SUBSONIC_ALBUM_SORT_MODES: readonly NavidromeSort[] = ["recent", "name"];
+const SUBSONIC_ALBUM_SORT_MODES: readonly SubsonicSort[] = ["recent", "name"];
 
 /** The modes offered for a source: the main app's own lists, nothing Remote-specific. */
 export function albumSortModesFor(sourceId: string | null | undefined): readonly RemoteAlbumSort[] {

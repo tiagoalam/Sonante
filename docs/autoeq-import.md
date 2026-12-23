@@ -33,9 +33,16 @@ AutoEq's MIT license was intended for code, not measurement data
 ([AutoEq issue #790](https://github.com/jaakkopasanen/AutoEq/issues/790)).
 Those statements do not establish the rights/provenance of every upstream
 measurement or preset row for Sonante's remote cache and presentation. Until a
-source-specific basis is confirmed, Sonante does not search, download, cache,
-or redistribute online profiles. The user-provided local-file importer above
+source-specific basis is confirmed, Sonante does not redistribute measurements
+or ready-made online profiles. The user-provided local-file importer above
 remains available.
+
+Since 0.9.0, "Meus fones" embeds only an index of headphone names and file
+paths. When the user picks a headphone, and after an explicit consent, that
+user's computer downloads the chosen curves from the AutoEq repository at a
+fixed commit and keeps them in a local cache. No curve is part of Sonante or
+of its test fixtures. See
+[PLANNING-MEUS-FONES-0.9.0.md](PLANNING-MEUS-FONES-0.9.0.md).
 
 The current Sonante preset editor has ten filter slots. Inputs with one through
 ten numbered filters are preserved in order; unused editor slots are added as

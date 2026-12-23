@@ -1,3 +1,4 @@
+import { expandSource, loadSourceBrowser } from "./support/sourceBrowser.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -21,9 +22,11 @@ for(const locale of ['en','pt-BR'])test(`Plex row views preserve source actions 
  const calls=[],queueRequests=[];let coverReads=0;
  let collectionSelection={enabled:false,isSelected:()=>false,toggle(){}};
  const PlexImage=()=>{coverReads++;return jsx.jsx('img',{alt:'Fixture cover'});};
- const {Card}=compile(`export const Card=${cardSource}`,{Disc3:icons.Disc3,Heart:icons.Heart,Play:icons.Play,CheckCircle2:icons.CheckCircle2,ListPlus:icons.ListPlus,memo:fn=>fn,useTranslation:()=>({t:i18n.t.bind(i18n)}),usePersonalCollectionSelection:()=>collectionSelection,useMemo:fn=>fn(),useQueueInsertion:()=>({menu:null,notice:null,trigger:request=>{queueRequests.push(request);return null},open:(_event,request)=>queueRequests.push(request)}),plexAlbumArtistTarget,plexService:{getAlbumTracks:async key=>{calls.push(['tracks',key]);return[]}},plexQueueTrack:()=>assert.fail('no catalog track reads'),PlexImage,AlbumCatalogRow:rowExports.AlbumCatalogRow});
+ const sourceBrowser=loadSourceBrowser({t:i18n.t.bind(i18n)});
+ const {Card:RawCard}=compile(`export const Card=${cardSource}`,{SourceAlbumCard:sourceBrowser.SourceAlbumCard,Disc3:icons.Disc3,Heart:icons.Heart,Play:icons.Play,CheckCircle2:icons.CheckCircle2,ListPlus:icons.ListPlus,memo:fn=>fn,useTranslation:()=>({t:i18n.t.bind(i18n)}),usePersonalCollectionSelection:()=>collectionSelection,useMemo:fn=>fn(),useQueueInsertion:()=>({menu:null,notice:null,trigger:request=>{queueRequests.push(request);return null},open:(_event,request)=>queueRequests.push(request)}),plexAlbumArtistTarget,plexService:{getAlbumTracks:async key=>{calls.push(['tracks',key]);return[]}},plexQueueTrack:()=>assert.fail('no catalog track reads'),PlexImage,AlbumCatalogRow:rowExports.AlbumCatalogRow});
+ const Card=props=>expandSource(RawCard(props),sourceBrowser);
  const album={rating_key:'opaque:album/4',server_id:'fixture-server',library_id:'library-a',library_title:'Collection A',title:'Synthetic album',artist:'Synthetic artist',year:1998,thumb:{server_id:'fixture-server',path:'/fixture'},genres:['Jazz'],added_at:1762000000};
- const props={album,isFav:false,isPlaybackAvailable:true,onSelect:a=>calls.push(['open',a]),onPlayQuick:(_event,a)=>calls.push(['play',a]),onToggleFav:(_event,a)=>calls.push(['favorite',a]),onSelectArtist:()=>{},removeFavText:'remove',addFavText:'add',playAlbumText:'play'};
+ const props={album,isFav:false,isPlaybackAvailable:true,onSelect:a=>calls.push(['open',a]),onPlayQuick:(_event,a)=>calls.push(['play',a]),onToggleFav:(_event,a)=>calls.push(['favorite',a]),onSelectArtist:()=>{}};
  let tree=Card({...props,layout:'details'});const html=renderToStaticMarkup(tree);assert.equal(coverReads,0);assert.doesNotMatch(html,/<img|0 tracks|0 faixas|albumViews\./);assert.ok(html.includes('Collection A'));assert.ok(html.includes('Jazz'));assert.deepEqual(calls,[]);
  const row=tree.props.children.at(-1);row.props.onOpen();row.props.onPlay({});row.props.onFavorite({});assert.deepEqual(calls.map(c=>c[0]),['open','play','favorite']);assert.ok(calls.every(c=>c[1]===album));assert.equal(queueRequests[0].scope,'album');
  await queueRequests[0].load();assert.deepEqual(calls.at(-1),['tracks','opaque:album/4']);

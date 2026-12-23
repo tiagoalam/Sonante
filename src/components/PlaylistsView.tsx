@@ -13,6 +13,8 @@ import {
   ArrowUp,
   CircleAlert,
   Check,
+  Download,
+  Upload,
   ListMusic,
   LoaderCircle,
   Music2,
@@ -49,6 +51,7 @@ export const PlaylistsView: React.FC<{ config: AppConfig; isPlaybackAvailable: b
   const [resolving, setResolving] = useState(false);
   const [preparingPlayback, setPreparingPlayback] = useState(false);
   const [playbackFeedback, setPlaybackFeedback] = useState<string | null>(null);
+  const [fileReport, setFileReport] = useState<{ summary: string; groups: { title: string; lines: string[] }[] } | null>(null);
   const playRequestInFlight = useRef(false);
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
@@ -62,7 +65,53 @@ export const PlaylistsView: React.FC<{ config: AppConfig; isPlaybackAvailable: b
   const selection = useTrackSelection(selectionContext, selected?.items.map(item => ({ ...item.metadata, duration: item.metadata.duration ?? undefined, media_locator: item.media_locator })) ?? [], isPlaybackAvailable && !busy && !preparingPlayback, false);
   useEffect(() => {
     setPlaybackFeedback(null);
+    setFileReport((current) => current && selectedId === null ? null : current);
   }, [selectedId]);
+
+  const runFileAction = async (action: () => Promise<void>, onFailure: (cause: unknown) => string) => {
+    setBusy(true);
+    setError(null);
+    setFileReport(null);
+    try {
+      await action();
+    } catch (cause) {
+      setError(onFailure(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const importM3u = () => runFileAction(async () => {
+    const report = await playlistsService.importM3u();
+    if (!report) return;
+    const created = report.playlist;
+    if (created) {
+      setPlaylists((current) => [...current, created]);
+      setSelectedId(created.id);
+    }
+    setFileReport({
+      summary: created ? t("playlists.m3u.imported", { name: created.name, count: report.matched }) : t("playlists.m3u.nothingImported"),
+      groups: [
+        { title: t("playlists.m3u.notFound", { count: report.not_found.length }), lines: report.not_found },
+        { title: t("playlists.m3u.urls", { count: report.urls.length }), lines: report.urls },
+      ].filter((group) => group.lines.length),
+    });
+  }, (cause) => {
+    logError("playlists.import", cause);
+    return String(cause).includes("M3U_TOO_LARGE") ? t("playlists.m3u.tooLarge") : t("playlists.m3u.importError");
+  });
+
+  const exportM3u = (id: string) => runFileAction(async () => {
+    const report = await playlistsService.exportM3u(id);
+    if (!report) return;
+    setFileReport({
+      summary: report.exported ? t("playlists.m3u.exported", { count: report.exported }) : t("playlists.m3u.nothingExported"),
+      groups: report.not_exported.length ? [{ title: t("playlists.m3u.notExported", { count: report.not_exported.length }), lines: report.not_exported }] : [],
+    });
+  }, (cause) => {
+    logError("playlists.export", cause);
+    return t("playlists.m3u.exportError");
+  });
 
   useEffect(() => {
     let disposed = false;
@@ -321,6 +370,10 @@ export const PlaylistsView: React.FC<{ config: AppConfig; isPlaybackAvailable: b
               {busy ? <LoaderCircle size={16} className="animate-spin" /> : <Plus size={16} />}
               <span>{t("playlists.create")}</span>
             </button>
+            <button type="button" onClick={() => void importM3u()} disabled={busy} className="flex shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-[color:var(--theme-border-soft,#333333)] bg-[var(--theme-surface-raised,#202020)] px-3 py-2 text-xs font-semibold text-[color:var(--theme-fg-secondary,#CCCCCC)] hover:bg-[var(--theme-surface-hover,#2A2A2A)] hover:text-[color:var(--theme-fg-primary,#ffffff)] disabled:cursor-not-allowed disabled:opacity-50">
+              <Upload size={14} />
+              <span>{t("playlists.m3u.import")}</span>
+            </button>
           </form>
         )}
       </header>
@@ -334,6 +387,23 @@ export const PlaylistsView: React.FC<{ config: AppConfig; isPlaybackAvailable: b
       {playbackFeedback && (
         <div role="status" className="mx-8 mt-4 rounded-lg border border-[color:var(--theme-border-accent,#E5A00D)]/20 bg-[#E5A00D]/10 px-4 py-3 text-sm text-[color:var(--theme-fg-accent,#E5A00D)]">
           {playbackFeedback}
+        </div>
+      )}
+
+      {fileReport && (
+        <div role="status" className="mx-8 mt-4 flex items-start gap-3 rounded-lg border border-[color:var(--theme-border-accent,#E5A00D)]/20 bg-[#E5A00D]/10 px-4 py-3 text-sm text-[color:var(--theme-fg-accent,#E5A00D)]">
+          <div className="max-h-48 min-w-0 flex-1 overflow-y-auto">
+            <p>{fileReport.summary}</p>
+            {fileReport.groups.map((group) => (
+              <div key={group.title} className="mt-2 text-xs">
+                <p className="font-semibold">{group.title}</p>
+                <ul className="mt-1 space-y-0.5 text-[color:var(--theme-fg-secondary,#CCCCCC)]">
+                  {group.lines.map((line, index) => <li key={index} className="break-all">{line}</li>)}
+                </ul>
+              </div>
+            ))}
+          </div>
+          <button type="button" onClick={() => setFileReport(null)} aria-label={t("playlists.cancel")} className="cursor-pointer rounded p-1"><X size={14} /></button>
         </div>
       )}
 
@@ -381,6 +451,10 @@ export const PlaylistsView: React.FC<{ config: AppConfig; isPlaybackAvailable: b
                 >
                   <Pencil size={14} />
                   <span>{t("playlists.rename")}</span>
+                </button>
+                <button type="button" onClick={() => void exportM3u(selected.id)} disabled={busy || preparingPlayback || selected.items.length === 0} className="flex shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-[color:var(--theme-border-soft,#333333)] bg-[var(--theme-surface-raised,#202020)] px-3 py-2 text-xs font-semibold text-[color:var(--theme-fg-secondary,#CCCCCC)] hover:bg-[var(--theme-surface-hover,#2A2A2A)] hover:text-[color:var(--theme-fg-primary,#ffffff)] disabled:cursor-not-allowed disabled:opacity-50">
+                  <Download size={14} />
+                  <span>{t("playlists.m3u.export")}</span>
                 </button>
                 <button
                   type="button"

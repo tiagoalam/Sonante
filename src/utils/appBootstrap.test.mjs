@@ -258,19 +258,19 @@ test("actual guarded player handler persists only a resolved destination, not co
   const body = source.match(/const navigateFromPlayer = \(view: "album" \| "artist"\) => \{([\s\S]*?)\n  \};/)?.[1];
   assert.ok(body);
   for (const [kind, view, expected] of [["local", "artist", "local"], ["plex", "artist", "plex"],
-    ["local", "album", "local"], ["plex", "album", "plex"], ["navidrome", "album", "navidrome"], ["navidrome", "artist", "navidrome"], [null, "album", null]]) {
+    ["local", "album", "local"], ["plex", "album", "plex"], ["navidrome", "album", "navidrome"], ["navidrome", "artist", "navidrome"], ["jellyfin", "album", "jellyfin"], ["jellyfin", "artist", "jellyfin"], [null, "album", null]]) {
     const state = preference("playlists");
     state.controller.restore(config);
     const media = kind === "local" ? { kind, uri: "Source/Album/one.flac", queue_index: 0 }
-      : kind === "plex" ? { kind, server_id: "server", part_key: "/library/parts/1/file.flac", queue_index: 0 } : kind === "navidrome" ? {kind,connection_id:"session",song_id:"song",queue_index:0} : null;
+      : kind === "plex" ? { kind, server_id: "server", part_key: "/library/parts/1/file.flac", queue_index: 0 } : kind === "navidrome" || kind === "jellyfin" ? {kind,connection_id:"session",song_id:"song",queue_index:0} : null;
     let session = null;
-    const handler = new Function("playbackStatus", "mainSectionPreference", "playerNavigationRequests", "localCatalog", "plexService", "audioService", "navidromeService",
+    const handler = new Function("playbackStatus", "mainSectionPreference", "playerNavigationRequests", "localCatalog", "plexService", "audioService", "remoteLibraries",
       "setPlayerNavigationError", "setPlayerNavigation", "visitPlayerTarget", "centralSection", "sqliteMode", "sqliteLibrary", `return view => {${body}};`)(
       { current_media: media, artist: "Artist" }, state.controller, new PlayerNavigationRequests(), {
         loaded: true, albums: [{ id: "one", folder_path: "Source/Album", source_id: "Source", artist: "Artist", discs: [] }],
       }, { resolvePlayerNavigation: async input => ({ media: input, navigation: {
         album: { rating_key: "album-1", artist_rating_key: "artist-1" }, artist_rating_key: "artist-1", artist_name: "Artist",
-      } }) }, { getLocalAlbumTracks: async () => [{ tracks: [{ item_type: "file", path: "Source/Album/one.flac" }] }] }, {resolvePlayerNavigation:async media=>({...media,account_id:"a".repeat(64),album_id:"album",artist_id:"artist"})},
+      } }) }, { getLocalAlbumTracks: async () => [{ tracks: [{ item_type: "file", path: "Source/Album/one.flac" }] }] }, {[kind]:{resolvePlayerNavigation:async media=>({...media,account_id:"a".repeat(64),album_id:"album",artist_id:"artist"})}},
       () => {}, update => { session = update(session); }, visitPlayerTarget, "playlists", false, { albumForTrack: async () => null });
     handler(view);
     for (let i = 0; i < 4; i++) await Promise.resolve();
@@ -288,7 +288,7 @@ test("actual player handler routes an opaque SQLite now-playing locator through 
   const locator = "sqlite-track://17/QWxidW0vMDMud2F2";
   const albumId = "sqlite:17:YWxidW0";
   let session = null, navigationError = null; const calls = [];
-  const handler = new Function("playbackStatus", "mainSectionPreference", "playerNavigationRequests", "localCatalog", "plexService", "audioService", "navidromeService",
+  const handler = new Function("playbackStatus", "mainSectionPreference", "playerNavigationRequests", "localCatalog", "plexService", "audioService", "remoteLibraries",
     "setPlayerNavigationError", "setPlayerNavigation", "visitPlayerTarget", "centralSection", "sqliteMode", "sqliteLibrary", `return view => {${body}};`)(
     { current_media: { kind: "local", uri: locator, queue_index: 0 }, artist: "Guest Artist" }, state.controller,
     new PlayerNavigationRequests(), { loaded: true, albums: [{ id: albumId, folder_path: "sqlite-album://" + albumId,
