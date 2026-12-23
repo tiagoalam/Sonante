@@ -26,9 +26,13 @@ Changes since 0.8.8.
 ## Known limitations
 
 - **Switching to Direct mode failed once**: the mode did not change. The cause was not identified and it did not happen again in testing. If it happens, try closing and reopening Sonante.
-- **The 0.8.9 packages have not been installed or tested yet.** Hardware testing was done on a PC (CachyOS) with a test build.
-- **Not tested on hardware:** the amd64 `.deb`, the ARM64 `.deb` (Orange Pi) and the `.rpm`.
+- **The amd64 `.deb` and the `.rpm` were not tried on any machine.** They only passed the installation test of the build pipeline.
 - Windows is not part of this release.
+
+## What was validated, and how
+
+- **Installed and tested by the maintainer on hardware:** the ARM64 `.deb` on an Orange Pi and the Arch package on a PC (CachyOS).
+- **Only the installation test of the build pipeline:** the amd64 `.deb` and the `.rpm`.
 
 ## Installation
 

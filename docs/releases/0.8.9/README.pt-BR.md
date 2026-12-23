@@ -26,9 +26,13 @@ Mudanças desde a 0.8.8.
 ## Limitações conhecidas
 
 - Houve **uma falha única ao passar para o modo Direct**: a troca não aconteceu. A causa não foi identificada e a falha não se repetiu nos testes. Se acontecer, tente fechar e abrir o Sonante.
-- **Os pacotes da 0.8.9 ainda não foram instalados nem testados.** Os testes em equipamento foram feitos no PC (CachyOS), com uma versão de avaliação.
-- **Não testados em equipamento:** o `.deb` amd64, o `.deb` ARM64 (Orange Pi) e o `.rpm`.
+- **O `.deb` amd64 e o `.rpm` não foram testados em nenhuma máquina.** Eles só passaram pelo teste de instalação do pipeline de construção.
 - Windows não faz parte desta versão.
+
+## O que foi validado, e como
+
+- **Instalados e testados pelo mantenedor em equipamento:** o `.deb` ARM64 numa Orange Pi e o pacote Arch num PC (CachyOS).
+- **Só o teste de instalação do pipeline de construção:** o `.deb` amd64 e o `.rpm`.
 
 ## Instalação
 
