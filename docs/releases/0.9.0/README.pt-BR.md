@@ -47,8 +47,8 @@ O selo aparece só quando tudo é verdade para a faixa tocando: modo Direct, arq
 - O backup portátil (`.snb`) continua **sem tela**. Está previsto voltar na 0.9.1.
 - Coleções pessoais, playlists inteligentes, sessões de escuta e Comparar versões não incluem o Jellyfin.
 - **Antes de voltar para a 0.8.9:** faça uma cópia do perfil. Versões anteriores podem recusar playlists com faixas do Jellyfin. A volta não foi testada.
-- Nos ajustes de fone, o Sonante reduz o nível com uma margem pequena para não perder volume. Pode haver saturação em algumas músicas; nesse caso ele reduz um pouco mais sozinho. Comece com o volume baixo.
-- **O `.deb` amd64 e o `.rpm` não foram testados pelo mantenedor em nenhuma máquina.** Eles só passaram pelo teste de instalação do pipeline de construção.
+- Nos ajustes de fone, o Sonante reduz o nível com uma margem pequena para não perder volume. Pode haver saturação em algumas músicas; nesse caso ele reduz um pouco mais sozinho. Esse ajuste automático fica parado durante a comparação e o teste às cegas. Comece com o volume baixo.
+- O `.deb` amd64 e o `.rpm` foram testados só em máquinas virtuais, não em equipamento físico.
 - Windows não faz parte desta versão.
 
 ## O que foi validado, e como
@@ -56,7 +56,7 @@ O selo aparece só quando tudo é verdade para a faixa tocando: modo Direct, arq
 - **Pacotes finais, instalados e testados pelo mantenedor em equipamento:**
   - pacote Arch num PC (CachyOS): instalado, tudo certo;
   - `.deb` ARM64 numa Orange Pi: instalado, selo bit-perfect, tocando bem, layout da tela do fone corrigido.
-- **Só o teste de instalação do pipeline de construção:** o `.deb` amd64 e o `.rpm`.
+- **Pacotes finais instalados e testados pelo mantenedor em máquinas virtuais:** o `.deb` amd64 e o `.rpm`.
 - **Testado pelo mantenedor em máquina real com versões de teste, anteriores aos pacotes finais:**
   - o selo bit-perfect e as fontes padronizadas, num PC (CachyOS) e numa Orange Pi;
   - Meus fones, comparação, teste às cegas, Descobrir meu gosto e presets do equalizador, no PC e na Orange Pi;

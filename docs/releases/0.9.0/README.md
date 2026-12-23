@@ -47,8 +47,8 @@ The badge appears only when all of this is true for the playing track: Direct mo
 - The portable backup (`.snb`) still has **no screen**. It is planned to return in 0.9.1.
 - Personal collections, smart playlists, listening sessions and Compare versions do not include Jellyfin.
 - **Before going back to 0.8.9:** copy your profile. Earlier versions may refuse playlists with Jellyfin tracks. Going back has not been tested.
-- For headphone adjustments, Sonante lowers the level by a small margin only, so as not to lose volume. Some songs may clip; in that case it lowers the level a little more on its own. Start with the volume low.
-- **The maintainer did not try the amd64 `.deb` or the `.rpm` on any machine.** They only passed the installation test of the build pipeline.
+- For headphone adjustments, Sonante lowers the level by a small margin only, so as not to lose volume. Some songs may clip; in that case it lowers the level a little more on its own. This automatic adjustment is paused during comparison and the blind test. Start with the volume low.
+- The amd64 `.deb` and the `.rpm` were tried only in virtual machines, not on physical hardware.
 - Windows is not part of this release.
 
 ## What was validated, and how
@@ -56,7 +56,7 @@ The badge appears only when all of this is true for the playing track: Direct mo
 - **Final packages, installed and tested by the maintainer on hardware:**
   - the Arch package on a PC (CachyOS): installed, everything fine;
   - the ARM64 `.deb` on an Orange Pi: installed, Bit-perfect badge, playing well, headphone screen layout fixed.
-- **Only the installation test of the build pipeline:** the amd64 `.deb` and the `.rpm`.
+- **Final packages installed and tested by the maintainer in virtual machines:** the amd64 `.deb` and the `.rpm`.
 - **Tested by the maintainer on real hardware with test builds, before the final packages:**
   - the Bit-perfect badge and the standardized sources, on a PC (CachyOS) and an Orange Pi;
   - My headphones, comparison, blind test, Find my taste and equalizer presets, on the PC and the Orange Pi;
