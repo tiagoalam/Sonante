@@ -1,124 +1,82 @@
 <div align="center">
 
-<img src="app-icon.svg" alt="Sonante" width="90" />
+<img src="app-icon.svg" alt="" width="90" />
 
 # Sonante
 
-### Your music. Your way.
+### Put your collection on.
 
-**Your music collection, all together.**
+Sonante brings your files, Plex, Jellyfin and Navidrome into one player for Linux, with direct output to your DAC.
+Use it at your computer, on a screen by the stereo or from your phone.
 
-A modern, open-source music player for enjoying your own albums, Plex, Jellyfin and Navidrome in one place.
+[**Website**](https://tiagoalam.github.io/Sonante/) · [**Download**](https://github.com/tiagoalam/Sonante/releases/latest) · [**Get started**](docs/GETTING_STARTED.md) · [**Em português**](https://tiagoalam.github.io/Sonante/pt/)
 
-[**Explore the website**](https://tiagoalam.github.io/Sonante/) · [**Download Sonante**](https://github.com/tiagoalam/Sonante/releases/latest) · [**Get started**](docs/GETTING_STARTED.md)
-
-**Linux x86_64 and ARM64** · Windows in development
-
-<img src="https://raw.githubusercontent.com/tiagoalam/Sonante/gh-pages/assets/library-grid.webp" alt="Sonante album library" width="820" />
+<img src="https://raw.githubusercontent.com/tiagoalam/Sonante/gh-pages/img/app-player.webp" alt="Sonante on a stereo screen, playing an album" width="820" />
 
 </div>
 
-**Sonante 0.9.1 is available.** The universal Linux installer is the recommended installation method; direct package downloads remain available below.
+**Sonante 0.9.1 is available.** [What changed](CHANGELOG.md)
 
-## More music. Less searching.
-
-Your albums deserve more than a folder list. Sonante brings your collection together, whether it's stored on your computer, a network drive, Plex, Jellyfin or Navidrome.
-
-Browse your favorite artists, rediscover forgotten albums and spend more time listening.
-
-| Discover | Enjoy | Make it yours |
-| --- | --- | --- |
-| Explore albums, artists, decades and genres. | Build queues and playlists, save favorites and discover new combinations of music you already own. | Choose your themes, cover layouts, and Now Playing views. |
-
-<div align="center">
-  <img src="https://raw.githubusercontent.com/tiagoalam/Sonante/gh-pages/assets/explore.webp" alt="Explore music in Sonante" width="820" />
-</div>
-
-## What can Sonante do?
-
-- **Bring your libraries together:** a persistent SQLite catalog for local folders and mounted shares, plus Plex, Jellyfin and Navidrome (or another Subsonic server).
-- **Rediscover your collection:** Explore, suggestions, albums, artists, genres and decades.
-- **Create your own listening experience:** queues, favorites, manual playlists and smart playlists.
-- **Customize your player:** Six themes, library layouts and immersive Now Playing screens.
-- **Look after your music:** local album diagnostics and reviewed FLAC metadata editing.
-- **Choose how to listen:** Shared and Direct audio-output options, EQ, audio-device selection and playback controls.
-- **Tune your headphones:** adjustments calculated from published measurements, downloaded only if you agree, with comparison and a blind test. [How it works](docs/LINUX_GUIDE.md#my-headphones)
-- **Know what reaches your DAC:** a bit-perfect badge in Direct mode, shown only under [measured conditions](docs/LINUX_GUIDE.md#bit-perfect-badge).
-- **Move your playlists:** import and export M3U and M3U8 playlists of local files.
-- **Keep a backup:** favorites, playlists, collections, history and preferences in one file, without passwords or music.
-- **Choose how to use Sonante:** select Desktop or Appliance during first run and switch interfaces later.
-- **Control playback remotely:** opt in to Sonante Remote on a trusted local network. Browse and control playback, playlists, queue, Appliance display and supported Equalizer controls.
-- **Go further when you want:** online radio, Last.fm and ListenBrainz, plus listening sessions and version comparison.
-
-Some features are specific to certain music sources or interface modes. [See all the details](docs/LINUX_GUIDE.md).
-
-## Sonante Remote for Android
-
-Install [Sonante Remote on Google Play](https://play.google.com/store/apps/details?id=org.sonante.remote).
-It requires Sonante Linux 0.8.5 or newer with Sonante Remote enabled. See the [Android
-source and build instructions](android-remote/README.md).
-
-## Install Sonante on Linux
-
-Run the installer as your normal user:
+## Install
 
 ```bash
 curl -fsSLO https://tiagoalam.github.io/Sonante/install.sh && bash install.sh
 ```
 
-The installer needs Bash, curl, Python 3, GNU coreutils, awk, sed, and pgrep. It uses the native package tools (including vercmp and bsdtar on Arch) and requires sudo only for installation. If the GitHub API is unavailable, retry later or use the manual release downloads.
+Run it as your normal user. It recognizes your system, downloads the official package, checks its SHA-256 and asks before installing. To look first, run `bash install.sh --dry-run`. The checksum catches a damaged or swapped file; it is not a digital signature.
 
-The installer detects a supported distribution, fetches the latest stable package from the official GitHub release, verifies its SHA-256 against `SHA256SUMS.txt`, and asks before installing with the native package manager. To inspect it first, download the script separately, review `install.sh`, then run it. The installer also offers `--dry-run`. SHA-256 detects file mismatch; it is not an independent cryptographic signature.
+| System | Processor | Package |
+| --- | --- | --- |
+| Debian 13 | x86_64, ARM64 | `.deb` |
+| Ubuntu 22.04 or newer; Linux Mint on Ubuntu 22.04 or 24.04 | x86_64 | `.deb` |
+| Fedora 43 or 44 | x86_64 | `.rpm` |
+| Arch Linux, Manjaro, CachyOS | x86_64 | `.pkg.tar.zst` |
 
-Use `bash install.sh --dry-run` to check compatibility, release selection and package integrity without requesting `sudo` or changing the system.
+[Download a package by hand](https://github.com/tiagoalam/Sonante/releases/latest) · [System requirements](docs/LINUX_GUIDE.md#system-requirements)
 
-## Manual package downloads
+## What it does
 
-The 0.9.1 distribution targets are listed below. The download link serves published stable installers.
+- **One place for your music.** Local and network folders, Plex, Jellyfin, Navidrome and other Subsonic servers, plus internet radio.
+- **Three ways to use it.** Desktop for mouse and keyboard, Appliance for a screen by the stereo, and Sonante Remote for the phone.
+- **Whole albums first.** Listening sessions, personal collections and a comparison between two editions of the same album.
+- **A visible path to your DAC.** Shared, Direct and Equalizer outputs. A Bit-perfect badge appears only under [measured conditions](docs/LINUX_GUIDE.md#bit-perfect-badge).
+- **Headphone tuning.** Published measurements, your own taste and a blind test.
+- **Yours to keep.** No Sonante account, no ads, no usage tracking, and a backup of everything you build.
 
-[**Browse all release assets and checksums**](https://github.com/tiagoalam/Sonante/releases/latest)
+<div align="center">
+<img src="https://raw.githubusercontent.com/tiagoalam/Sonante/gh-pages/img/wall.webp" alt="Album covers in Sonante" width="820" />
+</div>
 
-| Distribution | Download |
-| --- | --- |
-| Ubuntu 22.04+ or Linux Mint based on Ubuntu 22.04/24.04 · x86_64 | `.deb` |
-| Debian 13 · ARM64 | `.deb` |
-| Fedora 43 or 44 · x86_64 | `.rpm` |
-| Arch Linux / Manjaro / CachyOS · x86_64 | `.pkg.tar.zst` |
+[See every feature](https://tiagoalam.github.io/Sonante/features.html). Listening sessions, Compare versions and Sonante Remote are in beta.
 
-Download the package that matches your distribution and install it using your package manager. Release assets include a checksum file and public build-provenance records. These are compatibility targets, not a claim that every derivative or device was tested. Native library and audio-session requirements still apply.
+## Good to know
 
-A Windows installer is not available.
+- Smart playlists, listening sessions and Compare versions do not include Jellyfin yet.
+- Direct tries the format of the file. If your device refuses it, the sound is converted, and the signal path shows the output.
+- Missing covers, online lyrics and the new-version notice use the internet and are on by default. You can turn them off. [What each one sends](https://tiagoalam.github.io/Sonante/help.html)
+- There is no Windows, macOS, Flatpak or AppImage version.
 
-### Updating from an earlier public version
+## On your phone
 
-After completing initial setup, open **Local** and use **Import saved folders** under **Previous libraries** to manually import Local folders saved in the previous public configuration. The import runs only when requested; Local folders are not scanned automatically at startup. Unavailable roots remain available for a later retry.
+<img align="right" src="https://raw.githubusercontent.com/tiagoalam/Sonante/gh-pages/img/ph-player.webp" alt="Sonante Remote on a phone" width="200" />
 
-Existing favorites are preserved, but a Local favorite without an exact safe match may need to be added again from the Local screen. The old queue is not automatically migrated or rebound to SQLite locators. Experimental development profiles are not imported.
+Sonante Remote opens in the browser of any device on your network. The [Android app](https://play.google.com/store/apps/details?id=org.sonante.remote) finds Sonante by itself. Turn it on in **Preferences → Network & Services**. The connection is local and not encrypted, so use it on a network you trust.
 
-[New to Sonante? Start here.](docs/GETTING_STARTED.md) · [Installation requirements](docs/LINUX_GUIDE.md#system-requirements) · [Sonante 0.9.1 release notes](docs/releases/0.9.1/README.md)
+To build a dedicated player with an ARM64 board, read [Dedicated device](docs/APPLIANCE_SETUP.md).
 
-## Help shape Sonante
+<br clear="right" />
 
-Sonante is open source and actively evolving. If you try it, we'd like to know how it works with your distribution, music library and audio setup.
+## Take part
 
-[**Report a problem**](https://github.com/tiagoalam/Sonante/issues/new/choose) · [Changelog](CHANGELOG.md) · [Full Linux documentation](docs/LINUX_GUIDE.md)
+Tell us how Sonante works with your system, your library and your DAC. [Report a problem](https://github.com/tiagoalam/Sonante/issues/new/choose) or read [how to contribute](CONTRIBUTING.md).
 
-Please review logs and screenshots before posting them publicly, and remove any personal information or credentials.
+### How AI is used
 
----
+Most of Sonante's code is written with AI coding assistants, directed by its maintainer, who decides what goes in and tests releases on real computers and audio equipment. [More about it](CONTRIBUTING.md#ai-assisted-work)
 
-<details>
-<summary><strong>For developers and technical readers</strong></summary>
+## For developers
 
-Sonante is built with React, TypeScript, Tauri and Rust. Linux playback uses a supervised private MPD engine and ALSA.
+React, TypeScript, Tauri and Rust, with a private MPD engine and ALSA.
+[Linux guide and source builds](docs/LINUX_GUIDE.md) · [Remote API](docs/remote-control-api.md) · [UPnP receiver](docs/UPNP_RECEIVER.md) · [Gapless validation](docs/GAPLESS_VALIDATION.md) · [Changelog](CHANGELOG.md)
 
-- [Detailed Linux guide, requirements and source builds](docs/LINUX_GUIDE.md)
-- [Development, profile and Tauri build rules](docs/LOCAL_TESTING.md#execução-interativa-do-aplicativo)
-- [UPnP receiver](docs/UPNP_RECEIVER.md)
-- [Remote-control API](docs/remote-control-api.md)
-- [Gapless validation notes](docs/GAPLESS_VALIDATION.md)
-- [Third-party notices](THIRD_PARTY_NOTICES)
-
-</details>
-
-**License:** [GNU GPL v3.0](LICENSE)
+[GNU GPL v3.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES)

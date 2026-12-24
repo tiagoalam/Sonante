@@ -10,8 +10,8 @@ body:
     id: version
     attributes:
       label: Sonante version
-      description: For example, 0.6.3
-      placeholder: "0.6.3"
+      description: For example, 0.9.1
+      placeholder: "0.9.1"
     validations:
       required: true
   - type: input
@@ -28,9 +28,12 @@ body:
       options:
         - Local files
         - Plex
-        - Navidrome
+        - Jellyfin
+        - Navidrome or another Subsonic server
         - Online radio
         - Audio output / playback
+        - Sonante Remote (phone or browser)
+        - Sonante Appliance
         - Library / metadata
         - User interface
         - Other
@@ -40,7 +43,7 @@ body:
     id: device
     attributes:
       label: Audio device and output mode (if relevant)
-      placeholder: "DAC or sound card, Shared / Direct"
+      placeholder: "DAC or sound card, Shared / Shared EQ / Direct"
   - type: textarea
     id: steps
     attributes:
