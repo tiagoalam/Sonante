@@ -69,7 +69,7 @@ Depois, instale a 0.9.0. Os arquivos `-wal` e `-shm` precisam sair junto. A volt
 
 - **Pacote final ARM64, testado pelo mantenedor numa Orange Pi 5 (Debian 13):** dois boots seguidos com início automático e músicas numa pasta de rede. Nos dois, o Sonante abriu antes da rede, esperou a pasta e continuou sozinho.
 - **Pacote final Arch:** instalado num PC (CachyOS).
-- **Pacotes finais `.deb` amd64 e `.rpm`:** sem teste em máquina, nem virtual. Só passaram pela instalação automática em sistema limpo, como os outros dois.
+- **Pacotes finais `.deb` amd64 e `.rpm`, testados pelo mantenedor em máquinas virtuais:** o `.deb` em Debian e Ubuntu, o `.rpm` em Fedora. Não foram testados em equipamento físico.
 - **Testado pelo mantenedor com uma versão de teste, anterior aos pacotes finais:** num PC (CachyOS), com o DAC, e num celular Android.
 - **Verificado automaticamente:** as suítes do projeto, o motor de áudio em saída nula, a atualização a partir da cópia de um perfil da 0.9.0 e a espera pela pasta de rede numa máquina virtual.
 - **Não testado:** voltar para a 0.9.0 com o programa inteiro.

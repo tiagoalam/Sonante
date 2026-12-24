@@ -69,7 +69,7 @@ Then install 0.9.0. The `-wal` and `-shm` files have to go too. Going back was t
 
 - **Final ARM64 package, tested by the maintainer on an Orange Pi 5 (Debian 13):** two boots in a row with automatic opening and music in a network folder. Both times Sonante opened before the network, waited for the folder and carried on by itself.
 - **Final Arch package:** installed on a PC (CachyOS).
-- **Final amd64 `.deb` and `.rpm`:** not tested on any machine, not even a virtual one. They only went through the automatic installation on a clean system, like the other two.
+- **Final amd64 `.deb` and `.rpm`, tested by the maintainer in virtual machines:** the `.deb` on Debian and Ubuntu, the `.rpm` on Fedora. They were not tested on physical hardware.
 - **Tested by the maintainer with a test build, before the final packages:** on a PC (CachyOS), with the DAC, and on an Android phone.
 - **Checked automatically:** the project's test suites, the audio engine on a null output, the update from a copy of a 0.9.0 profile, and the wait for the network folder in a virtual machine.
 - **Not tested:** going back to 0.9.0 with the whole program.
