@@ -19,7 +19,7 @@ test('filesystem notifications cannot enter automatic index refresh; explicit ve
 });
 
 test('managed startup reuses a watched original mirror proof without dropping admission boundaries',()=>{
- const initial=section('fn start_initial_mpd(', '#[cfg_attr(mobile');
+ const initial=section('fn start_initial_mpd<', '#[cfg_attr(mobile');
  assert.match(initial,/ReadonlyMirrorSnapshot::open_for_startup\(&library_dir\)/);
  assert.match(initial,/admission\.origins=admission\.observe_origins\(&mut ledger_reads,Some\(&mut origin_meter\)\)\?/);
  assert.match(initial,/admission\.validate\(config\)\?/);
@@ -30,7 +30,7 @@ test('managed startup reuses a watched original mirror proof without dropping ad
  assert.match(capture,/Self::finish_startup\(result\?,\s*MirrorChanges::open_for_startup\)/);
  assert.ok(capture.indexOf('result.revalidate_full()?') < capture.indexOf('changes.check()?'));
  assert.match(capture,/if let Ok\(changes\)=changes\s*\{[\s\S]*?changes\.check\(\)\?;[\s\S]*?result\.changes=Some\(changes\);/);
- const validation=section("impl InitialManagedGeneration<'_>", 'fn start_initial_mpd(');
+ const validation=section("impl InitialManagedGeneration<'_>", 'fn start_initial_mpd<');
  assert.equal((validation.match(/self\s*\.\s*mirror\s*\.\s*revalidate\(\)/g)||[]).length,2);
  for(const guard of ['self.owner.validate()', 'self.profile.validate()', 'self.library.validate()',
   'self.transaction.belongs_to', 'shutdown_requested()', 'check_startup(', 'self.profile.file_identity(',

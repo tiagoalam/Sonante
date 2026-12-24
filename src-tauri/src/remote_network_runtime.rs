@@ -231,12 +231,7 @@ pub(crate) struct NetworkMonitor {
 
 impl NetworkMonitor {
     pub(crate) fn start(stop: Arc<AtomicBool>) -> io::Result<Self> {
-        let fd = route_socket()?;
-        let (tx, events) = mpsc::sync_channel(1);
-        let watcher_stop = stop.clone();
-        let join = thread::Builder::new()
-            .name("sonante-remote-network".into())
-            .spawn(move || watch_route_socket(fd, watcher_stop, tx))?;
+        let (events, join) = Self::watch(&stop)?;
         Ok(Self {
             events,
             stop,
@@ -246,15 +241,44 @@ impl NetworkMonitor {
         })
     }
 
+    fn watch(stop: &Arc<AtomicBool>) -> io::Result<(Receiver<()>, thread::JoinHandle<()>)> {
+        let fd = route_socket()?;
+        let (tx, events) = mpsc::sync_channel(1);
+        let watcher_stop = stop.clone();
+        let join = thread::Builder::new()
+            .name("sonante-remote-network".into())
+            .spawn(move || watch_route_socket(fd, watcher_stop, tx))?;
+        Ok((events, join))
+    }
+
+    /// Replaces a watcher that ended by itself. The server keeps running meanwhile.
+    pub(crate) fn restart(&mut self) -> io::Result<()> {
+        let (events, join) = Self::watch(&self.stop)?;
+        self.events = events;
+        if let Some(ended) = self.join.replace(join) {
+            let _ = ended.join();
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn idle_for_test(stop: Arc<AtomicBool>) -> Self {
+        Self::with_sender_for_test(stop).0
+    }
+
+    /// The returned sender stands for the kernel: a message is a change, dropping both ends the watcher.
+    #[cfg(test)]
+    pub(crate) fn with_sender_for_test(stop: Arc<AtomicBool>) -> (Self, SyncSender<()>) {
         let (sender, events) = mpsc::sync_channel(1);
-        Self {
-            events,
-            stop,
-            join: None,
-            _test_keepalive: Some(sender),
-        }
+        let monitor = Self { events, stop, join: None, _test_keepalive: Some(sender.clone()) };
+        (monitor, sender)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ended_for_test(stop: Arc<AtomicBool>) -> Self {
+        let (mut monitor, _) = Self::with_sender_for_test(stop);
+        monitor._test_keepalive = None;
+        monitor
     }
 
     pub(crate) fn changed(&self) -> Option<bool> {

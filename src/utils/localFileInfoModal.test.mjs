@@ -10,10 +10,13 @@ const read = p => readFileSync(new URL(p, import.meta.url), "utf8");
 const hookModule = data(["useEffect","useRef","useState"].map(name=>`export const ${name}=(...args)=>globalThis.__fileInfoHost.${name}(...args);`).join("\n"));
 const translated = data('export const useTranslation=()=>({t:(...args)=>globalThis.__fileInfoTranslation.t(...args),i18n:globalThis.__fileInfoTranslation});');
 const service = data('export const inspectLocalFile=(...args)=>globalThis.__fileInfoRead(...args);');
+const catalog = data('export const sqliteLibrary={trackComposers:(...args)=>globalThis.__fileInfoComposers(...args)};');
 const js = ts.transpileModule(read("../components/LocalFileInfoModal.tsx"),{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2020}}).outputText
 .replace('from "react"',`from ${JSON.stringify(hookModule)}`)
 .replace('from "react-i18next"',`from ${JSON.stringify(translated)}`)
 .replace('from "../services/localFileInfo"',`from ${JSON.stringify(service)}`)
+.replace('from "../services/sqliteLibrary"',`from ${JSON.stringify(catalog)}`)
+.replace('from "../utils/frontendDiagnostics"',`from ${JSON.stringify(data("export const logError=()=>{};"))}`)
 .replace('from "../utils/localFileInfo"',`from ${JSON.stringify(new URL("./localFileInfo.ts",import.meta.url).href)}`)
 .replace(/from "(react\/jsx-runtime|lucide-react)"/g,(_,name)=>`from ${JSON.stringify(import.meta.resolve(name))}`);
 const { LocalFileInfoModal } = await import(data(js));
@@ -30,6 +33,16 @@ function host(props){
  };return h;
 }
 const info=(format="DSF",rate=2822400,level=64)=>({provenance:"original_file_dsd_header",format,codec:"DSD",compression:"uncompressed",sample_type:"dsd",sample_rate_basis:"encoded_header",original_sample_rate:null,lossy:false,frame_bitrate_kbps:null,sample_rate:rate,bit_depth:null,channels:2,dsd_level:level,duration_seconds:8,revision:"synthetic"});
+test("the composers of the catalog are shown, and without them the window still opens",async()=>{
+ const i18n=i18next.createInstance();await i18n.init({lng:"pt-BR",resources:{"pt-BR":{translation:JSON.parse(read("../locales/pt-BR.json"))}},interpolation:{escapeValue:false}});
+ globalThis.__fileInfoTranslation=i18n;globalThis.__fileInfoRead=async()=>info();
+ const previous=[globalThis.document,globalThis.HTMLElement];globalThis.document={activeElement:null,addEventListener(){},removeEventListener(){}};globalThis.HTMLElement=class{};
+ try{for(const [composers,shown]of [[async()=>["Tom Jobim","Vinicius de Moraes"],true],[async()=>[],false],[async()=>{throw new Error("busy")},false]]){
+  globalThis.__fileInfoComposers=composers;
+  const h=host({path:"sqlite-track://1/a",displayName:"Synthetic",available:true,onClose(){}});h.render();h.slots[2].current=null;h.effects();await flush();
+  const text=renderToStaticMarkup(h.render());assert.ok(text.includes("DSF"));assert.equal(text.includes("Tom Jobim, Vinicius de Moraes"),shown);assert.equal(text.includes("Compositor"),shown);h.close();
+ }}finally{[globalThis.document,globalThis.HTMLElement]=previous;}
+});
 for(const language of ["pt-BR","en"]){
  const i18n=i18next.createInstance();await i18n.init({lng:language,resources:{[language]:{translation:JSON.parse(read(`../locales/${language}.json`))}},interpolation:{escapeValue:false}});
  test(`actual file modal presents DSD independently of PCM, FLAC and unknowns (${language})`,async()=>{

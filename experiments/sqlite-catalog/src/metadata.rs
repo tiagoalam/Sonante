@@ -150,6 +150,7 @@ fn parse_dsf_inner<R: Read + Seek>(reader: &mut R) -> Result<Attempt, String> {
         }
         values
     };
+    let values = Values { bit_depth: Some(1), ..values };
     Ok(Attempt {
         status: if has_text_metadata(&values) {
             AttemptStatus::ParsedWithTags
@@ -267,6 +268,7 @@ fn parse_dff_inner<R: Read + Seek>(reader: &mut R) -> Result<Attempt, String> {
     if !saw_version || !saw_properties || !saw_audio {
         return Err("dff_required_chunks_missing".to_owned());
     }
+    values.bit_depth = Some(1);
     Ok(Attempt {
         status: if has_text_metadata(&values) {
             AttemptStatus::ParsedWithTags
@@ -708,6 +710,10 @@ fn merge_tag_values(values: &mut Values, tag: &Tag) {
         text(tag.get_string(ItemKey::RecordingDate)).or_else(|| values.date_text.take());
     values.track_number = positive_u32(tag.track()).or(values.track_number);
     values.disc_number = positive_u32(tag.disk()).or(values.disc_number);
+    let composers = strings(tag, ItemKey::Composer);
+    if !composers.is_empty() {
+        values.composers = composers;
+    }
 }
 
 fn merge_aiff_tags(values: &mut Values, tagged: &TaggedFile) {
@@ -762,6 +768,10 @@ pub struct Values {
     pub duration_ms: Option<i64>,
     pub sample_rate: Option<i64>,
     pub channels: Option<i64>,
+    /// Only for lossless audio; 1 for DSD. Kept outside `track_metadata`.
+    pub bit_depth: Option<i64>,
+    /// As written in the tag. One value is never divided here.
+    pub composers: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1010,6 +1020,7 @@ pub(crate) fn parse_wav<R: Read + Seek>(reader: R) -> Attempt {
                     duration_ms: positive_i64(properties.duration().as_millis()),
                     sample_rate: positive_i64(u128::from(properties.sample_rate())),
                     channels: positive_i64(u128::from(properties.channels())),
+                    bit_depth: positive_i64(u128::from(properties.bit_depth())),
                     ..Values::default()
                 };
                 let tagged: lofty::file::TaggedFile = wav.into();
@@ -1044,6 +1055,7 @@ pub(crate) fn parse_wav<R: Read + Seek>(reader: R) -> Attempt {
                         .or_else(|| text(tag.get_string(ItemKey::RecordingDate)));
                     values.track_number = values.track_number.or_else(|| positive_u32(tag.track()));
                     values.disc_number = values.disc_number.or_else(|| positive_u32(tag.disk()));
+                    values.composers.extend(strings(tag, ItemKey::Composer));
                 }
 
                 let has_tags = values.title.is_some()
@@ -1096,6 +1108,7 @@ pub(crate) fn parse_flac<R: Read + Seek>(reader: R) -> Attempt {
                 duration_ms: positive_i64(properties.duration().as_millis()),
                 sample_rate: positive_i64(u128::from(properties.sample_rate())),
                 channels: positive_i64(u128::from(properties.channels())),
+                bit_depth: positive_i64(u128::from(properties.bit_depth())),
                 ..Values::default()
             };
             let tagged: lofty::file::TaggedFile = flac.into();
@@ -1126,6 +1139,7 @@ pub(crate) fn parse_flac<R: Read + Seek>(reader: R) -> Attempt {
                     .or_else(|| text(tag.get_string(ItemKey::RecordingDate)));
                 values.track_number = values.track_number.or_else(|| positive_u32(tag.track()));
                 values.disc_number = values.disc_number.or_else(|| positive_u32(tag.disk()));
+                values.composers.extend(strings(tag, ItemKey::Composer));
             }
             let has_tags = values.title.is_some()
                 || !values.track_artists.is_empty()
@@ -1155,6 +1169,11 @@ pub(crate) fn parse_flac<R: Read + Seek>(reader: R) -> Attempt {
     }
 }
 
+/// DSD kept in WavPack is stored in bytes, and the header says 8 bits.
+fn wavpack_holds_dsd(header: &[u8; 28]) -> bool {
+    header.starts_with(b"wvpk") && header[27] & 0x80 != 0
+}
+
 /// Read bounded APEv2/ID3v1 metadata and stream properties from WavPack.
 /// Audio blocks are not decoded and cover art is intentionally skipped.
 pub(crate) fn parse_wavpack<R: Read + Seek>(mut reader: R) -> Attempt {
@@ -1165,6 +1184,14 @@ pub(crate) fn parse_wavpack<R: Read + Seek>(mut reader: R) -> Attempt {
             ..parse_failure("wavpack", error)
         };
     }
+    if let Err(error) = reader.seek(SeekFrom::Start(0)) {
+        return Attempt {
+            duration_us: started.elapsed().as_micros(),
+            ..parse_failure("wavpack", error.to_string())
+        };
+    }
+    let mut header = [0u8; 28];
+    let dsd = reader.read_exact(&mut header).is_ok() && wavpack_holds_dsd(&header);
     if let Err(error) = reader.seek(SeekFrom::Start(0)) {
         return Attempt {
             duration_us: started.elapsed().as_micros(),
@@ -1184,6 +1211,9 @@ pub(crate) fn parse_wavpack<R: Read + Seek>(mut reader: R) -> Attempt {
             let duration_ms = positive_i64(properties.duration().as_millis());
             let sample_rate = positive_i64(u128::from(properties.sample_rate()));
             let channels = positive_i64(u128::from(properties.channels()));
+            // A hybrid file without its correction part is lossy.
+            let bit_depth = positive_i64(u128::from(properties.bit_depth())).filter(|_| properties.is_lossless());
+            let bit_depth = if dsd { Some(1) } else { bit_depth };
             let tagged: TaggedFile = wavpack.into();
             let tag = tagged
                 .tag(TagType::Ape)
@@ -1192,6 +1222,7 @@ pub(crate) fn parse_wavpack<R: Read + Seek>(mut reader: R) -> Attempt {
             values.duration_ms = duration_ms;
             values.sample_rate = sample_rate;
             values.channels = channels;
+            values.bit_depth = bit_depth;
             Attempt {
                 status: if has_text_metadata(&values) {
                     AttemptStatus::ParsedWithTags
@@ -1255,6 +1286,7 @@ pub(crate) fn parse_aiff<R: Read + Seek>(mut reader: R) -> Attempt {
                     duration_ms: positive_i64(properties.duration().as_millis()),
                     sample_rate: positive_i64(u128::from(properties.sample_rate())),
                     channels: positive_i64(u128::from(properties.channels())),
+                    bit_depth: positive_i64(u128::from(properties.sample_size())),
                     ..Values::default()
                 };
                 let tagged: TaggedFile = aiff.into();
@@ -1791,6 +1823,7 @@ pub(crate) fn parse_mp3<R: Read + Seek>(reader: R) -> Attempt {
                     }
                     values.track_number = positive_u32(tag.track());
                     values.disc_number = positive_u32(tag.disk());
+                    values.composers = strings(tag, ItemKey::Composer);
                 }
 
                 let has_tags = values.title.is_some()
@@ -1863,6 +1896,8 @@ pub(crate) fn parse_mp4<R: Read + Seek>(reader: R) -> Attempt {
                     duration_ms: positive_i64(properties.duration().as_millis()),
                     sample_rate: positive_u32(properties.sample_rate()),
                     channels: positive_u32(properties.channels().map(u32::from)),
+                    bit_depth: positive_u32(properties.bit_depth().map(u32::from))
+                        .filter(|_| properties.codec() == Some(Mp4Codec::ALAC)),
                     ..Values::default()
                 };
                 let tagged: TaggedFile = mp4.into();
@@ -1881,6 +1916,7 @@ pub(crate) fn parse_mp4<R: Read + Seek>(reader: R) -> Attempt {
                     values.date_text = text(tag.get_string(ItemKey::RecordingDate));
                     values.track_number = positive_u32(tag.track());
                     values.disc_number = positive_u32(tag.disk());
+                    values.composers = strings(tag, ItemKey::Composer);
                 }
                 let has_tags = has_text_metadata(&values);
                 Attempt {
@@ -2027,6 +2063,7 @@ fn parse_ogg_tagged(
                     .or_else(|| text(tag.get_string(ItemKey::RecordingDate)));
                 values.track_number = values.track_number.or_else(|| positive_u32(tag.track()));
                 values.disc_number = values.disc_number.or_else(|| positive_u32(tag.disk()));
+                values.composers.extend(strings(tag, ItemKey::Composer));
             }
 
             let has_tags = has_text_metadata(&values);
@@ -2851,6 +2888,14 @@ mod tests {
         let attempt = parse_wav(Cursor::new(b"not a WAV".to_vec()));
         assert_eq!(attempt.status, AttemptStatus::Failed);
         assert!(attempt.error.is_some());
+    }
+
+    #[test]
+    fn dsd_kept_in_wavpack_is_one_bit() {
+        let mut bytes = synthetic_wavpack();
+        assert_eq!(parse_wavpack(std::io::Cursor::new(&bytes)).values.unwrap().bit_depth, Some(16));
+        bytes[27] |= 0x80;
+        assert_eq!(parse_wavpack(std::io::Cursor::new(&bytes)).values.unwrap().bit_depth, Some(1));
     }
 
     #[test]

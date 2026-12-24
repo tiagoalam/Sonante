@@ -499,6 +499,12 @@ impl Coordinator {
         })
     }
 
+    /// Any operation that owns the audio or the configuration, foreground or background.
+    pub(crate) fn busy(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.busy || inner.operation.as_ref().is_some_and(|op| !op.phase.terminal())
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.inner
             .lock()

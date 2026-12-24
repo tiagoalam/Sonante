@@ -32,6 +32,37 @@ fn member_key(collection: &str, member: &Member) -> String {
     )
 }
 
+fn collection_revision(key: &str, updated_ns: i64, members: &[Member]) -> Result<String, String> {
+    let members = members.iter().map(|member| member_key(key, member)).collect::<Vec<_>>();
+    Ok(remote::digest(&serde_json::to_vec(&(key, updated_ns, members)).map_err(|_| "REMOTE_UNAVAILABLE")?))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum CollectionEdit {
+    Add { collection: String, album: String },
+    Move { collection: String, revision: String, item: String, target: String },
+    Remove { collection: String, revision: String, item: String, confirmed: bool },
+}
+
+impl CollectionEdit {
+    pub(crate) fn valid(&self) -> bool {
+        match self {
+            Self::Add { collection, album } => remote::opaque(collection) && remote::opaque(album),
+            Self::Move { collection, revision, item, target } =>
+                [collection, revision, item, target].iter().all(|value| remote::opaque(value)) && item != target,
+            Self::Remove { collection, revision, item, confirmed } =>
+                *confirmed && [collection, revision, item].iter().all(|value| remote::opaque(value)),
+        }
+    }
+}
+
+/// The member that must come right after `item` for it to take the place of `target`.
+fn move_before(members: &[Member], item: usize, target: usize) -> Option<i64> {
+    let next = if item < target { target + 1 } else { target };
+    members.get(next).map(|member| member.id)
+}
+
 fn saved_label(value: &str, max: usize) -> String {
     // Unresolved rows can come from an imported SNB. Never present a locator
     // or credential-bearing URL from a saved display field.
@@ -47,6 +78,64 @@ fn saved_label(value: &str, max: usize) -> String {
 }
 
 impl Adapter {
+    pub(super) fn personal_collection_edit(&self, body: &[u8], current: Guard) -> Result<serde_json::Value, String> {
+        let edit: CollectionEdit = serde_json::from_slice(body).map_err(|_| "REMOTE_INVALID")?;
+        if !edit.valid() { return Err("REMOTE_INVALID".into()); }
+        let library = self.0.state::<SqliteLibraryState>();
+        let (CollectionEdit::Add { collection: key, .. } | CollectionEdit::Move { collection: key, .. } | CollectionEdit::Remove { collection: key, .. }) = &edit;
+        let collection = library.remote_collections()?.into_iter()
+            .find(|collection| collection_key(collection) == *key).ok_or("REMOTE_CHANGED")?;
+        let position = |revision: &str, wanted: &[&str]| -> Result<(Vec<Member>, Vec<usize>), String> {
+            let members = library.remote_collection_members(collection.id)?;
+            if collection_revision(key, collection.updated_ns, &members)? != revision { return Err("REMOTE_CHANGED".into()); }
+            let found = wanted.iter().map(|wanted| members.iter().position(|member| member_key(key, member) == *wanted).ok_or("REMOTE_CHANGED"))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((members, found))
+        };
+        let added = match &edit {
+            CollectionEdit::Add { album, .. } => {
+                // An album opened from a collection has an ID of its own, which is not accepted here.
+                let album = known_album(self.0.state::<MediaState>().inner(), album)?;
+                let result = match album {
+                    RemoteAlbumRef::Local(album) => library.remote_collection_add_local(collection.id, &album.id, &current),
+                    RemoteAlbumRef::Plex(album) => {
+                        let client = self.0.state::<PlexState>().0.lock().map_err(|_| "REMOTE_BUSY")?.clone();
+                        let (server, section) = album.server_id.as_deref().zip(album.library_id.as_deref()).ok_or("REMOTE_CHANGED")?;
+                        let member = tauri::async_runtime::block_on(client.collection_album(server, section, &album.rating_key))
+                            .map_err(|_| "REMOTE_UNAVAILABLE")?;
+                        library.remote_collection_add(collection.id, member, &current)
+                    }
+                    RemoteAlbumRef::Server { server, connection_id, account_id, id, .. } => {
+                        let member = tauri::async_runtime::block_on(async {
+                            match server {
+                                MusicServer::Jellyfin => crate::jellyfin::collection_capture(&connection_id, &account_id, &id).await,
+                                MusicServer::Subsonic => navidrome::collection_capture(&connection_id, &account_id, &id).await,
+                            }
+                        })?;
+                        library.remote_collection_add(collection.id, member, &current)
+                    }
+                };
+                match result {
+                    Ok(_) => true,
+                    Err(error) if error == "COLLECTION_DUPLICATE_MEMBER" => false,
+                    Err(error) if error == "COLLECTION_NOT_FOUND" => return Err("REMOTE_CHANGED".into()),
+                    Err(error) => return Err(error),
+                }
+            }
+            CollectionEdit::Move { revision, item, target, .. } => {
+                let (members, found) = position(revision, &[item, target])?;
+                library.remote_collection_move(collection.id, members[found[0]].id, move_before(&members, found[0], found[1]), &current)?;
+                false
+            }
+            CollectionEdit::Remove { revision, item, .. } => {
+                let (members, found) = position(revision, &[item])?;
+                library.remote_collection_remove(collection.id, members[found[0]].id, &current)?;
+                false
+            }
+        };
+        Ok(serde_json::json!({ "accepted": true, "id": key, "added": added }))
+    }
+
     pub(super) fn personal_collections(
         &self,
         path: &str,
@@ -90,17 +179,7 @@ impl Adapter {
             .map_err(|_| "REMOTE_BUSY")?;
         let members = library.remote_collection_members(collection.id)?;
         let total = members.len();
-        let revision = remote::digest(
-            &serde_json::to_vec(&(
-                key,
-                collection.updated_ns,
-                members
-                    .iter()
-                    .map(|member| member_key(key, member))
-                    .collect::<Vec<_>>(),
-            ))
-            .map_err(|_| "REMOTE_UNAVAILABLE")?,
-        );
+        let revision = collection_revision(key, collection.updated_ns, &members)?;
         let items = tauri::async_runtime::block_on(async {
             let local = Arc::new(LocalSnapshot::new());
             let workers = members.into_iter().skip(offset).take(limit).map(|member| {
@@ -119,7 +198,7 @@ impl Adapter {
                         "title": saved_label(&member.title, 512),
                         "artist": member.artist.as_deref().map(|artist| saved_label(artist, 512)).unwrap_or_default(),
                         "source": match member.source.as_str() {
-                            "local" => "Local", "plex" => "Plex", "subsonic" => "Subsonic", _ => "",
+                            "local" => "Local", "plex" => "Plex", "subsonic" => "Subsonic", "jellyfin" => "Jellyfin", _ => "",
                         },
                         "status": status, "album": album,
                     })
@@ -201,13 +280,17 @@ impl Adapter {
                     check,
                 )
             }
-            "subsonic" => {
-                let resolved = tauri::async_runtime::block_on(
-                    navidrome::collection_resolve_target(&member.scope, &member.reference),
-                )?;
+            "subsonic" | "jellyfin" => {
+                let server = if member.source == "jellyfin" { MusicServer::Jellyfin } else { MusicServer::Subsonic };
+                let resolved = tauri::async_runtime::block_on(async {
+                    match server {
+                        MusicServer::Jellyfin => crate::jellyfin::collection_resolve_target(&member.scope, &member.reference).await,
+                        MusicServer::Subsonic => navidrome::collection_resolve_target(&member.scope, &member.reference).await,
+                    }
+                })?;
                 let value = resolved.remote_album.map_err(|_| "unavailable")?;
                 (
-                    remember_navidrome_album(
+                    server.remember(
                         &media,
                         &resolved.connection_id,
                         &resolved.account_id,
@@ -311,7 +394,7 @@ impl Adapter {
                         return Err("REMOTE_CHANGED".into());
                     }
                 }
-                RemoteAlbumRef::Navidrome { .. } => {}
+                RemoteAlbumRef::Server { .. } => {}
             }
         }
         if !current() {
@@ -337,4 +420,48 @@ pub(super) fn scoped_projection(
             .remove("favorite");
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member(id: i64) -> Member {
+        Member { id, collection_id: 1, source: "jellyfin".into(), scope: format!("v1:{}", "a".repeat(64)), reference: format!("v1:{id:032x}"),
+            title: "Da lata".into(), artist: None, position: id }
+    }
+
+    #[test]
+    fn moving_an_album_takes_the_place_of_the_other_one() {
+        let members = [member(1), member(2), member(3)];
+        assert_eq!(move_before(&members, 0, 1), Some(3), "down by one");
+        assert_eq!(move_before(&members, 0, 2), None, "to the end");
+        assert_eq!(move_before(&members, 2, 1), Some(2), "up by one");
+        assert_eq!(move_before(&members, 2, 0), Some(1), "to the start");
+    }
+
+    #[test]
+    fn the_revision_follows_the_order_and_never_carries_a_reference() {
+        let key = "c".repeat(64);
+        let revision = |order: &[i64]| collection_revision(&key, 7, &order.iter().map(|id| member(*id)).collect::<Vec<_>>()).unwrap();
+        assert_ne!(revision(&[1, 2]), revision(&[2, 1]));
+        assert!(remote::opaque(&revision(&[1])) && remote::opaque(&member_key(&key, &member(1))));
+    }
+
+    #[test]
+    fn edits_need_opaque_ids_a_revision_and_a_confirmed_removal() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let valid = |value: serde_json::Value| serde_json::from_value::<CollectionEdit>(value).is_ok_and(|edit| edit.valid());
+        assert!(valid(serde_json::json!({"action":"add","collection":a,"album":b})));
+        assert!(valid(serde_json::json!({"action":"move","collection":a,"revision":a,"item":a,"target":b})));
+        assert!(valid(serde_json::json!({"action":"remove","collection":a,"revision":a,"item":b,"confirmed":true})));
+        for refused in [
+            serde_json::json!({"action":"add","collection":a,"album":"/music/album"}),
+            serde_json::json!({"action":"add","collection":a,"album":b,"reference":"v1:x"}),
+            serde_json::json!({"action":"move","collection":a,"revision":a,"item":a,"target":a}),
+            serde_json::json!({"action":"move","collection":a,"item":a,"target":b}),
+            serde_json::json!({"action":"remove","collection":a,"revision":a,"item":b,"confirmed":false}),
+            serde_json::json!({"action":"delete","collection":a}),
+        ] { assert!(!valid(refused.clone()), "{refused}"); }
+    }
 }

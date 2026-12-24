@@ -24,6 +24,7 @@ import {plexTrackArtist,plexTrackDurationSeconds} from './utils/plexTrackMetadat
 import { canToggleMute, directMuteRequest, sharedMuteRequest } from "./utils/signalPath";
 import { LibraryRecoveryPanel } from "./components/LibraryRecoveryPanel";
 import { LocalWatchNotice } from "./components/LocalWatchNotice";
+import { NetworkFoldersNotice } from "./components/NetworkFoldersNotice";
 import { getRememberedAudioDeviceName, rememberAudioDeviceName } from "./utils/audioDeviceNames";
 import { routeSaveFailureMessage, switchToDirectOperationally } from "./utils/operationalRoute";
 import { requestDirectVolumeChoice } from "./utils/directVolumeChoicePrompt";
@@ -136,7 +137,7 @@ import { AlbumGenreGrid } from "./components/AlbumGenreGrid";
 import { SidebarNavItem } from "./components/SidebarNavItem";
 import { plexService } from "./services/plex";
 import { audioService, LOCAL_LIBRARY_RECONCILED_EVENT } from "./services/audio";
-import { sqliteLibrary, type Source as SqliteSource, type SqliteIndexProgress, type SqliteInitialIndexSnapshot, type PersonalCollectionMember, type PersonalCollectionTarget } from "./services/sqliteLibrary";
+import { sqliteLibrary, type LibraryDetails, type Source as SqliteSource, type SqliteIndexProgress, type SqliteInitialIndexSnapshot, type PersonalCollectionMember, type PersonalCollectionTarget } from "./services/sqliteLibrary";
 import { configService } from "./services/config";
 import { createImportArtworkCache } from "./utils/importArtworkCache";
 import { createLocalImportPreview } from "./utils/localImportPreview";
@@ -643,8 +644,8 @@ export function App() {
   const plexFavoriteLoader = useMemo(() => createPlexFavoriteLoader(), []);
   const plexBrowserIdentity = useMemo(() => ({}), [plexConnectionIdentity, selectedLibrary?.key]);
   const collectionSourceContext = useMemo(() => ({
-    cacheRevision: JSON.stringify([sqliteSources.map(source => [source.id, source.generation]), config?.plex_server_id ?? null, navidromeConfiguration.revision]),
-  }), [plexConnectionIdentity, navidromeConfiguration.revision, localCatalog.albums, sqliteSources, config?.plex_server_id]);
+    cacheRevision: JSON.stringify([sqliteSources.map(source => [source.id, source.generation]), config?.plex_server_id ?? null, navidromeConfiguration.revision, jellyfinConfiguration.revision]),
+  }), [plexConnectionIdentity, navidromeConfiguration.revision, jellyfinConfiguration.revision, localCatalog.albums, sqliteSources, config?.plex_server_id]);
   const plexBrowserIdentityRef = useRef(plexBrowserIdentity);
   plexBrowserIdentityRef.current = plexBrowserIdentity;
   const plexCatalogRetryRef = useRef<unknown>(null);
@@ -1174,8 +1175,10 @@ export function App() {
           },
         };
       } else {
-        if (!sourceEnabled(config, "navidrome")) throw new Error("unavailable");
-        target = { kind: "navidrome", view: "album", accountId: resolved.account_id, albumId: resolved.album_id, artistId: null };
+        const kind = resolved.source === "jellyfin" ? "jellyfin" : "navidrome";
+        if (!sourceEnabled(config, kind)) throw new Error("unavailable");
+        const album = { kind: "navidrome", view: "album", accountId: resolved.account_id, albumId: resolved.album_id, artistId: null } as const;
+        target = { ...album, kind };
       }
       if (own === collectionNavigationGeneration.current) {
         setPlayerNavigation(previous => visitPlayerTarget(previous, target, centralSection ?? "collections"));
@@ -1274,6 +1277,20 @@ export function App() {
       error => logError("sqlite-library.initial-index-status", error),
     );
   }, [initialLocalEnabled, refreshSqliteArtworkContext]);
+  // Bit depth and composers read in the background: the lists show them when the reading ends.
+  useEffect(() => {
+    if (!initialLocalEnabled) return;
+    let current = true, reading = false, unlisten: (() => void) | undefined;
+    void listen<LibraryDetails>("sqlite-library-details", ({ payload }) => {
+      if (!current) return;
+      if (payload.phase !== "idle") { reading = true; return; }
+      if (!reading) return;
+      reading = false;
+      localAlbumCatalog.requestRefresh();
+      setLocalCatalogRevision(revision => revision + 1);
+    }).then(stop => { if (current) unlisten = stop; else stop(); }).catch(error => logError("sqlite-library.details", error));
+    return () => { current = false; unlisten?.(); };
+  }, [initialLocalEnabled]);
   const retryInitialIndex = async () => {
     if (selectingInitialFolder.current || !initialIndexActivity) return;
     selectingInitialFolder.current = true;
@@ -3771,6 +3788,7 @@ export function App() {
           {t(applianceBusyNotice.key, applianceBusyNotice.values)}
         </p>
       )}
+      <NetworkFoldersNotice />
       {queueCachePreserved && !queueCacheNoticeDismissed && (
         <div className="flex items-center justify-between gap-3 border-t border-[color:var(--theme-border-soft,#383838)] px-4 py-2 text-xs" data-queue-cache-notice>
           <span role="status">{t("player.queueCachePreserved")}</span>

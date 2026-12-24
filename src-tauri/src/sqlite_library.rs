@@ -27,6 +27,8 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
+pub(crate) mod backup_links;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SqliteCueRangePlayback {
     pub(crate) path: String,
@@ -115,11 +117,11 @@ impl SqliteLibraryState {
         })
     }
 
-    /// Read the persistent identity of this SQLite catalog.
-    #[allow(dead_code)] // Reserved for a future catalog identity consumer.
-    pub(crate) fn catalog_id(&self) -> Result<String, String> {
-        self.catalog()?.catalog_id()
-    }
+    #[cfg(test)]
+    pub(crate) fn catalog_id(&self) -> Result<String, String> { self.catalog()?.catalog_id() }
+
+    /// Which catalog this is and where its references point.
+    pub(crate) fn mark(&self) -> Result<backup_links::CatalogMark, String> { backup_links::mark(&*self.catalog()?) }
 
     pub(crate) fn export_personal_collections(&self) -> Result<Vec<u8>, String> {
         let data=self.catalog()?.export_personal_collections()?;
@@ -777,6 +779,30 @@ impl SqliteLibraryState {
         Ok(view)
     }
 
+    #[cfg(test)]
+    pub(crate) fn add_source_for_tests(&self, folder: &Path) { self.add_and_index(folder).unwrap(); }
+
+    /// Where the folders of the library are, whether they are there now or not.
+    pub(crate) fn source_roots(&self) -> Result<Vec<PathBuf>, String> {
+        Ok(self.catalog()?.sources()?.into_iter().map(|source| source.canonical_path).collect())
+    }
+
+    pub(crate) fn database_path(&self) -> &Path { &self.inner.database_path }
+
+    /// The next reading builds the lists again. Track details change without a
+    /// new source generation, so the lists cannot notice them by themselves.
+    pub(crate) fn forget_views(&self) {
+        if let Ok(mut views) = self.inner.source_views.lock() { views.clear(); }
+    }
+
+    /// Composers written in the tag of one track, for its information window.
+    pub(crate) fn track_composers(&self, uri: &str) -> Result<Vec<String>, String> {
+        let (source_id, relative) = parse_sqlite_track_locator(uri)?;
+        Ok(self.catalog()?.metadata_for_track(source_id, &relative)?
+            .filter(|metadata| metadata.current_for_file)
+            .and_then(|metadata| metadata.last_success).map(|values| values.composers).unwrap_or_default())
+    }
+
     pub(crate) fn local_browser_albums(&self) -> Result<Vec<LocalBrowserAlbumDto>, String> {
         self.collect_local_browser_albums(None, false)
     }
@@ -918,6 +944,7 @@ impl SqliteLibraryState {
                         history.cue_group(source.id, &cue_group, index);
                     }
                     cue_dto.formats = std::mem::take(&mut albums[index].formats);
+                    cue_dto.composers = std::mem::take(&mut albums[index].composers);
                     albums[index] = cue_dto;
                 } else {
                     // Keep the physical catalog entry canonical when the CUE
@@ -950,6 +977,7 @@ impl SqliteLibraryState {
                 return Err("REMOTE_CHANGED".into());
             }
         }
+        crate::local_credits::separate(&mut albums);
         Ok(albums)
     }
 
@@ -2007,7 +2035,7 @@ impl SqliteLibraryState {
             compression,
             sample_type,
             sample_rate: values.sample_rate.and_then(|value| u32::try_from(value).ok()),
-            bit_depth: None,
+            bit_depth: values.bit_depth.and_then(|bits| u8::try_from(bits).ok()),
             dsd_level: None,
             revision: None,
         }))
@@ -2335,6 +2363,12 @@ pub struct LocalBrowserAlbumDto {
     pub(crate) title: String,
     pub(crate) artist: String,
     pub(crate) artist_names: Vec<String>,
+    /// Credits that were the only value of a tag; a list of values in the file is already separate.
+    #[serde(skip)]
+    pub(crate) single_credits: Vec<String>,
+    /// Credits joined by "/" that are listed under each artist. See `local_credits`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) split_credits: Vec<crate::local_credits::SplitCredit>,
     pub(crate) year: Option<String>,
     pub(crate) added_at: Option<String>,
     pub(crate) genres: Vec<String>,
@@ -2354,6 +2388,9 @@ pub struct LocalBrowserAlbumDto {
     /// Distinct container and rate of the album's tracks, for the local filter.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) formats: Vec<LocalAlbumAudioFormat>,
+    /// Kept apart from the artists: a composer is never listed as one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) composers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2361,6 +2398,9 @@ pub struct LocalAlbumAudioFormat {
     pub(crate) format: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sample_rate: Option<u32>,
+    /// Lossless formats only, once the file's details were read; 1 for DSD.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) bit_depth: Option<u8>,
 }
 
 /// Bounded lookup driven by the history query. Album positions identify the
@@ -2605,6 +2645,8 @@ fn sacd_browser_album_dto(source: &Source, album: &SacdAlbumRecord) -> LocalBrow
         id,
         title,
         artist,
+        single_credits: artist_names.clone(),
+        split_credits: Vec::new(),
         artist_names,
         year: None,
         added_at: None,
@@ -2630,7 +2672,8 @@ fn sacd_browser_album_dto(source: &Source, album: &SacdAlbumRecord) -> LocalBrow
         channel_count: Some(album.channel_count),
         playback_available: false,
         // A SACD area is always DSD64.
-        formats: vec![LocalAlbumAudioFormat { format: "sacd".into(), sample_rate: Some(2_822_400) }],
+        formats: vec![LocalAlbumAudioFormat { format: "sacd".into(), sample_rate: Some(2_822_400), bit_depth: Some(1) }],
+        composers: Vec::new(),
     }
 }
 
@@ -2686,6 +2729,7 @@ fn normalized_album_year(dates: &[String]) -> Option<String> {
 
 fn cue_album_dto(source: &Source, group: &CueAlbumGroup) -> LocalBrowserAlbumDto {
     let mut artist_names = Vec::<String>::new();
+    let mut single_credits = Vec::<String>::new();
     let mut album_artists = Vec::<String>::new();
     let mut genres = Vec::<String>::new();
     let mut dates = Vec::<String>::new();
@@ -2695,6 +2739,9 @@ fn cue_album_dto(source: &Source, group: &CueAlbumGroup) -> LocalBrowserAlbumDto
     for track in &group.tracks {
         cue_discs.entry(track.cue_path.clone()).or_default().push(track);
         first_seen.push(track.first_seen_ns);
+        for values in [&track.performers, &track.album_performers] {
+            if let [only] = values.as_slice() { if !single_credits.contains(only) { single_credits.push(only.clone()); } }
+        }
         for artist in &track.performers {
             if !artist_names.contains(artist) { artist_names.push(artist.clone()); }
             let entry = artists.entry(artist.trim().to_lowercase()).or_insert_with(|| (artist.clone(), 0));
@@ -2740,6 +2787,8 @@ fn cue_album_dto(source: &Source, group: &CueAlbumGroup) -> LocalBrowserAlbumDto
         title: group.title.clone(),
         artist,
         artist_names,
+        single_credits,
+        split_credits: Vec::new(),
         year: normalized_album_year(&dates),
         added_at,
         genres,
@@ -2756,6 +2805,7 @@ fn cue_album_dto(source: &Source, group: &CueAlbumGroup) -> LocalBrowserAlbumDto
         channel_count: None,
         playback_available: true,
         formats: Vec::new(),
+        composers: Vec::new(),
     }
 }
 
@@ -2867,17 +2917,20 @@ fn local_browser_album_dto(
     tracks: &[&AlbumTrack],
 ) -> LocalBrowserAlbumDto {
     let mut artist_names = Vec::<String>::new();
+    let mut single_credits = Vec::<String>::new();
     let mut album_artists = Vec::new();
     let mut genres = Vec::new();
     let mut dates = Vec::new();
     let mut discs = std::collections::BTreeMap::<u32, usize>::new();
     let mut formats = Vec::<LocalAlbumAudioFormat>::new();
+    let mut composers = Vec::<String>::new();
     for item in tracks {
         if let Some(metadata) = item.metadata.as_ref().filter(|metadata| metadata.current_for_file) {
             let fact = LocalAlbumAudioFormat {
                 format: metadata.file_format.clone(),
                 sample_rate: metadata.last_success.as_ref().and_then(|values| values.sample_rate)
                     .and_then(|rate| u32::try_from(rate).ok()).filter(|rate| *rate > 0),
+                bit_depth: metadata.last_success.as_ref().and_then(|values| values.bit_depth).and_then(|bits| u8::try_from(bits).ok()),
             };
             if !formats.contains(&fact) { formats.push(fact); }
         }
@@ -2893,6 +2946,12 @@ fn local_browser_album_dto(
             .or_else(|| disc_number_from_path(&item.track.relative_path))
             .unwrap_or(1);
         if let Some(values) = values {
+            for values in [&values.track_artists, &values.album_artists] {
+                if let [only] = values.as_slice() { if !single_credits.contains(only) { single_credits.push(only.clone()); } }
+            }
+            for composer in &values.composers {
+                if !composers.contains(composer) { composers.push(composer.clone()); }
+            }
             for artist in &values.track_artists {
                 if !artist_names.contains(artist) {
                     artist_names.push(artist.clone());
@@ -2928,6 +2987,8 @@ fn local_browser_album_dto(
         title: album.title.clone(),
         artist: display_artist,
         artist_names,
+        single_credits,
+        split_credits: Vec::new(),
         year: normalized_album_year(&dates),
         added_at: album.first_seen_ns.and_then(format_added_at),
         genres,
@@ -2952,6 +3013,7 @@ fn local_browser_album_dto(
         channel_count: None,
         playback_available: true,
         formats,
+        composers,
     }
 }
 
@@ -3527,6 +3589,12 @@ pub async fn sqlite_library_search_tracks(
 }
 
 #[tauri::command]
+pub async fn sqlite_library_track_composers(state: State<'_, SqliteLibraryState>, path: String) -> Result<Vec<String>, String> {
+    let state = state.inner().clone();
+    blocking(move || state.track_composers(&path)).await
+}
+
+#[tauri::command]
 pub async fn sqlite_library_album_cover(
     state: State<'_, SqliteLibraryState>,
     album_id: String,
@@ -3909,6 +3977,9 @@ pub async fn sqlite_library_album_doctor(
 }
 
 #[cfg(test)]
+pub(crate) fn synthetic_wav_for_tests(title: &str) -> Vec<u8> { tests::synthetic_wav(title, "Album", "Artist") }
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{AppConfig, EnabledSources};
@@ -4284,7 +4355,7 @@ mod tests {
         value
     }
 
-    fn synthetic_wav(title: &str, album: &str, artist: &str) -> Vec<u8> {
+    pub(super) fn synthetic_wav(title: &str, album: &str, artist: &str) -> Vec<u8> {
         let mut wave = b"WAVE".to_vec();
         let mut format = Vec::new();
         format.extend(1_u16.to_le_bytes());
@@ -6029,7 +6100,7 @@ mod tests {
         assert_eq!(facts.provenance, "local");
         assert_eq!(facts.codec, "PCM");
         assert_eq!(facts.sample_rate, Some(44_100));
-        assert_eq!(facts.bit_depth, None, "the catalog does not persist bit depth");
+        assert_eq!(facts.bit_depth, Some(16), "schema 16 keeps the bit depth");
         let track = audio::TrackMetadata {
             title: item.title.unwrap_or_else(|| item.name.clone()),
             artist: item.artist.unwrap_or_default(),
@@ -6858,6 +6929,31 @@ pub async fn personal_collection_members(
 }
 
 #[tauri::command]
+pub async fn personal_collection_add_jellyfin(
+    state: State<'_, SqliteLibraryState>,
+    id: i64,
+    connection_id: String,
+    account_id: String,
+    album_id: String,
+) -> Result<i64, String> {
+    let member = crate::jellyfin::collection_capture(&connection_id, &account_id, &album_id).await?;
+    let path = state.inner.database_path.clone();
+    blocking(move || Catalog::open(path)?.collection_add(id, member)).await
+}
+
+/// Puts an album before another one of the same collection, or last.
+#[tauri::command]
+pub async fn personal_collection_move(
+    state: State<'_, SqliteLibraryState>,
+    id: i64,
+    member_id: i64,
+    before_id: Option<i64>,
+) -> Result<(), String> {
+    let path = state.inner.database_path.clone();
+    blocking(move || Catalog::open(path)?.collection_move(id, member_id, before_id)).await
+}
+
+#[tauri::command]
 pub async fn personal_collection_add_subsonic(
     state: State<'_, SqliteLibraryState>,
     id: i64,
@@ -6886,6 +6982,10 @@ enum PersonalCollectionTargetDto {
         account_id: String,
         album_id: String,
     },
+    Jellyfin {
+        account_id: String,
+        album_id: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -6893,6 +6993,7 @@ enum PersonalCollectionTargetDto {
 enum PersonalCollectionArtworkDto {
     Plex { image: crate::plex::PlexImageRef, session: String },
     Subsonic { connection_id: String, cover_id: String },
+    Jellyfin { connection_id: String, cover_id: String },
 }
 
 #[derive(Serialize)]
@@ -6968,8 +7069,32 @@ impl SqliteLibraryState {
 
     pub(crate) fn remote_collection_member_matches(&self, member: &sonante_sqlite_catalog::collections::Member) -> bool {
         self.inner.catalog.try_lock().is_ok_and(|catalog| {
-            catalog.collection_member(member.collection_id, member.id).is_ok_and(|saved| saved == *member)
+            // The order may have changed: it is still the same album.
+            catalog.collection_member(member.collection_id, member.id)
+                .is_ok_and(|saved| saved == sonante_sqlite_catalog::collections::Member { position: saved.position, ..member.clone() })
         })
+    }
+
+    /// Reads the files first; the access of the phone is checked again right before the change.
+    pub(crate) fn remote_collection_add_local(&self, id: i64, album: &str, allowed: &crate::remote::Guard) -> Result<i64, String> {
+        let mut catalog = Catalog::open(&self.inner.database_path)?;
+        let album = collection_local_prepare(&catalog, album)?;
+        crate::remote::authorized_effect(allowed, || album.add(&mut catalog, id))
+    }
+
+    pub(crate) fn remote_collection_add(&self, id: i64, member: sonante_sqlite_catalog::collections::NewMember, allowed: &crate::remote::Guard) -> Result<i64, String> {
+        let mut catalog = Catalog::open(&self.inner.database_path)?;
+        crate::remote::authorized_effect(allowed, || catalog.collection_add(id, member))
+    }
+
+    pub(crate) fn remote_collection_remove(&self, id: i64, member: i64, allowed: &crate::remote::Guard) -> Result<(), String> {
+        let mut catalog = Catalog::open(&self.inner.database_path)?;
+        crate::remote::authorized_effect(allowed, || catalog.collection_remove(id, member))
+    }
+
+    pub(crate) fn remote_collection_move(&self, id: i64, member: i64, before: Option<i64>, allowed: &crate::remote::Guard) -> Result<(), String> {
+        let mut catalog = Catalog::open(&self.inner.database_path)?;
+        crate::remote::authorized_effect(allowed, || catalog.collection_move(id, member, before))
     }
 
     pub(crate) fn remote_collection_source_current(&self, id: i64, generation: i64) -> bool {
@@ -7048,6 +7173,16 @@ pub async fn personal_collection_resolve(
                         album_id: album.album_id,
                     }),
                     album.cover_id.map(|cover_id| PersonalCollectionArtworkDto::Subsonic { connection_id: album.connection_id, cover_id }),
+                ),
+                Err(status) => (status, None, None),
+            }
+        }
+        "jellyfin" => {
+            match crate::jellyfin::collection_resolve_target(&member.scope, &member.reference).await {
+                Ok(album) => (
+                    "available",
+                    Some(PersonalCollectionTargetDto::Jellyfin { account_id: album.account_id, album_id: album.album_id }),
+                    album.cover_id.map(|cover_id| PersonalCollectionArtworkDto::Jellyfin { connection_id: album.connection_id, cover_id }),
                 ),
                 Err(status) => (status, None, None),
             }
@@ -7158,11 +7293,25 @@ fn collection_local_path(path: &Path) -> String {
     URL_SAFE_NO_PAD.encode(path.as_os_str().as_encoded_bytes())
 }
 
+fn collection_local_sample(mut reader: impl std::io::Read + std::io::Seek, length: u64) -> std::io::Result<String> {
+    let mut hash = Sha256::new();
+    hash.update(length.to_le_bytes());
+    let mut bytes = vec![0u8; (length.min(16 * 1024)) as usize];
+    reader.read_exact(&mut bytes)?;
+    hash.update(&bytes);
+    if length > 16 * 1024 {
+        reader.seek(std::io::SeekFrom::Start(length - 16 * 1024))?;
+        let mut tail = vec![0u8; 16 * 1024];
+        reader.read_exact(&mut tail)?;
+        hash.update(&tail);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 fn collection_local_snapshot(
     catalog: &Catalog,
     album_locator: &str,
 ) -> Result<(CollectionLocalSnapshot, String, Option<String>), String> {
-    use std::io::{Read, Seek, SeekFrom};
     let is_cue = album_locator.starts_with("sqlite-cue-album:");
     let (source_id, identity) = if is_cue {
         parse_sqlite_cue_album_id(album_locator)?
@@ -7174,7 +7323,8 @@ fn collection_local_snapshot(
         .into_iter()
         .find(|s| s.id == source_id)
         .ok_or("COLLECTION_LOCAL_SOURCE_MISSING")?;
-    if !std::fs::metadata(&source.canonical_path).is_ok_and(|m| m.is_dir())
+    if !sonante_sqlite_catalog::mounts::admit(&source.canonical_path)
+        || !std::fs::metadata(&source.canonical_path).is_ok_and(|m| m.is_dir())
         || std::fs::read_dir(&source.canonical_path).is_err()
     {
         return Err("COLLECTION_LOCAL_UNAVAILABLE".into());
@@ -7255,20 +7405,7 @@ fn collection_local_snapshot(
                 source_id,
                 view.generation(),
                 &track.relative_path,
-                |mut reader, length| -> std::io::Result<String> {
-                    let mut hash = Sha256::new();
-                    hash.update(length.to_le_bytes());
-                    let mut bytes = vec![0u8; (length.min(16 * 1024)) as usize];
-                    reader.read_exact(&mut bytes)?;
-                    hash.update(&bytes);
-                    if length > 16 * 1024 {
-                        reader.seek(SeekFrom::Start(length - 16 * 1024))?;
-                        let mut tail = vec![0u8; 16 * 1024];
-                        reader.read_exact(&mut tail)?;
-                        hash.update(&tail);
-                    }
-                    Ok(format!("{:x}", hash.finalize()))
-                },
+                collection_local_sample,
             )?
             .map_err(|_| "COLLECTION_LOCAL_READ_FAILED")?;
         files.push(CollectionLocalFile {
@@ -7336,6 +7473,22 @@ fn collection_snapshot_from_evidence(evidence: sonante_sqlite_catalog::collectio
 }
 
 fn collection_local_add(catalog: &mut Catalog, id: i64, album_locator: &str) -> Result<i64, String> {
+    collection_local_prepare(catalog, album_locator)?.add(catalog, id)
+}
+
+/// A local album already read and proved, not yet written.
+struct CollectionLocalAlbum {
+    member: sonante_sqlite_catalog::collections::NewMember,
+    evidence: sonante_sqlite_catalog::collections::LocalEvidence,
+    legacy: Option<String>,
+}
+impl CollectionLocalAlbum {
+    fn add(self, catalog: &mut Catalog, id: i64) -> Result<i64, String> {
+        catalog.collection_add_local_evidence(id, self.member, &self.evidence, self.legacy.as_deref())
+    }
+}
+
+fn collection_local_prepare(catalog: &Catalog, album_locator: &str) -> Result<CollectionLocalAlbum, String> {
     if !crate::music_sources::local() { return Err("COLLECTION_LOCAL_UNAVAILABLE".into()); }
     let (source_id, _) = if album_locator.starts_with("sqlite-cue-album:") {
         parse_sqlite_cue_album_id(album_locator)?
@@ -7346,12 +7499,31 @@ fn collection_local_add(catalog: &mut Catalog, id: i64, album_locator: &str) -> 
     let evidence = collection_evidence_from_snapshot(&snapshot)?;
     let member = sonante_sqlite_catalog::collections::NewMember { source: "local".into(), scope, reference, title, artist };
     let legacy = format!("local1:{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&snapshot).map_err(|_| "COLLECTION_LOCAL_INVALID")?));
-    let legacy = (legacy.len() <= 4096).then_some(legacy.as_str());
-    catalog.collection_add_local_evidence(id, member, &evidence, legacy)
+    Ok(CollectionLocalAlbum { member, evidence, legacy: (legacy.len() <= 4096).then_some(legacy) })
 }
 
 fn collection_local_evidence_matches(left: &CollectionLocalSnapshot, right: &CollectionLocalSnapshot) -> bool {
     left.version == right.version && left.files == right.files && left.segments == right.segments
+}
+
+/// The albums of a source made of exactly these files.
+fn collection_local_albums_with(view: &SourceLibraryView, source_id: i64, saved_paths: &BTreeSet<&str>) -> Option<BTreeSet<String>> {
+    let mut candidates = BTreeSet::<String>::new();
+    for album in view.albums() {
+        let paths = view.tracks_for_album(&album.id)?
+            .map(|item| collection_local_path(&item.track.relative_path))
+            .collect::<BTreeSet<_>>();
+        if paths.len() == saved_paths.len() && paths.iter().map(String::as_str).collect::<BTreeSet<_>>() == *saved_paths {
+            candidates.insert(album_id_for_view(album));
+        }
+    }
+    for group in cue_album_groups(view.cue_tracks()) {
+        let paths = group.tracks.iter().map(|track| collection_local_path(&track.audio_path)).collect::<BTreeSet<_>>();
+        if paths.len() == saved_paths.len() && paths.iter().map(String::as_str).collect::<BTreeSet<_>>() == *saved_paths {
+            candidates.insert(cue_album_id(source_id, &group));
+        }
+    }
+    Some(candidates)
 }
 
 fn collection_local_reconcile_locator(
@@ -7366,22 +7538,7 @@ fn collection_local_reconcile_locator(
     if saved_paths.len() != saved.files.len() || saved_paths.is_empty() {
         return Err("unresolved");
     }
-    let mut candidates = BTreeSet::<String>::new();
-    for album in view.albums() {
-        let paths = view.tracks_for_album(&album.id)
-            .ok_or("unresolved")?
-            .map(|item| collection_local_path(&item.track.relative_path))
-            .collect::<BTreeSet<_>>();
-        if paths.len() == saved_paths.len() && paths.iter().map(String::as_str).collect::<BTreeSet<_>>() == saved_paths {
-            candidates.insert(album_id_for_view(album));
-        }
-    }
-    for group in cue_album_groups(view.cue_tracks()) {
-        let paths = group.tracks.iter().map(|track| collection_local_path(&track.audio_path)).collect::<BTreeSet<_>>();
-        if paths.len() == saved_paths.len() && paths.iter().map(String::as_str).collect::<BTreeSet<_>>() == saved_paths {
-            candidates.insert(cue_album_id(source_id, &group));
-        }
-    }
+    let candidates = collection_local_albums_with(&view, source_id, &saved_paths).ok_or("unresolved")?;
     // Ambiguous or pathological catalog groupings fail closed rather than
     // spending unbounded work hashing many competing candidates.
     if candidates.is_empty() || candidates.len() > 8 {

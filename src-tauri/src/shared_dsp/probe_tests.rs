@@ -565,3 +565,49 @@ fn isolated_headphone_level_probe() {
     fs::write(root.join("level.json"), json!({"start": begin, "end": end.protection, "verified": end.verified, "restored": restored, "steps": *steps.lock().unwrap()}).to_string()).unwrap();
     state.stop().unwrap();
 }
+
+/// 24/12 with the real CamillaDSP and a private PipeWire: the output goes away while the
+/// equalizer plays, comes back, and the next change to Shared EQ has to work.
+#[test]
+#[ignore = "explicit private PipeWire runtime only; scripts/dev/output_away_probe.py"]
+fn isolated_output_away_and_back_probe() {
+    use crate::audio_route::AudioAccess::{Exclusive, Shared};
+    probe_root();
+    let output = |up: bool| {
+        let env = Environment::default();
+        if up {
+            env.run("pw-cli", &["create-node", "adapter", "{ factory.name = support.null-audio-sink node.name = nullsink media.class = Audio/Sink audio.rate = 48000 audio.position = [ FL FR ] object.linger = true adapter.auto-port-config = { mode = dsp monitor = true position = preserve } }"]).unwrap();
+        } else {
+            let id = env.graph().unwrap().node("nullsink", "Audio/Sink").unwrap().id.to_string();
+            env.run("pw-cli", &["destroy", &id]).unwrap();
+        }
+    };
+    let state = State::new();
+    let failed = Arc::new(Mutex::new(None));
+    let seen = failed.clone();
+    let prepare = |seen: Arc<Mutex<Option<Error>>>| state.prepare(crate::equalizer::flat_preset(), Arc::new(move |_, error| *seen.lock().unwrap() = Some(error)));
+    let pipe = prepare(seen).unwrap().pipe;
+    state.commit().unwrap();
+    output(false);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while failed.lock().unwrap().is_none() { assert!(Instant::now() < deadline, "the loss was not noticed"); thread::sleep(Duration::from_millis(50)); }
+    let error = failed.lock().unwrap().unwrap();
+    println!("output away: {error}");
+    assert_eq!(error, Error::NodeMissing);
+    assert!(resource_tests::change_from(Shared, &state).is_err(), "not before the fallback has cleaned up");
+    // The fallback to Shared: stop, then keep the error for the screen.
+    state.stop().unwrap();
+    state.record_failure(error);
+    assert!(!pipe.exists());
+    output(true);
+    for origin in [Shared, Exclusive] {
+        println!("change from {origin:?}: {:?}", resource_tests::change_from(origin, &state));
+        resource_tests::change_from(origin, &state).unwrap();
+    }
+    prepare(Arc::default()).unwrap();
+    state.commit().unwrap();
+    let now = state.snapshot();
+    println!("Shared EQ again: {:?} verified={} error={:?}", now.phase, now.verified, now.error);
+    assert!(now.verified && now.error.is_none() && now.phase == Phase::Ready, "ready, and nothing plays by itself");
+    state.stop().unwrap();
+}

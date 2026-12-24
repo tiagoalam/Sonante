@@ -356,8 +356,7 @@ export function NavidromeView({ available, albumSort, onAlbumSortChange, active 
     const detailDuration = detail ? durationLabel(detail.songs.reduce((sum, song) => sum + (song.duration ?? 0), 0)) : null;
     // The same card in the library and on the artist's screen, where the name is not a link to itself.
     const albumCard = (album: NavidromeAlbum, actions: { onOpen: () => void; onPlay: () => void }, layout: SourceAlbumLayout = 'grid', artistAction?: ReactNode) => {
-        // Collections accept Local, Plex and Subsonic albums.
-        const collectionAlbum = kind === 'navidrome' && connectionId && connection?.account_id ? { source: "subsonic" as const, connectionId, accountId: connection.account_id, albumId: album.id, title: album.title, artist: album.artist } : null;
+        const collectionAlbum = connectionId && connection?.account_id ? { source: kind === 'jellyfin' ? "jellyfin" as const : "subsonic" as const, connectionId, accountId: connection.account_id, albumId: album.id, title: album.title, artist: album.artist } : null;
         const selectedForCollection = collectionAlbum ? collectionSelection.isSelected(collectionAlbum) : false;
         const playable = available && !error && !playing && (album.song_count ?? 0) <= 500;
         if (layout !== 'grid') return <AlbumCatalogRow title={album.title} artist={album.artist} year={album.year ? String(album.year) : undefined} trackCount={album.song_count}
@@ -416,7 +415,7 @@ export function NavidromeView({ available, albumSort, onAlbumSortChange, active 
                         </div>
                     </>}
                 </> : category && connectionId ? <NavidromeCategories connectionId={connectionId} category={category} place={place} search={category === 'artists' ? artistQuery : ''}
-                    revision={categoryRevision} cache={categoryCache.current} scrollContainer={scrollContainer} onPlace={choosePlace} onCount={setCategoryCount} onBusy={setCategoryBusy}
+                    revision={categoryRevision} cache={categoryCache.current} scrollContainer={scrollContainer} onPlace={choosePlace} onCount={setCategoryCount} onBusy={setCategoryBusy} onAvailability={onCatalogAvailability}
                     onArtist={id => { if (connection?.account_id) setArtistTarget({ account_id: connection.account_id, id }); }} /> : <>
                     {failureNotice}
                     {embedded && <p className="mb-5 text-sm font-semibold tabular-nums text-[color:var(--theme-fg-secondary,#aaa)]">{countLabel}</p>}

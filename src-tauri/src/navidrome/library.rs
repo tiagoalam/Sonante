@@ -142,7 +142,7 @@ pub(crate) async fn smart_favorites(id: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    static CONNECTION_STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use super::super::CONNECTION_STATE_TEST_LOCK;
 
     fn fixture(username: &str, session: &str) -> Connection {
         Connection {credentials:api::Credentials {connection_id:session.into(),server:"http://fixture.invalid/".into(),username:username.into(),password:"PRIVATE_PASSWORD".into(),auth_method:api::AuthMethod::Password,api_version_index:Default::default()},server_info:None,client:api::client().unwrap(),port:1234,secret:"PRIVATE_PROXY".into(),live:std::sync::atomic::AtomicBool::new(true),stop:Arc::new(tokio::sync::Notify::new()),covers:tokio::sync::Semaphore::new(3),details:std::sync::Mutex::new(std::collections::VecDeque::new()),catalog:tokio::sync::Mutex::new(None)}

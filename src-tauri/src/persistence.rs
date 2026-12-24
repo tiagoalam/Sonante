@@ -35,6 +35,27 @@ pub(crate) fn prepare_private_file_for_load(path: &Path, file_label: &str) -> Re
     harden_existing_private_file(path, file_label)
 }
 
+/// A small private file, or `None` when there is none.
+pub(crate) fn read_private_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > limit { return Err("PRIVATE_FILE_TOO_LARGE".into()); }
+    Ok(Some(bytes))
+}
+
 fn ensure_private_directory(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)

@@ -13,6 +13,8 @@ test('verified artwork metadata needs no additional Plex or Subsonic catalog req
   assert.deepEqual(await resolvePersonalCollectionArtwork(plex,{...read,artwork:{source:'plex',image,session:'session-1'}}),{kind:'plex',image,scope:JSON.stringify(['server','library','session-1'])});
   assert.equal(await resolvePersonalCollectionArtwork({...plex,server_id:'different'},{...read,artwork:{source:'plex',image,session:'session-1'}}),null);
   assert.deepEqual(await resolvePersonalCollectionArtwork(subsonic,{...read,artwork:{source:'subsonic',connection_id:'conn',cover_id:'cover'}}),{kind:'subsonic',connection:'conn',id:'cover'});
+  assert.deepEqual(await resolvePersonalCollectionArtwork({...subsonic,source:'jellyfin'},{...read,artwork:{source:'jellyfin',connection_id:'conn',cover_id:'cover'}}),{kind:'jellyfin',connection:'conn',id:'cover'});
+  assert.equal(await resolvePersonalCollectionArtwork({...subsonic,source:'jellyfin'},{...read,artwork:{source:'subsonic',connection_id:'conn',cover_id:'cover'}}),null);
   assert.equal(await resolvePersonalCollectionArtwork(null,read),null);
   assert.equal(calls,1);
 });

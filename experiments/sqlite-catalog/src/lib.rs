@@ -24,8 +24,11 @@ mod panic_measurement;
 #[cfg(test)]
 mod panic_measurement_formats;
 pub mod collections;
+pub mod mounts;
+mod details;
 
 pub use metadata::{AttemptStatus as MetadataStatus, Values as TrackMetadataValues};
+pub use details::{DetailsProgress, DetailsRead, PendingDetails};
 pub use sacd::{
     SacdAlbumRecord, SacdAreaSlot, SacdResolvedTrack, SacdTrackLocator, SacdTrackRecord,
 };
@@ -48,7 +51,9 @@ const SCHEMA_V11_VERSION: i64 = 11;
 const SCHEMA_V12_VERSION: i64 = 12;
 const SCHEMA_V13_VERSION: i64 = 13;
 const SCHEMA_V14_VERSION: i64 = 14;
-const CURRENT_SCHEMA_VERSION: i64 = 15;
+const SCHEMA_V15_VERSION: i64 = 15;
+const SCHEMA_V16_VERSION: i64 = 16;
+const CURRENT_SCHEMA_VERSION: i64 = SCHEMA_V16_VERSION;
 const TRASH_SCHEMA: &str = "CREATE TABLE trash_origins(
     source_id INTEGER PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
     identity TEXT NOT NULL
@@ -791,7 +796,7 @@ fn ensure_schema(connection: &mut Connection) -> Result<()> {
     if version == SCHEMA_V8_VERSION {
         validate_schema_v8(connection)?;
         apply_schema_change(connection, SCHEMA_V9_VERSION, |tx| {
-            tx.execute_batch(collections::SCHEMA).map_err(|e| e.to_string())?;
+            tx.execute_batch(collections::SCHEMA_V9).map_err(|e| e.to_string())?;
             collections::validate_schema(tx)
         })?;
         version = SCHEMA_V9_VERSION;
@@ -839,6 +844,11 @@ fn ensure_schema(connection: &mut Connection) -> Result<()> {
 
     if version == SCHEMA_V14_VERSION {
         migrate_v14_to_v15(connection)?;
+        version = SCHEMA_V15_VERSION;
+    }
+
+    if version == SCHEMA_V15_VERSION {
+        migrate_v15_to_v16(connection)?;
         version = CURRENT_SCHEMA_VERSION;
     }
 
@@ -892,13 +902,14 @@ fn initialize_current_schema(connection: &mut Connection) -> Result<()> {
         transaction.execute_batch(TRASH_SCHEMA).map_err(|error| error.to_string())?;
         transaction.execute_batch(AVAILABILITY_SCHEMA).map_err(|error| error.to_string())?;
         add_cue_audio_identity_columns(transaction)?;
-        transaction.execute_batch(collections::SCHEMA).map_err(|e| e.to_string())?;
+        transaction.execute_batch(&collections::schema()).map_err(|e| e.to_string())?;
         collections::validate_schema(transaction)?;
         transaction.execute_batch(collections::EVIDENCE_SCHEMA).map_err(|e| e.to_string())?;
         collections::validate_evidence_schema(transaction)?;
         validate_sacd_schema(transaction)?;
         create_catalog_identity(transaction)?;
-        create_file_observations_table(transaction)
+        create_file_observations_table(transaction)?;
+        transaction.execute_batch(details::SCHEMA).map_err(|error| format!("create track details schema: {error}"))
     })
     .map_err(|error| format!("sqlite schema initialization: {error}"))
     .and_then(|()| validate_current_schema(connection))
@@ -958,20 +969,88 @@ fn migrate_v14_to_v15_with_hook<F>(connection: &mut Connection, after_create: F)
 where
     F: FnOnce(&Transaction<'_>) -> Result<()>,
 {
-    apply_schema_change(connection, CURRENT_SCHEMA_VERSION, |transaction| {
+    apply_schema_change(connection, SCHEMA_V15_VERSION, |transaction| {
         match schema_version(transaction)? {
             SCHEMA_V14_VERSION => {
                 validate_current_schema(transaction)?;
                 create_file_observations_table(transaction)?;
                 after_create(transaction)
             }
-            CURRENT_SCHEMA_VERSION => validate_current_schema(transaction),
+            // A concurrent opener may already have finished 15 and even 16.
+            version if version >= SCHEMA_V15_VERSION && version <= CURRENT_SCHEMA_VERSION => {
+                validate_current_schema(transaction)
+            }
             version => Err(format!(
                 "catalog changed during v14-to-v15 migration to unexpected schema version {version}"
             )),
         }
     })
     .map_err(|error| format!("catalog v14 to v15 migration failed: {error}"))
+}
+
+/// Rows of every table, to compare before and after a migration.
+fn table_counts(connection: &Connection) -> Result<BTreeMap<String, i64>> {
+    let names = query(connection, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", &[])?;
+    names.iter().map(|row| text(row, 0)).map(|name| {
+        let count = query(connection, &format!("SELECT count(*) FROM \"{name}\""), &[])?;
+        Ok((name, count.first().map_or(0, |row| int(row, 0))))
+    }).collect()
+}
+
+fn foreign_key_violations(connection: &Connection) -> Result<i64> {
+    connection.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get(0))
+        .map_err(|error| format!("check foreign keys: {error}"))
+}
+
+fn set_foreign_keys(connection: &Connection, on: bool) -> Result<()> {
+    connection.execute_batch(if on { "PRAGMA foreign_keys=ON;" } else { "PRAGMA foreign_keys=OFF;" })
+        .map_err(|error| format!("set foreign keys: {error}"))?;
+    let now: i64 = connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+        .map_err(|error| format!("read foreign keys: {error}"))?;
+    if (now != 0) != on { return Err("foreign keys could not be changed".into()); }
+    Ok(())
+}
+
+fn migrate_v15_to_v16(connection: &mut Connection) -> Result<()> {
+    migrate_v15_to_v16_with_hook(connection, &mut |_| Ok(()))
+}
+
+/// Collections accept Jellyfin, and tracks gain bit depth and composers. The
+/// members table is rebuilt, which needs foreign keys off: with them on, SQLite
+/// would delete the evidence of every local album along with the old table. The
+/// setting only changes outside a transaction, so it is turned off before it
+/// and always back on after it, whatever happened.
+fn migrate_v15_to_v16_with_hook(connection: &mut Connection, stage: &mut dyn FnMut(&'static str) -> Result<()>) -> Result<()> {
+    set_foreign_keys(connection, false)?;
+    let migrated = apply_schema_change(connection, CURRENT_SCHEMA_VERSION, |transaction| {
+        match schema_version(transaction)? {
+            SCHEMA_V15_VERSION => {}
+            CURRENT_SCHEMA_VERSION => return validate_current_schema(transaction),
+            version => return Err(format!(
+                "catalog changed during v15-to-v16 migration to unexpected schema version {version}"
+            )),
+        }
+        validate_current_schema(transaction)?;
+        let before = table_counts(transaction)?;
+        let violations = foreign_key_violations(transaction)?;
+        stage("started")?;
+        collections::rebuild_members(transaction, stage)?;
+        transaction.execute_batch(details::SCHEMA).map_err(|error| format!("create track details schema: {error}"))?;
+        stage("details created")?;
+        let mut after = table_counts(transaction)?;
+        for table in ["track_details", "track_composers"] {
+            if after.remove(table) != Some(0) { return Err(format!("{table} was not created empty")); }
+        }
+        if after != before { return Err("the number of records changed".into()); }
+        if foreign_key_violations(transaction)? != violations { return Err("the links between records changed".into()); }
+        transaction.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+            .map_err(|error| format!("write schema version: {error}"))?;
+        validate_current_schema(transaction)?;
+        stage("checked")
+    });
+    let restored = set_foreign_keys(connection, true);
+    migrated.map_err(|error| format!("catalog v15 to v16 migration failed: {error}"))?;
+    restored
 }
 
 fn create_file_observations_table(connection: &Connection) -> Result<()> {
@@ -1085,6 +1164,10 @@ fn validate_current_schema(connection: &Connection) -> Result<()> {
     collections::validate_evidence_schema(connection)?;
     validate_sacd_schema(connection)?;
     validate_path_formats(connection)?;
+    if schema_version(connection)? >= SCHEMA_V16_VERSION {
+        collections::validate_sources(connection)?;
+        details::validate_schema(connection)?;
+    }
     validate_catalog_identity(connection).map(|_| ())
 }
 
@@ -1633,7 +1716,11 @@ fn validate_schema_base(
             ("source_id", "INTEGER", 0, 1), ("identity", "TEXT", 1, 0),
         ])?;
     }
-    if version >= CURRENT_SCHEMA_VERSION {
+    if version >= SCHEMA_V16_VERSION {
+        expected_objects.push(("table".into(), "track_details".into()));
+        expected_objects.push(("table".into(), "track_composers".into()));
+    }
+    if version >= SCHEMA_V15_VERSION {
         validate_file_observations(connection)?;
         expected_objects.push(("table".into(), "file_observations".into()));
         expected_objects.push(("index".into(), "file_observations_occurrence".into()));
@@ -2489,6 +2576,7 @@ fn is_audio(p: &Path) -> bool {
     )
 }
 fn canonical_dir(p: &Path) -> Result<PathBuf> {
+    if !mounts::admit(p) { return Err("cannot resolve source: it is not mounted".into()); }
     let c = fs::canonicalize(p).map_err(|e| format!("cannot resolve source: {e}"))?;
     if !c.is_dir() {
         return Err("source is not a directory".into());
@@ -3063,6 +3151,36 @@ where
 
 type MetadataParser = fn(BufReader<File>) -> metadata::Attempt;
 
+fn parser_for(relative: &Path) -> Option<MetadataParser> {
+    if is_wav(relative) {
+        Some(metadata::parse_wav)
+    } else if is_aiff(relative) {
+        Some(metadata::parse_aiff)
+    } else if is_aifc(relative) {
+        Some(metadata::parse_aifc)
+    } else if is_aac(relative) {
+        Some(metadata::parse_aac)
+    } else if is_ape(relative) {
+        Some(metadata::parse_ape)
+    } else if is_flac(relative) {
+        Some(metadata::parse_flac)
+    } else if is_mp3(relative) {
+        Some(metadata::parse_mp3)
+    } else if is_mp4_candidate(relative) {
+        Some(metadata::parse_mp4)
+    } else if is_ogg_candidate(relative) {
+        Some(metadata::parse_ogg)
+    } else if is_dsf(relative) {
+        Some(metadata::parse_dsf)
+    } else if is_dff(relative) {
+        Some(metadata::parse_dff)
+    } else if is_wavpack(relative) {
+        Some(metadata::parse_wavpack)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 fn prepare_metadata_with_opener<F>(
     root: &Path,
@@ -3114,33 +3232,7 @@ where
             continue;
         }
 
-        let parser: Option<MetadataParser> = if is_wav(&file.relative) {
-            Some(metadata::parse_wav)
-        } else if is_aiff(&file.relative) {
-            Some(metadata::parse_aiff)
-        } else if is_aifc(&file.relative) {
-            Some(metadata::parse_aifc)
-        } else if is_aac(&file.relative) {
-            Some(metadata::parse_aac)
-        } else if is_ape(&file.relative) {
-            Some(metadata::parse_ape)
-        } else if is_flac(&file.relative) {
-            Some(metadata::parse_flac)
-        } else if is_mp3(&file.relative) {
-            Some(metadata::parse_mp3)
-        } else if is_mp4_candidate(&file.relative) {
-            Some(metadata::parse_mp4)
-        } else if is_ogg_candidate(&file.relative) {
-            Some(metadata::parse_ogg)
-        } else if is_dsf(&file.relative) {
-            Some(metadata::parse_dsf)
-        } else if is_dff(&file.relative) {
-            Some(metadata::parse_dff)
-        } else if is_wavpack(&file.relative) {
-            Some(metadata::parse_wavpack)
-        } else {
-            None
-        };
+        let parser = parser_for(&file.relative);
         let attempt = if let Some(parser) = parser {
             work.metrics.files_opened_for_extraction += 1;
             work.metrics.files_processed_by_parser += 1;
@@ -3278,6 +3370,7 @@ fn write_metadata_update(tx: &Tx<'_>, source_id: i64, update: &MetadataUpdate) -
                 )?;
             }
         }
+        details::write(&tx.transaction, source_id, &relative_blob, update.size, update.mtime_ns, values)?;
     }
     Ok(())
 }
@@ -4099,6 +4192,7 @@ impl SourceLibraryView {
     /// was built. A source in that state looks disconnected, never "moved".
     pub fn source_root_unavailable(&self) -> bool {
         use std::os::unix::fs::MetadataExt;
+        if !mounts::admit(&self.source_root) { return true; }
         let Ok(root) = std::fs::metadata(&self.source_root) else { return true; };
         if !root.is_dir() || self.root_device.is_some_and(|device| device != root.dev()) {
             return true;
@@ -5707,9 +5801,16 @@ impl Catalog {
                     track_metadata.title,track_metadata.track_artist,track_metadata.album_artist,\
                     track_metadata.album,track_metadata.genre,track_metadata.date_text,\
                     track_metadata.track_number,track_metadata.disc_number,track_metadata.duration_ms,\
-                    track_metadata.sample_rate,track_metadata.channels \
+                    track_metadata.sample_rate,track_metadata.channels,\
+                    track_details.bit_depth,\
+                    (SELECT group_concat(value,char(31)) FROM (SELECT value FROM track_composers AS composer \
+                        WHERE composer.source_id=track_details.source_id AND composer.relative_path=track_details.relative_path \
+                        ORDER BY composer.ordinal)) \
              FROM tracks JOIN track_metadata ON track_metadata.source_id=tracks.source_id \
                  AND track_metadata.relative_path=tracks.relative_path \
+             LEFT JOIN track_details ON track_details.source_id=tracks.source_id \
+                 AND track_details.relative_path=tracks.relative_path \
+                 AND track_details.size=tracks.size AND track_details.mtime_ns=tracks.mtime_ns \
              WHERE tracks.source_id=? AND tracks.relative_path=?",
             &[val_i(source_id), val_b(relative_blob.clone())],
         )?;
@@ -5745,6 +5846,8 @@ impl Catalog {
                 duration_ms: optional_int(row, 18),
                 sample_rate: optional_int(row, 19),
                 channels: optional_int(row, 20),
+                bit_depth: optional_int(row, 21),
+                composers: details::split(optional_text(row, 22)),
             })
         } else {
             None
@@ -5809,10 +5912,17 @@ impl Catalog {
                     track_metadata.album,track_metadata.genre,track_metadata.date_text,\
                     track_metadata.track_number,track_metadata.disc_number,track_metadata.duration_ms,\
                     track_metadata.sample_rate,track_metadata.channels,\
-                    extra.artist_role,extra.ordinal,extra.value,source.generation,tracks.first_seen_ns \
+                    extra.artist_role,extra.ordinal,extra.value,source.generation,tracks.first_seen_ns,\
+                    track_details.bit_depth,\
+                    (SELECT group_concat(value,char(31)) FROM (SELECT value FROM track_composers AS composer \
+                        WHERE composer.source_id=track_details.source_id AND composer.relative_path=track_details.relative_path \
+                        ORDER BY composer.ordinal)) \
              FROM sources AS source LEFT JOIN tracks ON tracks.source_id=source.id \
              LEFT JOIN track_metadata ON track_metadata.source_id=tracks.source_id \
                  AND track_metadata.relative_path=tracks.relative_path \
+             LEFT JOIN track_details ON track_details.source_id=tracks.source_id \
+                 AND track_details.relative_path=tracks.relative_path \
+                 AND track_details.size=tracks.size AND track_details.mtime_ns=tracks.mtime_ns \
              LEFT JOIN track_metadata_extra_artists AS extra \
                  ON extra.source_id=tracks.source_id AND extra.relative_path=tracks.relative_path \
              WHERE source.id=? \
@@ -5890,6 +6000,8 @@ impl Catalog {
                                 duration_ms: optional_int(&row, 22),
                                 sample_rate: optional_int(&row, 23),
                                 channels: optional_int(&row, 24),
+                                bit_depth: optional_int(&row, 30),
+                                composers: details::split(optional_text(&row, 31)),
                             })
                         } else {
                             None
@@ -6062,7 +6174,8 @@ impl Catalog {
         let view = SourceLibraryView {
             source_id,
             generation,
-            root_device: std::fs::metadata(&source.canonical_path).ok().map(|m| std::os::unix::fs::MetadataExt::dev(&m)),
+            // Listing the library is not a reason to ask for a mount.
+            root_device: (!mounts::asleep(&source.canonical_path)).then(|| std::fs::metadata(&source.canonical_path).ok()).flatten().map(|m| std::os::unix::fs::MetadataExt::dev(&m)),
             source_root: source.canonical_path,
             unavailable: unavailable_files(&self.db.connection, source_id)?,
             tracks: batch.tracks,
@@ -6236,7 +6349,7 @@ mod tests {
         pub(crate) fn db(&self) -> PathBuf {
             self.path("catalog.sqlite3")
         }
-        fn file(p: &Path, contents: &[u8]) {
+        pub(super) fn file(p: &Path, contents: &[u8]) {
             if let Some(parent) = p.parent() {
                 fs::create_dir_all(parent).unwrap()
             }
@@ -6578,7 +6691,7 @@ mod tests {
         bytes
     }
 
-    fn schema_signature(connection: &Connection) -> Vec<(String, String, String)> {
+    pub(super) fn schema_signature(connection: &Connection) -> Vec<(String, String, String)> {
         let mut statement = connection
             .prepare(
                 "SELECT type,name,sql FROM sqlite_master \
@@ -6592,7 +6705,7 @@ mod tests {
             .unwrap()
     }
 
-    fn assert_database_integrity(path: &Path) {
+    pub(super) fn assert_database_integrity(path: &Path) {
         let connection = Connection::open(path).unwrap();
         let result: String = connection
             .query_row("PRAGMA integrity_check", [], |row| row.get(0))
@@ -6603,10 +6716,10 @@ mod tests {
         assert!(rows.next().unwrap().is_none());
     }
 
-    fn user_table_snapshot(path: &Path) -> Vec<(String, Vec<String>)> {
+    pub(super) fn user_table_snapshot(path: &Path) -> Vec<(String, Vec<String>)> {
         let connection = Connection::open(path).unwrap();
         let mut names = connection
-            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('catalog_identity','file_observations') ORDER BY name")
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('catalog_identity','file_observations','track_details','track_composers') ORDER BY name")
             .unwrap();
         let names = names
             .query_map([], |row| row.get::<_, String>(0))
@@ -6638,7 +6751,7 @@ mod tests {
 
     fn downgrade_fixture_to_v13(path: &Path) {
         let connection = Connection::open(path).unwrap();
-        connection.execute_batch("DROP TABLE catalog_identity; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=13;").unwrap();
+        connection.execute_batch("DROP TABLE catalog_identity; DROP TABLE IF EXISTS track_composers; DROP TABLE IF EXISTS track_details; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=13;").unwrap();
         drop(connection);
         assert_database_integrity(path);
     }
@@ -7380,7 +7493,7 @@ mod tests {
              ALTER TABLE cue_tracks DROP COLUMN audio_device;\
              ALTER TABLE cue_tracks DROP COLUMN audio_inode;\
              ALTER TABLE cue_tracks DROP COLUMN audio_ctime_ns;\
-             DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=7;",
+             DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS track_composers; DROP TABLE IF EXISTS track_details; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=7;",
         ).unwrap();
         drop(connection);
         let schema_v7 = schema_signature(&Connection::open(fixture.db()).unwrap());
@@ -9505,7 +9618,7 @@ mod tests {
         let saved = legacy.collection_member(collection, member).unwrap();
         drop(legacy);
         Connection::open(fixture.db()).unwrap().execute_batch(
-            "DROP TABLE catalog_identity; DROP TABLE trash_origins; DROP TABLE unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=11;"
+            "DROP TABLE catalog_identity; DROP TABLE trash_origins; DROP TABLE unavailable_files; DROP TABLE IF EXISTS track_composers; DROP TABLE IF EXISTS track_details; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=11;"
         ).unwrap();
         let mut catalog = Catalog::open(fixture.db()).unwrap();
         assert_eq!(schema_version(&catalog.db.connection).unwrap(), CURRENT_SCHEMA_VERSION);
@@ -9979,7 +10092,7 @@ mod tests {
         let connection = Connection::open(path).unwrap();
         connection
             .execute_batch(
-                "DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; DROP TABLE track_metadata; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=2;",
+                "DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; DROP TABLE track_metadata; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS track_composers; DROP TABLE IF EXISTS track_details; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=2;",
             )
             .unwrap();
     }
@@ -9987,7 +10100,7 @@ mod tests {
     fn downgrade_fixture_to_v3(path: &Path) {
         let connection = Connection::open(path).unwrap();
         connection
-            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=3;")
+            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; DROP TABLE track_metadata_extra_artists; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS track_composers; DROP TABLE IF EXISTS track_details; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=3;")
             .unwrap();
     }
 
@@ -9997,7 +10110,7 @@ mod tests {
         let fixture = Fixture::new();
         drop(Catalog::open(fixture.db()).unwrap());
         let db = Connection::open(fixture.db()).unwrap();
-        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=8;").unwrap();
+        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS track_composers; DROP TABLE IF EXISTS track_details; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=8;").unwrap();
         drop(db);
         let mut catalog = Catalog::open(fixture.db()).unwrap();
         let first = catalog.collection_create("Favorites").unwrap();
@@ -10042,7 +10155,7 @@ mod tests {
         }).unwrap();
         drop(catalog);
         let db = Connection::open(fixture.db()).unwrap();
-        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=9;").unwrap();
+        db.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS track_composers; DROP TABLE IF EXISTS track_details; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=9;").unwrap();
         drop(db);
         let catalog = Catalog::open(fixture.db()).unwrap();
         assert_eq!(catalog.collection_members(collection).unwrap().len(), 2);
@@ -10300,7 +10413,7 @@ mod tests {
         let before_tracks = Catalog::open(f.db()).unwrap().tracks(source_id).unwrap();
         {
             let connection = Connection::open(f.db()).unwrap();
-            connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=6;").unwrap();
+            connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS track_composers; DROP TABLE IF EXISTS track_details; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=6;").unwrap();
         }
         let before_schema = schema_signature(&Connection::open(f.db()).unwrap());
         let mut connection = Connection::open(f.db()).unwrap();
@@ -10327,7 +10440,7 @@ mod tests {
         assert!(before_tracks.iter().all(|track| track.first_seen_ns.is_some()));
 
         let connection = Connection::open(f.db()).unwrap();
-        connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=5;").unwrap();
+        connection.execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS track_composers; DROP TABLE IF EXISTS track_details; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=5;").unwrap();
         drop(connection);
         let before_schema = schema_signature(&Connection::open(f.db()).unwrap());
         let mut connection = Connection::open(f.db()).unwrap();
@@ -10439,7 +10552,7 @@ mod tests {
                 .execute_batch(
                     "CREATE TABLE sentinel(value TEXT NOT NULL);\
                      INSERT INTO sentinel(value) VALUES('preserve');\
-                     DROP TABLE IF EXISTS catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=2;",
+                     DROP TABLE IF EXISTS catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS track_composers; DROP TABLE IF EXISTS track_details; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=2;",
                 )
                 .unwrap();
         }
@@ -10729,7 +10842,7 @@ mod tests {
         }
         Connection::open(f.db())
             .unwrap()
-            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=4;")
+            .execute_batch("DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE collection_cue_segments; DROP TABLE collection_local_files; DROP TABLE collection_local_snapshots; DROP TABLE personal_collection_members; DROP TABLE personal_collections; DROP TABLE cue_track_artists; DROP TABLE cue_tracks; DROP TABLE cue_sheets; DROP TABLE source_tag_edit_pending; ALTER TABLE tracks DROP COLUMN first_seen_ns; DROP TABLE catalog_identity; DROP TABLE IF EXISTS trash_origins; DROP TABLE IF EXISTS unavailable_files; DROP TABLE IF EXISTS track_composers; DROP TABLE IF EXISTS track_details; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=4;")
             .unwrap();
         let before = schema_signature(&Connection::open(f.db()).unwrap());
 
@@ -13004,7 +13117,24 @@ mod tests {
 
     // ---- schema 15: file_observations (table only; nothing reads or writes it) ----
 
+    /// The schema that 0.9.0 wrote, with the members table exactly as it was.
+    pub(super) fn downgrade_fixture_to_v15(path: &Path) {
+        let connection = Connection::open(path).unwrap();
+        let (_, members) = collections::SCHEMA_V9.split_once("CREATE TABLE personal_collection_members").unwrap();
+        connection.execute_batch(&format!(
+            "PRAGMA foreign_keys=OFF; BEGIN;
+             CREATE TABLE members_v15{members}
+             INSERT INTO members_v15 SELECT * FROM personal_collection_members;
+             UPDATE sqlite_sequence SET seq=(SELECT seq FROM sqlite_sequence WHERE name='personal_collection_members') WHERE name='members_v15' AND EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='personal_collection_members');
+             DROP TABLE personal_collection_members; ALTER TABLE members_v15 RENAME TO personal_collection_members;
+             DROP TABLE track_composers; DROP TABLE track_details; PRAGMA user_version=15; COMMIT;"
+        )).unwrap();
+        drop(connection);
+        assert_database_integrity(path);
+    }
+
     fn downgrade_fixture_to_v14(path: &Path) {
+        downgrade_fixture_to_v15(path);
         let connection = Connection::open(path).unwrap();
         connection.execute_batch("DROP TABLE file_observations; PRAGMA user_version=14;").unwrap();
         drop(connection);
@@ -13015,7 +13145,7 @@ mod tests {
         rows.into_iter().filter(|(name, _)| name != "file_observations").collect()
     }
 
-    fn backups_of(f: &Fixture, version: i64) -> Vec<PathBuf> {
+    pub(super) fn backups_of(f: &Fixture, version: i64) -> Vec<PathBuf> {
         let prefix = format!("catalog.sqlite3.pre-migration-v{version}-");
         let mut found = fs::read_dir(f.path("")).unwrap()
             .map(|entry| entry.unwrap().path())
@@ -13263,18 +13393,18 @@ mod tests {
         let f = Fixture::new();
         drop(Catalog::open(f.db()).unwrap());
         // A binary that only understands 14 meets this v15 catalog.
-        let error = refuse_future_schema(CURRENT_SCHEMA_VERSION, SCHEMA_V14_VERSION).unwrap_err();
+        let error = refuse_future_schema(SCHEMA_V15_VERSION, SCHEMA_V14_VERSION).unwrap_err();
         assert!(error.contains("future catalog schema version 15"), "{error}");
         assert!(error.contains("Update Sonante"), "{error}");
         assert!(error.contains("not changed"), "{error}");
         assert!(refuse_future_schema(SCHEMA_V14_VERSION, SCHEMA_V14_VERSION).is_ok());
 
         // And this binary meets a catalog from an even newer Sonante.
-        Connection::open(f.db()).unwrap().execute_batch("PRAGMA user_version=16;").unwrap();
+        Connection::open(f.db()).unwrap().execute_batch("PRAGMA user_version=17;").unwrap();
         let before = fs::read(f.db()).unwrap();
         let error = Catalog::open(f.db()).err().unwrap();
         assert!(error.contains("Update Sonante"), "{error}");
-        assert!(backups_of(&f, 16).is_empty());
+        assert!(backups_of(&f, 17).is_empty());
         assert_eq!(fs::read(f.db()).unwrap(), before);
     }
 
@@ -13763,3 +13893,5 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod schema16_tests;

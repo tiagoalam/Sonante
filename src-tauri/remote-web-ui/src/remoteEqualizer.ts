@@ -1,5 +1,5 @@
 import type { EqPreset, Protection } from "../../../src/types/equalizer";
-import type { AudioPresetRef, RemoteCommand, RemoteAudioControls, RemoteAudioMode, RemoteErrorCode } from "./remoteApi.ts";
+import type { RemoteHeadphone, AudioPresetRef, RemoteCommand, RemoteAudioControls, RemoteAudioMode, RemoteErrorCode } from "./remoteApi.ts";
 import { protection, sameSettings, validDraft } from "../../../src/utils/equalizer.ts";
 
 export type RemoteEqSaveCommand = Extract<RemoteCommand, { action: "audio_preset_create" | "audio_preset_update" }>;
@@ -217,4 +217,29 @@ export function remoteEqEquipmentPresetConfirmed(
 
 export function remoteEqPresetReferenceMatches(a: AudioPresetRef, b: AudioPresetRef): boolean {
   return a.kind === b.kind && a.id === b.id;
+}
+
+/** The headphone that this action would take out of use; the phone asks first. */
+export function remoteEqHeadphoneToRelease(controls: RemoteAudioControls | null | undefined, action: string): RemoteHeadphone | null {
+  return ["audio_preset", "audio_apply_preset", "audio_apply_draft"].includes(action) ? controls?.headphone ?? null : null;
+}
+
+/**
+ * What choosing a preset does. With the equalizer off the preset is only selected, and it is the one
+ * that plays when the equalizer is turned on, so a headphone in use makes the selected one a choice too.
+ */
+export function remoteEqPresetChoice(mode: RemoteAudioMode | null | undefined, controls: RemoteAudioControls, reference: AudioPresetRef): "blocked" | "done" | "apply" | "select" | "select_and_apply" {
+  const selected = remoteEqPresetReferenceMatches(controls.selectedPreset, reference);
+  if (mode !== "equalizer") return selected && !controls.headphone ? "done" : "select";
+  if (controls.runtime?.verified !== true || controls.runtime.inPath !== true || controls.runtime.comparison || !controls.applyRevision) return "blocked";
+  return !selected ? "select_and_apply" : controls.appliedSelected ? "done" : "apply";
+}
+
+/** The headphone whose filters are the ones confirmed in the sound. */
+export function remoteEqSoundingHeadphone(controls: RemoteAudioControls, applied: EqPreset | null): string | null {
+  return controls.headphone && applied?.id === controls.headphone.preset ? remoteHeadphoneName(controls.headphone) : null;
+}
+
+export function remoteHeadphoneName(value: RemoteHeadphone): string {
+  return `${value.headphone} · ${value.tune}`;
 }

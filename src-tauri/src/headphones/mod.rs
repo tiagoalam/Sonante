@@ -31,16 +31,76 @@ pub(crate) fn preset_in_use() -> Option<EqPreset> {
     }
 }
 
+/// The adjustment a manual preset took out of use, until Sonante closes.
+static LAST: std::sync::Mutex<Option<store::InUse>> = std::sync::Mutex::new(None);
+
+fn last() -> Option<store::InUse> { LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() }
+
+/// Every headphone and adjustment stays saved; only the choice ends.
+fn release(store: &Store) -> Result<Option<store::InUse>, String> {
+    let mut document = store.load()?;
+    let released = document.in_use.take();
+    if released.is_some() { store.save(&document)?; }
+    Ok(released)
+}
+
+fn release_current() -> Result<bool, String> {
+    let released = release(&store())?;
+    let changed = released.is_some();
+    if changed { *LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = released; }
+    Ok(changed)
+}
+
 /// The manual equalizer took over: no headphone is in use any more.
 pub(crate) fn manual_preset_applied(preset: &EqPreset) {
     if preset.id.starts_with(store::PRESET_PREFIX) { return; }
-    let store = store();
-    let Ok(mut document) = store.load() else { return };
-    if document.in_use.take().is_some() {
-        if let Err(code) = store.save(&document) {
-            crate::shared_dsp::diagnostics::event("headphones.release", "error", None, serde_json::json!({"code": code}));
-        }
+    if let Err(code) = release_current() {
+        crate::shared_dsp::diagnostics::event("headphones.release", "error", None, serde_json::json!({"code": code}));
     }
+}
+
+/// A preset chosen on the phone while the equalizer is off is the one that plays when it is turned on.
+pub(crate) async fn manual_preset_chosen(app: &AppHandle) -> Result<(), String> {
+    let _changes = CHANGES.lock().await;
+    if blocking(release_current).await? { let _ = app.emit("headphones-level-changed", ()); }
+    Ok(())
+}
+
+/// What the phone may know about headphones: names only.
+pub(crate) struct Phone { pub(crate) in_use: Option<serde_json::Value>, pub(crate) last: Option<serde_json::Value>, pub(crate) revision: String }
+
+fn phone(document: &Document, last: Option<&store::InUse>, preset_revision: &str) -> Phone {
+    let names = |used: &store::InUse| {
+        let headphone = document.headphone(&used.headphone).ok()?;
+        let tune = headphone.tune(&used.tune).ok()?;
+        Some(serde_json::json!({"headphone": headphone.name, "tune": tune.name, "preset": tune.preset.id}))
+    };
+    let in_use = document.in_use.as_ref();
+    Phone {
+        in_use: in_use.and_then(names),
+        last: last.filter(|_| in_use.is_none()).and_then(names),
+        // The phone warns before a preset takes a headphone out of use, so it has to know about it first.
+        revision: in_use.map_or_else(|| preset_revision.to_owned(), |used| {
+            use sha2::Digest;
+            format!("{:x}", sha2::Sha256::digest(serde_json::json!(["remote-preset", preset_revision, used]).to_string()))
+        }),
+    }
+}
+
+/// A file that cannot be read counts as no headphone in use, as it does for the sound.
+pub(crate) fn phone_view(preset_revision: &str) -> Phone {
+    phone(&store().load().unwrap_or_default(), last().as_ref(), preset_revision)
+}
+
+/// Puts back the adjustment that a manual preset took out of use, as the main app would.
+pub(crate) async fn use_last(app: AppHandle, current: crate::remote::Guard) -> Result<(), String> {
+    let used = last().ok_or("REMOTE_AUDIO_CHANGED")?;
+    let revision = blocking(|| Ok(store().load()?.revision())).await?;
+    if !current() { return Err("REMOTE_AUDIO_CHANGED".into()); }
+    edit_headphones(revision, Edit::Use { headphone: used.headphone, tune: used.tune }, app.clone()).await
+        .map_err(|code| if matches!(code.as_str(), "HEADPHONES_CHANGED" | "HEADPHONES_NOT_FOUND") { "REMOTE_AUDIO_CHANGED".into() } else { code })?;
+    let _ = app.emit("headphones-level-changed", ());
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -228,6 +288,30 @@ mod tests {
         let mut document = Document::default();
         document.apply(Edit::AddModel { key: KEY.into(), tune_name: "Referência".into() }, &library).unwrap();
         (dir, document, library)
+    }
+
+    #[test]
+    fn the_phone_knows_the_headphone_in_use_and_a_preset_only_takes_it_out_of_use() {
+        let (dir, mut d, library) = setup(1);
+        let (h, t) = (d.headphones[0].id.clone(), d.headphones[0].tunes[0].id.clone());
+        d.apply(Edit::Use { headphone: h.clone(), tune: t.clone() }, &library).unwrap();
+        let store = Store::new(dir.path().join("config"));
+        store.save(&d).unwrap();
+        let raw = "a".repeat(64);
+        let seen = phone(&d, None, &raw);
+        let names = serde_json::json!({"headphone": "Sennheiser HD 650", "tune": "Referência", "preset": format!("hp-{t}")});
+        assert_eq!((seen.in_use, seen.last), (Some(names.clone()), None));
+        // A list of presets read before the headphone was put in use cannot take it out without a warning.
+        assert!(seen.revision != raw && seen.revision.len() == 64);
+        let last = release(&store).unwrap().unwrap();
+        let after = store.load().unwrap();
+        assert_eq!((after.in_use.is_none(), &after.headphones), (true, &d.headphones));
+        let seen = phone(&after, Some(&last), &raw);
+        assert_eq!((seen.in_use, seen.last, seen.revision), (None, Some(names), raw.clone()));
+        assert!(release(&store).unwrap().is_none());
+        // What was deleted in the meantime is not offered.
+        d.apply(Edit::RemoveHeadphone { headphone: h }, &library).unwrap();
+        assert!(phone(&d, Some(&last), &raw).last.is_none());
     }
 
     #[test]

@@ -58,15 +58,15 @@ test("public CI retains canonical packaging and distribution-manifest checks", (
   assert.ok(ci.includes("-p distribution_packages_test.py -k manifest_contract"));
 });
 
-test("public release documentation describes published 0.9.0 without private preparation files", () => {
+test("public release documentation describes published 0.9.1 without private preparation files", () => {
   const readme = read("README.md");
   const changelog = read("CHANGELOG.md");
-  const releaseNotes = read("docs/releases/0.9.0/README.md");
-  assert.match(readme, /Sonante 0\.9\.0 is available/);
+  const releaseNotes = read("docs/releases/0.9.1/README.md");
+  assert.match(readme, /Sonante 0\.9\.1 is available/);
   assert.ok(readme.includes("https://github.com/tiagoalam/Sonante/releases/latest"));
-  assert.match(changelog, /^## 0\.9\.0\b/m);
-  assert.match(releaseNotes, /^# Sonante 0\.9\.0$/m);
-  assert.match(read("docs/releases/0.9.0/BUILD-PROVENANCE.md"), /^# Sonante 0\.9\.0 build and package provenance$/m);
+  assert.match(changelog, /^## 0\.9\.1\b/m);
+  assert.match(releaseNotes, /^# Sonante 0\.9\.1$/m);
+  assert.match(read("docs/releases/0.9.1/BUILD-PROVENANCE.md"), /^# Sonante 0\.9\.1 build and package provenance$/m);
   assert.doesNotMatch(readme + changelog + releaseNotes, /release-preparation\/|private-test-packages\.yml|ci-private-release\.py/);
   assert.match(changelog, /^## 0\.8\.2$/m);
   assert.match(changelog, /^## 0\.7\.4$/m);

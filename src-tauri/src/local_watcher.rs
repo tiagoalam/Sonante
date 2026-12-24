@@ -67,6 +67,7 @@ struct SourceIdentity {
 
 impl SourceIdentity {
     fn capture(configured_path: PathBuf) -> Result<Self, String> {
+        if !sonante_sqlite_catalog::mounts::admit(&configured_path) { return Err("Fonte local indisponível ao iniciar monitoramento: não montada".into()); }
         let physical_path = fs::canonicalize(&configured_path).map_err(|error| {
             format!("Fonte local indisponível ao iniciar monitoramento: {error}")
         })?;
@@ -84,6 +85,7 @@ impl SourceIdentity {
     }
 
     fn is_available(&self) -> bool {
+        if !sonante_sqlite_catalog::mounts::admit(&self.configured_path) { return false; }
         let Ok(current_path) = fs::canonicalize(&self.configured_path) else {
             return false;
         };

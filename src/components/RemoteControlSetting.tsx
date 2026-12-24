@@ -3,12 +3,15 @@ import { invoke } from '@tauri-apps/api/core';
 import { LoaderCircle, QrCode, ShieldOff, Smartphone, UserRoundX } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { BetaBadge } from './ExperimentalFeatures';
+import { RemotePowerPreference } from './RemotePowerPreference';
 import { hasOnlyLoopbackRemoteAddress } from '../utils/remoteAvailability';
 
 interface RemoteDevice {
   id: string;
   name: string;
   expires_at: number;
+  last_used_at: number;
+  expired: boolean;
 }
 
 interface RemoteStatus {
@@ -19,6 +22,8 @@ interface RemoteStatus {
   public_address_detected: boolean | null;
   code: string | null;
   expires_in: number;
+  /** Absent on Windows, where they always do. */
+  idle_devices_expire?: boolean;
   devices: RemoteDevice[];
 }
 
@@ -175,18 +180,18 @@ export function RemoteControlSetting() {
             </div>
           )}
           <div className="space-y-2">
-            <p className="text-xs leading-relaxed text-[color:var(--theme-fg-muted,#888888)]">{t('remote.devices', { count: status.devices.length })}</p>
+            <p className="text-xs leading-relaxed text-[color:var(--theme-fg-muted,#888888)]">{t('remote.devices', { count: status.devices.filter((device) => !device.expired).length })}</p>
             {status.devices.length === 0 ? (
               <p className="text-xs text-[color:var(--theme-fg-muted,#888888)]">{t('remote.noDevices')}</p>
             ) : (
               <ul className="space-y-2">
                 {status.devices.map((device) => {
-                  const expires = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(new Date(device.expires_at * 1000));
+                  const day = (seconds: number) => new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(new Date(seconds * 1000));
                   return (
                     <li key={device.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[color:var(--theme-border-soft,#333333)] px-3 py-2">
                       <div className="min-w-0">
                         <p className="truncate text-xs font-semibold">{device.name}</p>
-                        <p className="text-[10px] text-[color:var(--theme-fg-muted,#888888)]">{t('remote.deviceId', { id: device.id.slice(-8) })} · {t('remote.deviceExpires', { date: expires })}</p>
+                        <p className="text-[10px] text-[color:var(--theme-fg-muted,#888888)]">{t('remote.deviceId', { id: device.id.slice(-8) })} · {t(status.idle_devices_expire === false ? 'remote.deviceKept' : device.expired ? 'remote.deviceExpired' : 'remote.deviceExpires', { date: day(device.expires_at), used: day(device.last_used_at) })}</p>
                       </div>
                       <button type="button" disabled={busy} onClick={() => {
                         if (window.confirm(t('remote.revokeClientConfirm', { name: device.name }))) {
@@ -201,6 +206,7 @@ export function RemoteControlSetting() {
               </ul>
             )}
           </div>
+          <RemotePowerPreference />
           <p className="text-xs leading-relaxed text-[color:var(--theme-fg-muted,#888888)]">{t('remote.note')}</p>
         </div>
       )}

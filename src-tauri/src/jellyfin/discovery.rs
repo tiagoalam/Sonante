@@ -4,7 +4,7 @@ use super::{api, current, Album, Connection, INVALID, PROTOCOL};
 use crate::navidrome::api::Song;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::{Duration, Instant}};
 
 const LIMIT: usize = 21;
 const LIST: usize = 1000;
@@ -113,19 +113,59 @@ pub(super) async fn search(connection_id: String, query: String) -> Result<Searc
         songs, connection_id,
     })
 }
+/// Every album the person takes part in, the same set the search leads to.
+fn artist_albums(c: &Connection, id: &str) -> Vec<(&'static str, String)> {
+    vec![user(c), ("artistIds", id.to_owned()), ("includeItemTypes", "MusicAlbum".into()), ("recursive", "true".into()),
+        ("fields", "RecursiveItemCount".into()), ("sortBy", "ProductionYear,SortName".into()), ("sortOrder", "Descending,Ascending".into())]
+}
 pub(super) async fn artist_detail(connection_id: String, id: String) -> Result<ArtistDetail, String> {
     if !api::id(&id) { return Err(INVALID.into()); }
     let c = current(&connection_id)?;
     let item = c.item(&id).await?;
     if item["Type"] != "MusicArtist" { return Err(PROTOCOL.into()); }
     let mut artist = artist(&item).ok_or(PROTOCOL)?;
-    // Every album the person takes part in, the same set the search leads to.
-    let params = [user(&c), ("artistIds", id), ("includeItemTypes", "MusicAlbum".into()), ("recursive", "true".into()),
-        ("fields", "RecursiveItemCount".into()), ("sortBy", "ProductionYear,SortName".into()), ("sortOrder", "Descending,Ascending".into())];
-    let albums = all(&c, "Items", &params).await?.iter().map(api::album).collect::<Result<Vec<_>, _>>()?;
+    let albums = all(&c, "Items", &artist_albums(&c, &id)).await?.iter().map(api::album).collect::<Result<Vec<_>, _>>()?;
     current(&connection_id)?;
     artist.album_count = Some(albums.len() as u32);
     Ok(ArtistDetail { artist, albums })
+}
+/// One page of the artists or genres, for the Remote. The list is read once: the
+/// server's own pages count entries without a name, which are not shown.
+pub(crate) async fn remote_categories(connection_id: &str, artists: bool, offset: usize, limit: usize) -> Result<(Vec<super::Category>, usize), String> {
+    const FRESH: Duration = Duration::from_secs(45);
+    const PAGING: Duration = Duration::from_secs(600);
+    if offset >= LIST_MAX || !(1..=50).contains(&limit) { return Err(INVALID.into()); }
+    let c = current(connection_id)?;
+    let mut lists = c.lists.lock().await;
+    let slot = &mut lists[usize::from(artists)];
+    let known = slot.as_ref().filter(|(read, _)| read.elapsed() < if offset == 0 { FRESH } else { PAGING }).map(|(_, rows)| rows.clone());
+    let rows = match known {
+        Some(rows) => rows,
+        None => {
+            let rows: Vec<super::Category> = if artists {
+                self::artists(connection_id.into()).await?.into_iter().map(|artist| (artist.id, artist.name, artist.album_count)).collect()
+            } else {
+                genres(connection_id.into()).await?.into_iter().map(|genre| (genre.name.clone(), genre.name, genre.album_count)).collect()
+            };
+            let rows = std::sync::Arc::new(rows);
+            *slot = Some((Instant::now(), rows.clone()));
+            rows
+        }
+    };
+    drop(lists);
+    current(connection_id)?;
+    Ok((rows.iter().skip(offset).take(limit).cloned().collect(), rows.len()))
+}
+/// One page of the same albums, in the same order, as `artist_detail`.
+pub(crate) async fn remote_artist_albums(connection_id: &str, id: &str, offset: usize, limit: usize) -> Result<(Vec<Album>, usize), String> {
+    if !api::id(id) || offset >= LIST_MAX || !(1..=50).contains(&limit) { return Err(INVALID.into()); }
+    let c = current(connection_id)?;
+    let mut params = artist_albums(&c, id);
+    params.extend([("startIndex", offset.to_string()), ("limit", limit.to_string())]);
+    let value = c.request("Items", &params).await?;
+    current(connection_id)?;
+    let (rows, total) = api::page(&value, limit)?;
+    Ok((rows.iter().map(api::album).collect::<Result<_, _>>()?, total))
 }
 pub(super) async fn explore(connection_id: String) -> Result<Explore, String> {
     let c = current(&connection_id)?;

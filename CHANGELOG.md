@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.1 — stable release
+
+Sonante 0.9.1 brings Jellyfin, collections and queue clearing to the Remote, keeps the phone in control after a failure, adds a personal backup in Preferences, Jellyfin albums in personal collections, and bit depth and composers for local music. It can open with the system and then waits for music folders on the network, and it returns to Shared EQ after the DAC goes away. The library catalog is upgraded to version 16 after a full backup: Sonante 0.9.0 cannot open it without that copy. See the [release notes](docs/releases/0.9.1/README.md).
+
 ## 0.9.0 — stable release
 
 Sonante 0.9.0 adds a "My headphones" tab to the Equalizer, Jellyfin as a source, a bit-perfect badge in Direct shown only under measured conditions, the same screens for every source, a local filter by format and sample rate, and M3U playlist import and export. See the [release notes](docs/releases/0.9.0/README.md).

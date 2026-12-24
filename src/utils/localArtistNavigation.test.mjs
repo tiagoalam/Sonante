@@ -75,3 +75,20 @@ test("five thousand artists remain a data-only collection", () => {
   assert.equal(sorted.length, 5_000);
   assert.equal(localArtistBucketFirstIndices(sorted).get("A"), 0);
 });
+
+test("a joined credit is listed under each artist, and its old name still opens", async () => {
+  const { localArtistToOpen, displayedLocalArtists } = await import("./localArtistNavigation.ts");
+  const split = [{ credit: "Amaro Freitas/Shabaka", artists: ["Amaro Freitas", "Shabaka"] }];
+  const joined = { ...album("2", "Amaro Freitas/Shabaka"), artist_names: ["Amaro Freitas/Shabaka", "Amaro Freitas"], split_credits: split };
+  const albums = [album("1", "Amaro Freitas"), joined, album("3", "AC/DC")];
+  const artists = filterAndSortLocalArtists(deriveLocalArtists(albums), "", "artist-asc");
+  assert.deepEqual(artists.map(({ name, albumCount }) => [name, albumCount]), [["AC/DC", 1], ["Amaro Freitas", 2], ["Shabaka", 1]]);
+  assert.deepEqual(albumsForLocalArtist(albums, "Shabaka").map(({ id }) => id), ["2"]);
+  assert.deepEqual(albumsForLocalArtist(albums, "Amaro Freitas").map(({ id }) => id), ["1", "2"]);
+  assert.deepEqual(albumsForLocalArtist(albums, "amaro freitas/shabaka").map(({ id }) => id), ["2"]);
+  // From an album or the player, the first of the artists opens; the credit shown does not change.
+  assert.equal(localArtistToOpen(joined, "Amaro Freitas/Shabaka"), "Amaro Freitas");
+  assert.equal(localArtistToOpen(albums[2], "AC/DC"), "AC/DC");
+  assert.deepEqual(displayedLocalArtists(joined), ["Amaro Freitas", "Shabaka"]);
+  assert.equal(joined.artist, "Amaro Freitas/Shabaka");
+});

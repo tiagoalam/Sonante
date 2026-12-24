@@ -19,6 +19,8 @@ export interface LocalAlbum {
   artist: string;
   /** All artists represented by the catalog entry; MPD albums may omit this. */
   artist_names?: string[];
+  /** Credits joined by "/" that are listed under each artist; the album keeps the credit itself. */
+  split_credits?: { credit: string; artists: string[] }[];
   year?: string;
   added_at?: string | null;
   genres?: string[];
@@ -35,7 +37,9 @@ export interface LocalAlbum {
   area_slot?: "stereo" | "multichannel";
   channel_count?: number;
   playback_available?: boolean;
-  formats?: { format: string; sample_rate?: number }[];
+  formats?: { format: string; sample_rate?: number; bit_depth?: number }[];
+  /** From the tags; a composer is never listed as an artist. */
+  composers?: string[];
 }
 
 export interface LocalAlbumDisc {

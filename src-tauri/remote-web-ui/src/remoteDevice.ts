@@ -1,0 +1,41 @@
+// The sleep timer, the power of the device that plays and the trouble of its audio. All come from
+// the state; an older Sonante sends none, and then nothing is shown.
+import type { RemoteCommand, RemoteSnapshot } from "./remoteApi.ts";
+
+export type SleepMinutes = 15 | 30 | 60;
+export const sleepChoices: readonly SleepMinutes[] = [15, 30, 60];
+export type RemoteSleep = { revision: number; phase: "idle" | "armed" | "expired" | "failed"; remaining_ms: number };
+export type PowerAction = "power_off" | "restart";
+export type RemotePower = { ticket: string; actions: PowerAction[] };
+
+/** Why there is no audio; the last two offer another try, in the others Sonante is still at it. */
+export type RemoteAudio = "starting" | "waiting_source" | "failed" | "not_responding";
+export const validAudio = (value: unknown): RemoteAudio | undefined =>
+  (["starting", "waiting_source", "failed", "not_responding"] as const).find((state) => state === value);
+export const audioRetryOffered = (snapshot: RemoteSnapshot | null): boolean =>
+  snapshot?.audio === "failed" || snapshot?.audio === "not_responding";
+
+export function validSleep(value: unknown): RemoteSleep | undefined {
+  const sleep = value as RemoteSleep | null;
+  return sleep && typeof sleep === "object" && Number.isSafeInteger(sleep.revision) && sleep.revision >= 0
+    && ["idle", "armed", "expired", "failed"].includes(sleep.phase)
+    && Number.isFinite(sleep.remaining_ms) && sleep.remaining_ms >= 0 && sleep.remaining_ms <= 3_600_000 ? sleep : undefined;
+}
+
+export function validPower(value: unknown): RemotePower | undefined {
+  const power = value as RemotePower | null;
+  return power && typeof power === "object" && typeof power.ticket === "string" && /^[a-f0-9]{32}$/u.test(power.ticket)
+    && Array.isArray(power.actions) && power.actions.length > 0
+    && power.actions.every((action) => action === "power_off" || action === "restart") ? power : undefined;
+}
+
+/** Whole minutes left, never 0 while armed; null when no timer is running. */
+export const sleepMinutesLeft = (snapshot: RemoteSnapshot | null): number | null =>
+  snapshot?.sleep?.phase === "armed" ? Math.max(1, Math.ceil(snapshot.sleep.remaining_ms / 60_000)) : null;
+
+export const makeSleepCommand = (sleep: RemoteSleep, minutes: SleepMinutes | null): RemoteCommand =>
+  ({ action: "sleep_timer", minutes, revision: sleep.revision });
+
+/** The confirmation keeps the ticket it was opened with: it is good for one command, in this run of Sonante. */
+export const makePowerCommand = (power: RemotePower, operation: PowerAction): RemoteCommand | null =>
+  power.actions.includes(operation) ? { action: "power", operation, ticket: power.ticket } : null;

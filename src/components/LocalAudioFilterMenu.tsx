@@ -5,10 +5,10 @@ import { useTranslation } from "react-i18next";
 import { audioFilterActive, audioFormatName, audioRateName, NO_AUDIO_FILTER, type AlbumAudioFilter } from "../utils/albumAudioFilter";
 import { ToolbarSelect } from "./ToolbarSelect";
 
-/** Desktop toolbar: format and sample rate behind one button. */
+/** Desktop toolbar: format, sample rate and bit depth behind one button. */
 export const LocalAudioFilterMenu: React.FC<{
   value: AlbumAudioFilter;
-  options: { formats: string[]; rates: number[] };
+  options: { formats: string[]; rates: number[]; depths: number[] };
   onChange: (next: AlbumAudioFilter) => void;
 }> = ({ value, options, onChange }) => {
   const { t, i18n } = useTranslation();
@@ -17,7 +17,7 @@ export const LocalAudioFilterMenu: React.FC<{
   const buttonRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const panelId = useId();
-  const active = Number(value.format !== "") + Number(value.rate !== "");
+  const active = Number(value.format !== "") + Number(value.rate !== "") + Number(value.depth !== "");
 
   useEffect(() => {
     if (!open) return;
@@ -46,6 +46,8 @@ export const LocalAudioFilterMenu: React.FC<{
     ...options.formats.map(format => ({ value: format, label: audioFormatName(format) }))], [options, t]);
   const rates = useMemo(() => [{ value: "", label: t("localBrowser.audioFilter.allRates") },
     ...options.rates.map(rate => ({ value: String(rate), label: audioRateName(rate, i18n.resolvedLanguage) }))], [options, t, i18n.resolvedLanguage]);
+  const depths = useMemo(() => [{ value: "", label: t("localBrowser.audioFilter.allDepths") },
+    ...options.depths.map(depth => ({ value: String(depth), label: t("localBrowser.audioFilter.depthValue", { count: depth }) }))], [options, t]);
   const field = "flex flex-col gap-1 text-xs text-[color:var(--theme-fg-muted,#888888)]";
   return <div ref={rootRef} className="relative shrink-0" onKeyDown={event => {
     // The app's global Escape would take the focus away: it stays here. An open list closes itself first.
@@ -79,6 +81,11 @@ export const LocalAudioFilterMenu: React.FC<{
         <ToolbarSelect value={value.rate} label={t("localBrowser.audioFilter.rate")}
           options={rates}
           onChange={rate => onChange({ ...value, rate })} />
+      </div>}
+      {options.depths.length > 0 && <div className={field}><span>{t("localBrowser.audioFilter.depth")}</span>
+        <ToolbarSelect value={value.depth} label={t("localBrowser.audioFilter.depth")}
+          options={depths}
+          onChange={depth => onChange({ ...value, depth })} />
       </div>}
       <button type="button" disabled={!audioFilterActive(value)} onClick={() => {
         // This button disables itself: keep the focus inside the panel.

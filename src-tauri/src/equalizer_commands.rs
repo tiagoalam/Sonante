@@ -58,7 +58,7 @@ async fn require_eq_server_supported() -> Result<(), String> {
             Ok(())
         }
         Ok(Err(error)) => {
-            shared_dsp::diagnostics::event("audio.server_admission", "error", Some(availability_started.elapsed().as_millis()), serde_json::json!({"code": shared_dsp::diagnostics::safe_error_code(&error)}));
+            shared_dsp::diagnostics::event("audio.server_admission", "error", Some(availability_started.elapsed().as_millis()), serde_json::json!({"code": shared_dsp::diagnostics::failure_cause(&error)}));
             Err(error)
         }
         Err(_) => {
@@ -100,7 +100,7 @@ fn route_failure_details(
 ) -> serde_json::Value {
     serde_json::json!({
         "stage": stage,
-        "code": shared_dsp::diagnostics::safe_error_code(error),
+        "code": shared_dsp::diagnostics::failure_cause(error),
         "output_changed": output_changed,
     })
 }
@@ -618,7 +618,7 @@ fn failure_callback(app: &AppHandle) -> shared_dsp::FailureCallback {
                         let result = set_route_admitted(&app, None, false, route.clone()).await;
                         if result.is_ok() { route.confirm(); } else { route.fail(); }
                         if result.is_err() {
-                            shared_dsp::diagnostics::event("dsp.failure_bypass", "error", None, serde_json::json!({"code": result.as_ref().err().map(|error| shared_dsp::diagnostics::safe_error_code(error))}));
+                            shared_dsp::diagnostics::event("dsp.failure_bypass", "error", None, serde_json::json!({"code": result.as_ref().err().map(|error| shared_dsp::diagnostics::failure_cause(error))}));
                             eprintln!("[Equalizer] fallback=unconfirmed");
                         } else {
                             shared_dsp::diagnostics::event("dsp.failure_bypass", "ok", None, serde_json::json!({}));
@@ -681,7 +681,7 @@ pub(crate) async fn apply_equalizer(
             if diagnostic.is_none() { "ok" } else { "error" },
             Some(validation_started.elapsed().as_millis()),
             serde_json::json!({
-                "code": diagnostic.map(shared_dsp::diagnostics::safe_error_code),
+                "code": diagnostic.map(shared_dsp::diagnostics::failure_cause),
                 "process_readiness_confirmed": false,
             }),
         );
@@ -692,15 +692,20 @@ pub(crate) async fn apply_equalizer(
         preset,
         bypass_expected,
         PreferenceUpdate::SetEnabled(enabled),
-        app,
+        app.clone(),
     )
     .await;
     let code = result
         .as_ref()
         .err()
-        .map(|error| shared_dsp::diagnostics::safe_error_code(error))
-        .unwrap_or("confirmed");
-    attempt.finish(if result.is_ok() { "ok" } else { "error" }, code);
+        .map(|error| shared_dsp::diagnostics::failure_cause(error));
+    if let Err(error) = &result {
+        attempt.failed(
+            if enabled { "equalizer" } else { "shared" }, error,
+            Some(&app.state::<shared_dsp::State>().snapshot()),
+        );
+    }
+    attempt.finish(if result.is_ok() { "ok" } else { "error" }, code.as_deref().unwrap_or("confirmed"));
     if let (Ok(_), Some(preset)) = (&result, manual) {
         let _ = tauri::async_runtime::spawn_blocking(move || crate::headphones::manual_preset_applied(&preset)).await;
     }
@@ -739,7 +744,7 @@ async fn apply_equalizer_inner(
         let preflight_started = std::time::Instant::now();
         shared_dsp::diagnostics::event("activation.preflight", "started", None, serde_json::json!({"stage": "shared_route_and_preset"}));
         if let Err(error) = shared_config(&app) {
-            shared_dsp::diagnostics::event("activation.preflight", "error", Some(preflight_started.elapsed().as_millis()), serde_json::json!({"stage": "shared_route_and_preset", "code": shared_dsp::diagnostics::safe_error_code(&error)}));
+            shared_dsp::diagnostics::event("activation.preflight", "error", Some(preflight_started.elapsed().as_millis()), serde_json::json!({"stage": "shared_route_and_preset", "code": shared_dsp::diagnostics::failure_cause(&error)}));
             return Err(error);
         }
         let preset = preset.as_ref().ok_or("EQ_PRESET_REQUIRED")?;
@@ -846,7 +851,7 @@ pub(crate) async fn restore_desired_on_startup(app: AppHandle) -> bool {
                         }
                         Err(error) => {
                             shared_dsp::diagnostics::event("audio_mode.startup_restore", "error", None,
-                                serde_json::json!({"mode": "equalizer", "code": shared_dsp::diagnostics::safe_error_code(&error)}));
+                                serde_json::json!({"mode": "equalizer", "code": shared_dsp::diagnostics::failure_cause(&error)}));
                             false
                         }
                     };
@@ -958,16 +963,23 @@ pub(crate) async fn restore_desired_on_startup(app: AppHandle) -> bool {
         return false;
     }
 
+    let mut attempt = shared_dsp::diagnostics::Attempt::begin();
     shared_dsp::diagnostics::event("eq.startup_restore", "started", None, serde_json::json!({"preset_present": true}));
-    match apply_equalizer_inner(
+    let restored = apply_equalizer_inner(
         true,
         Some(preset),
         None,
         PreferenceUpdate::RequireEnabledRevision(saved_revision),
         app.clone(),
     )
-    .await
-    {
+    .await;
+    if let Err(error) = restored.as_ref().map_err(String::as_str) {
+        if error != "EQ_STARTUP_RESTORE_SUPERSEDED" {
+            attempt.failed("equalizer", error, Some(&app.state::<shared_dsp::State>().snapshot()));
+        }
+    }
+    attempt.finish(if restored.is_ok() { "ok" } else { "error" }, "startup_restore");
+    match restored {
         Ok(result) if startup_restore_confirmed(&result.runtime) => {
             shared_dsp::diagnostics::event("eq.startup_restore", "confirmed", None, serde_json::json!({"revision": result.runtime.revision}));
             true
@@ -983,7 +995,7 @@ pub(crate) async fn restore_desired_on_startup(app: AppHandle) -> bool {
             false
         }
         Err(error) => {
-            shared_dsp::diagnostics::event("eq.startup_restore", "error", None, serde_json::json!({"code": shared_dsp::diagnostics::safe_error_code(&error)}));
+            shared_dsp::diagnostics::event("eq.startup_restore", "error", None, serde_json::json!({"code": shared_dsp::diagnostics::failure_cause(&error)}));
             app.state::<shared_dsp::State>().record_failure(shared_dsp::Error::ControlFailed);
             false
         }
@@ -1108,7 +1120,7 @@ async fn set_route(
             value
         }
         Err(error) => {
-            shared_dsp::diagnostics::event("route.transition_admission", "error", None, serde_json::json!({"requested_mode": requested_mode, "code": shared_dsp::diagnostics::safe_error_code(&error)}));
+            shared_dsp::diagnostics::event("route.transition_admission", "error", None, serde_json::json!({"requested_mode": requested_mode, "code": shared_dsp::diagnostics::failure_cause(&error)}));
             return Err(error);
         }
     };
@@ -1152,7 +1164,7 @@ async fn set_route(
                 "preference.persist",
                 "error",
                 None,
-                serde_json::json!({"code": shared_dsp::diagnostics::safe_error_code(&error)}),
+                serde_json::json!({"code": shared_dsp::diagnostics::failure_cause(&error)}),
             );
             Err(error)
         }
@@ -1296,7 +1308,7 @@ fn coordinated_flow_error(stage: &'static str, error: String) -> CoordinatedFlow
         "error",
         None,
         serde_json::json!({
-            "code": shared_dsp::diagnostics::safe_error_code(&error),
+            "code": shared_dsp::diagnostics::failure_cause(&error),
             "error_hint": crate::diagnostics::error_summary(&error),
         }),
     );
@@ -1334,7 +1346,7 @@ fn coordinated_rollback_result(
         .map(|failure| {
             serde_json::json!({
                 "stage": failure.stage,
-                "code": shared_dsp::diagnostics::safe_error_code(&failure.error),
+                "code": shared_dsp::diagnostics::failure_cause(&failure.error),
                 "error_hint": crate::diagnostics::error_summary(&failure.error),
             })
         })
@@ -1345,7 +1357,7 @@ fn coordinated_rollback_result(
         None,
         serde_json::json!({
             "primary_stage": primary.stage,
-            "primary_code": shared_dsp::diagnostics::safe_error_code(&primary.error),
+            "primary_code": shared_dsp::diagnostics::failure_cause(&primary.error),
             "route_changed": route_changed,
             "playback_suspended": playback_suspended,
             "recovery_errors": errors,
@@ -1416,7 +1428,7 @@ fn execute_coordinated_flow(
         None,
         serde_json::json!({
             "stage": primary.stage,
-            "code": shared_dsp::diagnostics::safe_error_code(&primary.error),
+            "code": shared_dsp::diagnostics::failure_cause(&primary.error),
             "error_hint": crate::diagnostics::error_summary(&primary.error),
         }),
     );
@@ -1426,7 +1438,7 @@ fn execute_coordinated_flow(
         None,
         serde_json::json!({
             "primary_stage": primary.stage,
-            "primary_code": shared_dsp::diagnostics::safe_error_code(&primary.error),
+            "primary_code": shared_dsp::diagnostics::failure_cause(&primary.error),
             "route_changed": driver.route_may_have_changed(),
             "playback_suspended": driver.playback_was_suspended(),
         }),
@@ -1779,7 +1791,7 @@ fn persist_idempotent_mode(
     }
 }
 
-fn resume_mode_analyzer(app: AppHandle, capture: Option<analyzer::AnalyzerOwner>) {
+pub(crate) fn resume_mode_analyzer(app: AppHandle, capture: Option<analyzer::AnalyzerOwner>) {
     let Some(capture) = capture else { return; };
     let transactions = app.state::<ConfigTransactionState>();
     let Some(_restart) = transactions.try_begin_restart() else { return; };
@@ -1865,8 +1877,16 @@ fn remote_live_eq_revisions(
     Ok((apply, compare))
 }
 
+/// The phone's revision also covers the headphone in use; the store only knows its own.
+fn stored_preset_revision(expected: &str) -> Result<String, String> {
+    let (_, revision) = load()?;
+    if crate::headphones::phone_view(&revision).revision != expected { return Err("EQ_STORE_CHANGED".into()); }
+    Ok(revision)
+}
+
 pub(crate) fn remote_audio_controls(app: &AppHandle) -> Result<serde_json::Value, String> {
     let (eq, preset_revision) = load()?;
+    let phone = crate::headphones::phone_view(&preset_revision);
     let mut mode_revision = None;
     let mut apply_revision = None;
     let mut compare_revision = None;
@@ -1905,7 +1925,8 @@ pub(crate) fn remote_audio_controls(app: &AppHandle) -> Result<serde_json::Value
     let built_ins = crate::equalizer::catalog_built_ins(&eq);
     Ok(serde_json::json!({
         "modeRevision": mode_revision, "applyRevision": apply_revision, "compareRevision": compare_revision,
-        "appliedSelected": applied_selected, "presetRevision": preset_revision,
+        "appliedSelected": applied_selected, "presetRevision": phone.revision,
+        "headphone": phone.in_use, "lastHeadphone": phone.last,
         "selectedPreset": eq.active_preset, "presets": presets,
         "builtIns": built_ins,
         "userPresets": eq.user_presets,
@@ -1933,9 +1954,23 @@ pub(crate) async fn remote_select_preset(app: AppHandle, revision: String, refer
     managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
     crate::audio_transition_journal::AudioTransitionJournal::ensure_no_recovery_pending()?;
     require_completed_setup(&app)?;
+    let revision = stored_preset_revision(&revision)?;
     edit_equalizer_preference(app.clone(), revision, Edit::Select { reference }, Some(current)).await?;
+    // While the equalizer runs, the headphone leaves with the sound, when the preset is applied.
+    if runtime_snapshot(&app).in_path != Some(true) { crate::headphones::manual_preset_chosen(&app).await?; }
     let _ = app.emit_to("main", "remote-eq-preset-selected", ());
     Ok(())
+}
+
+/// The headphone that a preset took out of use comes back, through the main app's own path.
+pub(crate) async fn remote_use_last_headphone(app: AppHandle, revision: String, current: crate::remote::Guard) -> Result<(), String> {
+    let owner = app.state::<profile_lease::State>().lease()?;
+    owner.validate()?;
+    managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
+    crate::audio_transition_journal::AudioTransitionJournal::ensure_no_recovery_pending()?;
+    require_completed_setup(&app)?;
+    stored_preset_revision(&revision)?;
+    crate::headphones::use_last(app, current).await
 }
 
 pub(crate) async fn remote_create_preset(
@@ -1951,6 +1986,7 @@ pub(crate) async fn remote_create_preset(
     managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
     crate::audio_transition_journal::AudioTransitionJournal::ensure_no_recovery_pending()?;
     require_completed_setup(&app)?;
+    let revision = stored_preset_revision(&revision)?;
     edit_equalizer_preference(app.clone(), revision, Edit::Create { name, source, preset: Some(preset) }, Some(current)).await?;
     let _ = app.emit_to("main", "remote-eq-preset-selected", ());
     Ok(())
@@ -1968,6 +2004,7 @@ pub(crate) async fn remote_update_preset(
     managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
     crate::audio_transition_journal::AudioTransitionJournal::ensure_no_recovery_pending()?;
     require_completed_setup(&app)?;
+    let revision = stored_preset_revision(&revision)?;
     edit_equalizer_preference(app.clone(), revision, Edit::Update { id, preset }, Some(current)).await?;
     let _ = app.emit_to("main", "remote-eq-preset-selected", ());
     Ok(())
@@ -1994,6 +2031,7 @@ pub(crate) async fn remote_edit_equipment_preset(
             Edit::SetPreferredEquipmentPreset { id, reference },
         _ => return Err("EQ_PRESET_INVALID".into()),
     };
+    let revision = stored_preset_revision(&revision)?;
     edit_equalizer_preference(app.clone(), revision, edit, Some(current)).await?;
     let _ = app.emit_to("main", "remote-eq-preset-selected", ());
     Ok(())
@@ -2058,6 +2096,7 @@ pub(crate) async fn remote_edit_live_equalizer(
                 let manual = preset.clone();
                 crate::remote::authorized_effect(&current, || apply_hot_preset(&app, &transaction, preset))?;
                 crate::headphones::manual_preset_applied(&manual);
+                let _ = app.emit("headphones-level-changed", ());
                 Ok(())
             }
             RemoteLiveEqEdit::Compare { action, token }
@@ -2099,7 +2138,7 @@ async fn coordinate_audio_mode_request(
     let code = result
         .as_ref()
         .err()
-        .map(|error| shared_dsp::diagnostics::safe_error_code(error));
+        .map(|error| shared_dsp::diagnostics::failure_cause(error));
     let hint = result
         .as_ref()
         .err()
@@ -2108,11 +2147,14 @@ async fn coordinate_audio_mode_request(
         "audio_mode.result",
         if result.is_ok() { "ok" } else { "error" },
         Some(started.elapsed().as_millis()),
-        serde_json::json!({"requested_mode": requested_mode, "code": code, "error_hint": hint}),
+        serde_json::json!({"requested_mode": requested_mode, "code": &code, "error_hint": hint}),
     );
+    if let Err(error) = &result {
+        trace.failed(requested_mode, error, Some(&app.state::<shared_dsp::State>().snapshot()));
+    }
     trace.finish(
         if result.is_ok() { "ok" } else { "error" },
-        code.unwrap_or("ok"),
+        code.as_deref().unwrap_or("ok"),
     );
     result
 }
@@ -2122,6 +2164,9 @@ async fn coordinate_audio_mode_inner(
     mode: CoordinatedAudioMode,
     remote: Option<RemoteModeRequest>,
 ) -> Result<(), String> {
+    // Each `at_stage` only says, if this fails, at which check it stopped.
+    use shared_dsp::diagnostics::at_stage;
+    at_stage("audio_mode.admission");
     let profile_owner = app.state::<profile_lease::State>().lease()?;
     profile_owner.validate()?;
     let transactions = app.state::<ConfigTransactionState>();
@@ -2135,6 +2180,7 @@ async fn coordinate_audio_mode_inner(
     managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
     crate::audio_transition_journal::AudioTransitionJournal::ensure_no_recovery_pending()?;
 
+    at_stage("audio_mode.configuration_check");
     let origin_config = app.state::<ConfigState>().0.lock()
         .map_err(|_| "EQ_CONFIG_UNAVAILABLE")?.clone();
     if origin_config.first_run || AppConfig::load()? != origin_config {
@@ -2152,6 +2198,7 @@ async fn coordinate_audio_mode_inner(
     {
         return Err("AUDIO_TRANSITION_CONFIG_DIVERGED".into());
     }
+    at_stage("audio_mode.origin_route_check");
     let (origin, source_pid, observation) = match confirmed_mode_source(&app) {
         Ok(confirmed) => confirmed,
         // Only a local request, for Shared EQ, with the absence of the engine proven by the
@@ -2193,13 +2240,16 @@ async fn coordinate_audio_mode_inner(
     }
     let currently_active = current_mode(&origin);
     if mode == CoordinatedAudioMode::Equalizer {
+        at_stage("audio_mode.server_check");
         require_eq_server_supported().await?;
+        at_stage("audio_mode.runtime_check");
         if let Some(error) = runtime_diagnostic() { return Err(error.into()); }
         let engine = crate::mpd_engine::MpdEngine::resolve_eq().map_err(|_| "EQ_MPD_RUNTIME_UNAVAILABLE")?;
         if !engine.supports_coordinated_eq() {
             return Err("EQ_MPD_COORDINATED_MODE_UNSUPPORTED".into());
         }
     }
+    at_stage("audio_mode.target_configuration");
     let (mut target_config, target_eq, destination) =
         target_mode_configuration(mode, &origin_config, origin_eq.clone())?;
     let target_preset = if mode == CoordinatedAudioMode::Equalizer {
@@ -2216,6 +2266,7 @@ async fn coordinate_audio_mode_inner(
         None
     };
 
+    at_stage("audio_mode.playback_check");
     let preflight_status = observe_mode_preflight(
         &app, &origin, source_pid, mode == CoordinatedAudioMode::Equalizer,
     )?;
@@ -2226,6 +2277,7 @@ async fn coordinate_audio_mode_inner(
     if mode == CoordinatedAudioMode::Direct {
         target_config.direct_muted = source_muted;
     }
+    at_stage("audio_mode.direct_device_check");
     let origin_identity = if origin.access == crate::audio_route::AudioAccess::Exclusive {
         Some(crate::alsa_observation::capture_device_identity(&origin_config.alsa_device)
             .map_err(|reason| crate::alsa_transition_error("coordinated_origin_identity", reason))?)
@@ -2244,6 +2296,7 @@ async fn coordinate_audio_mode_inner(
         )?;
     }
 
+    at_stage("audio_mode.transition_admission");
     let generation = transaction.begin_audio_transition(
         destination.clone(), config_save_operation::AudioTransitionKind::Equalizer,
     )?;
@@ -2267,6 +2320,7 @@ async fn coordinate_audio_mode_inner(
         .map_err(|_| "EQ_QUEUE_UNAVAILABLE")?.clone();
     let sqlite_library = app.state::<SqliteLibraryState>().clone();
     let roots = origin_config.local_folders.clone();
+    at_stage("audio_mode.queue_resolve");
     let resolved = resolve_device_switch_queue(
         &app.state::<AudioState>().0, &plex, Some(&sqlite_library), &roots,
     ).await?;
@@ -3217,7 +3271,7 @@ async fn set_route_admitted(
             q
         },
         Err(e) => {
-            shared_dsp::diagnostics::event("route.queue_resolved", "error", Some(queue_started.elapsed().as_millis()), serde_json::json!({"code": shared_dsp::diagnostics::safe_error_code(&e)}));
+            shared_dsp::diagnostics::event("route.queue_resolved", "error", Some(queue_started.elapsed().as_millis()), serde_json::json!({"code": shared_dsp::diagnostics::failure_cause(&e)}));
             return Err(e);
         }
     };
@@ -3341,7 +3395,7 @@ fn switch_output(
                 s
             }
             Err(error) => {
-                shared_dsp::diagnostics::event("playback.suspended", "error", Some(switch_started.elapsed().as_millis()), serde_json::json!({"code": shared_dsp::diagnostics::safe_error_code(&error.cause)}));
+                shared_dsp::diagnostics::event("playback.suspended", "error", Some(switch_started.elapsed().as_millis()), serde_json::json!({"code": shared_dsp::diagnostics::failure_cause(&error.cause)}));
                 if error.snapshot.is_some() {
                     return Err(error_with_rollback(
                         error.cause,
@@ -3423,7 +3477,7 @@ fn switch_output(
                         "error",
                         Some(prepare_started.elapsed().as_millis()),
                         serde_json::json!({
-                            "code": shared_dsp::diagnostics::safe_error_code(&cause),
+                            "code": shared_dsp::diagnostics::failure_cause(&cause),
                             "queue_restored_paused": rollback.is_ok(),
                         }),
                     );
@@ -3476,7 +3530,7 @@ fn switch_output(
                 else {supervisor.start_shared_eq_output(config,None,false)}
             };
             if let Err(error) = output_result {
-                shared_dsp::diagnostics::event("mpd.eq_output_start", "error", Some(mpd_started.elapsed().as_millis()), serde_json::json!({"code": shared_dsp::diagnostics::safe_error_code(&error), "enabling": is_enabling}));
+                shared_dsp::diagnostics::event("mpd.eq_output_start", "error", Some(mpd_started.elapsed().as_millis()), serde_json::json!({"code": shared_dsp::diagnostics::failure_cause(&error), "enabling": is_enabling}));
                 return Err(error);
             }
             shared_dsp::diagnostics::event("mpd.eq_output_start", "ok", Some(mpd_started.elapsed().as_millis()), serde_json::json!({"enabling": is_enabling}));
@@ -3561,7 +3615,7 @@ fn switch_output(
                 "route.rollback",
                 if rollback.is_ok() { "ok" } else { "error" },
                 Some(switch_started.elapsed().as_millis()),
-                serde_json::json!({"code": rollback.as_ref().err().map(|error| shared_dsp::diagnostics::safe_error_code(error))}),
+                serde_json::json!({"code": rollback.as_ref().err().map(|error| shared_dsp::diagnostics::failure_cause(error))}),
             );
             return Err(error_with_rollback(
                 original,
@@ -3587,7 +3641,7 @@ fn switch_output(
         let stop_result = stop_dsp_after_mpd_release(&dsp, &supervisor.0);
         shared_dsp::diagnostics::event("dsp.cleanup_after_error", if stop_result.is_ok() { "ok" } else { "error" }, Some(switch_started.elapsed().as_millis()), serde_json::json!({"code": if stop_result.is_ok() { "stopped" } else { "stop_failed" }}));
     }
-    shared_dsp::diagnostics::event("audio.switch_result", if result.is_ok() { "ok" } else { "error" }, Some(switch_started.elapsed().as_millis()), serde_json::json!({"code": result.as_ref().err().map(|error| shared_dsp::diagnostics::safe_error_code(error))}));
+    shared_dsp::diagnostics::event("audio.switch_result", if result.is_ok() { "ok" } else { "error" }, Some(switch_started.elapsed().as_millis()), serde_json::json!({"code": result.as_ref().err().map(|error| shared_dsp::diagnostics::failure_cause(error))}));
     result
 }
 
@@ -4678,7 +4732,7 @@ mod tests {
             true,
         );
         assert_eq!(details["stage"], "dsp_prepared_validation");
-        assert_eq!(details["code"], "unclassified");
+        assert_eq!(details["code"], "graph_invalid");
         assert_eq!(details["output_changed"], true);
         assert!(!details.to_string().contains("/home/user/music"));
 

@@ -18,7 +18,7 @@ A modern, open-source music player for enjoying your own albums, Plex, Jellyfin 
 
 </div>
 
-**Sonante 0.9.0 is available.** The universal Linux installer is the recommended installation method; direct package downloads remain available below.
+**Sonante 0.9.1 is available.** The universal Linux installer is the recommended installation method; direct package downloads remain available below.
 
 ## More music. Less searching.
 
@@ -45,6 +45,7 @@ Browse your favorite artists, rediscover forgotten albums and spend more time li
 - **Tune your headphones:** adjustments calculated from published measurements, downloaded only if you agree, with comparison and a blind test. [How it works](docs/LINUX_GUIDE.md#my-headphones)
 - **Know what reaches your DAC:** a bit-perfect badge in Direct mode, shown only under [measured conditions](docs/LINUX_GUIDE.md#bit-perfect-badge).
 - **Move your playlists:** import and export M3U and M3U8 playlists of local files.
+- **Keep a backup:** favorites, playlists, collections, history and preferences in one file, without passwords or music.
 - **Choose how to use Sonante:** select Desktop or Appliance during first run and switch interfaces later.
 - **Control playback remotely:** opt in to Sonante Remote on a trusted local network. Browse and control playback, playlists, queue, Appliance display and supported Equalizer controls.
 - **Go further when you want:** online radio, Last.fm and ListenBrainz, plus listening sessions and version comparison.
@@ -54,7 +55,7 @@ Some features are specific to certain music sources or interface modes. [See all
 ## Sonante Remote for Android
 
 Install [Sonante Remote on Google Play](https://play.google.com/store/apps/details?id=org.sonante.remote).
-It requires Sonante Linux 0.8.5 or newer with Remote control enabled. See the [Android
+It requires Sonante Linux 0.8.5 or newer with Sonante Remote enabled. See the [Android
 source and build instructions](android-remote/README.md).
 
 ## Install Sonante on Linux
@@ -73,7 +74,7 @@ Use `bash install.sh --dry-run` to check compatibility, release selection and pa
 
 ## Manual package downloads
 
-The 0.9.0 distribution targets are listed below. The download link serves published stable installers.
+The 0.9.1 distribution targets are listed below. The download link serves published stable installers.
 
 [**Browse all release assets and checksums**](https://github.com/tiagoalam/Sonante/releases/latest)
 
@@ -94,7 +95,7 @@ After completing initial setup, open **Local** and use **Import saved folders** 
 
 Existing favorites are preserved, but a Local favorite without an exact safe match may need to be added again from the Local screen. The old queue is not automatically migrated or rebound to SQLite locators. Experimental development profiles are not imported.
 
-[New to Sonante? Start here.](docs/GETTING_STARTED.md) · [Installation requirements](docs/LINUX_GUIDE.md#system-requirements) · [Sonante 0.9.0 release notes](docs/releases/0.9.0/README.md)
+[New to Sonante? Start here.](docs/GETTING_STARTED.md) · [Installation requirements](docs/LINUX_GUIDE.md#system-requirements) · [Sonante 0.9.1 release notes](docs/releases/0.9.1/README.md)
 
 ## Help shape Sonante
 

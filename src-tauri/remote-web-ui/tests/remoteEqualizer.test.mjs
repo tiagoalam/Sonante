@@ -194,8 +194,9 @@ test("preset-first page applies by tapping a catalog row and keeps the full edit
   const chooseEnd = app.indexOf("\n  const media = snapshot?.media;", chooseStart);
   const choosePreset = app.slice(chooseStart, chooseEnd);
   assert.ok(chooseStart >= 0 && chooseEnd > chooseStart);
-  assert.match(choosePreset, /info\?\.mode === "equalizer"/u);
-  assert.match(choosePreset, /activeAndConfirmed/u);
+  // The conditions for applying (mode, verified, in the path) are checked by behaviour in the headphone test.
+  assert.match(choosePreset, /remoteEqPresetChoice\(info\?\.mode, controls, reference\)/u);
+  assert.match(choosePreset, /if \(choice === "blocked"\) return false;/u);
   assert.match(choosePreset, /action: "audio_preset"/u);
   assert.match(choosePreset, /action: "audio_apply_preset"/u);
   assert.doesNotMatch(choosePreset, /action: "audio_equalizer"/u, "preset selection never activates the DSP");
@@ -248,4 +249,26 @@ test("preset tap applies only after the updated selection and a confirmed active
   assert.equal(reconcileRemotePresetApply(intent, "equalizer", catalog({
     presetRevision: changedRevision, selectedPreset: { kind: "built_in", id: "style_rock_v2" },
   })).state, "cancelled", "a competing selection cancels the stale intent");
+});
+
+test("a headphone in use is shown, and leaves use only for a preset the person confirms", async () => {
+  const eq = await import("../src/remoteEqualizer.ts");
+  const flat = { kind: "built_in", id: "flat" };
+  const headphone = { headphone: "HD 650", tune: "Referência", preset: "hp-1a" };
+  const controls = (over = {}) => ({ modeRevision: null, applyRevision: "a".repeat(64), appliedSelected: false, presetRevision: "b".repeat(64),
+    selectedPreset: flat, presets: [], headphone, runtime: { applied: null, verified: true, inPath: true, protection: null, comparison: null }, ...over });
+  for (const action of ["audio_preset", "audio_apply_preset", "audio_apply_draft"]) assert.equal(eq.remoteEqHeadphoneToRelease(controls(), action), headphone);
+  for (const action of ["audio_equalizer", "audio_headphone", "audio_preset_create", "audio_compare"]) assert.equal(eq.remoteEqHeadphoneToRelease(controls(), action), null);
+  assert.equal(eq.remoteEqHeadphoneToRelease(controls({ headphone: undefined }), "audio_preset"), null);
+  // Off: even the preset already selected is a choice, because the headphone is what would play.
+  assert.equal(eq.remoteEqPresetChoice("shared", controls(), flat), "select");
+  assert.equal(eq.remoteEqPresetChoice("shared", controls({ headphone: null }), flat), "done");
+  assert.equal(eq.remoteEqPresetChoice("equalizer", controls(), flat), "apply");
+  assert.equal(eq.remoteEqPresetChoice("equalizer", controls(), { kind: "user", id: "mine" }), "select_and_apply");
+  for (const over of [{ applyRevision: null }, ...[{ verified: false }, { inPath: false }, { inPath: null }, { comparison: {} }]
+    .map((change) => ({ runtime: { ...controls().runtime, ...change } }))]) {
+    assert.equal(eq.remoteEqPresetChoice("equalizer", controls(over), flat), "blocked");
+  }
+  assert.equal(eq.remoteEqSoundingHeadphone(controls(), { id: "hp-1a" }), "HD 650 · Referência");
+  assert.equal(eq.remoteEqSoundingHeadphone(controls(), { id: "flat" }), null);
 });

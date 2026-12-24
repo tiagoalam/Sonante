@@ -79,16 +79,16 @@ export type LibraryView = {
 
 export type PersonalCollection = { id: number; name: string; created_ns: number; updated_ns: number };
 export type PersonalCollectionMember = {
-  id: number; collection_id: number; source: "local" | "plex" | "subsonic";
+  id: number; collection_id: number; source: "local" | "plex" | "subsonic" | "jellyfin";
   scope: string; reference: string; title: string; artist: string | null; position: number;
 };
 export type PersonalCollectionTarget =
   | { source: "local"; album_id: string }
   | { source: "plex"; server_id: string; library_id: string; rating_key: string }
-  | { source: "subsonic"; account_id: string; album_id: string };
+  | { source: "subsonic" | "jellyfin"; account_id: string; album_id: string };
 export type PersonalCollectionArtwork =
   | { source: "plex"; image: { server_id: string; path: string }; session: string }
-  | { source: "subsonic"; connection_id: string; cover_id: string };
+  | { source: "subsonic" | "jellyfin"; connection_id: string; cover_id: string };
 export type PersonalCollectionResolution = {
   status: "available" | "unavailable" | "unresolved";
   target: PersonalCollectionTarget | null;
@@ -139,7 +139,13 @@ export type PurgeTrashResult = { eligible: number; removed: number; recovered: n
 
 export type MigrationBackups = { count: number; totalBytes: number; folder: string; beyondKept: number };
 
+/** Bit depth and composers being read for a library indexed before they were kept. */
+export interface LibraryDetails { phase: "idle" | "reading" | "paused" | "waiting"; done: number; total: number }
+
 export const sqliteLibrary = {
+  details: () => invoke<LibraryDetails>("sqlite_library_details"),
+  pauseDetails: (paused: boolean) => invoke<LibraryDetails>("sqlite_library_details_pause", { paused }),
+  trackComposers: (path: string) => invoke<string[]>("sqlite_library_track_composers", { path }),
   migrationBackups: () => invoke<MigrationBackups>("sqlite_library_migration_backups"),
   chooseFolder: () => invoke<FolderSelection | null>("sqlite_library_choose_folder"),
   cancelFolderSelection: (selectedFolderToken: string) =>
@@ -211,6 +217,11 @@ export const sqliteLibrary = {
     invoke<number>("personal_collection_add_plex", { id, serverId, libraryId, ratingKey }),
   personalCollectionAddSubsonic: (id: number, connectionId: string, accountId: string, albumId: string) =>
     invoke<number>("personal_collection_add_subsonic", { id, connectionId, accountId, albumId }),
+  personalCollectionAddJellyfin: (id: number, connectionId: string, accountId: string, albumId: string) =>
+    invoke<number>("personal_collection_add_jellyfin", { id, connectionId, accountId, albumId }),
+  /** Before another member of the same collection; null puts it last. */
+  personalCollectionMove: (id: number, memberId: number, beforeId: number | null) =>
+    invoke<void>("personal_collection_move", { id, memberId, beforeId }),
   personalCollectionResolve: (id: number, memberId: number) =>
     invoke<PersonalCollectionResolution>("personal_collection_resolve", { id, memberId }),
 };

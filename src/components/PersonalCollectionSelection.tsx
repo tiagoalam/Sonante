@@ -117,6 +117,7 @@ export function PersonalCollectionSelectionProvider({ enabled, children, onViewC
         switch (album.source) {
           case "local": return sqliteLibrary.personalCollectionAddLocal(collectionId, album.albumId);
           case "plex": return sqliteLibrary.personalCollectionAddPlex(collectionId, album.serverId, album.libraryId, album.ratingKey);
+          case "jellyfin": return sqliteLibrary.personalCollectionAddJellyfin(collectionId, album.connectionId, album.accountId, album.albumId);
           case "subsonic": return sqliteLibrary.personalCollectionAddSubsonic(collectionId, album.connectionId, album.accountId, album.albumId);
         }
       }, () => requestGeneration.current === generation, 4);

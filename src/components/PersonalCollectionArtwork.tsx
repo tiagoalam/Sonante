@@ -6,6 +6,7 @@ import { localArtworkResolver } from "../utils/localArtworkSession";
 import { createCollectionArtworkFallback } from "../utils/collectionArtworkFallback.mjs";
 import { PlexImage } from "./PlexImage";
 import { Artwork as SubsonicArtwork } from "./NavidromeArtwork";
+import { RemoteSource } from "./source/RemoteSource";
 import { resolvePersonalCollectionArtwork, type CollectionCover } from "../utils/personalCollectionArtwork.mjs";
 // Opaque, bounded scope objects isolate Plex artwork across connection generations.
 const plexScopes = new Map<string, object>();
@@ -17,7 +18,7 @@ function plexScope(key: string): object {
 const localFallback = createCollectionArtworkFallback(sqliteLibrary.albumCover);
 
 export function PersonalCollectionArtwork({ target, artwork, source, preferFullArtwork = false, onArtworkSettled }: {
-  target: PersonalCollectionTarget | null; artwork: ArtworkMetadata | null; source: "local" | "plex" | "subsonic";
+  target: PersonalCollectionTarget | null; artwork: ArtworkMetadata | null; source: "local" | "plex" | "subsonic" | "jellyfin";
   preferFullArtwork?: boolean; onArtworkSettled?: (available: boolean) => void;
 }) {
   const [cover, setCover] = useState<CollectionCover | null>(null);
@@ -57,9 +58,9 @@ export function PersonalCollectionArtwork({ target, artwork, source, preferFullA
     }, () => live).then(result => { if (live) { setCover(result); if (!result) report(false); } }).catch(() => report(false));
     return () => { live = false; reportArtworkRef.current = () => {}; };
   }, [key, near, preferFullArtwork]);
-  const Icon = source === "plex" ? Server : source === "subsonic" ? Database : Folder;
+  const Icon = source === "plex" || source === "jellyfin" ? Server : source === "subsonic" ? Database : Folder;
   const fallback = <Icon size={34} />;
   return <span ref={ref} className="flex h-full w-full items-center justify-center overflow-hidden rounded-lg">
-    {!cover ? fallback : cover.kind === "local" ? <img alt="" data-mosaic-art="true" src={cover.src} className="h-full w-full object-cover" onLoad={() => reportArtworkRef.current(true)} onError={() => { setCover(null); reportArtworkRef.current(false); }} /> : cover.kind === "plex" ? <PlexImage image={cover.image} cacheScope={plexScope(cover.scope)} alt="" data-mosaic-art="true" onLoad={() => reportArtworkRef.current(true)} onLoadError={() => reportArtworkRef.current(false)} className="h-full w-full object-cover" fallback={fallback} /> : <SubsonicArtwork connection={cover.connection} id={cover.id} mosaic className="flex h-full w-full items-center justify-center overflow-hidden rounded-none shadow-none" onLoaded={() => reportArtworkRef.current(true)} onLoadError={() => reportArtworkRef.current(false)} />}
+    {!cover ? fallback : cover.kind === "local" ? <img alt="" data-mosaic-art="true" src={cover.src} className="h-full w-full object-cover" onLoad={() => reportArtworkRef.current(true)} onError={() => { setCover(null); reportArtworkRef.current(false); }} /> : cover.kind === "plex" ? <PlexImage image={cover.image} cacheScope={plexScope(cover.scope)} alt="" data-mosaic-art="true" onLoad={() => reportArtworkRef.current(true)} onLoadError={() => reportArtworkRef.current(false)} className="h-full w-full object-cover" fallback={fallback} /> : <RemoteSource kind={cover.kind === "jellyfin" ? "jellyfin" : "navidrome"}><SubsonicArtwork connection={cover.connection} id={cover.id} mosaic className="flex h-full w-full items-center justify-center overflow-hidden rounded-none shadow-none" onLoaded={() => reportArtworkRef.current(true)} onLoadError={() => reportArtworkRef.current(false)} /></RemoteSource>}
   </span>;
 }

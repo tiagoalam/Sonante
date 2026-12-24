@@ -100,6 +100,11 @@ pub(crate) struct Snapshot {
     pub pcm_rate: u32,
     pub pcm_channels: u8,
     pub verified: bool,
+    /// No session is current and the last cleanup finished: process stopped, files removed.
+    /// Filled in when the state is read, so an `error` kept for the screen can be told from a
+    /// live one.
+    #[serde(skip)]
+    pub cleanup_proven: bool,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -116,6 +121,7 @@ impl Default for Snapshot {
             pcm_rate: 48000,
             pcm_channels: 2,
             verified: false,
+            cleanup_proven: false,
         }
     }
 }
@@ -269,6 +275,9 @@ impl State {
         if self.shutdown.load(Ordering::Acquire) && !matches!(snapshot.phase,Phase::Off|Phase::Error){
             snapshot.phase=Phase::Stopping;snapshot.verified=false;
         }
+        snapshot.cleanup_proven = self.generation.load(Ordering::Acquire) == 0
+            && !self.shutdown.load(Ordering::Acquire)
+            && self.cleanup_observation().is_some_and(CleanupOutcome::complete);
         snapshot
     }
     pub fn record_transition(&self, value: &str) {
@@ -902,6 +911,7 @@ fn fail_health_check(
     failure: Option<&FailureCallback>,
 ) {
     diagnostics::event("dsp.health", "error", Some(0), json!({"error": error}));
+    diagnostics::dsp_failed(error);
     trial::dropped(session.as_ref(), &format!("the Shared EQ failed: {error}"));
     let failed_generation = session.as_ref().map(|s| s.id);
     stop_owned(session);
@@ -1479,6 +1489,9 @@ impl Session {
                 }
             }
             if Instant::now() >= deadline {
+                if last_readiness == "owned_stream_node_missing" {
+                    diagnostics::node_absent(last_readiness, Some(&s.stream.name), 1);
+                }
                 let child_running = s.child.as_mut().is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_none()));
                 let graph = s.env.graph_for_session_sink(&s.sink).map(|graph| graph.sanitized_summary(Some(&s.stream), Some(&s.sink))).unwrap_or_else(|_| json!({"available": false}));
                 diagnostics::event("camilla.control_confirmation", "error", Some(start_started.elapsed().as_millis()), json!({"last_stage": last_readiness, "control_reachable": control_reachable, "initial_config_verified": initial_config_verified}));

@@ -3,6 +3,7 @@ import { HardDrive, Search, RefreshCw, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { sqliteLibrary, type Source, type SqliteIndexProgress, type TrashResult, type TrashSource } from "../services/sqliteLibrary";
 import { localizedSqliteError } from "../utils/catalogErrorText";
+import { LibraryDetailsNotice } from "./LibraryDetailsNotice";
 import { MigrationBackupsNotice } from "./MigrationBackupsNotice";
 import { logError } from "../utils/frontendDiagnostics";
 import { localArtworkEnrichment } from "../utils/localArtworkSession";
@@ -90,6 +91,7 @@ export const SqliteSourcesSettings: React.FC<Props> = ({
     </div>
 
     <MigrationBackupsNotice />
+    <LibraryDetailsNotice />
     {operationError && <p role="alert" className="text-[11px] text-[color:var(--theme-fg-error,var(--color-red-400))]">{operationError}</p>}
     {progress && progress.phase !== "failed" && progress.phase !== "completed" &&
       <p role="status" className="text-[11px] text-[color:var(--theme-fg-secondary,#999)]">

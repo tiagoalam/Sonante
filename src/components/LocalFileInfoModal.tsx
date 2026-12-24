@@ -3,6 +3,8 @@ import { useTranslation } from "react-i18next";
 import { X } from "lucide-react";
 import { inspectLocalFile } from "../services/localFileInfo";
 import { fileInfoErrorKey } from "../utils/localFileInfo";
+import { sqliteLibrary } from "../services/sqliteLibrary";
+import { logError } from "../utils/frontendDiagnostics";
 import type { LocalFileInfo } from "../types/localFileInfo";
 
 export function LocalFileInfoModal({ path, displayName, available, onClose }: {
@@ -36,6 +38,16 @@ export function LocalFileInfoModal({ path, displayName, available, onClose }: {
     });
     return () => { active = false; }; // Logical cancellation only; worker retains its I/O permit.
   }, [path, available]);
+  // From the catalog, not from the file header; without it the window still opens.
+  const [composers, setComposers] = useState<{ path: string; names: string[] } | null>(null);
+  useEffect(() => {
+    let active = true;
+    if (available && path.startsWith("sqlite-track://")) void sqliteLibrary.trackComposers(path)
+      .then(names => { if (active) setComposers({ path, names }); })
+      .catch(error => logError("sqlite-library.track-composers", error));
+    return () => { active = false; };
+  }, [path, available]);
+  const names = composers?.path === path ? composers.names : [];
   const info = available && state?.path === path ? state.info : undefined;
   const error = !available ? "stale" : state?.path === path ? state.error : undefined;
   return <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-4">
@@ -50,6 +62,7 @@ export function LocalFileInfoModal({ path, displayName, available, onClose }: {
         {error ? <p>{t(`fileInfo.errors.${error}`)}</p> : !info ? <p>{t("fileInfo.loading")}</p> : <>
           <p className="mb-3 text-xs text-[color:var(--theme-fg-secondary,#aaa)]">{t(info.provenance === "original_file_container_headers" ? "fileInfo.containerProvenance" : info.provenance === "original_file_mpeg_headers" ? "fileInfo.mp3Provenance" : info.provenance === "original_file_dsd_header" ? "fileInfo.dsdProvenance" : "fileInfo.provenance")}</p>
           <dl className="grid grid-cols-2 gap-2 text-sm">
+            {names.length > 0 && <><dt>{t("localBrowser.composer")}</dt><dd>{names.join(", ")}</dd></>}
             <dt>{t("fileInfo.format")}</dt><dd>{info.format}</dd>
             <dt>{t("fileInfo.codec")}</dt><dd>{info.codec}</dd>
             <dt>{t("fileInfo.compression")}</dt><dd>{t(`fileInfo.compressionValues.${info.compression}`)}</dd>

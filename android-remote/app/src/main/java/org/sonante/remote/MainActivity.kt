@@ -64,9 +64,9 @@ class MainActivity : Activity() {
     private lateinit var statusPanel: LinearLayout
     private lateinit var statusText: TextView
     private lateinit var loadingIndicator: ProgressBar
-    private lateinit var retryButton: Button
     private lateinit var serverStore: KnownServerStore
     private lateinit var discoveryStatus: TextView
+    private lateinit var serverNotice: TextView
     private lateinit var discoveredList: LinearLayout
 
     private val discoveryHandler = Handler(Looper.getMainLooper())
@@ -96,6 +96,17 @@ class MainActivity : Activity() {
     private var activeServerId: String? = null
     @Volatile private var activeOrigin: ServerEndpoint? = null
     private var apiUnavailable = false
+    /** The page of [activeOrigin] is open. It stays open and connected behind the device list. */
+    private var remoteReady = false
+    /** The device that did not answer. It is tried again when the network or the app returns. */
+    private var failedServerId: String? = null
+    private var loadTimeout: Runnable? = null
+    private var loadInterrupted = false
+    private var currentStatusView: TextView? = null
+    private var currentState = CurrentServerState.RECONNECTING
+    private val currentStateCheck = Runnable { checkCurrentState() }
+    private val listOpen: Boolean
+        get() = connectionScreen.visibility == View.VISIBLE && serverListPanel.visibility == View.VISIBLE
     private var fullscreenView: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private var previousSystemUiVisibility = 0
@@ -124,8 +135,8 @@ class MainActivity : Activity() {
         statusPanel = findViewById(R.id.remoteStatusPanel)
         statusText = findViewById(R.id.remoteStatusText)
         loadingIndicator = findViewById(R.id.loadingIndicator)
-        retryButton = findViewById(R.id.retryButton)
         discoveryStatus = findViewById(R.id.discoveryStatus)
+        serverNotice = findViewById(R.id.serverNotice)
         discoveredList = findViewById(R.id.discoveredList)
         serverStore = KnownServerStore(preferences)
         knownServers = serverStore.read()
@@ -140,7 +151,6 @@ class MainActivity : Activity() {
             startDiscovery()
         }
         findViewById<Button>(R.id.cancelFormButton).setOnClickListener { showServerPicker() }
-        retryButton.setOnClickListener { reconnectSelectedServer() }
         findViewById<Button>(R.id.supportButton).setOnClickListener { showSupportLinks() }
         registerNetworkCallback()
         registerSystemBackCallback()
@@ -186,7 +196,8 @@ class MainActivity : Activity() {
                         request.url.encodedPath == "/remote/select-server" &&
                         request.url.encodedQuery == null && request.url.encodedFragment == null
                     ) {
-                        showServerPicker()
+                        // Posted: the page must finish handling its own click first.
+                        webView.post { if (remoteReady) showServerPicker() }
                         return true
                     }
                     return false
@@ -211,13 +222,16 @@ class MainActivity : Activity() {
             }
 
             override fun onPageCommitVisible(view: WebView, url: String) {
-                if (activeOrigin != null && checkMainDocument(url)) view.visibility = View.VISIBLE
+                if (activeOrigin == null || !checkMainDocument(url)) return
+                view.visibility = View.VISIBLE
+                if (!apiUnavailable) remoteOpened()
             }
 
             override fun onPageFinished(view: WebView, url: String) {
                 if (activeOrigin?.permits(Uri.parse(url)) == true && !apiUnavailable) {
                     activeOrigin?.let { failedEndpoints.remove(it) }
                     statusPanel.visibility = View.GONE
+                    remoteOpened()
                 }
             }
 
@@ -228,9 +242,7 @@ class MainActivity : Activity() {
             ) {
                 logRemoteConnectionFailure("web-error", request.url.path.orEmpty(), error.errorCode)
                 if (activeOrigin?.permits(request.url) == true && RemoteWebFailurePolicy.shouldShowUnavailable(request.isForMainFrame)) {
-                    activeOrigin?.let { failedEndpoints.add(it) }
-                    apiUnavailable = true
-                    showUnavailable(R.string.unavailable)
+                    showServerFailed()
                 }
             }
 
@@ -243,9 +255,7 @@ class MainActivity : Activity() {
                 val failedDocument = RemoteWebFailurePolicy.shouldShowUnavailable(request.isForMainFrame)
                     && errorResponse.statusCode >= 400
                 if (failedDocument && activeOrigin?.permits(request.url) == true) {
-                    activeOrigin?.let { failedEndpoints.add(it) }
-                    apiUnavailable = true
-                    showUnavailable(R.string.unavailable)
+                    showServerFailed()
                 }
             }
 
@@ -265,7 +275,7 @@ class MainActivity : Activity() {
                 callback: SafeBrowsingResponse,
             ) {
                 callback.backToSafety(true)
-                showUnavailable(R.string.unavailable)
+                showServerFailed()
             }
         }
 
@@ -295,17 +305,16 @@ class MainActivity : Activity() {
     }
 
     private fun showInitialScreen() {
-        when (knownServers.size) {
-            0 -> showServerPicker()
-            1 -> connectTo(knownServers.single(), userInitiated = false)
-            else -> showServerPicker()
-        }
+        val server = startupServer(knownServers, preferences.getString(KEY_LAST_SERVER_ID, null))
+        if (server == null) showServerPicker() else connectTo(server, userInitiated = false)
     }
 
     private fun renderServerList() {
         findViewById<View>(R.id.connectionInstructions).visibility = if (knownServers.isEmpty()) View.VISIBLE else View.GONE
         serverList.removeAllViews()
-        knownServers.forEach { server ->
+        currentStatusView = null
+        currentServerFirst(knownServers, activeServerId.takeIf { remoteReady }).forEach { server ->
+            val current = remoteReady && server.id == activeServerId
             val detected = discoveryRegistry.detected(server.endpoint)
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -332,10 +341,11 @@ class MainActivity : Activity() {
                 textSize = 11f
                 setPadding(0, 0, 0, dp(8))
             }
-            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            actions.addView(actionButton(R.string.connect_server, primary = true) { connectTo(server) }, weightedParams(2f))
-            actions.addView(actionButton(R.string.edit_server) { showServerForm(server) }, weightedParams())
-            actions.addView(actionButton(R.string.remove_server) { confirmRemove(server) }, weightedParams())
+            if (current) {
+                currentStatusView = availability
+                showCurrentState()
+            }
+            val actions = deviceActions(this, current, { connectTo(server) }, { showServerForm(server) }, { confirmRemove(server) })
             card.addView(name)
             card.addView(availability)
             card.addView(actions)
@@ -349,47 +359,133 @@ class MainActivity : Activity() {
         renderDiscoveryResults()
     }
 
-    private fun actionButton(label: Int, primary: Boolean = false, action: () -> Unit): Button = Button(this).apply {
-        setText(label)
-        textSize = if (primary) 14f else 12f
-        minWidth = 0
-        minimumHeight = dp(48)
-        setPadding(dp(8), 0, dp(8), 0)
-        setAllCaps(false)
-        backgroundTintList = android.content.res.ColorStateList.valueOf(
-            if (primary) 0xFFDFB749.toInt() else 0xFF303030.toInt(),
-        )
-        setTextColor(if (primary) 0xFF121212.toInt() else 0xFFF6F5F2.toInt())
-        setOnClickListener { action() }
-    }
+    private fun actionButton(label: Int, action: () -> Unit): Button = deviceButton(this, label, action = action)
 
-    private fun weightedParams(weight: Float = 1f): LinearLayout.LayoutParams = LinearLayout.LayoutParams(
-        0,
-        dp(48),
-        weight,
-    ).apply { marginEnd = dp(3) }
-
-    private fun showServerPicker(search: Boolean = Build.VERSION.SDK_INT < LOCAL_NETWORK_API || hasLocalNetworkPermission()) {
+    /** Shows the list over the open Remote, which stays connected until another device is chosen. */
+    private fun showServerPicker(
+        search: Boolean = Build.VERSION.SDK_INT < LOCAL_NETWORK_API || hasLocalNetworkPermission(),
+        notice: String? = null,
+    ) {
         stopDiscovery(clearResults = true)
-        closeRemoteDocument()
+        if (!remoteReady) closeRemoteDocument()
         resumeServerId = null
-        activeServerId = null
-        remoteScreen.visibility = View.GONE
-        connectionScreen.visibility = View.VISIBLE
+        failedServerId = null
+        coverRemote()
         serverFormPanel.visibility = View.GONE
         serverListPanel.visibility = View.VISIBLE
+        currentState = CurrentServerState.RECONNECTING
+        serverNotice.text = notice.orEmpty()
+        serverNotice.visibility = if (notice == null) View.GONE else View.VISIBLE
         renderServerList()
+        connectionScreen.scrollTo(0, 0)
         discoveryStatus.setText(R.string.discovery_idle)
         clearConnectionError()
         if (!hasLocalNetworkPermission()) discoveryStatus.setText(R.string.local_permission_needed)
         if (search && foreground && hasLocalNetworkPermission()) beginDiscovery()
+        checkCurrentState()
+    }
+
+    /** The page is covered, not hidden: a hidden WebView stops asking Sonante for its state. */
+    private fun coverRemote() {
+        if (fullscreenView != null) exitFullscreen()
+        if (!remoteReady) remoteScreen.visibility = View.GONE
+        remoteScreen.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        remoteScreen.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        webView.clearFocus()
+        connectionScreen.visibility = View.VISIBLE
+        connectionScreen.bringToFront()
+    }
+
+    private fun returnToRemote() {
+        stopDiscovery(clearResults = true)
+        discoveryHandler.removeCallbacks(currentStateCheck)
+        resumeServerId = null
+        failedServerId = null
+        editingServerId = null
+        clearConnectionError()
+        connectionScreen.visibility = View.GONE
+        remoteScreen.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        remoteScreen.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        remoteScreen.visibility = View.VISIBLE
+        webView.requestFocus()
+    }
+
+    private fun remoteOpened() {
+        if (remoteReady) return
+        remoteReady = true
+        failedServerId = null
+        preferences.edit().putString(KEY_LAST_SERVER_ID, activeServerId).apply()
+    }
+
+    private fun showServerFailed() {
+        val server = knownServers.firstOrNull { it.id == activeServerId }
+        activeOrigin?.let { failedEndpoints.add(it) }
+        apiUnavailable = true
+        // Posted: this can come from a WebView callback about the document being closed.
+        webView.post {
+            if (!apiUnavailable || remoteScreen.visibility != View.VISIBLE || server?.id != activeServerId) return@post
+            closeRemoteDocument()
+            showServerPicker(notice = getString(R.string.server_not_answering, server?.name ?: getString(R.string.app_name)))
+            failedServerId = server?.id
+        }
+    }
+
+    private fun startLoadTimeout() {
+        cancelLoadTimeout()
+        val timeout = Runnable {
+            loadTimeout = null
+            if (activeOrigin == null) return@Runnable
+            if (!remoteReady) showServerFailed()
+            // A page that drew nothing has no button to change device, so the list opens instead.
+            else webView.evaluateJavascript(PAGE_STATE_SCRIPT) { answer ->
+                if (remoteReady && !pageHasContent(answer)) showServerFailed()
+            }
+        }
+        loadTimeout = timeout
+        discoveryHandler.postDelayed(timeout, LOAD_TIMEOUT_MS)
+    }
+
+    private fun cancelLoadTimeout() {
+        loadTimeout?.let(discoveryHandler::removeCallbacks)
+        loadTimeout = null
+    }
+
+    private fun checkCurrentState() {
+        discoveryHandler.removeCallbacks(currentStateCheck)
+        if (!remoteReady || !foreground || connectionScreen.visibility != View.VISIBLE) return
+        webView.evaluateJavascript(PAGE_STATE_SCRIPT) { answer ->
+            if (!remoteReady) return@evaluateJavascript
+            currentState = currentServerState(answer, hasNetwork = hasNetwork())
+            showCurrentState()
+        }
+        if (!hasNetwork()) {
+            currentState = CurrentServerState.LOST
+            showCurrentState()
+        }
+        discoveryHandler.postDelayed(currentStateCheck, CURRENT_STATE_INTERVAL_MS)
+    }
+
+    private fun hasNetwork(): Boolean = networkCallback == null || defaultNetwork != null
+
+    private fun showCurrentState() {
+        val view = currentStatusView ?: return
+        val mode = knownServers.firstOrNull { it.id == activeServerId }?.mode
+        val status = getString(when (currentState) {
+            CurrentServerState.CONNECTED -> R.string.current_connected
+            CurrentServerState.RECONNECTING -> R.string.current_reconnecting
+            CurrentServerState.LOST -> R.string.current_lost
+            CurrentServerState.PAIRING -> R.string.current_pairing
+        })
+        val text = listOfNotNull(equipmentModeLabel(mode), status).joinToString(" · ")
+        if (view.text.toString() != text) view.text = text
+        view.setTextColor(if (currentState == CurrentServerState.CONNECTED) 0xFFDFB749.toInt() else 0xFFB6B4AF.toInt())
     }
 
     private fun showServerForm(server: KnownServer?, discovered: DiscoveredServer? = null) {
         resumeServerId = null
+        failedServerId = null
         stopDiscovery(clearResults = false)
-        connectionScreen.visibility = View.VISIBLE
-        remoteScreen.visibility = View.GONE
+        coverRemote()
         serverListPanel.visibility = View.GONE
         editingServerId = server?.id
         formAdvertisedInstanceId = discovered?.advertisedId ?: server?.advertisedInstanceId
@@ -436,6 +532,7 @@ class MainActivity : Activity() {
             knownServers.map { if (it.id == id) updated else it }
         }
         serverStore.write(knownServers)
+        if (id == activeServerId && endpoint != activeOrigin) closeRemoteDocument()
         editingServerId = null
         formAdvertisedInstanceId = null
         if (knownServers.size == 1) connectTo(knownServers.single()) else showServerPicker()
@@ -449,6 +546,7 @@ class MainActivity : Activity() {
             .setPositiveButton(R.string.remove_server) { _, _ ->
                 knownServers = knownServers.filterNot { it.id == server.id }
                 serverStore.write(knownServers)
+                if (server.id == activeServerId) closeRemoteDocument()
                 showServerPicker()
             }
             .show()
@@ -463,6 +561,12 @@ class MainActivity : Activity() {
                 if (pairingCleanup != null) return@setPositiveButton
                 pairingCleanup = LocalPairingCleanup(this, server.endpoint) { cleared ->
                     pairingCleanup = null
+                    // The open page still holds the token in memory.
+                    if (cleared && server.endpoint == activeOrigin) {
+                        closeRemoteDocument()
+                        // Without a page, the Remote would be an empty screen.
+                        if (serverFormPanel.visibility != View.VISIBLE || connectionScreen.visibility != View.VISIBLE) showServerPicker()
+                    }
                     Toast.makeText(this, if (cleared) R.string.pairing_cleared else R.string.pairing_clear_failed,
                         Toast.LENGTH_LONG).show()
                 }.also { it.start() }
@@ -477,9 +581,14 @@ class MainActivity : Activity() {
             showConnectionError(R.string.pairing_cleanup_pending)
             return
         }
+        if (returnsToOpenRemote(server, activeServerId, activeOrigin, remoteReady)) {
+            returnToRemote()
+            return
+        }
         stopDiscovery(clearResults = true)
         clearConnectionError()
         if (!hasLocalNetworkPermission()) {
+            closeRemoteDocument()
             showServerPicker(search = false)
             resumeServerId = server.id
             if (userInitiated) requestLocalNetworkAccess(discovery = false) {
@@ -488,6 +597,8 @@ class MainActivity : Activity() {
             return
         }
         resumeServerId = null
+        failedServerId = null
+        if (activeOrigin != null) closeRemoteDocument()
         activeServerId = server.id
         loadRemote(server.endpoint)
     }
@@ -550,6 +661,7 @@ class MainActivity : Activity() {
 
     private fun startDiscovery() {
         resumeServerId = null
+        failedServerId = null
         if (hasLocalNetworkPermission()) beginDiscovery()
         else requestLocalNetworkAccess(discovery = true) { beginDiscovery() }
     }
@@ -864,12 +976,13 @@ class MainActivity : Activity() {
                 val previous = defaultNetwork
                 defaultNetwork = network
                 if (!foreground || !hasLocalNetworkPermission()) return
-                if (connectionScreen.visibility == View.VISIBLE && serverListPanel.visibility == View.VISIBLE &&
-                    previous != network && (previous != null || discoveryListener == null)
-                ) beginDiscovery()
-                if (remoteScreen.visibility == View.VISIBLE) {
-                    if (apiUnavailable) reconnectSelectedServer() else notifyRemoteNetworkEvent(online = true)
+                val failed = knownServers.firstOrNull { it.id == failedServerId }
+                if (failed != null && listOpen) {
+                    connectTo(failed, userInitiated = false)
+                    return
                 }
+                if (listOpen && previous != network && (previous != null || discoveryListener == null)) beginDiscovery()
+                if (remoteReady) notifyRemoteNetworkEvent(online = true)
             }
 
             override fun onLost(network: Network) {
@@ -877,12 +990,12 @@ class MainActivity : Activity() {
                 defaultNetwork = null
                 if (!foreground) return
                 stopDiscovery(clearResults = true)
-                if (connectionScreen.visibility == View.VISIBLE && serverListPanel.visibility == View.VISIBLE) {
+                if (listOpen) {
                     discoveryStatus.setText(R.string.discovery_network_changed)
                     renderServerList()
-                } else {
-                    notifyRemoteNetworkEvent(online = false)
                 }
+                notifyRemoteNetworkEvent(online = false)
+                checkCurrentState()
             }
         }
         networkCallback = callback
@@ -924,6 +1037,10 @@ class MainActivity : Activity() {
     }
 
     private fun closeRemoteDocument() {
+        cancelLoadTimeout()
+        discoveryHandler.removeCallbacks(currentStateCheck)
+        remoteReady = false
+        activeServerId = null
         activeOrigin = null
         if (fullscreenView != null) exitFullscreen()
         webView.visibility = View.INVISIBLE
@@ -938,7 +1055,7 @@ class MainActivity : Activity() {
         if (activeOrigin?.permits(Uri.parse(url)) == true) return true
         if (url == "about:blank") return false
         closeRemoteDocument()
-        showUnavailable(R.string.external_blocked)
+        webView.post { if (activeOrigin == null) showServerPicker(notice = getString(R.string.external_blocked)) }
         return false
     }
 
@@ -949,13 +1066,13 @@ class MainActivity : Activity() {
         webView.settings.blockNetworkLoads = false
         apiUnavailable = false
         connectionStatus.visibility = View.GONE
-        connectionScreen.visibility = View.GONE
-        remoteScreen.visibility = View.VISIBLE
+        returnToRemote()
         webView.onResume()
         webView.resumeTimers()
         showLoading()
         webView.stopLoading()
         webView.clearHistory()
+        startLoadTimeout()
         webView.loadUrl("${origin.origin}/")
     }
 
@@ -1000,15 +1117,6 @@ class MainActivity : Activity() {
     private fun showLoading() {
         statusText.setText(R.string.loading)
         loadingIndicator.visibility = View.VISIBLE
-        retryButton.visibility = View.GONE
-        statusPanel.visibility = View.VISIBLE
-    }
-
-    private fun showUnavailable(message: Int) {
-        statusText.setText(message)
-        loadingIndicator.visibility = View.GONE
-        retryButton.visibility = View.VISIBLE
-        retryButton.setText(R.string.reconnect)
         statusPanel.visibility = View.VISIBLE
     }
 
@@ -1067,8 +1175,11 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         foreground = false
+        loadInterrupted = activeOrigin != null && !remoteReady
+        cancelLoadTimeout()
+        discoveryHandler.removeCallbacks(currentStateCheck)
         stopDiscovery(clearResults = true)
-        if (connectionScreen.visibility == View.VISIBLE && serverListPanel.visibility == View.VISIBLE) {
+        if (listOpen) {
             discoveryStatus.setText(R.string.discovery_idle)
             renderServerList()
         }
@@ -1092,6 +1203,7 @@ class MainActivity : Activity() {
         if (!hasLocalNetworkPermission()) {
             if (remoteScreen.visibility == View.VISIBLE) {
                 val serverId = activeServerId
+                closeRemoteDocument()
                 showServerPicker(search = false)
                 resumeServerId = serverId
             }
@@ -1102,19 +1214,17 @@ class MainActivity : Activity() {
             continuation()
             return
         }
-        knownServers.firstOrNull { it.id == resumeServerId }?.let {
+        knownServers.firstOrNull { it.id == (resumeServerId ?: failedServerId) }?.let {
             connectTo(it, userInitiated = false)
             return
         }
         if (remoteScreen.visibility == View.VISIBLE && activeOrigin != null) {
             webView.settings.blockNetworkLoads = false
             webView.onResume()
-            if (apiUnavailable && defaultNetwork != null) reconnectSelectedServer()
-        } else if (connectionScreen.visibility == View.VISIBLE && serverListPanel.visibility == View.VISIBLE &&
-            discoveryListener == null
-        ) {
-            beginDiscovery()
+            if (loadInterrupted) reconnectSelectedServer()
         }
+        checkCurrentState()
+        if (listOpen && discoveryListener == null) beginDiscovery()
     }
 
     @Suppress("DEPRECATION")
@@ -1132,22 +1242,41 @@ class MainActivity : Activity() {
 
     private fun handleSystemBack() {
         if (backRequestPending) return
-        when {
-            fullscreenView != null -> exitFullscreen()
-            remoteScreen.visibility == View.VISIBLE -> {
-                backRequestPending = true
-                webView.evaluateJavascript("window.__sonanteRemoteHandleBack?.() === true") { result ->
-                    backRequestPending = false
-                    if (shouldReturnToServerPicker(result)) showServerPicker()
-                }
+        when (backTarget(
+            fullscreen = fullscreenView != null,
+            formOpen = connectionScreen.visibility == View.VISIBLE && serverFormPanel.visibility == View.VISIBLE,
+            listOpen = listOpen,
+            remoteReady = remoteReady,
+            hasServers = knownServers.isNotEmpty(),
+        )) {
+            BackTarget.EXIT_FULLSCREEN -> exitFullscreen()
+            BackTarget.SERVER_LIST -> showServerPicker()
+            BackTarget.RETURN_TO_REMOTE -> returnToRemote()
+            BackTarget.BACKGROUND -> moveTaskToBack(true)
+            BackTarget.ASK_PAGE -> askPageToGoBack()
+        }
+    }
+
+    private fun askPageToGoBack() {
+        backRequestPending = true
+        val finish = { handled: Boolean ->
+            if (backRequestPending) {
+                backRequestPending = false
+                if (!handled) moveTaskToBack(true)
             }
-            serverFormPanel.visibility == View.VISIBLE && knownServers.isNotEmpty() -> showServerPicker()
-            else -> finish()
+        }
+        // A page that stopped answering must not take the back gesture away.
+        val timeout = Runnable { finish(false) }
+        discoveryHandler.postDelayed(timeout, BACK_TIMEOUT_MS)
+        webView.evaluateJavascript(PAGE_BACK_SCRIPT) { result ->
+            discoveryHandler.removeCallbacks(timeout)
+            finish(pageHandledBack(result))
         }
     }
 
     override fun onDestroy() {
         permissionDialog?.dismiss()
+        discoveryHandler.removeCallbacksAndMessages(null)
         pairingCleanup?.cancel()
         pairingCleanup = null
         backInvokedCallback?.let { callback ->
@@ -1178,6 +1307,10 @@ class MainActivity : Activity() {
         private const val PREFERENCES = "sonante_remote"
         private const val KEY_WAS_REMOTE = "was_remote_screen"
         private const val KEY_ACTIVE_SERVER_ID = "active_server_id"
+        private const val KEY_LAST_SERVER_ID = "last_server_id_v1"
+        private const val LOAD_TIMEOUT_MS = 10_000L
+        private const val CURRENT_STATE_INTERVAL_MS = 1_000L
+        private const val BACK_TIMEOUT_MS = 1_500L
         private const val DEFAULT_PORT = "8787"
         private const val KEY_PERMISSION_REQUESTED = "local_network_permission_requested"
         private const val LOCAL_NETWORK_API = 37

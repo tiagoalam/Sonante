@@ -1,7 +1,7 @@
 export type CollectionSelectionAlbum =
   | { source: "local"; albumId: string; title: string; artist: string }
   | { source: "plex"; serverId: string; libraryId: string; ratingKey: string; title: string; artist: string }
-  | { source: "subsonic"; connectionId: string; accountId: string; albumId: string; title: string; artist: string };
+  | { source: "subsonic" | "jellyfin"; connectionId: string; accountId: string; albumId: string; title: string; artist: string };
 
 export type CollectionAddOutcome = { album: CollectionSelectionAlbum; status: "added" | "duplicate" | "failed"; code?: string | null };
 export function collectionSelectionKey(album: CollectionSelectionAlbum): string;

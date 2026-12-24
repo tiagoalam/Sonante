@@ -7,8 +7,8 @@ const appSource = readFileSync(new URL("../src-tauri/remote-web-ui/src/App.tsx",
 const styles = readFileSync(new URL("../src-tauri/remote-web-ui/src/styles.css", import.meta.url), "utf8");
 
 test("Remote pairing guidance uses the current desktop settings location in both locales", () => {
-  assert.match(appSource, /Preferences → Network & Services → Remote control/u);
-  assert.match(appSource, /Preferências → Rede e serviços → Controle remoto/u);
+  assert.match(appSource, /Preferences → Network & Services → Sonante Remote/u);
+  assert.match(appSource, /Preferências → Rede e serviços → Sonante Remote/u);
 });
 
 const deviceNameStart = appSource.indexOf("function suggestedDeviceName");
@@ -167,15 +167,14 @@ test("Remote source labels follow the Desktop Subsonic abstraction but retain Na
   const bridge = readFileSync(new URL("../src-tauri/src/remote_bridge.rs", import.meta.url), "utf8");
   assert.match(appSource, /No Subsonic favorites/u);
   assert.doesNotMatch(appSource, /Navidrome favorites|favorite tracks in Navidrome|<h2>Navidrome/u);
-  const sourceObjects = [...bridge.matchAll(/items\.push\(serde_json::json!\(\{([\s\S]*?)\}\)\);/gu)].map(([, object]) =>
-    new Map([...object.matchAll(/"([^"\n]+)"\s*:\s*("(?:[^"\\]|\\.)*"|null)/gu)]
-      .map(([, key, value]) => [key, JSON.parse(value)])));
-  const fields = sourceObjects.find(value => value.get("id") === "navidrome");
-  assert.ok(fields, "Navidrome source is serialized as a structured JSON object");
-  assert.equal(fields.get("id"), "navidrome");
-  assert.equal(fields.get("name"), "Subsonic");
-  assert.equal(fields.get("trackCount"), null);
-  assert.match(bridge, /source_name: Some\("Subsonic"\.into\(\)\)/u);
+  // Subsonic and Jellyfin share one path; each keeps one id and one label in the list of sources and in its albums.
+  const servers = readFileSync(new URL("../src-tauri/src/remote_bridge/servers.rs", import.meta.url), "utf8");
+  const names = (name) => new Map([...servers.matchAll(new RegExp(`fn ${name}\\(self\\)[^{]*\\{ match self \\{([^}]*)\\}`, "gu"))]
+    .flatMap(([, arms]) => [...arms.matchAll(/Self::(\w+) => ("[^"]*")/gu)].map(([, kind, value]) => [kind, JSON.parse(value)])));
+  assert.deepEqual([...names("id")], [["Subsonic", "navidrome"], ["Jellyfin", "jellyfin"]]);
+  assert.deepEqual([...names("label")], [["Subsonic", "Subsonic"], ["Jellyfin", "Jellyfin"]]);
+  assert.match(bridge, /items\.push\(serde_json::json!\(\{"id": server\.id\(\), "name": server\.label\(\), "trackCount": null,/u);
+  assert.match(servers, /source_id: Some\(self\.id\(\)\.into\(\)\),\s*source_name: Some\(self\.label\(\)\.into\(\)\)/u);
 });
 
 test("settings use one equipment row and one Signal Path row without a scrolling header overlap", () => {
@@ -190,7 +189,7 @@ test("settings use one equipment row and one Signal Path row without a scrolling
 });
 
 test("state restoration does not reset the Remote route and unauthorized state clears the session", () => {
-  assert.match(appSource, /setSnapshot\(next\);\s*setConnection\("connected"\)/u);
+  assert.match(appSource, /setSnapshot\(next\);\s*setOffline\(false\);\s*setConnection\("connected"\)/u);
   assert.match(appSource, /if \(code === "unauthorized"\) stopSession\(code\)/u);
   assert.match(appSource, /stateFailureCount\.current >= 3|remoteConnectionFailureState\(stateFailureCount\.current\)/u);
 });
@@ -216,7 +215,7 @@ test("Screen selection has a separate path from navigation and playback", () => 
 
 test("Screen reconciles confirmed results without exposing playback errors", () => {
   const remote = readFileSync("src-tauri/remote-web-ui/src/App.tsx", "utf8");
-  assert.match(remote, /view === "screen" \? null : errorText\(locale, remoteError\)/);
+  assert.match(remote, /view === "screen" \? null : errorText\(locale, remoteError, errorScope\)/);
   assert.match(remote, /screen\.confirmation === screenNotice\?\.intent\) setScreenNotice\(null\)/);
   assert.match(remote, /if \(!active\?\.outcome .*\) return/);
   assert.match(remote, /screen_changed: "screenConflict"/);
@@ -249,4 +248,11 @@ test("audio controls use confirmed backend data and never send screen or playbac
   assert.match(audio, /setInfo\(value\)/);
   assert.match(audio, /snapshot\?\.state === "play"/);
   assert.doesNotMatch(audio, /screen_layout|action: "play"|action: "volume"|setView/);
+});
+
+test("small icons and the five collection tabs can be touched and read on a narrow phone", () => {
+  const css = readFileSync(new URL("../src-tauri/remote-web-ui/src/styles.css", import.meta.url), "utf8");
+  // Measured in a 320 px page: these icons answered in 40 px or less and the fifth tab was out of sight.
+  assert.match(css, /\.topbar\.paired :is\(\.header-icon, \.connection-indicator\)::after,[^{]*\{ content: ""; position: absolute; inset: -2px; \}/u);
+  assert.match(css, /@media \(max-width: 380px\) \{[^@]*\.catalog-tabs button \{ padding-inline: 4px; min-width: max\(44px, max-content\); \}/u);
 });

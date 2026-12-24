@@ -2,7 +2,7 @@
     <string name="app_name">Sonante Remote</string>
     <string name="brand_remote">REMOTE</string>
     <string name="title">Conecte-se ao Sonante</string>
-    <string name="instructions">O Sonante Remote controla o Sonante em outro equipamento. No Sonante, ative Controle remoto em Preferências → Rede e serviços. Conecte os dois dispositivos à mesma rede local. Se a busca não encontrar o equipamento, informe o IP e a porta exibidos no Sonante. Obtenha o código de pareamento no Sonante.</string>
+    <string name="instructions">O Sonante Remote controla o Sonante em outro equipamento. No Sonante, ative Sonante Remote em Preferências → Rede e serviços. Conecte os dois dispositivos à mesma rede local. Se a busca não encontrar o equipamento, informe o IP e a porta exibidos no Sonante. Obtenha o código de pareamento no Sonante.</string>
     <string name="servers_title">Seus equipamentos Sonante</string>
     <string name="discovery_idle">Encontre equipamentos Sonante na rede local.</string>
     <string name="discover_servers">Buscar equipamentos</string>
@@ -55,10 +55,8 @@
     <string name="local_permission_cancel">Cancelar</string>
     <string name="local_permission_denied">A permissão de rede local é necessária. Ative-a nas permissões do aplicativo Android e tente novamente.</string>
     <string name="server_prefix">SERVIDOR</string>
-    <string name="reconnect">Reconectar</string>
     <string name="change_server">Escolher equipamento</string>
     <string name="loading">Conectando ao Sonante…</string>
-    <string name="unavailable">O Sonante não está disponível neste endereço. Confira o servidor e a rede e tente novamente.</string>
     <string name="remote_network_changed">A rede mudou. Reconecte ao Sonante quando a nova rede estiver pronta.</string>
     <string name="retry">Tentar novamente</string>
     <string name="external_blocked">A navegação para fora do servidor Sonante selecionado foi bloqueada.</string>
@@ -73,4 +71,10 @@
     <string name="open_app_settings">Abrir configurações do Android</string>
     <string name="pairing_clear_failed">Não foi possível limpar o pareamento local. Tente novamente.</string>
     <string name="pairing_cleanup_pending">Aguarde a limpeza do pareamento local antes de se conectar.</string>
+    <string name="return_to_remote">Voltar ao Remote</string>
+    <string name="current_connected">Conectado</string>
+    <string name="current_reconnecting">Reconectando…</string>
+    <string name="current_lost">Conexão perdida</string>
+    <string name="current_pairing">Aguardando o código de pareamento</string>
+    <string name="server_not_answering">%1$s não respondeu. Confira se o Sonante está aberto, com o Sonante Remote ativado, e se este aparelho está na mesma rede. Depois, toque no equipamento para tentar de novo.</string>
 </resources>

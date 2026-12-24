@@ -9,7 +9,7 @@ import { useQueueInsertion } from "./QueueInsertionMenu";
 import { plexQueueTrack } from "../utils/queueActions";
 import { loadQueuedAlbum } from "../utils/queueAlbumLoader";
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Search, Disc3, Users, Music2, ArrowLeft, ArrowUpRight, Play, LoaderCircle, RefreshCw, X, Folder, Server } from "lucide-react";
+import { Search, Disc3, Users, PenLine, Music2, ArrowLeft, ArrowUpRight, Play, LoaderCircle, RefreshCw, X, Folder, Server } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { AppConfig } from "../types/config";
 import type { PlaybackStatus } from "../types/audio";
@@ -195,7 +195,7 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
   const selectionRows = rows.filter((row): row is Extract<SearchRow, { kind: "track" }> => row.kind === "track" && canPlayTrack(row));
   const selection = useTrackSelection(playbackContext, selectionRows.map(searchTrackMetadata), active && !currentDetail && isPlaybackAvailable && !status.is_updating, false);
 
-  const visibleRows = (["album", "artist", "track"] as const).flatMap(group =>
+  const visibleRows = (["album", "artist", "composer", "track"] as const).flatMap(group =>
     kind === "all" || kind === group ? rows.filter(row => row.kind === group) : []);
   const enabledResults = () => visibleRows.map(row => resultButtons.current.get(row.key)).filter((button): button is HTMLButtonElement => Boolean(button && !button.disabled));
   const focusResult = (button: HTMLButtonElement | undefined) => {
@@ -203,7 +203,8 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
     button.focus({ preventScroll: true });
     button.scrollIntoView({ block: "nearest", inline: "nearest" });
   };
-  const kinds = { all: t("unifiedSearch.everything"), album: t("plex.albums"), artist: t("plex.artists"), track: t("plex.tracks") };
+  const hasComposers = useMemo(() => localConfigured && catalog.albums.some(album => album.composers?.length), [localConfigured, catalog.albums]);
+  const kinds = { all: t("unifiedSearch.everything"), album: t("plex.albums"), artist: t("plex.artists"), composer: t("localBrowser.composers"), track: t("plex.tracks") };
   const chip = "rounded-full border px-4 py-1.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]";
   const selectedChip = "border-[color:var(--theme-border-accent,#E5A00D)] bg-[var(--theme-surface-accent,#332b15)] text-[color:var(--theme-fg-accent,#E5A00D)]";
   const idleChip = "border-[color:var(--theme-border-soft,#333333)] text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:bg-[var(--theme-surface-raised,#262626)]";
@@ -264,7 +265,7 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
             onClick={() => { position.current = 0; setSource(item); }} className={`${chip} ${scope === item ? selectedChip : idleChip}`}>
             {item === "all" ? t("unifiedSearch.allSources") : t(`explore.sources.${item}`)}</button>)}
           <span aria-hidden="true" className="mx-1 h-5 border-l border-[color:var(--theme-border-soft,#333333)]" />
-          {(Object.keys(kinds) as SearchKind[]).map(item => <button key={item} type="button" aria-pressed={kind === item} onClick={() => setKind(item)} className={`${chip} ${kind === item ? selectedChip : idleChip}`}>{kinds[item]}</button>)}
+          {(Object.keys(kinds) as SearchKind[]).filter(item => item !== "composer" || hasComposers).map(item => <button key={item} type="button" aria-pressed={kind === item} onClick={() => setKind(item)} className={`${chip} ${kind === item ? selectedChip : idleChip}`}>{kinds[item]}</button>)}
         </div>
       </header>
       <div ref={scroll} onScroll={event => { if (!currentDetail) position.current = event.currentTarget.scrollTop; }} className="min-h-0 flex-1 overflow-y-auto px-6 py-6 sm:px-8">
@@ -278,9 +279,9 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
             <button type="button" onClick={() => setRetry(value => value + 1)} className="inline-flex items-center gap-1.5 rounded px-2 py-1 text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:text-[color:var(--theme-fg-accent,#E5A00D)]"><RefreshCw size={13} />{t("unifiedSearch.retry")}</button>
           </div>
           {(showLocal && (localUnavailable || local.phase === "error" || local.value?.tracksUnavailable) || showPlex && plex.phase === "error" || remotes.some(remote=>remote.failed)) && <p role="alert" className="mb-5 rounded-lg border border-[color:var(--theme-border-soft,#333333)] p-3 text-sm text-[color:var(--theme-fg-secondary,#AAAAAA)]">{t("unifiedSearch.partialError")}</p>}
-          {(["album", "artist", "track"] as const).map(group => {
+          {(["album", "artist", "composer", "track"] as const).map(group => {
             if (kind !== "all" && kind !== group) return null;
-            const entries = rows.filter(row => row.kind === group), Icon = group === "album" ? Disc3 : group === "artist" ? Users : Music2;
+            const entries = rows.filter(row => row.kind === group), Icon = group === "album" ? Disc3 : group === "artist" ? Users : group === "composer" ? PenLine : Music2;
             if (!entries.length) return null;
             return <section key={group} aria-label={kinds[group]} className="mb-8"><h2 className="mb-3 flex items-center gap-2 text-base font-semibold"><Icon size={19} className="text-[color:var(--theme-fg-accent,#E5A00D)]" />{kinds[group]}<span className="ml-1 rounded-full bg-[var(--theme-surface-raised,#262626)] px-2 py-0.5 text-xs text-[color:var(--theme-fg-muted,#888888)]">{entries.length}</span></h2>
               <div className="grid grid-cols-1 gap-2 xl:grid-cols-2">{entries.map(row => {
@@ -297,7 +298,7 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
                     ? <SearchAlbumArtwork row={row} active={active} localReady={localReady} sqliteBacked={sqliteBacked}
                       onlineArtworkEnabled={config.online_artwork_enabled} isLibraryUpdating={status.is_updating} plexIdentity={plexIdentity} />
                     : <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-[var(--theme-surface-accent,#332b15)] text-[color:var(--theme-fg-accent,#E5A00D)]"><Icon size={22} /></span>}
-                  <span className="min-w-0 flex-1"><span title={text.title} className="block truncate text-sm font-semibold text-[color:var(--theme-fg-primary,#ffffff)]">{text.title}</span><span title={text.subtitle || undefined} className="mt-0.5 block truncate text-xs text-[color:var(--theme-fg-muted,#888888)]">{text.subtitle || t(row.kind === "artist" ? "unifiedSearch.artistAction" : "unifiedSearch.open")}</span></span>
+                  <span className="min-w-0 flex-1"><span title={text.title} className="block truncate text-sm font-semibold text-[color:var(--theme-fg-primary,#ffffff)]">{text.title}</span><span title={text.subtitle || undefined} className="mt-0.5 block truncate text-xs text-[color:var(--theme-fg-muted,#888888)]">{text.subtitle || t(row.kind === "artist" ? "unifiedSearch.artistAction" : row.kind === "composer" ? "unifiedSearch.composerAction" : "unifiedSearch.open")}</span></span>
                   <span className="flex shrink-0 items-center gap-1.5 rounded-full border border-[color:var(--theme-border-soft,#333333)] px-2.5 py-1 text-[11px] text-[color:var(--theme-fg-secondary,#AAAAAA)]"><Origin size={12} />{t(`explore.sources.${row.source}`)}</span>
                   {row.kind === "track" ? <Play size={17} className="shrink-0 text-[color:var(--theme-fg-accent,#E5A00D)]" /> : <ArrowUpRight size={17} className="shrink-0 text-[color:var(--theme-fg-muted,#888888)] group-hover:text-[color:var(--theme-fg-accent,#E5A00D)]" />}
                 </button>{playable && <span className="absolute right-2 top-1/2 flex items-center gap-2 -translate-y-1/2">{selection.checkbox(selectionIndex)}{queueActions.trigger(queueRequest(row as Extract<SearchRow, { kind: "track" }>))}</span>}</div>;
@@ -313,7 +314,8 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
         sqliteBacked, sqliteIndexing, sqliteSources, sqliteTagEditorEarlyAccessEnabled,
       }} externalBackNavigation
         initialAlbumId={currentDetail.kind === "album" ? currentDetail.album.id : undefined}
-        initialArtist={currentDetail.kind === "artist" ? currentDetail.artist.name : undefined} onClearInitialArtist={back}
+        initialArtist={currentDetail.kind === "artist" ? currentDetail.artist.name : undefined}
+        initialComposer={currentDetail.kind === "composer" ? currentDetail.artist.name : undefined} onClearInitialArtist={back}
         onAlbumNavigationBack={back} catalogRefreshRevision={catalogRefreshRevision} isPlaybackAvailable={isPlaybackAvailable}
         isLibraryUpdating={status.is_updating} onlineArtworkEnabled={config.online_artwork_enabled} configuredLocalFolders={config.local_folders} />
       : "connection" in currentDetail ? <RemoteSource key={currentDetail.key} kind={currentDetail.source}>{currentDetail.kind === "album" ? <NavidromeView key={currentDetail.key} embedded available={isPlaybackAvailable&&active} initialAlbum={{account_id:currentDetail.connection.account_id!,id:currentDetail.album.id}} onAlbumBack={back} backLabel={t("unifiedSearch.back")}/>

@@ -1,3 +1,4 @@
+import { validAudio, validPower, validSleep, type PowerAction, type RemoteAudio, type RemotePower, type RemoteSleep, type SleepMinutes } from "./remoteDevice.ts";
 import type { EqPreset, EquipmentProfile, Protection } from "../../../src/types/equalizer";
 
 export type RemoteErrorCode =
@@ -17,6 +18,10 @@ export type RemoteErrorCode =
   | "desktop_required"
   | "unavailable"
   | "artwork_missing"
+  | "source_session"
+  | "source_offline"
+  | "nothing_playable"
+  | "track_unavailable"
   | "cancelled";
 
 export class RemoteApiError extends Error {
@@ -56,6 +61,11 @@ export type RemoteSnapshot = {
   volume_writable: boolean;
   playback_options?: PlaybackOptions | null;
   output_transport?: OutputTransport | null;
+  sleep?: RemoteSleep;
+  power?: RemotePower;
+  audio?: RemoteAudio;
+  /** A network folder of music was not mounted in time when Sonante opened with the system. */
+  folders_missing?: boolean;
 };
 
 export type QueueTrack = {
@@ -78,7 +88,7 @@ export type QueuePage = {
 
 export type LibrarySource = { id: string; name: string; trackCount: number | null; capabilities?: string[] };
 export type LibraryArtist = { name: string; id?: string; trackCount?: number; albumCount?: number | null };
-export type LibraryArtistReference = { name: string; id: string };
+export type LibraryArtistReference = { name: string; id: string; /** The album credit, when it joins this artist and others. */ credit?: string };
 export type LibraryFolder = { id: string; name: string };
 export type LibraryAlbum = {
   id: string;
@@ -112,13 +122,13 @@ export type PersonalCollectionMember = {
   id: string;
   title: string;
   artist: string;
-  source: "Local" | "Plex" | "Subsonic";
+  source: "Local" | "Plex" | "Subsonic" | "Jellyfin";
   status: "available" | "unavailable" | "unresolved";
   album: LibraryAlbum | null;
 };
 export type PersonalCollectionDetail = PersonalCollection & LibraryPage<PersonalCollectionMember> & { revision: string };
 
-export type LibraryPage<T> = { items: T[]; offset: number; limit: number; total: number };
+export type LibraryPage<T> = { items: T[]; offset: number; limit: number; total: number; unavailable?: string[] };
 export type LibrarySearchTrack = { album: string; index: number; title: string; artist: string; albumTitle: string; duration: number | null };
 export type RecentListening = { title: string; artist: string; album: string; source: string; playedAt: number; selection: string | null };
 export type LibrarySearch = {
@@ -134,6 +144,8 @@ export type RemoteCapabilities = {
   protocolVersion: string;
   features: Record<string, boolean>;
   sources: LibrarySource[];
+  /** Configured sources that did not answer; absent before Sonante 0.9.1. */
+  unavailableSources?: string[];
 };
 export type RemotePlaylist = { id: string; name: string; trackCount: number; playableCount: number; updatedAt: number };
 export type RemotePlaylistTrack = { id: string; index: number; title: string; artist: string; album: string; duration: number | null; source: string; playable: boolean };
@@ -161,12 +173,17 @@ export type RemoteEqComparison = {
   interrupted: boolean;
 };
 export type RemoteEquipmentPresetEdit = "add" | "remove" | "prefer";
+export type RemoteHeadphone = { headphone: string; tune: string; preset: string };
 type AudioControls = {
   modeRevision: string | null;
   applyRevision: string | null;
   compareRevision?: string | null;
   appliedSelected: boolean;
   presetRevision: string;
+  /** Names only; absent in an older Sonante. */
+  headphone?: RemoteHeadphone | null;
+  /** The one a preset took out of use, offered until Sonante closes. */
+  lastHeadphone?: RemoteHeadphone | null;
   selectedPreset: AudioPresetRef;
   presets: { reference: AudioPresetRef; name: string }[];
   builtIns?: EqPreset[];
@@ -190,7 +207,7 @@ export type RemoteAudioInfo = {
 };
 
 export type RemoteCommand =
-  | { action: "audio_equalizer" | "audio_apply_preset"; revision: string }
+  | { action: "audio_equalizer" | "audio_apply_preset" | "audio_headphone"; revision: string }
   | { action: "audio_apply_draft"; revision: string; preset: EqPreset }
   | { action: "audio_compare"; revision: string; side: "reference" | "equalized" | "finish"; token: string | null }
   | { action: "audio_equipment_preset"; revision: string; id: string; edit: RemoteEquipmentPresetEdit; reference: AudioPresetRef | null }
@@ -204,9 +221,13 @@ export type RemoteCommand =
   | { action: "shared_mute"; muted: boolean; context: string }
   | { action: "queue_play"; index: number; revision: string }
   | { action: "queue_remove" | "queue_next"; occurrence: string; revision: string }
+  | { action: "queue_clear"; revision: string }
   | { action: "queue_move"; occurrence: string; target: string; revision: string }
   | ({ action: "queue_add"; album: string; placement: "end" | "next"; revision: string } & TrackSelection)
-  | { action: "toggle_random" | "cycle_repeat"; expected: PlaybackOptions };
+  | { action: "toggle_random" | "cycle_repeat"; expected: PlaybackOptions }
+  | { action: "sleep_timer"; minutes: SleepMinutes | null; revision: number }
+  | { action: "audio_retry" }
+  | { action: "power"; operation: PowerAction; ticket: string };
 
 function validAudioControls(value: AudioControls | null | undefined): boolean {
   if (value == null) return true;
@@ -214,7 +235,11 @@ function validAudioControls(value: AudioControls | null | undefined): boolean {
     && (value.kind === "built_in" || value.kind === "user")
     && typeof value.id === "string" && /^[a-z0-9_-]{1,96}$/i.test(value.id);
   const hash = (value: string | null) => typeof value === "string" && /^[a-f0-9]{64}$/i.test(value);
-  return (value.modeRevision === null || hash(value.modeRevision))
+  const headphone = (value: RemoteHeadphone | null | undefined) => value == null
+    || [value.headphone, value.tune].every((name) => typeof name === "string" && name.length > 0 && Array.from(name).length <= 128)
+      && typeof value.preset === "string" && /^hp-[a-z0-9_-]{1,96}$/iu.test(value.preset);
+  return headphone(value.headphone) && headphone(value.lastHeadphone)
+    && (value.modeRevision === null || hash(value.modeRevision))
     && (value.applyRevision === null || hash(value.applyRevision))
     && (value.compareRevision === undefined || value.compareRevision === null || hash(value.compareRevision))
     && typeof value.appliedSelected === "boolean"
@@ -280,6 +305,11 @@ export type PlaylistEdit =
   | { action: "move"; playlist: string; revision: string; item: string; target: string }
   | ({ action: "add"; playlist: string; revision: string; album: string } & TrackSelection);
 
+export type CollectionEdit =
+  | { action: "add"; collection: string; album: string }
+  | { action: "move"; collection: string; revision: string; item: string; target: string }
+  | { action: "remove"; collection: string; revision: string; item: string; confirmed: true };
+
 type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 type RequestLane = "essential" | "background";
 type PendingRemoteFetch = {
@@ -311,9 +341,13 @@ const PUBLIC_ERRORS = new Set<RemoteErrorCode>([
   "desktop_required",
   "unavailable",
   "artwork_missing",
+  "source_session",
+  "source_offline",
+  "nothing_playable",
+  "track_unavailable",
 ]);
 const ALLOWED_PATH =
-  /^\/api\/v1\/(?:state|pair|control|queue\?offset=\d{1,6}|artwork\/[a-f0-9]{64}|queue-artwork\/[a-f0-9]{64}|library\/(?:sources|capabilities|audio|albums(?:\?[^#]{1,256}|\/[a-f0-9]{64})|folders\?[^#]{1,256}|artists\?[^#]{1,256}|genres\?[^#]{1,256}|years\?[^#]{1,256}|search\?[^#]{1,256}|favorites\?[^#]{1,256}|history(?:\?[^#]{1,32}|\/play)|explore\?[^#]{1,256}|rediscovery\?source=local|current-navigation\?[^#]{1,128}|album-artwork\/[a-f0-9]{64}|play|favorites\/toggle|personal-collections(?:\?offset=\d{1,6}&limit=36|\/[a-f0-9]{64}\?offset=\d{1,6}&limit=8)|playlists(?:\?[^#]{1,256}|\/[a-f0-9]{64}(?:\?[^#]{1,256})?|\/(?:play|edit))|radio\/(?:filters|favorites(?:\?[^#]{1,256})?|search\?[^#]{1,256}|play|favorite)))$/u;
+  /^\/api\/v1\/(?:state|pair|control|queue\?offset=\d{1,6}|artwork\/[a-f0-9]{64}|queue-artwork\/[a-f0-9]{64}|library\/(?:sources|capabilities|audio|albums(?:\?[^#]{1,256}|\/[a-f0-9]{64})|folders\?[^#]{1,256}|artists\?[^#]{1,256}|genres\?[^#]{1,256}|years\?[^#]{1,256}|search\?[^#]{1,256}|favorites\?[^#]{1,256}|history(?:\?[^#]{1,32}|\/play)|explore\?[^#]{1,256}|rediscovery\?source=local|current-navigation\?[^#]{1,128}|album-artwork\/[a-f0-9]{64}|play|favorites\/toggle|personal-collections(?:\/edit|\?offset=\d{1,6}&limit=36|\/[a-f0-9]{64}\?offset=\d{1,6}&limit=8)|playlists(?:\?[^#]{1,256}|\/[a-f0-9]{64}(?:\?[^#]{1,256})?|\/(?:play|edit))|radio\/(?:filters|favorites(?:\?[^#]{1,256})?|search\?[^#]{1,256}|play|favorite)))$/u;
 
 function artworkDiagnostic(source: string, stage: string, values: Record<string, string | number>): void {
   try {
@@ -345,6 +379,8 @@ function requestLane(path: string, hasBody: boolean): RequestLane {
 }
 
 export class RemoteApiClient {
+  /** Told after the server confirms a favorite, so that lists kept in memory follow it. */
+  onFavorite: ((album: string, favorite: boolean) => void) | null = null;
   private readonly fetcher: Fetcher;
   private readonly timeoutMs: number;
   private token = "";
@@ -353,6 +389,7 @@ export class RemoteApiClient {
   private readonly pendingFetches: PendingRemoteFetch[] = [];
   private activeFetches = 0;
   private activeBackgroundFetches = 0;
+  private confirmation: { token: string; refused: Promise<boolean> } | null = null;
 
   constructor(
     fetcher: Fetcher = globalThis.fetch.bind(globalThis),
@@ -416,7 +453,7 @@ export class RemoteApiClient {
     if (!raw || typeof raw.serverName !== "string" || typeof raw.desktopVersion !== "string"
       || typeof raw.protocolVersion !== "string" || !raw.features || typeof raw.features !== "object"
       || !Array.isArray(raw.sources) || raw.sources.length > 64) throw new RemoteApiError("unavailable");
-    return { ...raw, sources: raw.sources.map(parseLibrarySource) };
+    return { ...raw, sources: raw.sources.map(parseLibrarySource), unavailableSources: sourceNames(raw.unavailableSources) };
   }
 
   async getLibraryAlbums(source: string | null, offset = 0, signal?: AbortSignal, filters: { artist?: string; genre?: string; folder?: string; year?: string; sort?: string } = {}): Promise<LibraryPage<LibraryAlbum>> {
@@ -464,17 +501,18 @@ export class RemoteApiClient {
 
   async getLibraryFavorites(offset = 0, signal?: AbortSignal, source = "all"): Promise<LibraryPage<LibraryAlbum>> {
     if (!Number.isSafeInteger(offset) || offset < 0 || offset >= 100_000) throw new RemoteApiError("invalid");
-    if (!["all", "local", "plex", "navidrome"].includes(source)) throw new RemoteApiError("invalid");
+    if (!["all", "local", "plex", "navidrome", "jellyfin"].includes(source)) throw new RemoteApiError("invalid");
     const raw = await this.requestJson(`/api/v1/library/favorites?source=${source}&offset=${offset}&limit=36`, undefined, signal);
-    const value = raw as { items?: unknown; offset?: unknown; limit?: unknown; total?: unknown } | null;
+    const value = raw as { items?: unknown; offset?: unknown; limit?: unknown; total?: unknown; unavailable?: unknown } | null;
     if (!value || !Array.isArray(value.items) || value.offset !== offset || value.limit !== 36 || !Number.isSafeInteger(value.total)) throw new RemoteApiError("unavailable");
-    return { items: value.items.map(parseLibraryAlbum), offset, limit: 36, total: value.total as number };
+    return { items: value.items.map(parseLibraryAlbum), offset, limit: 36, total: value.total as number, unavailable: sourceNames(value.unavailable) };
   }
 
   async toggleFavorite(album: string, enabled: boolean, signal?: AbortSignal): Promise<boolean> {
     const key = parseMediaKey(album);
     const raw = await this.requestJson("/api/v1/library/favorites/toggle", { album: key, enabled }, signal) as { accepted?: unknown; favorite?: unknown } | null;
     if (!raw || raw.accepted !== true || raw.favorite !== enabled) throw new RemoteApiError("unavailable");
+    this.onFavorite?.(key, enabled);
     return enabled;
   }
 
@@ -492,7 +530,7 @@ export class RemoteApiClient {
     return raw.items.map((value) => {
       const item = value as RecentListening | null;
       if (!item || ![item.title, item.artist, item.album, item.source].every((field) => typeof field === "string" && field.length <= 256)
-        || !["Local", "Plex", "Subsonic"].includes(item.source) || !Number.isSafeInteger(item.playedAt) || item.playedAt < 0 || item.playedAt > 8_640_000_000_000_000) throw new RemoteApiError("unavailable");
+        || !["Local", "Plex", "Subsonic", "Jellyfin"].includes(item.source) || !Number.isSafeInteger(item.playedAt) || item.playedAt < 0 || item.playedAt > 8_640_000_000_000_000) throw new RemoteApiError("unavailable");
       return { title: item.title, artist: item.artist, album: item.album, source: item.source, playedAt: item.playedAt,
         selection: item.selection == null ? null : parseMediaKey(item.selection) };
     });
@@ -523,6 +561,20 @@ export class RemoteApiClient {
       items: raw.items.map(parsePersonalCollectionMember) };
   }
 
+  /** False when an album was already in the collection. */
+  async editPersonalCollection(command: CollectionEdit, signal?: AbortSignal): Promise<boolean> {
+    parseMediaKey(command.collection);
+    if (command.action === "add") parseMediaKey(command.album);
+    else {
+      parseMediaKey(command.revision);
+      parseMediaKey(command.item);
+      if (command.action === "move") parseMediaKey(command.target);
+    }
+    const raw = await this.requestJson("/api/v1/library/personal-collections/edit", command, signal) as { accepted?: unknown; added?: unknown } | null;
+    if (raw?.accepted !== true || typeof raw.added !== "boolean") throw new RemoteApiError("unavailable");
+    return raw.added;
+  }
+
   async getPlaylists(offset = 0, signal?: AbortSignal): Promise<LibraryPage<RemotePlaylist>> {
     const page = await this.getPage("/api/v1/library/playlists", offset, signal, parseRemotePlaylist);
     return page;
@@ -538,11 +590,13 @@ export class RemoteApiClient {
     return { ...raw, items: raw.items.map(parsePlaylistTrack) };
   }
 
-  async playPlaylist(id: string, revision: string, index?: number, signal?: AbortSignal): Promise<void> {
+  async playPlaylist(id: string, revision: string, index?: number, signal?: AbortSignal): Promise<number> {
     const key = parseMediaKey(id);
     if (!/^[a-f0-9]{64}$/u.test(revision) || (index !== undefined && (!Number.isSafeInteger(index) || index < 0 || index >= 500))) throw new RemoteApiError("invalid");
-    const raw = await this.requestJson("/api/v1/library/playlists/play", { playlist: key, revision, index }, signal) as { accepted?: unknown } | null;
+    const raw = await this.requestJson("/api/v1/library/playlists/play", { playlist: key, revision, index }, signal) as { accepted?: unknown; skippedCount?: unknown } | null;
     if (!raw || raw.accepted !== true) throw new RemoteApiError("unavailable");
+    // An older Sonante refused the whole list instead; it has no tracks to report.
+    return Number.isSafeInteger(raw.skippedCount) && Number(raw.skippedCount) > 0 ? Number(raw.skippedCount) : 0;
   }
 
   async editPlaylist(command: PlaylistEdit, signal?: AbortSignal): Promise<string> {
@@ -749,7 +803,39 @@ export class RemoteApiClient {
     return (await this.request(path, undefined, signal, true, artworkSource)) as Blob;
   }
 
+  /** The caller erases the pairing on "unauthorized", so one 401 is never enough: the state route is asked too. */
   private async request(
+    path: string,
+    body: unknown,
+    signal: AbortSignal | undefined,
+    image: boolean,
+    artworkSource = "unknown",
+  ): Promise<unknown> {
+    const token = this.token;
+    try {
+      return await this.requestOnce(path, body, signal, image, artworkSource);
+    } catch (error) {
+      if (!token || !(error instanceof RemoteApiError) || error.code !== "unauthorized") throw error;
+      if (this.token !== token) throw new RemoteApiError("cancelled");
+      if (await this.tokenRefused(token)) throw error;
+      throw new RemoteApiError(signal?.aborted || this.token !== token ? "cancelled" : "unavailable");
+    }
+  }
+
+  private tokenRefused(token: string): Promise<boolean> {
+    if (this.confirmation?.token === token) return this.confirmation.refused;
+    const confirmation = {
+      token,
+      refused: this.requestOnce("/api/v1/state", undefined, undefined, false).then(
+        () => false,
+        (error: unknown) => error instanceof RemoteApiError && error.code === "unauthorized",
+      ).finally(() => { if (this.confirmation === confirmation) this.confirmation = null; }),
+    };
+    this.confirmation = confirmation;
+    return confirmation.refused;
+  }
+
+  private async requestOnce(
     path: string,
     body: unknown,
     signal: AbortSignal | undefined,
@@ -916,9 +1002,13 @@ function validateOffset(value: number): number {
   return value;
 }
 
+function sourceNames(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((name): name is string => typeof name === "string" && name.length <= 64).slice(0, 8) : [];
+}
+
 function parseLibrarySource(value: unknown): LibrarySource {
   const source = value as LibrarySource | null;
-  if (!source || typeof source.id !== "string" || !/^(?:navidrome|sqlite-[1-9][0-9]{0,8}|plex-[a-f0-9]{64})$/u.test(source.id)
+  if (!source || typeof source.id !== "string" || !/^(?:navidrome|jellyfin|sqlite-[1-9][0-9]{0,8}|plex-[a-f0-9]{64})$/u.test(source.id)
     || typeof source.name !== "string" || source.name.length > 256
     || (source.trackCount !== null && (!Number.isSafeInteger(source.trackCount) || source.trackCount < 0))
     || (source.capabilities !== undefined && (!Array.isArray(source.capabilities) || source.capabilities.length > 32 || source.capabilities.some((item) => typeof item !== "string")))) {
@@ -961,7 +1051,7 @@ function parsePersonalCollection(value: unknown): PersonalCollection {
 function parsePersonalCollectionMember(value: unknown): PersonalCollectionMember {
   const item = value as PersonalCollectionMember | null;
   if (!item || typeof item.title !== "string" || typeof item.artist !== "string"
-    || !["Local", "Plex", "Subsonic"].includes(item.source)
+    || !["Local", "Plex", "Subsonic", "Jellyfin"].includes(item.source)
     || !["available", "unavailable", "unresolved"].includes(item.status)
     || (item.status === "available") !== (item.album != null)) throw new RemoteApiError("unavailable");
   return { id: parseMediaKey(item.id), title: item.title, artist: item.artist, source: item.source, status: item.status,
@@ -1004,7 +1094,7 @@ function parseRadioStation(value: unknown): RadioStation {
 }
 
 function parseSource(value: string): string {
-  if (value === "navidrome") return value;
+  if (value === "navidrome" || value === "jellyfin") return value;
   if (/^plex-[a-f0-9]{64}$/u.test(value)) return value;
   if (!/^sqlite-[1-9][0-9]{0,8}$/u.test(value)) throw new RemoteApiError("invalid");
   return value;
@@ -1017,9 +1107,10 @@ function parseLibraryAlbum(value: unknown): LibraryAlbum {
     || !Array.isArray(album.artists) || !Array.isArray(album.genres)
     || (album.artistRefs !== undefined && (!Array.isArray(album.artistRefs) || album.artistRefs.length > 32
       || album.artistRefs.some((artist) => !artist || typeof artist.name !== "string" || artist.name.length > 256
+        || artist.credit !== undefined && (typeof artist.credit !== "string" || artist.credit.length > 256)
         || typeof artist.id !== "string" || !MEDIA_KEY.test(artist.id))))
     || (album.trackCount !== null && !Number.isSafeInteger(album.trackCount))
-    || (album.sourceId !== null && (typeof album.sourceId !== "string" || !/^(?:sqlite-[1-9][0-9]{0,8}|navidrome|plex-[a-f0-9]{64})$/u.test(album.sourceId)))
+    || (album.sourceId !== null && (typeof album.sourceId !== "string" || !/^(?:sqlite-[1-9][0-9]{0,8}|navidrome|jellyfin|plex-[a-f0-9]{64})$/u.test(album.sourceId)))
     || (album.sourceName !== null && typeof album.sourceName !== "string")
     || (album.favorite !== undefined && typeof album.favorite !== "boolean")
     || (album.preparation !== undefined && album.preparation !== "sacd")
@@ -1102,7 +1193,9 @@ export function parseRemoteSnapshot(value: unknown): RemoteSnapshot {
   ) {
     throw new RemoteApiError("unavailable");
   }
-  return snapshot;
+  // A timer or a power offer that this page does not understand is not shown; playback goes on.
+  return { ...snapshot, sleep: validSleep(snapshot.sleep), power: validPower(snapshot.power), audio: validAudio(snapshot.audio),
+    folders_missing: (snapshot as { folders_missing?: unknown }).folders_missing === true || undefined };
 }
 
 export function parseQueuePage(value: unknown): QueuePage {

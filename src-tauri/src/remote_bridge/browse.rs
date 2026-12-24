@@ -1,10 +1,12 @@
 use super::*;
 use serde_json::{json, Value};
 
-type Categories = Vec<(String, String, Option<u32>)>;
+pub(super) type Categories = Vec<(String, String, Option<u32>)>;
 
 /// Room for every artist of a large library (about 200 bytes each).
 const ARTIST_INDEX_LIMIT: usize = 65_536;
+/// As many genres as the servers' lists are read up to.
+const GENRE_LIMIT: usize = 8192;
 
 #[derive(Default)]
 pub(super) struct CategoryIndex(Mutex<HashMap<String, String>>);
@@ -16,7 +18,7 @@ impl CategoryIndex {
         )
     }
 
-    fn remember(&self, scope: &str, kind: &str, id: &str, label: &str) -> Result<String, String> {
+    pub(super) fn remember(&self, scope: &str, kind: &str, id: &str, label: &str) -> Result<String, String> {
         // Legacy genre rows are strings. Bind their exact displayed label to
         // the native key; artists use native identity even for duplicate names.
         let value = if kind == "genre" { label } else { id };
@@ -31,7 +33,7 @@ impl CategoryIndex {
         Ok(key)
     }
 
-    fn resolve(&self, scope: &str, kind: &str, selection: &str) -> Result<String, String> {
+    pub(super) fn resolve(&self, scope: &str, kind: &str, selection: &str) -> Result<String, String> {
         let key = if kind == "genre" {
             Self::key(scope, kind, selection)
         } else {
@@ -65,12 +67,32 @@ impl CategoryIndex {
 
 /// Same identity as the main app (`normalizeLocalNavigationText`): trim, canonical
 /// decomposition, drop combining marks, lowercase. "Antônio" and "Antonio" are one artist.
-/// Credits are NOT split on separators here, as in the main app.
-pub(super) fn local_artist_identity(name: &str) -> String {
+/// Credits joined by "/" are separated only by `local_credits`, never here.
+pub(crate) fn local_artist_identity(name: &str) -> String {
     use icu_normalizer::DecomposingNormalizerBorrowed;
     let decomposed = DecomposingNormalizerBorrowed::new_nfd().normalize(name.trim());
     decomposed.chars().filter(|c| !matches!(*c as u32,
         0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)).collect::<String>().to_lowercase()
+}
+
+/// The provider's own id of a genre. What was listed is only kept while Sonante is open and for one connection,
+/// but the phone keeps its page: a genre that is not known any more is looked for in the provider's list again.
+pub(super) async fn genre_id<F: std::future::Future<Output = Result<(Categories, usize), String>>>(
+    media: &MediaState, scope: &str, name: &str, read: impl Fn(usize) -> F,
+) -> Result<String, String> {
+    if let Ok(id) = media.categories.resolve(scope, "genre", name) { return Ok(id); }
+    let mut offset = 0;
+    while offset < GENRE_LIMIT {
+        let (rows, total) = read(offset).await?;
+        offset += rows.len();
+        // The page trims the name before it asks.
+        if let Some((id, _, _)) = rows.iter().find(|(_, label, _)| label.trim() == name.trim()) {
+            media.categories.remember(scope, "genre", id, name)?;
+            return Ok(id.clone());
+        }
+        if rows.is_empty() || offset >= total { break; }
+    }
+    Err("REMOTE_CHANGED".into())
 }
 
 pub(super) fn artist_hit(
@@ -106,13 +128,13 @@ pub(super) fn local_artist_page(
     for album in albums {
         let Some(source) = album.source_id.as_ref() else { continue; };
         let mut album_artists = std::collections::HashSet::new();
-        for name in &album.artist_names {
+        for name in crate::local_credits::listed(album) {
             let normalized = local_artist_identity(name);
             if normalized.is_empty() || !album_artists.insert(normalized.clone()) { continue; }
-            let entry = artists.entry((source.clone(), normalized)).or_insert_with(|| (0, 0, name.clone()));
+            let entry = artists.entry((source.clone(), normalized)).or_insert_with(|| (0, 0, name.to_owned()));
             entry.0 = entry.0.saturating_add(album.track_count);
             entry.1 = entry.1.saturating_add(1);
-            if name > &entry.2 { entry.2 = name.clone(); }
+            if name > entry.2.as_str() { entry.2 = name.to_owned(); }
         }
     }
     let total = artists.len();
@@ -168,7 +190,9 @@ pub(super) fn plex_album_page(
         .map(|value| ("artist", value))
         .or_else(|| genre.map(|value| ("genre", value)));
     let page = if let Some((kind, value)) = filter {
-        let id = media.categories.resolve(source, kind, value)?;
+        let id = if kind == "genre" {
+            tauri::async_runtime::block_on(genre_id(media, source, value, |offset| client.remote_categories(server_id, section_id, false, offset, limit)))?
+        } else { media.categories.resolve(source, kind, value)? };
         tauri::async_runtime::block_on(client.remote_filtered_albums(
             server_id,
             section_id,
@@ -195,105 +219,67 @@ pub(super) fn plex_album_page(
     })
 }
 
-impl Adapter {
-    pub(super) fn provider_browse(
-        &self,
-        source: &str,
-        endpoint: &str,
-        offset: usize,
-        limit: usize,
-        artist: Option<&str>,
-        genre: Option<&str>,
-        sort: Option<&str>,
-        current: &Guard,
-    ) -> Result<Value, String> {
-        let media = self.0.state::<MediaState>();
+/// One request for the albums, artists or genres of a provider. It does not need
+/// the app, so the tests walk the same path as the phone.
+pub(super) struct Browse<'a> {
+    listing: Option<bool>,
+    pub(super) offset: usize,
+    pub(super) limit: usize,
+    artist: Option<&'a str>,
+    genre: Option<&'a str>,
+    sort: Option<&'a str>,
+}
+pub(super) enum Browsed { Categories(Value), Albums(RemotePage<RemoteLibraryAlbum>) }
+
+impl<'a> Browse<'a> {
+    pub(super) fn new(endpoint: &str, offset: usize, limit: usize, artist: Option<&'a str>, genre: Option<&'a str>, sort: Option<&'a str>) -> Result<Self, String> {
         let listing = match endpoint {
             "/api/v1/library/albums" => None,
             "/api/v1/library/artists" => Some(true),
             "/api/v1/library/genres" => Some(false),
             _ => return Err("REMOTE_INVALID".into()),
         };
-        if artist.is_some() && genre.is_some() {
-            return Err("REMOTE_INVALID".into());
+        if artist.is_some() && genre.is_some() { return Err("REMOTE_INVALID".into()); }
+        Ok(Self { listing, offset, limit, artist, genre, sort })
+    }
+    pub(super) fn server(&self, media: &MediaState, server: MusicServer, connection: &str, account: &str) -> Result<Browsed, String> {
+        let (offset, limit) = (self.offset, self.limit);
+        if let Some(artists) = self.listing {
+            let page = tauri::async_runtime::block_on(server.categories(connection, artists, offset, limit))?;
+            return categories(media, connection, artists, page, offset, limit).map(Browsed::Categories);
         }
-        let filter = artist
-            .map(|v| ("artist", v))
-            .or_else(|| genre.map(|v| ("genre", v)));
-        let (mut items, total) = if source == "navidrome" {
-            let (connection, account) =
-                navidrome_context(&self.0)?.ok_or("REMOTE_SOURCE_DISABLED")?;
-            if let Some(artists) = listing {
-                let page = tauri::async_runtime::block_on(navidrome::remote_categories(
-                    &connection,
-                    artists,
-                    offset,
-                    limit,
-                ))?;
-                return categories(&media, &connection, artists, page, offset, limit);
-            }
-            let Some((kind, value)) = filter else {
-                return navidrome_album_page(&self.0, &media, &connection, &account, offset, limit, sort);
-            };
-            let id = media.categories.resolve(&connection, kind, value)?;
-            let (albums, total) =
-                tauri::async_runtime::block_on(navidrome::remote_filtered_albums(
-                    &connection,
-                    &id,
-                    kind == "artist",
-                    offset,
-                    limit,
-                ))?;
-            let items = albums
-                .iter()
-                .map(|album| {
-                    remember_navidrome_album(
-                        &media,
-                        &connection,
-                        &account,
-                        &navidrome::remote_data(&connection, album)?,
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            (items, total)
+        let filter = self.artist.map(|v| ("artist", v)).or_else(|| self.genre.map(|v| ("genre", v)));
+        let (items, total) = tauri::async_runtime::block_on(server.album_page(media, connection, account, offset, limit, self.sort, filter))?;
+        Ok(Browsed::Albums(RemotePage { items, total, offset, limit }))
+    }
+    pub(super) fn plex(&self, media: &MediaState, client: &plex::PlexClient, section: &PlexSourceRef, source: &str) -> Result<Browsed, String> {
+        let (offset, limit) = (self.offset, self.limit);
+        if let Some(artists) = self.listing {
+            let page = tauri::async_runtime::block_on(client.remote_categories(&section.server_id, &section.section_id, artists, offset, limit))?;
+            return categories(media, source, artists, page, offset, limit).map(Browsed::Categories);
+        }
+        plex_album_page(media, client, &section.server_id, &section.section_id, source, offset, limit, self.artist, self.genre, self.sort).map(Browsed::Albums)
+    }
+}
+
+impl Adapter {
+    pub(super) fn provider_browse(&self, source: &str, browse: &Browse, current: &Guard) -> Result<Value, String> {
+        let media = self.0.state::<MediaState>();
+        let browsed = if let Some(server) = MusicServer::from_source(source) {
+            let (connection, account) = server.context(&self.0)?.ok_or("REMOTE_SOURCE_DISABLED")?;
+            browse.server(&media, server, &connection, &account)?
         } else {
             let (client, section) = plex_source(&self.0, &media, source)?;
-            if let Some(artists) = listing {
-                let page = tauri::async_runtime::block_on(client.remote_categories(
-                    &section.server_id,
-                    &section.section_id,
-                    artists,
-                    offset,
-                    limit,
-                ))?;
-                return categories(&media, source, artists, page, offset, limit);
-            }
-            let mut page = plex_album_page(
-                &media,
-                &client,
-                &section.server_id,
-                &section.section_id,
-                source,
-                offset,
-                limit,
-                artist,
-                genre,
-                sort,
-            )?;
-            if !current() { return Err("REMOTE_CHANGED".into()); }
-            mark_remote_favorites(&self.0, &media, &mut page.items);
-            return Ok(serde_json::to_value(page).unwrap_or_default());
+            browse.plex(&media, &client, &section, source)?
         };
-        if !current() {
-            return Err("REMOTE_CHANGED".into());
+        match browsed {
+            Browsed::Categories(value) => Ok(value),
+            Browsed::Albums(mut page) => {
+                if !current() { return Err("REMOTE_CHANGED".into()); }
+                mark_remote_favorites(&self.0, &media, &mut page.items);
+                Ok(json!(page))
+            }
         }
-        mark_remote_favorites(&self.0, &media, &mut items);
-        Ok(json!(RemotePage {
-            items,
-            total,
-            offset,
-            limit
-        }))
     }
 
     pub(super) fn explore_added(&self, source: &str, current: &Guard) -> Result<Value, String> {
@@ -432,6 +418,27 @@ mod tests {
     }
 
     #[test]
+    fn the_remote_lists_and_opens_each_artist_of_a_joined_credit() {
+        let album = |id: &str, credit: &str| crate::sqlite_library::LocalBrowserAlbumDto {
+            id: id.into(), artist: credit.into(), artist_names: vec![credit.into()], single_credits: vec![credit.into()],
+            source_id: Some("sqlite-1".into()), ..super::super::tests::private_album_fixture()
+        };
+        let mut albums = vec![album("one", "Amaro Freitas"), album("two", "Amaro Freitas/Shabaka"), album("three", "AC/DC")];
+        crate::local_credits::separate(&mut albums);
+        let media = MediaState::default();
+        let (rows, total) = local_artist_page(&media, &albums.iter().collect::<Vec<_>>(), 0, 36).unwrap();
+        let shown = rows.iter().map(|row| (row["name"].as_str().unwrap(), row["albumCount"].as_u64().unwrap())).collect::<Vec<_>>();
+        assert_eq!((shown, total), (vec![("AC/DC", 1), ("Amaro Freitas", 2), ("Shabaka", 1)], 3));
+        let wire = serde_json::to_value(project_album(&media, &albums[1]).unwrap()).unwrap();
+        assert_eq!((&wire["artist"], &wire["artists"]), (&json!("Amaro Freitas/Shabaka"), &json!(["Amaro Freitas/Shabaka"])));
+        assert_eq!(wire["artistRefs"].as_array().unwrap().iter().map(|r| (r["name"].clone(), r["credit"].clone(), r["id"].clone())).collect::<Vec<_>>(),
+            [(json!("Amaro Freitas"), json!("Amaro Freitas/Shabaka"), rows[1]["id"].clone()), (json!("Shabaka"), json!("Amaro Freitas/Shabaka"), rows[2]["id"].clone())]);
+        let mut sorted = albums.iter().collect::<Vec<_>>();
+        super::super::album_sort::sort_local(&mut sorted, super::super::album_sort::local_mode("artist-asc").unwrap());
+        assert_eq!(sorted.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["three", "one", "two"]);
+    }
+
+    #[test]
     fn local_artist_tokens_bind_catalog_identity_and_source_scope() {
         let media = MediaState::default();
         let first = artist_hit(&media, "sqlite-2", "sqlite-2|artist name", "Artist Name", Some(3)).unwrap();
@@ -489,7 +496,7 @@ mod artist_identity_tests {
         assert_eq!(id("Antônio Carlos Jobim"), id("Antonio Carlos Jobim"));
         assert_eq!(id("  ANTÔNIO carlos jobim "), id("Antonio Carlos Jobim"));
         assert_eq!(id("Caetano Veloso"), "caetano veloso");
-        // Same as the main app: "/" is not a separator, so these remain two names.
+        // The identity itself never separates "/"; `local_credits` does, with proof.
         assert_ne!(id("Amaro Freitas/Shabaka"), id("Amaro Freitas/Jeff Parker"));
         assert_ne!(id("Bjork"), id("Björn"));
     }

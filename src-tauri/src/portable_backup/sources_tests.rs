@@ -67,7 +67,7 @@ fn every_source_goes_into_the_backup_and_comes_back() {
                 "recent" => source.write_history(vec![locator.clone()]),
                 _ => source.write_events(vec![locator.clone()]),
             }
-            match create_archive(source.dir.path(), &source.catalog, &source.config, PREFERENCES) {
+            match create_archive(source.dir.path(), &source.catalog, &source.config, PREFERENCES, &|_, _| {}) {
                 Err(error) => failures.push(format!("{name}/{store}: {error}")),
                 Ok(backup) => {
                     assert_eq!(backup.omitted, []);
@@ -100,7 +100,7 @@ fn headphones_json() -> Vec<u8> {
     document.apply(crate::headphones::store::Edit::AddNamed { name: "Travel".into(), tune_name: "Mine".into(), document: None }, &library).unwrap();
     serde_json::to_vec(&document).unwrap()
 }
-fn create(profile: &Profile) -> CreatedBackup { create_archive(profile.dir.path(), &profile.catalog, &profile.config, PREFERENCES).unwrap() }
+fn create(profile: &Profile) -> CreatedBackup { create_archive(profile.dir.path(), &profile.catalog, &profile.config, PREFERENCES, &|_, _| {}).unwrap() }
 fn omitted(backup: &CreatedBackup) -> Vec<(ComponentId, OmissionReason, Option<u64>)> { backup.omitted.iter().map(|o| (o.id, o.reason, o.items)).collect() }
 
 #[test]
@@ -158,7 +158,7 @@ fn an_item_that_cannot_go_in_stays_out_alone_and_is_reported() {
 }
 
 #[test]
-fn a_part_that_cannot_be_read_does_not_take_the_others_and_blocks_only_a_replacement() {
+fn a_part_that_cannot_be_read_does_not_take_the_others() {
     let source = Profile::new();
     source.add_playlist("Mine", vec![sources()[2].1.clone()]);
     source.write("jellyfin-favorites.json", b"{broken");
@@ -171,10 +171,6 @@ fn a_part_that_cannot_be_read_does_not_take_the_others_and_blocks_only_a_replace
     ]);
     assert_eq!(serde_json::to_value(&backup.omitted[2]).unwrap(), serde_json::json!({ "id": "headphones", "title": "Meus fones", "reason": "unreadable", "items": null }));
     assert!(component(&parse(&backup.archive).unwrap(), ComponentId::Playlists).is_some());
-    // Replacing this profile would need a complete way back.
-    let digest = stage_archive(source.dir.path(), &backup.archive).unwrap().digest;
-    assert_eq!(arm_restore(source.dir.path(), &source.catalog, &source.config, PREFERENCES, &digest).unwrap_err(), "BACKUP_RECOVERY_INCOMPLETE");
-    assert!(!source.path("backup-restore-v1/restore-journal.json").exists());
 }
 
 #[test]
@@ -222,12 +218,7 @@ fn an_interrupted_restore_goes_back_even_with_headphones_and_jellyfin_favorites(
     profile.write("headphones-v1.json", &headphones_json());
     let other = Profile::new();
     other.add_playlist("Other", vec![sources()[0].1.clone()]);
-    let digest = stage_archive(profile.dir.path(), &create(&other).archive).unwrap().digest;
-    arm_restore(profile.dir.path(), &profile.catalog, &profile.config, PREFERENCES, &digest).unwrap();
-    let journal = profile.path("backup-restore-v1/restore-journal.json");
-    let mut state: RestoreJournal = serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
-    state.state = "applying".into();
-    write_private(&journal, &serde_json::to_vec(&state).unwrap(), "journal").unwrap();
+    leave_old_restore(profile.dir.path(), &profile.catalog, &profile.config, PREFERENCES, &create(&other).archive, "applying");
     std::fs::copy(other.path("playlists.json"), profile.path("playlists.json")).unwrap();
     startup_restore(profile.dir.path(), &profile.catalog, &mut profile.config).unwrap();
     assert_eq!(profile.playlists().list().unwrap()[0].name, "Before");

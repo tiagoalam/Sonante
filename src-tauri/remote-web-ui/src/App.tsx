@@ -1,5 +1,6 @@
 import { reconcileScreen, type ScreenSelection } from "./screenSelection";
 import {
+  Fragment,
   createContext,
   useContext,
   useCallback,
@@ -19,6 +20,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Clock3,
   Grid2X2,
   Image,
   Info,
@@ -39,6 +41,7 @@ import {
   Monitor,
   Pause,
   Play,
+  Power,
   Radio,
   RefreshCw,
   Repeat,
@@ -52,6 +55,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
+import { ListMemory, pushRoute, readPages, ScrollRestorer } from "./remoteListMemory.ts";
 import { VirtuosoGrid } from "react-virtuoso";
 import sonanteIcon from "../../icons/icon.png?inline";
 import {
@@ -76,8 +80,10 @@ import {
   type RemoteCapabilities,
   type RemotePlaylist,
   type RemotePlaylistDetail,
+  type CollectionEdit,
   type PersonalCollection,
   type PersonalCollectionDetail,
+  type PersonalCollectionMember,
   screenLayouts,
   type ScreenLayout,
   type RemoteCommand,
@@ -95,15 +101,18 @@ import {
   RemoteQueueController,
   StatePoller,
   resolveRemoteBackAction,
+  retryUntilRead,
   type QueueViewState,
 } from "./remoteAsync.ts";
 import { albumCardOpenHandler, artistNavigationDetail, beginAlbumNavigation, libraryDetailSurface, returnFromAlbum, type RemoteView } from "./remoteNavigation.ts";
-import { albumSortLabelKey, albumSortModesFor, validAlbumSort } from "./remoteSort.ts";
+import { audioRetryOffered, makePowerCommand, makeSleepCommand, sleepChoices, sleepMinutesLeft, type PowerAction, type RemotePower } from "./remoteDevice.ts";
+import { albumSortApplies, albumSortFor, albumSortLabelKey, albumSortModesFor, parseAlbumSorts, withAlbumSort, type AlbumSorts } from "./remoteSort.ts";
 import { defaultRemoteHomeShortcuts, homeSuggestions, parseRemoteHomeShortcuts, reorderRemoteHomeShortcut, updateRemoteHomeShortcut, type RemoteHomeShortcut } from "./remoteHome.ts";
 import { EqNumberInput } from "../../../src/components/EqNumberInput.tsx";
 import type { EqFilterType, EqPreset } from "../../../src/types/equalizer";
 import { flatPreset, responseDb, sameSettings, validDraft } from "../../../src/utils/equalizer";
-import { buildRemoteEqApplyDraftCommand, buildRemoteEqCompareCommand, buildRemoteEqEquipmentPresetCommand, buildRemoteEqSaveCommand, cloneRemoteEqPreset, reconcileRemotePresetApply, remoteBuiltInPresetGroups, remoteEqAppliedPreset, remoteEqAppliedPresetReference, remoteEqApplyDraftConfirmed, remoteEqBandPage, remoteEqCompareConfirmed, remoteEqDraftProtection, remoteEqEquipmentPresetConfirmed, remoteEqPresetReferenceMatches, remoteEqSaveConfirmed, remoteEqSaveFailureDisposition, type RemoteEqEquipmentPresetCommand, type RemoteEqSaveCommand, type RemoteEqEditorTarget, type RemotePresetApplyIntent } from "./remoteEqualizer.ts";
+import {
+  remoteEqHeadphoneToRelease, remoteEqPresetChoice, remoteEqSoundingHeadphone, remoteHeadphoneName, buildRemoteEqApplyDraftCommand, buildRemoteEqCompareCommand, buildRemoteEqEquipmentPresetCommand, buildRemoteEqSaveCommand, cloneRemoteEqPreset, reconcileRemotePresetApply, remoteBuiltInPresetGroups, remoteEqAppliedPreset, remoteEqAppliedPresetReference, remoteEqApplyDraftConfirmed, remoteEqBandPage, remoteEqCompareConfirmed, remoteEqDraftProtection, remoteEqEquipmentPresetConfirmed, remoteEqPresetReferenceMatches, remoteEqSaveConfirmed, remoteEqSaveFailureDisposition, type RemoteEqEquipmentPresetCommand, type RemoteEqSaveCommand, type RemoteEqEditorTarget, type RemotePresetApplyIntent } from "./remoteEqualizer.ts";
 import {
   formatAudioFormat,
   formatNowPlayingArtist,
@@ -115,10 +124,15 @@ import {
   makeSeekCommand,
   makeVolumeCommand,
   makeSharedMuteCommand,
+  ACTION_ERROR_READING_MS,
+  actionErrorStep,
   playbackEnabled,
-  playCommandEnabled,
+  playbackNotice,
+  queueUncertain,
+  startMusicEnabled,
   queuePresentation,
   remoteConnectionFailureState,
+  remoteConnectionProblem,
   requestId,
   startSacdPlaybackFeedback,
   transitionSacdPlaybackFeedback,
@@ -140,8 +154,10 @@ const copy = {
     pairEyebrow: "YOUR MUSIC, CLOSE AT HAND",
     connectionDisconnected: "Disconnected · showing the last received state",
     retryConnection: "Tap to retry the connection",
+    connectionNoNetwork: "This device has no network. The Remote reconnects when it returns.",
+    connectionClosed: "Sonante is closed or out of reach. Open it and check that this device is on the same network.",
     pairTitle: "Connect to Sonante",
-    pairHelp: "On your computer, open Preferences → Network & Services → Remote control and generate a pairing code.",
+    pairHelp: "On your computer, open Preferences → Network & Services → Sonante Remote and generate a pairing code.",
     code: "6-digit pairing code",
     device: "Name this device",
     connect: "Pair and connect",
@@ -342,6 +358,21 @@ const copy = {
     dspProfile: "DSP profile",
     playbackModes: "Playback modes",
     repeat: "Repeat",
+    sleepTimer: "Sleep timer",
+    sleepTimerHelp: "Stops playback when the time is up. Your queue is preserved.",
+    sleepTimerOption: "Stop in {n} minutes",
+    sleepTimerLeft: "Stops in {n} min",
+    sleepTimerCancel: "Cancel timer",
+    sleepTimerFailed: "The timer could not be confirmed. Playback may still be running.",
+    deviceChanged: "This changed on the device. Check and try again.",
+    deviceFailed: "The device did not accept the request.",
+    powerOff: "Turn off the device",
+    restart: "Restart the device",
+    powerOffConfirm: "Turn off {name}? Playback stops, and it can only be turned on again at the device.",
+    restartConfirm: "Restart {name}? Playback stops. The Remote connects again when Sonante opens.",
+    powerOffSent: "{name} is turning off.",
+    restartSent: "{name} is restarting.",
+    powerKeep: "Cancel",
     shuffle: "Shuffle",
     signalPathInfo: "The full Signal Path is not available through the remote interface yet.",
     signalPath: "Signal Path",
@@ -403,8 +434,14 @@ const copy = {
     allGenres: "All genres",
     loadMoreAlbums: "Load more albums",
     libraryUnavailable: "The collection is unavailable right now.",
+    menuUnavailable: "Sources and menu items could not be loaded.",
     albumUnavailable: "This album changed or is unavailable. Refresh the collection.",
     retry: "Try again",
+    refreshList: "Refresh the list",
+    viewAll: "View all",
+    closeDialog: "Close",
+    errorListChanged: "This list changed on Sonante. Refresh it and choose again.",
+    sourcesOffline: "Not answering right now:",
     cover: "Artwork",
     poster: "Poster",
     layout: "Player layout",
@@ -418,8 +455,21 @@ const copy = {
     preparingSacd: "Preparing SACD…",
     sacdPreparationFailed: "Could not prepare SACD playback.",
     sacdPreparationCancelled: "SACD preparation was cancelled.",
+    audioStarting: "Sonante is starting the audio. Wait a moment.",
+    foldersMissing: "A network music folder was not mounted in time. Check that the server is on; then close and reopen Sonante on the device it runs on.",
+    foldersMissingRestart: "A network music folder was not mounted in time. Check that the server is on; then use “Restart the device” here, or reopen Sonante on it.",
+    audioWaitingSource: "The audio is waiting for a music folder that did not answer. Check that its disk or server is on. Sonante keeps trying by itself.",
+    audioFailed: "Sonante's audio did not start. Check that the equipment is on and connected, then try again. Nothing plays by itself.",
+    audioNotResponding: "Sonante's audio stopped answering. Try again: only Sonante's audio is restarted, and the queue comes back stopped.",
+    audioRetry: "Try the audio again",
+    outputUnavailable: "The audio output did not answer. Check that the equipment is on and connected, then tap Play.",
+    formatUnsupported: "The audio equipment did not accept the format of this track. Tap Next or choose other music.",
+    trackFailed: "The track could not be played. Check that its source is on and tap Play.",
     outputBusy: "Audio output is busy. Direct mode requires exclusive access. Release the device in other apps and try again.",
-    dsdConversionRejected: "The Equalizer engine rejected DSD-to-PCM conversion.",
+    dsdRefused: "The Equalizer did not accept this DSD track. Tap Next or choose other music.",
+    dopRefused: "The audio output in use does not accept this DSD track (DoP). Tap Next or choose other music.",
+    queueUncertain: "Sonante could not confirm the queue. Play an album, a playlist or a radio to go on.",
+    queueNotSaved: "The music goes on and the buttons work, but the queue was not saved. Check whether the disk of your Sonante is full. Until the queue is saved, closing Sonante loses its last changes.",
     dsdConversion: "DSD converted to PCM for Equalizer",
     emptyArtist: "Choose a track in the queue or on your Sonante.",
     source: "SOURCE",
@@ -442,6 +492,10 @@ const copy = {
     tracks: "tracks",
     track: "track",
     emptyQueue: "The queue is empty.",
+    clearQueue: "Clear queue",
+    clearQueueConfirm: "The music stops and all tracks leave the queue. Your files and playlists stay as they are.",
+    clearQueueKeep: "Cancel",
+    clearQueueChanged: "The queue changed in the meantime. Nothing was cleared.",
     queueUnavailable: "The queue could not be loaded.",
     loading: "Loading…",
     noArtwork: "Album artwork",
@@ -465,6 +519,19 @@ const copy = {
     errorDesktopRequired: "Confirm the output and volume policy on your Sonante before continuing.",
     errorOrigin: "Open the remote using the IP address shown in Sonante preferences.",
     errorArtwork: "Artwork is unavailable for this track.",
+    headphoneInUse: "Headphone in use",
+    headphoneRelease: "This headphone will no longer be in use. Its saved adjustment is kept.",
+    headphoneReleaseOff: "This headphone will no longer be in use, and the preset will play when you turn the equalizer on. The saved adjustment is kept.",
+    headphoneUsePreset: "Use the preset",
+    headphoneChosen: "Chosen for when the equalizer is on:",
+    headphoneBack: "Back to the headphone:",
+    errorSourceSession: "The session with this server ended. Sign in again on your Sonante.",
+    errorSourceOffline: "This source did not answer. Check the server; the other sources keep working.",
+    errorNothingPlayable: "No tracks in this playlist can be played now. The current queue was kept.",
+    errorTrackUnavailable: "This track is unavailable now. The current queue was kept.",
+    skippedOne: "1 unavailable track was skipped.",
+    skippedMany: "{count} unavailable tracks were skipped.",
+    unavailableTrack: "Unavailable",
     errorUnavailable: "The request could not be completed. Check the connection and try again.",
     volumeValue: "Volume level",
     currentTrack: "Current track",
@@ -486,6 +553,12 @@ const copy = {
     playNext: "Play next",
     addToQueue: "Add to queue",
     addToPlaylist: "Add to playlist",
+    addToCollection: "Add to a collection",
+    collectionAdded: "Album added to",
+    collectionHasAlbum: "This album was already in",
+    collectionCreateHint: "Create the first collection on the computer.",
+    collectionRemove: "Remove from the collection",
+    collectionRemoveQuestion: "Remove this album from the collection? The music is not deleted.",
     createPlaylist: "New playlist",
     renamePlaylist: "Rename playlist",
     deletePlaylist: "Delete playlist",
@@ -512,8 +585,10 @@ const copy = {
     pairEyebrow: "SUA MÚSICA, POR PERTO",
     connectionDisconnected: "Desconectado · exibindo o último estado recebido",
     retryConnection: "Toque para tentar a conexão novamente",
+    connectionNoNetwork: "Este aparelho está sem rede. O Remote reconecta quando ela voltar.",
+    connectionClosed: "O Sonante está fechado ou fora de alcance. Abra-o e confira se este aparelho está na mesma rede.",
     pairTitle: "Conecte-se ao Sonante",
-    pairHelp: "No computador, abra Preferências → Rede e serviços → Controle remoto e gere um código de pareamento.",
+    pairHelp: "No computador, abra Preferências → Rede e serviços → Sonante Remote e gere um código de pareamento.",
     code: "Código de pareamento de 6 dígitos",
     device: "Nome deste dispositivo",
     connect: "Parear e conectar",
@@ -714,6 +789,21 @@ const copy = {
     dspProfile: "Perfil do DSP",
     playbackModes: "Modos de reprodução",
     repeat: "Repetição",
+    sleepTimer: "Temporizador",
+    sleepTimerHelp: "Para a reprodução ao terminar o prazo. A fila será preservada.",
+    sleepTimerOption: "Parar em {n} minutos",
+    sleepTimerLeft: "Para em {n} min",
+    sleepTimerCancel: "Cancelar temporizador",
+    sleepTimerFailed: "Não foi possível confirmar o temporizador. A reprodução pode continuar ativa.",
+    deviceChanged: "Isso mudou no aparelho. Confira e tente de novo.",
+    deviceFailed: "O aparelho não aceitou o pedido.",
+    powerOff: "Desligar o aparelho",
+    restart: "Reiniciar o aparelho",
+    powerOffConfirm: "Desligar {name}? A reprodução para, e só dá para ligar de novo no próprio aparelho.",
+    restartConfirm: "Reiniciar {name}? A reprodução para. O Remote volta a conectar quando o Sonante abrir.",
+    powerOffSent: "{name} está desligando.",
+    restartSent: "{name} está reiniciando.",
+    powerKeep: "Cancelar",
     shuffle: "Aleatório",
     signalPathInfo: "O Signal Path completo ainda não está disponível na interface remota.",
     signalPath: "Signal Path",
@@ -775,8 +865,14 @@ const copy = {
     allGenres: "Todos os gêneros",
     loadMoreAlbums: "Carregar mais álbuns",
     libraryUnavailable: "A coleção está indisponível no momento.",
+    menuUnavailable: "Não foi possível carregar as fontes e o menu.",
     albumUnavailable: "Este álbum mudou ou está indisponível. Atualize a coleção.",
     retry: "Tentar novamente",
+    refreshList: "Atualizar a lista",
+    viewAll: "Ver todos",
+    closeDialog: "Fechar",
+    errorListChanged: "Esta lista mudou no Sonante. Atualize-a e escolha de novo.",
+    sourcesOffline: "Não está respondendo agora:",
     cover: "Capa",
     poster: "Pôster",
     layout: "Layout do player",
@@ -790,8 +886,21 @@ const copy = {
     preparingSacd: "Preparando SACD…",
     sacdPreparationFailed: "Não foi possível preparar a reprodução do SACD.",
     sacdPreparationCancelled: "A preparação do SACD foi cancelada.",
+    audioStarting: "O Sonante está iniciando o áudio. Aguarde um instante.",
+    foldersMissing: "Uma pasta de música da rede não foi montada a tempo. Confira se o servidor está ligado; depois, feche e reabra o Sonante no aparelho em que ele roda.",
+    foldersMissingRestart: "Uma pasta de música da rede não foi montada a tempo. Confira se o servidor está ligado; depois, use “Reiniciar o aparelho” por aqui ou reabra o Sonante nele.",
+    audioWaitingSource: "O áudio espera uma pasta de música que não respondeu. Confira se o disco ou o servidor dela está ligado. O Sonante continua tentando sozinho.",
+    audioFailed: "O áudio do Sonante não iniciou. Confira se o equipamento está ligado e conectado e tente de novo. Nada toca sozinho.",
+    audioNotResponding: "O áudio do Sonante parou de responder. Tente de novo: só o áudio do Sonante é reiniciado, e a fila volta parada.",
+    audioRetry: "Tentar o áudio de novo",
+    outputUnavailable: "A saída de áudio não respondeu. Confira se o equipamento está ligado e conectado e toque em Tocar.",
+    formatUnsupported: "O equipamento de som não aceitou o formato desta faixa. Toque em Próxima ou escolha outra música.",
+    trackFailed: "A faixa não pôde ser tocada. Confira se a fonte dela está ligada e toque em Tocar.",
     outputBusy: "Saída de áudio ocupada. O modo Direct requer acesso exclusivo. Libere o dispositivo em outros aplicativos e tente novamente.",
-    dsdConversionRejected: "O motor do Equalizador rejeitou a conversão de DSD para PCM.",
+    dsdRefused: "O Equalizador não aceitou esta faixa DSD. Toque em Próxima ou escolha outra música.",
+    dopRefused: "A saída de áudio em uso não aceita esta faixa DSD (DoP). Toque em Próxima ou escolha outra música.",
+    queueUncertain: "O Sonante não conseguiu confirmar a fila. Toque um álbum, uma playlist ou uma rádio para continuar.",
+    queueNotSaved: "A música continua e os botões funcionam, mas a fila não foi gravada. Confira se o disco do seu Sonante está cheio. Enquanto a fila não for gravada, fechar o Sonante perde as últimas mudanças dela.",
     dsdConversion: "DSD convertido para PCM pelo Equalizador",
     emptyArtist: "Escolha uma faixa na fila ou no seu Sonante.",
     source: "FONTE",
@@ -814,6 +923,10 @@ const copy = {
     tracks: "faixas",
     track: "faixa",
     emptyQueue: "A fila está vazia.",
+    clearQueue: "Limpar fila",
+    clearQueueConfirm: "A música para e todas as faixas saem da fila. Seus arquivos e playlists continuam como estão.",
+    clearQueueKeep: "Cancelar",
+    clearQueueChanged: "A fila mudou nesse meio-tempo. Nada foi limpo.",
     queueUnavailable: "Não foi possível carregar a fila.",
     loading: "Carregando…",
     noArtwork: "Capa do álbum",
@@ -837,6 +950,19 @@ const copy = {
     errorDesktopRequired: "Confirme a saída e a política de volume no seu Sonante antes de continuar.",
     errorOrigin: "Acesse o controle remoto pelo IP exibido nas preferências do Sonante.",
     errorArtwork: "A capa desta faixa está indisponível.",
+    headphoneInUse: "Fone em uso",
+    headphoneRelease: "Este fone sai de uso. O ajuste salvo continua guardado.",
+    headphoneReleaseOff: "Este fone sai de uso e o preset toca quando você ligar o equalizador. O ajuste salvo continua guardado.",
+    headphoneUsePreset: "Usar o preset",
+    headphoneChosen: "Escolhido para quando o equalizador estiver ligado:",
+    headphoneBack: "Voltar ao fone:",
+    errorSourceSession: "A sessão com este servidor terminou. Entre de novo no seu Sonante.",
+    errorSourceOffline: "Esta fonte não respondeu. Confira o servidor; as outras fontes continuam funcionando.",
+    errorNothingPlayable: "Nenhuma faixa desta playlist pode tocar agora. A fila atual foi preservada.",
+    errorTrackUnavailable: "Esta faixa está indisponível agora. A fila atual foi preservada.",
+    skippedOne: "1 faixa indisponível foi pulada.",
+    skippedMany: "{count} faixas indisponíveis foram puladas.",
+    unavailableTrack: "Indisponível",
     errorUnavailable: "Não foi possível concluir. Confira a conexão e tente novamente.",
     volumeValue: "Nível do volume",
     currentTrack: "Faixa atual",
@@ -858,6 +984,12 @@ const copy = {
     playNext: "Reproduzir a seguir",
     addToQueue: "Adicionar à fila",
     addToPlaylist: "Adicionar à playlist",
+    addToCollection: "Adicionar a uma coleção",
+    collectionAdded: "Álbum adicionado a",
+    collectionHasAlbum: "Este álbum já estava em",
+    collectionCreateHint: "Crie a primeira coleção no computador.",
+    collectionRemove: "Remover da coleção",
+    collectionRemoveQuestion: "Remover este álbum da coleção? A música não é apagada.",
     createPlaylist: "Nova playlist",
     renamePlaylist: "Renomear playlist",
     deletePlaylist: "Excluir playlist",
@@ -879,6 +1011,9 @@ type TextKey = Exclude<keyof (typeof copy)["en"], "screenLayouts">;
 type View = RemoteView;
 type Connection = "connecting" | "connected" | "reconnecting" | "disconnected";
 
+/** Lists already on screen, so that going back does not start them again. */
+const ListMemoryContext = createContext(new ListMemory());
+
 const SacdPreparationContext = createContext<SacdPlaybackFeedback | null>(null);
 
 const ERROR_KEYS: Partial<Record<RemoteErrorCode, TextKey>> = {
@@ -895,6 +1030,10 @@ const ERROR_KEYS: Partial<Record<RemoteErrorCode, TextKey>> = {
   desktop_required: "errorDesktopRequired",
   unavailable: "errorUnavailable",
   artwork_missing: "errorArtwork",
+  source_session: "errorSourceSession",
+  source_offline: "errorSourceOffline",
+  nothing_playable: "errorNothingPlayable",
+  track_unavailable: "errorTrackUnavailable",
 };
 
 const TOKEN = /^[a-f0-9]{64}$/u;
@@ -966,9 +1105,36 @@ function errorCode(error: unknown): RemoteErrorCode {
   return "unavailable";
 }
 
-function errorText(locale: Locale, code: RemoteErrorCode | null): string | null {
+/** "changed" and "invalid" mean different things in the queue, in the pairing form and in a list. */
+function errorText(locale: Locale, code: RemoteErrorCode | null, scope: "list" | "queue" | "pairing" = "list"): string | null {
   if (!code || code === "cancelled" || code === "artwork_missing") return null;
+  if (code === "changed" && scope === "list") return copy[locale].errorListChanged;
+  if (code === "invalid" && scope !== "pairing") return copy[locale].actionUnavailable;
   return copy[locale][ERROR_KEYS[code] || "errorUnavailable"];
+}
+
+/** Discards every list read before Sonante restarted; their items are no longer known to it. */
+const RefreshListsContext = createContext<() => void>(() => undefined);
+
+function ListError({ locale, code, message, disabled, reloaded = false, onRetry }: {
+  locale: Locale; code: RemoteErrorCode; message: string | null; disabled?: boolean; reloaded?: boolean; onRetry: () => void;
+}) {
+  const t = copy[locale];
+  const refreshLists = useContext(RefreshListsContext);
+  // Repeating a request for an item that Sonante no longer knows would fail for ever.
+  const stale = code === "changed" && !reloaded;
+  return <p className="collection-message error-message" role="alert">{message || t.actionUnavailable}
+    <button className="secondary-button" type="button" disabled={disabled} onClick={stale ? refreshLists : onRetry}>
+      {stale ? t.refreshList : t.retry}</button></p>;
+}
+
+/** The message of an action that failed. It can always be closed. */
+function ActionError({ locale, message, onClose, children }: { locale: Locale; message: string; onClose: () => void; children?: ReactNode }) {
+  const t = copy[locale];
+  return <div className="error-message action-error" role="alert">
+    <p>{message}{children}</p>
+    <button className="icon-button" type="button" onClick={onClose} aria-label={t.closeDialog} title={t.closeDialog}><X size={18} aria-hidden="true" /></button>
+  </div>;
 }
 
 function QueueArtwork({
@@ -1257,7 +1423,9 @@ function NowPlaying({
   onOpenQueue,
   onOpenCurrentNavigation,
   optionsSupported,
+  onDevice,
 }: {
+  onDevice: DeviceAction;
   snapshot: RemoteSnapshot | null;
   connected: boolean;
   busy: boolean;
@@ -1337,12 +1505,11 @@ function NowPlaying({
       <div className="track-info">
         <div className="track-title-row"><h2>{snapshot?.title || t.emptyTitle}</h2>
         </div>
-        {artist ? <p className="artist-name">{snapshot?.media && ["Local", "Plex", "Subsonic"].includes(snapshot.source)
+        {artist ? <p className="artist-name">{snapshot?.media && ["Local", "Plex", "Subsonic", "Jellyfin"].includes(snapshot.source)
           ? <button type="button" className="artist-inline" onClick={() => onOpenCurrentNavigation(snapshot.media, "artist")}>{artist}</button> : artist}</p> : null}
-        {snapshot?.album ? <p className="album-name">{snapshot.media && ["Local", "Plex", "Subsonic"].includes(snapshot.source)
+        {snapshot?.album ? <p className="album-name">{snapshot.media && ["Local", "Plex", "Subsonic", "Jellyfin"].includes(snapshot.source)
           ? <button type="button" className="artist-inline" onClick={() => onOpenCurrentNavigation(snapshot.media, "album")}>{snapshot.album}</button> : snapshot.album}
           {snapshot.audio_format ? ` · ${formatAudioFormat(snapshot.audio_format, locale) || snapshot.audio_format}` : ""}</p> : null}
-        {snapshot?.playback_error?.code === "dsd_conversion_requires_authorization" ? <p className="remote-dsd-consent-notice" role="status">{t.dsdConversionRejected}</p> : null}
       </div>
 
       <div className="transport">
@@ -1369,7 +1536,7 @@ function NowPlaying({
           <button
             className="play-button"
             type="button"
-            disabled={playing ? !enabled : !playCommandEnabled(snapshot, connected, busy)}
+            disabled={!enabled}
             onClick={() => {
               const command = makePlaybackCommand(playing ? "pause" : "play", snapshot);
               if (command) onControl(command);
@@ -1419,6 +1586,7 @@ function NowPlaying({
           <button className="icon-button" type="button" onClick={onOpenQueue} aria-label={t.queue} title={t.queue}>
             <ListMusic size={22} aria-hidden="true" />
           </button>
+          <SleepTimerButton snapshot={snapshot} connected={connected} locale={locale} onDevice={onDevice} />
           {document.fullscreenEnabled ? <button className="icon-button" type="button" onClick={toggleFullscreen}
             aria-label={fullscreen ? t.exitFullscreen : t.fullscreen} title={fullscreen ? t.exitFullscreen : t.fullscreen}>
             <Maximize2 size={20} aria-hidden="true" />
@@ -1438,7 +1606,9 @@ function QueuePanel({
   playback,
   onLoadMore,
   onSelect,
+  onRetry,
   onEdit,
+  onClear,
 }: {
   state: QueueViewState;
   urls: Record<string, string>;
@@ -1448,10 +1618,14 @@ function QueuePanel({
   playback: Pick<RemoteSnapshot, "state" | "index"> | null;
   onLoadMore: () => void;
   onSelect: (track: QueueTrack, revision: string) => void;
+  onRetry: () => void;
   onEdit?: (command: RemoteCommand) => void;
+  onClear?: (revision: string) => void;
 }) {
   const t = copy[locale];
   const page = state.page;
+  // The queue the person saw when asked: another one is not cleared.
+  const [clearing, setClearing] = useState<string | null>(null);
   const currentIndex = playback?.index ?? null;
   const phase = state.loading ? (page ? "ready" : "loading") : page ? "ready" : "idle";
   const presentation = queuePresentation(phase, state.error, page?.total || 0);
@@ -1466,7 +1640,15 @@ function QueuePanel({
 
   return (
     <section className="queue-view" aria-label={t.queueTitle}>
-      {page && count > 0 ? <p className="queue-count muted" aria-live="polite">{countText}</p> : null}
+      {page && count > 0 ? <div className="queue-heading"><p className="queue-count muted" aria-live="polite">{countText}</p>
+        {onClear ? <button type="button" className="text-action" disabled={!canEdit} onClick={() => setClearing(page.revision)}>{t.clearQueue}</button> : null}
+      </div> : null}
+      {clearing && onClear ? <RemoteDialog title={t.clearQueue} onClose={() => setClearing(null)}>
+        <p className="settings-dialog-copy">{t.clearQueueConfirm}</p>
+        {clearing !== page?.revision ? <p className="error-message" role="alert">{t.clearQueueChanged}</p>
+          : <button className="secondary-button" type="button" disabled={!canEdit} onClick={() => { setClearing(null); onClear(clearing); }}>{t.clearQueue}</button>}
+        <button className="secondary-button settings-dialog-close" type="button" onClick={() => setClearing(null)}>{clearing !== page?.revision ? t.closeDialog : t.clearQueueKeep}</button>
+      </RemoteDialog> : null}
 
       {presentation === "loading" ? (
         <p className="queue-message" role="status">{t.loading}</p>
@@ -1475,7 +1657,8 @@ function QueuePanel({
         <p className="queue-message">{t.emptyQueue}</p>
       ) : null}
       {presentation === "error" ? (
-        <p className="queue-message error-message" role="alert">{t.queueUnavailable}</p>
+        <p className="queue-message error-message" role="alert">{t.queueUnavailable}
+          <button className="secondary-button" type="button" disabled={state.loading} onClick={onRetry}>{t.retry}</button></p>
       ) : null}
 
       {page ? (
@@ -1547,7 +1730,7 @@ function QueuePanel({
 
 const libraryArtworkPools = new WeakMap<RemoteApiClient, LibraryArtworkPool>();
 function remoteArtworkSource(sourceId: string | null | undefined): string {
-  return sourceId?.startsWith("sqlite-") ? "local" : sourceId?.startsWith("plex-") ? "plex" : sourceId === "navidrome" ? "subsonic" : "unknown";
+  return sourceId?.startsWith("sqlite-") ? "local" : sourceId?.startsWith("plex-") ? "plex" : sourceId === "navidrome" ? "subsonic" : sourceId === "jellyfin" ? "jellyfin" : "unknown";
 }
 function remoteArtworkViewDiagnostic(source: string, stage: string): void {
   try {
@@ -1636,7 +1819,9 @@ function AlbumArtwork({
 
 type CatalogSection = "albums" | "artists" | "genres" | "folders" | "years";
 type CatalogItem = { album: LibraryAlbum } | { folder: LibraryFolder } | { label: string; id?: string; count?: number };
-type CollectionNavigationMemory = { section: CatalogSection; filter: { kind: "artist" | "genre" | "year"; value: string; label: string } | null; folderTrail: LibraryFolder[]; sort: string };
+type CollectionNavigationMemory = { section: CatalogSection; filter: { kind: "artist" | "genre" | "year"; value: string; label: string } | null; folderTrail: LibraryFolder[] };
+const ALBUM_SORTS_KEY = "sonante.remote.album-sorts.v1";
+type LoadedCatalog = { key: string; items: CatalogItem[]; offset: number; total: number };
 type ArtistSelection = LibraryArtistReference & { sourceId: string | null; sourceName?: string; albumCount?: number };
 
 function requestArtistNavigation(artist: LibraryArtistReference, sourceId: string | null, sourceName?: string, albumCount?: number): void {
@@ -1664,6 +1849,7 @@ function CollectionPanel({
   playlistEdit,
   scrollParent,
   navigationMemory,
+  onRestoreScroll,
 }: {
   client: RemoteApiClient;
   capabilities: RemoteCapabilities | null;
@@ -1683,6 +1869,7 @@ function CollectionPanel({
   playlistEdit: boolean;
   scrollParent: HTMLElement | null;
   navigationMemory: MutableRefObject<CollectionNavigationMemory>;
+  onRestoreScroll: (top: number) => void;
 }) {
   const t = copy[locale];
   const sacdPreparation = useContext(SacdPreparationContext);
@@ -1695,30 +1882,44 @@ function CollectionPanel({
   const localLibraries = sources.filter((item) => item.id.startsWith("sqlite-"));
   const plexLibraries = sourceChoices.filter((item) => item.id?.startsWith("plex-") === true);
   const visibleSourceChoices = primarySourceChoices(sourceChoices);
-  const activeSource = useMemo(() => {
+  const chosenSource = useMemo(() => {
     const exact = sources.find((item) => item.id === source);
     return exact?.id.startsWith("sqlite-")
       ? { ...exact, capabilities: exact.capabilities ?? ["albums", "artists", "genres", "search"] }
       : sourceChoices.find((item) => item.id === source) ?? sourceChoices[0];
   }, [source, sourceChoices, sources]);
+  // The menu is read again on every reconnection; only a real change may restart the open list.
+  const activeSource = useMemo(() => chosenSource,
+    [chosenSource && JSON.stringify([chosenSource.id, chosenSource.name, chosenSource.capabilities])]);
+  const memory = useContext(ListMemoryContext);
   const [section, setSection] = useState<CatalogSection>(() => navigationMemory.current.section);
-  const [sort, setSort] = useState<string>(() => navigationMemory.current.sort);
+  const [sorts, setSorts] = useState<AlbumSorts>(() => parseAlbumSorts(storageGet(ALBUM_SORTS_KEY)));
+  const sort = albumSortFor(sorts, activeSource?.id);
+  const chooseSort = (mode: string) => {
+    const next = withAlbumSort(sorts, activeSource?.id, mode);
+    storageSet(ALBUM_SORTS_KEY, JSON.stringify(next));
+    goForward(() => setSorts(next));
+  };
   const [folderTrail, setFolderTrail] = useState<LibraryFolder[]>(() => navigationMemory.current.folderTrail);
   const folderCount = useRef(0);
   const [filter, setFilter] = useState<CollectionNavigationMemory["filter"]>(() => navigationMemory.current.filter);
-  const [catalog, setCatalog] = useState<{ items: CatalogItem[]; offset: number; total: number } | null>(null);
+  const [catalog, setCatalog] = useState<LoadedCatalog | null>(null);
   const [groups, setGroups] = useState<SearchGroups | null>(null);
   const [detail, setDetail] = useState<{ album: LibraryAlbum; tracks: LibraryTrack[] } | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<RemoteErrorCode | null>(null);
+  // The open album has its own state, so nothing of it is left on the list when the user goes back.
+  const [detailAttempt, setDetailAttempt] = useState(0);
+  const [detailError, setDetailError] = useState<RemoteErrorCode | null>(null);
   const [favoriteBusy, setFavoriteBusy] = useState<string | null>(null);
   const favoriteRequest = useRef<AbortController | null>(null);
   useEffect(() => () => favoriteRequest.current?.abort(), []);
-  useEffect(() => { navigationMemory.current = { section, filter, folderTrail, sort }; }, [filter, folderTrail, navigationMemory, section, sort]);
+  useEffect(() => { navigationMemory.current = { section, filter, folderTrail }; }, [filter, folderTrail, navigationMemory, section]);
   useEffect(() => {
     const onBackLayer = (event: Event) => {
       const back = event as CustomEvent<{ handled: boolean }>;
+      returning.current = true;
       if (filter) {
         setSection(filter.kind === "artist" ? "artists" : filter.kind === "year" ? "years" : "genres");
         setFilter(null);
@@ -1734,9 +1935,14 @@ function CollectionPanel({
     window.addEventListener("sonante-remote-back-layer", onBackLayer);
     return () => window.removeEventListener("sonante-remote-back-layer", onBackLayer);
   }, [filter, folderTrail.length, section]);
+  // Set when a level inside the collection is left: "back" reuses what was loaded, "forward" loads again.
+  const returning = useRef(false);
+  const fresh = useRef(false);
   const requestRef = useRef<AbortController | null>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const [playlistSelection, setPlaylistSelection] = useState<TrackSelection | null>(null);
+  const collectionEdit = useContext(CollectionEditContext);
+  const [collectionAlbum, setCollectionAlbum] = useState<string | null>(null);
   const nextPage = useRef<HTMLDivElement>(null);
 
   const reportError = useCallback((reason: unknown) => {
@@ -1754,7 +1960,7 @@ function CollectionPanel({
       if (!controller.signal.aborted) reportError(reason);
     });
     return () => controller.abort();
-  }, [capabilities, client, reportError]);
+  }, [attempt, capabilities, client, reportError]);
 
   useEffect(() => {
     if (searchView && !selected) searchInput.current?.focus();
@@ -1766,6 +1972,18 @@ function CollectionPanel({
       : activeSource?.capabilities.includes(kind)),
   );
   const activeSection = availableSections.includes(section) && !filter ? section : "albums";
+  const catalogKey = "library:" + JSON.stringify([activeSource?.id ?? "local", activeSection, filter, folderTrail.map(({ id }) => id), sort]);
+  const goBackLevel = (change: () => void) => { returning.current = true; change(); };
+  const goForward = (change: () => void) => {
+    memory.setScroll(catalogKey, scrollParent?.scrollTop ?? 0);
+    fresh.current = true;
+    change();
+    onRestoreScroll(0);
+  };
+  const reload = () => {
+    memory.forget(catalogKey);
+    setAttempt((value) => value + 1);
+  };
 
   const loadCatalog = useCallback(async (controller: AbortController, offset: number) => {
     if (!activeSource) return;
@@ -1802,7 +2020,7 @@ function CollectionPanel({
           return { ...page, items: page.items.map((label) => ({ label })) };
         }
         const filters: { artist?: string; genre?: string; year?: string; sort?: string } = {
-          ...(filter ? { [filter.kind]: filter.value } : {}), ...(activeSource.capabilities.includes("sort") ? { sort: validAlbumSort(activeSource.id, sort) ?? sort } : {}),
+          ...(filter ? { [filter.kind]: filter.value } : {}), ...(sort && activeSource.capabilities.includes("sort") ? { sort } : {}),
         };
         const page = await client.getLibraryAlbums(id, offset, signal, filters);
         return { ...page, items: page.items.map((album) => ({ album })) };
@@ -1810,6 +2028,7 @@ function CollectionPanel({
       const page = await readPage(controller.signal);
       if (controller.signal.aborted) return;
       setCatalog((previous) => ({
+        key: catalogKey,
         items: offset && previous ? [...previous.items, ...page.items] : page.items,
         offset: activeSection === "folders" ? page.offset : offset + page.items.length,
         total: page.items.length ? page.total : offset,
@@ -1820,17 +2039,23 @@ function CollectionPanel({
       if (requestRef.current === controller) requestRef.current = null;
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [activeSection, activeSource, client, filter, folderTrail, reportError, sort]);
+  }, [activeSection, activeSource, catalogKey, client, filter, folderTrail, reportError, sort]);
+
+  useEffect(() => { if (catalog) memory.set(catalog.key, catalog); }, [catalog, memory]);
 
   useEffect(() => {
     requestRef.current?.abort();
     requestRef.current = null;
     if (searchView) return;
-    setCatalog(null);
+    const remembered = fresh.current ? undefined : memory.get<LoadedCatalog>(catalogKey);
+    if (returning.current) onRestoreScroll(memory.scroll(catalogKey));
+    fresh.current = false;
+    returning.current = false;
+    setCatalog(remembered ?? null);
     setError(null);
-    if (!activeSource) {
+    if (!activeSource || remembered) {
       setLoading(false);
-      return;
+      return () => { requestRef.current?.abort(); requestRef.current = null; };
     }
     const controller = new AbortController();
     requestRef.current = controller;
@@ -1839,7 +2064,7 @@ function CollectionPanel({
       requestRef.current?.abort();
       requestRef.current = null;
     };
-  }, [activeSource, activeSection, attempt, loadCatalog, searchView, folderTrail]);
+  }, [activeSource, activeSection, attempt, catalogKey, loadCatalog, memory, onRestoreScroll, searchView, folderTrail]);
 
   const loadMore = useCallback(() => {
     if (requestRef.current || !catalog || catalog.offset >= catalog.total || error || searchView || selected) return;
@@ -1869,8 +2094,10 @@ function CollectionPanel({
   useEffect(() => {
     if (!searchView) return;
     const term = query.trim();
-    setGroups(null);
+    const remembered = memory.get<SearchGroups>(`search:${term}`);
+    setGroups(remembered ?? null);
     setError(null);
+    if (remembered) { setLoading(false); return; }
     setLoading(term.length >= 2 && sourceChoices.length > 0);
     if (term.length < 2 || !sourceChoices.length) return;
     const controller = new AbortController();
@@ -1880,7 +2107,9 @@ function CollectionPanel({
         (id, signal) => client.searchLibrary(term, id, signal),
         controller.signal,
       ).then((value) => {
-        if (!controller.signal.aborted) setGroups(value);
+        if (controller.signal.aborted) return;
+        setGroups(value);
+        if (!value.failed.length) memory.set(`search:${term}`, value);
       }).catch((reason: unknown) => {
         if (!controller.signal.aborted) reportError(reason);
       }).finally(() => {
@@ -1891,34 +2120,34 @@ function CollectionPanel({
       globalThis.clearTimeout(timer);
       controller.abort();
     };
-  }, [attempt, client, query, reportError, searchView, sourceChoices]);
+  }, [attempt, client, memory, query, reportError, searchView, sourceChoices]);
 
   useEffect(() => {
+    setDetail(null);
+    setDetailError(null);
     if (!selected) {
-      setDetail(null);
       setPlaylistSelection(null);
       return;
     }
     const controller = new AbortController();
-    setDetail(null);
-    setLoading(true);
-    setError(null);
     void client.getLibraryAlbum(selected, controller.signal).then((value) => {
       if (!controller.signal.aborted) setDetail(value);
     }).catch((reason: unknown) => {
-      if (!controller.signal.aborted) reportError(reason);
-    }).finally(() => {
-      if (!controller.signal.aborted) setLoading(false);
+      if (controller.signal.aborted) return;
+      const code = errorCode(reason);
+      if (code === "unauthorized") onUnauthorized();
+      else setDetailError(code);
     });
     return () => controller.abort();
-  }, [attempt, client, reportError, selected]);
+  }, [client, detailAttempt, onUnauthorized, selected]);
 
   const changeFavorite = async (albumId: string, value: boolean) => {
     if (favoriteRequest.current) return;
     const controller = new AbortController();
     favoriteRequest.current = controller;
+    const showError = selected ? setDetailError : setError;
     setFavoriteBusy(albumId);
-    setError(null);
+    showError(null);
     const update = (album: LibraryAlbum) => album.id === albumId ? { ...album, favorite: value } : album;
     try {
       await client.toggleFavorite(albumId, value, controller.signal);
@@ -1931,7 +2160,10 @@ function CollectionPanel({
         (entry) => ({ ...entry, data: { ...entry.data, albums: entry.data.albums.map(update) } }),
       ) } : current);
     } catch (reason) {
-      if (!controller.signal.aborted) reportError(reason);
+      if (controller.signal.aborted) return;
+      const code = errorCode(reason);
+      if (code === "unauthorized") onUnauthorized();
+      else if (code !== "cancelled") showError(code);
     } finally {
       if (favoriteRequest.current === controller) favoriteRequest.current = null;
       if (!controller.signal.aborted) setFavoriteBusy(null);
@@ -1939,11 +2171,12 @@ function CollectionPanel({
   };
 
   const showAlbums = (kind: "artist" | "genre" | "year", value: string, sourceId?: string | null, label = value) => {
-    if (sourceId !== undefined) onSourceChange(sourceId);
-    setFilter({ kind, value, label });
-    setSection("albums");
-    if (searchView) onBrowse();
-    scrollParent?.scrollTo(0, 0);
+    goForward(() => {
+      if (sourceId !== undefined) onSourceChange(sourceId);
+      setFilter({ kind, value, label });
+      setSection("albums");
+      if (searchView) onBrowse();
+    });
   };
 
   const renderAlbum = (album: LibraryAlbum, sourceName?: string) => (
@@ -1953,15 +2186,27 @@ function CollectionPanel({
       enabled={enabled} favoriteBusy={favoriteBusy !== null} locale={locale} onUnauthorized={onUnauthorized}
       onAddToQueue={onAddToQueue} playlistEdit={playlistEdit} />
   );
+  // After a failed later page, keep what is on screen and ask only for the missing page.
+  const retryCatalog = () => {
+    if (!searchView && catalog?.items.length) {
+      setError(null);
+      if (catalog.offset >= catalog.total || requestRef.current) return;
+      const controller = new AbortController();
+      requestRef.current = controller;
+      void loadCatalog(controller, catalog.offset);
+    } else reload();
+  };
   const status = error
-    ? <p className="collection-message error-message" role="alert">
-      {selected ? t.albumUnavailable : errorText(locale, error) || t.libraryUnavailable}
-      <button className="secondary-button" type="button" onClick={() => setAttempt((value) => value + 1)}>{t.retry}</button>
-    </p>
+    ? <ListError locale={locale} code={error} message={errorText(locale, error) || t.libraryUnavailable} onRetry={retryCatalog} />
     : loading ? <p className="collection-message" role="status">{t.loading}</p> : null;
 
   if (selected) {
-    if (!detail || detail.album.id !== selected) return <section className="collection-view">{status}</section>;
+    const albumOpen = detail?.album.id === selected;
+    const detailStatus = detailError
+      ? <ListError locale={locale} code={detailError} message={albumOpen ? errorText(locale, detailError) : t.albumUnavailable}
+        onRetry={() => albumOpen ? setDetailError(null) : setDetailAttempt((value) => value + 1)} />
+      : albumOpen ? null : <p className="collection-message" role="status">{t.loading}</p>;
+    if (!detail || !albumOpen) return <section className="collection-view">{detailStatus}</section>;
     const album = detail.album;
     const primaryArtist = album.artistRefs?.[0];
     const albumActions = (selection: TrackSelection) => [
@@ -1972,6 +2217,9 @@ function CollectionPanel({
       ...(album.playable && album.playlistable !== false && playlistEdit ? [
         { label: t.addToPlaylist, run: () => setPlaylistSelection(selection) },
       ] : []),
+      ...(collectionEdit && album.playlistable !== false && selection.index === undefined ? [
+        { label: t.addToCollection, run: () => setCollectionAlbum(album.id) },
+      ] : []),
     ];
     return <section className="album-detail" aria-label={album.title}>
       <div className="album-hero">
@@ -1979,7 +2227,7 @@ function CollectionPanel({
         <div className="album-hero-copy">
           <h2>{album.title}</h2>
           <p>{primaryArtist ? <button type="button" className="artist-inline"
-            onClick={() => requestArtistNavigation(primaryArtist, album.sourceId, album.sourceName || undefined)}>{primaryArtist.name}</button> : album.artist}
+            onClick={() => requestArtistNavigation(primaryArtist, album.sourceId, album.sourceName || undefined)}>{primaryArtist.credit ?? primaryArtist.name}</button> : album.artist}
             {album.year ? ` · ${album.year}` : ""}</p>
           <small>{[album.sourceName, `${detail.tracks.length} ${t.tracks}`, ...album.genres.slice(0, 3)].filter(Boolean).join(" · ")}</small>
           <div className="album-detail-actions">
@@ -2014,10 +2262,12 @@ function CollectionPanel({
           </li>
         ))}
       </ol>
-      {status}
+      {detailStatus}
       {playlistSelection ? <PlaylistPicker client={client} locale={locale}
         selection={{ album: album.id, ...playlistSelection }} onClose={() => setPlaylistSelection(null)}
         onUnauthorized={onUnauthorized} /> : null}
+      {collectionAlbum === album.id ? <CollectionPicker client={client} locale={locale} album={album.id}
+        onClose={() => setCollectionAlbum(null)} onUnauthorized={onUnauthorized} /> : null}
     </section>;
   }
 
@@ -2071,7 +2321,7 @@ function CollectionPanel({
         const selected = isPlex ? activeSource?.id?.startsWith("plex-") === true
           : item.id === activeSource?.id || (item.id === null && activeSource?.id?.startsWith("sqlite-") === true);
         return <button type="button" key={item.id ?? "local"} aria-pressed={selected}
-          onClick={() => { onSourceChange(isPlex ? (selected ? activeSource?.id ?? plexLibraries[0]?.id ?? null : plexLibraries[0]?.id ?? null) : item.id); setSection("albums"); setFilter(null); setFolderTrail([]); folderCount.current = 0; }}>{item.name}</button>;
+          onClick={() => goForward(() => { onSourceChange(isPlex ? (selected ? activeSource?.id ?? plexLibraries[0]?.id ?? null : plexLibraries[0]?.id ?? null) : item.id); setSection("albums"); setFilter(null); setFolderTrail([]); folderCount.current = 0; })}>{item.name}</button>;
       })}
     </div> : null}
     {(activeSource?.id === null || activeSource?.id?.startsWith("sqlite-") === true) && localLibraries.length ? <LibrarySelector
@@ -2081,13 +2331,13 @@ function CollectionPanel({
       label={t.selectSource}
       includeAll
       allLabel={t.allLibraries}
-      onChange={(value) => {
+      onChange={(value) => goForward(() => {
         onSourceChange(value);
         setSection("albums");
         setFilter(null);
         setFolderTrail([]);
         folderCount.current = 0;
-      }}
+      })}
     /> : null}
     {activeSource?.id?.startsWith("plex-") && plexLibraries.length > 1 ? <LibrarySelector
       className="library-select"
@@ -2095,26 +2345,26 @@ function CollectionPanel({
       value={activeSource.id}
       label={t.selectSource}
       formatName={(item) => item.name.replace(/^Plex\s*[·:]\s*/u, "")}
-      onChange={(value) => { if (value) { onSourceChange(value); setSection("albums"); setFilter(null); } }}
+      onChange={(value) => { if (value) goForward(() => { onSourceChange(value); setSection("albums"); setFilter(null); }); }}
     /> : null}
-    {activeSection === "albums" && !searchView && !(activeSource?.id === "navidrome" && filter) && activeSource?.capabilities.includes("sort") ? <label className="catalog-sort">
-      <span>{t.sortBy}</span><select value={validAlbumSort(activeSource.id, sort)} onChange={(event) => setSort(event.currentTarget.value)}>
+    {activeSection === "albums" && !searchView && albumSortApplies(activeSource?.id, filter?.kind) && activeSource?.capabilities.includes("sort") ? <label className="catalog-sort">
+      <span>{t.sortBy}</span><select value={sort} onChange={(event) => chooseSort(event.currentTarget.value)}>
         {albumSortModesFor(activeSource.id).map((mode) => <option key={mode} value={mode}>{t[albumSortLabelKey[mode]]}</option>)}
       </select>
     </label> : null}
     {availableSections.length > 1 && activeSource ? <div className="collection-mode-switch catalog-tabs" role="group" aria-label={t.collection}>
         {availableSections.map((kind) => <button type="button" key={kind} aria-pressed={kind === activeSection}
-        onClick={() => { setSection(kind); setFilter(null); }}>{kind === "genres" ? t.genres : kind === "folders" ? t.folders : t[kind]}</button>)}
+        onClick={() => goForward(() => { setSection(kind); setFilter(null); })}>{kind === "genres" ? t.genres : kind === "folders" ? t.folders : t[kind]}</button>)}
     </div> : null}
-    {activeSection === "folders" && folderTrail.length ? <button className="secondary-button filter-back" type="button" onClick={() => setFolderTrail((trail) => trail.slice(0, -1))}>
+    {activeSection === "folders" && folderTrail.length ? <button className="secondary-button filter-back" type="button" onClick={() => goBackLevel(() => setFolderTrail((trail) => trail.slice(0, -1)))}>
       <ChevronLeft size={17} aria-hidden="true" />{folderTrail.at(-1)?.name}
     </button> : null}
-    {filter ? <button className="secondary-button filter-back" type="button" onClick={() => {
+    {filter ? <button className="secondary-button filter-back" type="button" onClick={() => goBackLevel(() => {
       setFilter(null);
       setSection(filter.kind === "artist" ? "artists" : filter.kind === "year" ? "years" : "genres");
-    }}><ChevronLeft size={17} aria-hidden="true" />{filter.label}</button> : null}
+    })}><ChevronLeft size={17} aria-hidden="true" />{filter.label}</button> : null}
     {activeSection === "folders" && catalog?.items.some((item) => "folder" in item) ? <ul className="catalog-list folder-list">{catalog.items.filter((item): item is { folder: LibraryFolder } => "folder" in item).map(({ folder }) => <li key={folder.id}>
-      <button type="button" onClick={() => setFolderTrail((trail) => [...trail, folder])}><span>{folder.name}</span><ChevronRight size={18} aria-hidden="true" /></button>
+      <button type="button" onClick={() => goForward(() => setFolderTrail((trail) => [...trail, folder]))}><span>{folder.name}</span><ChevronRight size={18} aria-hidden="true" /></button>
     </li>)}</ul> : null}
     {(activeSection === "albums" || activeSection === "folders") && catalog?.items.some((item) => "album" in item) ? (
       scrollParent ? <VirtuosoGrid
@@ -2158,6 +2408,9 @@ function ArtistPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<RemoteErrorCode | null>(null);
   const [favoriteBusy, setFavoriteBusy] = useState<string | null>(null);
+  const memory = useContext(ListMemoryContext);
+  const memoryKey = `artist:${artist.sourceId ?? "local"}:${artist.id}`;
+  const shownKey = useRef<string | null>(null);
   const sentinel = useRef<HTMLDivElement>(null);
   const activeRequest = useRef<AbortController | null>(null);
   const genres = useMemo(() => Array.from(new Set(albums.flatMap((album) => album.genres))).slice(0, 3), [albums]);
@@ -2172,6 +2425,7 @@ function ArtistPage({
     try {
       const page = await client.getLibraryAlbums(artist.sourceId, offset, controller.signal, { artist: artist.id, sort: "title" });
       if (controller.signal.aborted) return;
+      shownKey.current = memoryKey;
       setAlbums((previous) => offset === 0 ? page.items : [...previous, ...page.items]);
       setTotal(page.total);
     } catch (reason) {
@@ -2184,14 +2438,22 @@ function ArtistPage({
       if (activeRequest.current === controller) activeRequest.current = null;
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [artist.id, artist.sourceId, client, onUnauthorized]);
+  }, [artist.id, artist.sourceId, client, memoryKey, onUnauthorized]);
 
   useEffect(() => {
-    setAlbums([]);
-    setTotal(artist.albumCount ?? 0);
-    void load(0);
+    if (albums.length && shownKey.current === memoryKey) memory.set(memoryKey, { albums, total });
+  }, [albums, memory, memoryKey, total]);
+
+  useEffect(() => {
+    const remembered = memory.get<{ albums: LibraryAlbum[]; total: number }>(memoryKey);
+    shownKey.current = remembered ? memoryKey : null;
+    setAlbums(remembered?.albums ?? []);
+    setTotal(remembered?.total ?? artist.albumCount ?? 0);
+    setError(null);
+    if (remembered) setLoading(false);
+    else void load(0);
     return () => { activeRequest.current?.abort(); activeRequest.current = null; };
-  }, [artist.id, artist.sourceId, load]);
+  }, [artist.id, artist.sourceId, load, memory, memoryKey]);
 
   const loadMore = useCallback(() => {
     if (mayAutoLoadMore(loading, error, albums.length, total) && !activeRequest.current) void load(albums.length);
@@ -2234,8 +2496,7 @@ function ArtistPage({
       onFavorite={typeof album.favorite === "boolean" ? toggleFavorite : undefined} enabled={enabled}
       favoriteBusy={favoriteBusy === album.id} locale={locale} onUnauthorized={onUnauthorized}
       onAddToQueue={onAddToQueue} playlistEdit={playlistEdit} />)}</div> : null}
-    {error ? <p className="collection-message error-message" role="alert">{errorText(locale, error) || t.libraryUnavailable}
-      <button className="secondary-button" type="button" onClick={() => void load(albums.length ? albums.length : 0)}>{t.retry}</button></p> : null}
+    {error ? <ListError locale={locale} code={error} message={errorText(locale, error) || t.libraryUnavailable} onRetry={() => void load(albums.length)} /> : null}
     {loading && !albums.length ? <p className="collection-message" role="status">{t.loading}</p> : null}
     {!loading && !error && !albums.length ? <p className="collection-message">{t.noAlbums}</p> : null}
     {albums.length < total ? <div ref={sentinel} className="catalog-sentinel" aria-hidden="true" /> : null}
@@ -2256,6 +2517,7 @@ function AlbumCard({
   onUnauthorized,
   onAddToQueue,
   playlistEdit,
+  moreActions = [],
 }: {
   client: RemoteApiClient;
   album: LibraryAlbum;
@@ -2270,9 +2532,13 @@ function AlbumCard({
   onUnauthorized: () => void;
   onAddToQueue?: (album: string, selection: TrackSelection, placement: "end" | "next") => void;
   playlistEdit: boolean;
+  /** Actions of the list the card is in. */
+  moreActions?: { label: string; disabled?: boolean; run: () => void }[];
 }) {
   const sacdPreparation = useContext(SacdPreparationContext);
   const [playlistOpen, setPlaylistOpen] = useState(false);
+  const collectionEdit = useContext(CollectionEditContext);
+  const [collectionOpen, setCollectionOpen] = useState(false);
   const primaryArtist = album.artistRefs?.[0];
   const preparing = album.preparation === "sacd" && sacdPreparation?.albumId === album.id
     && sacdPreparation.trackIndex === null
@@ -2289,6 +2555,8 @@ function AlbumCard({
     ...(album.playable && album.playlistable !== false && playlistEdit ? [
       { label: t.addToPlaylist, run: () => setPlaylistOpen(true) },
     ] : []),
+    ...(collectionEdit && album.playlistable !== false ? [{ label: t.addToCollection, run: () => setCollectionOpen(true) }] : []),
+    ...moreActions,
   ];
   return (
     <article className="library-card">
@@ -2309,13 +2577,20 @@ function AlbumCard({
       </div>
       <div className="library-card-title"><strong title={album.title}>{album.title}</strong>
         <small>{primaryArtist ? <button type="button" className="artist-inline"
-          onClick={() => requestArtistNavigation(primaryArtist, album.sourceId, sourceName || album.sourceName || undefined)}>{primaryArtist.name}</button> : album.artist}
+          onClick={() => requestArtistNavigation(primaryArtist, album.sourceId, sourceName || album.sourceName || undefined)}>{primaryArtist.credit ?? primaryArtist.name}</button> : album.artist}
           {[album.year, sourceName || album.sourceName].filter(Boolean).map((value) => <span key={String(value)}> · {value}</span>)}</small></div>
       {playlistOpen ? <PlaylistPicker client={client} locale={locale} selection={{ album: album.id }}
         onClose={() => setPlaylistOpen(false)} onUnauthorized={onUnauthorized} /> : null}
+      {collectionOpen ? <CollectionPicker client={client} locale={locale} album={album.id}
+        onClose={() => setCollectionOpen(false)} onUnauthorized={onUnauthorized} /> : null}
     </article>
   );
 }
+
+type HomeShelves = {
+  recent: LibraryAlbum[]; favorites: LibraryAlbum[]; suggested: LibraryAlbum[]; listening: RecentListening[];
+  rediscovery: Awaited<ReturnType<RemoteApiClient["getRediscovery"]>> | null;
+};
 
 function HomeDashboard({
   client,
@@ -2323,7 +2598,7 @@ function HomeDashboard({
   enabled,
   onOpenAlbum,
   onPlay,
-  onUnauthorized,
+  onListError, onUnauthorized,
   locale,
   onNavigate,
   searchTerm,
@@ -2342,7 +2617,7 @@ function HomeDashboard({
   enabled: boolean;
   onOpenAlbum: (id: string) => void;
   onPlay: (id: string, index?: number, preparation?: LibraryAlbum["preparation"]) => void;
-  onUnauthorized: () => void;
+  onListError: (code: RemoteErrorCode | null) => void; onUnauthorized: () => void;
   locale: Locale;
   onNavigate: (view: View) => void;
   searchTerm: string;
@@ -2375,16 +2650,21 @@ function HomeDashboard({
   const recentSource = capabilities?.sources.find((source) => source.capabilities?.includes("explore"))?.id;
   const favoritesAvailable = feature("favorites");
   const rediscoveryAvailable = hasSource("rediscovery");
-  const [recent, setRecent] = useState<LibraryAlbum[]>([]);
-  const [favorites, setFavorites] = useState<LibraryAlbum[]>([]);
-  const [suggested, setSuggested] = useState<LibraryAlbum[]>([]);
-  const [rediscovery, setRediscovery] = useState<Awaited<ReturnType<RemoteApiClient["getRediscovery"]>> | null>(null);
-  const [listening, setListening] = useState<RecentListening[]>([]);
+  const memory = useContext(ListMemoryContext);
+  const [kept] = useState(() => memory.get<HomeShelves>("home"));
+  const [recent, setRecent] = useState<LibraryAlbum[]>(kept?.recent ?? []);
+  const [favorites, setFavorites] = useState<LibraryAlbum[]>(kept?.favorites ?? []);
+  const [suggested, setSuggested] = useState<LibraryAlbum[]>(kept?.suggested ?? []);
+  const [rediscovery, setRediscovery] = useState<HomeShelves["rediscovery"]>(kept?.rediscovery ?? null);
+  const [listening, setListening] = useState<RecentListening[]>(kept?.listening ?? []);
+  useEffect(() => { memory.set("home", { recent, favorites, suggested, rediscovery, listening } satisfies HomeShelves); },
+    [favorites, listening, memory, recent, rediscovery, suggested]);
   const [favoriteBusy, setFavoriteBusy] = useState<string | null>(null);
   const [customizing, setCustomizing] = useState(false);
   const toggleHomeFavorite = async (id: string, favorite: boolean) => {
     if (favoriteBusy || !enabled) return;
     setFavoriteBusy(id);
+    onListError(null);
     try {
       await client.toggleFavorite(id, favorite);
       const album = [...recent, ...favorites, ...(rediscovery?.items ?? [])].find((item) => item.id === id);
@@ -2394,13 +2674,15 @@ function HomeDashboard({
         ? album ? [{ ...album, favorite: true }, ...items.filter((item) => item.id !== id)] : items
         : items.filter((item) => item.id !== id));
     } catch (reason) {
-      if (errorCode(reason) === "unauthorized") onUnauthorized();
+      const code = errorCode(reason);
+      if (code === "unauthorized") onUnauthorized();
+      else if (code !== "cancelled") onListError(code);
     } finally { setFavoriteBusy(null); }
   };
   useEffect(() => {
-    setRecent([]);
-    setFavorites([]);
-    setSuggested([]);
+    // What was on screen stays until the new answer arrives.
+    if (!recentSource) { setRecent([]); setSuggested([]); }
+    if (!favoritesAvailable) setFavorites([]);
     if (!recentSource && !favoritesAvailable) return;
     const controller = new AbortController();
     if (recentSource) void client.getLibraryExplore(controller.signal, recentSource).then(({ added, suggested: recommendations }) => {
@@ -2422,8 +2704,7 @@ function HomeDashboard({
     return () => controller.abort();
   }, [client, currentMedia, onUnauthorized]);
   useEffect(() => {
-    setRediscovery(null);
-    if (!rediscoveryAvailable) return;
+    if (!rediscoveryAvailable) { setRediscovery(null); return; }
     const controller = new AbortController();
     void client.getRediscovery(controller.signal).then((shelf) => {
       if (!controller.signal.aborted) setRediscovery(shelf);
@@ -2480,7 +2761,7 @@ function HomeDashboard({
           onUnauthorized={onUnauthorized} onAddToQueue={onAddToQueue} playlistEdit={playlistEdit} />)}</div>
       </section> : null}
       {favorites.length ? <section className="remote-subsection">
-        <div className="section-heading"><h2>{t.favorites}</h2><button type="button" className="text-action" onClick={() => onNavigate("favorites")}>{t.moreActions}</button></div>
+        <div className="section-heading"><h2>{t.favorites}</h2><button type="button" className="text-action" onClick={() => onNavigate("favorites")}>{t.viewAll}</button></div>
         <div className="recent-grid">{favorites.map((album) => <AlbumCard key={album.id}
           client={client} album={album} t={t} onOpen={albumCardOpenHandler(album.id, onOpenAlbum)} onPlay={onPlay}
           onFavorite={toggleHomeFavorite} favoriteBusy={favoriteBusy === album.id} enabled={enabled} locale={locale}
@@ -2532,26 +2813,38 @@ function FavoritesPanel({ client, locale, enabled, onPlay, onOpenAlbum, onUnauth
   onAddToQueue?: (album: string, selection: TrackSelection, placement: "end" | "next") => void; playlistEdit: boolean;
 }) {
   const t = copy[locale];
-  const [albums, setAlbums] = useState<LibraryAlbum[]>([]);
-  const [offset, setOffset] = useState(0);
-  const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const memory = useContext(ListMemoryContext);
+  // An album removed from the favorites on its own page is no longer part of this list.
+  const [remembered] = useState(() => {
+    const kept = memory.get<{ albums: LibraryAlbum[]; offset: number; total: number }>("favorites");
+    if (!kept) return null;
+    const albums = kept.albums.filter((album) => album.favorite !== false);
+    const removed = kept.albums.length - albums.length;
+    return { albums, offset: kept.offset - removed, total: kept.total - removed };
+  });
+  const [albums, setAlbums] = useState<LibraryAlbum[]>(remembered?.albums ?? []);
+  const [offset, setOffset] = useState(remembered?.offset ?? 0);
+  const [total, setTotal] = useState(remembered?.total ?? 0);
+  const [offline, setOffline] = useState<string[]>([]);
+  const [loading, setLoading] = useState(!remembered);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<RemoteErrorCode | null>(null);
   const [attempt, setAttempt] = useState(0);
   const moreController = useRef<AbortController | null>(null);
   useEffect(() => {
+    if (remembered && attempt === 0) return () => { moreController.current?.abort(); moreController.current = null; };
     const controller = new AbortController();
     moreController.current?.abort(); moreController.current = null;
     setLoading(true); setError(null);
     void client.getLibraryFavorites(0, controller.signal, "all").then((page) => {
       if (controller.signal.aborted) return;
-      setAlbums(page.items); setOffset(page.items.length); setTotal(page.total);
+      setAlbums(page.items); setOffset(page.items.length); setTotal(page.total); setOffline(page.unavailable ?? []);
     }).catch((reason: unknown) => {
       if (!controller.signal.aborted) { const code = errorCode(reason); setError(code); if (code === "unauthorized") onUnauthorized(); }
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => { controller.abort(); moreController.current?.abort(); moreController.current = null; };
-  }, [attempt, client, onUnauthorized]);
+  }, [attempt, client, onUnauthorized, remembered]);
+  useEffect(() => { if (albums.length) memory.set("favorites", { albums, offset, total }); }, [albums, memory, offset, total]);
   const remove = async (album: LibraryAlbum) => {
     if (busy || !enabled) return;
     setBusy(album.id); setError(null);
@@ -2572,10 +2865,10 @@ function FavoritesPanel({ client, locale, enabled, onPlay, onOpenAlbum, onUnauth
     finally { if (!controller.signal.aborted) setLoading(false); }
   };
   return <section className="remote-section">
-    {error && error !== "cancelled" ? <p className="collection-message error-message" role="alert">{errorText(locale, error) || t.actionUnavailable}
-      <button className="secondary-button" type="button" onClick={() => setAttempt((value) => value + 1)}>{t.retry}</button></p> : null}
+    {error && error !== "cancelled" ? <ListError locale={locale} code={error} message={errorText(locale, error)} onRetry={() => setAttempt((value) => value + 1)} /> : null}
+    {offline.length ? <p className="collection-message" role="status">{t.sourcesOffline} {offline.join(", ")}</p> : null}
     {loading && albums.length === 0 ? <p className="collection-message" role="status">{t.loading}</p> : null}
-    {!loading && !error && albums.length === 0 ? <p className="collection-message">{t.noFavoritesAll}</p> : null}
+    {!loading && !error && !offline.length && albums.length === 0 ? <p className="collection-message">{t.noFavoritesAll}</p> : null}
     <div className="library-grid">{albums.map((album) => <AlbumCard key={album.id} client={client}
       album={{ ...album, favorite: true }} t={t} sourceName={album.sourceName || t.localSource}
       onOpen={albumCardOpenHandler(album.id, onOpenAlbum)} onPlay={onPlay} onFavorite={() => void remove(album)}
@@ -2608,15 +2901,18 @@ function ExplorePanel({ client, capabilities, locale, enabled, source, onSourceC
   const active = choices.find(({ id }) => id === source)?.id ?? choices[0]?.id;
   const selectedFamily = active?.startsWith("sqlite-") ? "local"
     : active?.startsWith("plex-") ? "plex" : active;
+  const memory = useContext(ListMemoryContext);
   const [data, setData] = useState<{ suggested: LibraryAlbum[]; added: LibraryAlbum[] } | null>(null);
   const [error, setError] = useState<RemoteErrorCode | null>(null);
   const [loading, setLoading] = useState(true);
+  const [attempt, setAttempt] = useState(0);
   const [favoriteBusy, setFavoriteBusy] = useState<string | null>(null);
   useEffect(() => {
-    setData(null);
+    const remembered = active ? memory.get<{ suggested: LibraryAlbum[]; added: LibraryAlbum[] }>(`explore:${active}`) : undefined;
+    setData(remembered ?? null);
     setError(null);
-    setLoading(Boolean(active));
-    if (!active) return;
+    setLoading(Boolean(active) && !remembered);
+    if (!active || remembered) return;
     const controller = new AbortController();
     void client.getLibraryExplore(controller.signal, active).then((value) => {
       if (!controller.signal.aborted) setData(value);
@@ -2629,7 +2925,8 @@ function ExplorePanel({ client, capabilities, locale, enabled, source, onSourceC
       if (!controller.signal.aborted) setLoading(false);
     });
     return () => controller.abort();
-  }, [active, client, onUnauthorized]);
+  }, [active, attempt, client, memory, onUnauthorized]);
+  useEffect(() => { if (data && active) memory.set(`explore:${active}`, data); }, [data]);
   const groups = data ? [
     { key: "suggested", title: t.suggested, albums: data.suggested },
     { key: "added", title: t.recentlyAdded, albums: data.added },
@@ -2678,7 +2975,8 @@ function ExplorePanel({ client, capabilities, locale, enabled, source, onSourceC
       onChange={(value) => { if (value) onSourceChange(value); }}
     /> : null}
     {loading ? <p className="collection-message" role="status">{t.loading}</p> : null}
-    {error ? <p className="collection-message error-message" role="alert">{errorText(locale, error) || t.actionUnavailable}</p> : null}
+    {error ? <ListError locale={locale} code={error} message={errorText(locale, error)}
+      onRetry={() => data ? setError(null) : setAttempt((value) => value + 1)} /> : null}
     {!loading && !error && !groups.length ? <p className="collection-message">{active ? t.noAlbums : t.sourceUnavailable}</p> : null}
     {groups.map(({ key, title, albums }) => <section key={key} className="remote-subsection"><h2>{title}</h2>
       <div className="library-grid">{albums.map((album) => <AlbumCard key={album.id} client={client} album={album} t={t}
@@ -2776,6 +3074,70 @@ function PlaylistPicker({ client, locale, selection, onClose, onUnauthorized }: 
   </RemoteDialog>;
 }
 
+/** True while the computer accepts changes to the personal collections. */
+const CollectionEditContext = createContext(false);
+
+function CollectionPicker({ client, locale, album, onClose, onUnauthorized }: {
+  client: RemoteApiClient; locale: Locale; album: string; onClose: () => void; onUnauthorized: () => void;
+}) {
+  const t = copy[locale];
+  const memory = useContext(ListMemoryContext);
+  const [items, setItems] = useState<PersonalCollection[]>([]);
+  const [total, setTotal] = useState(0);
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState<RemoteErrorCode | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  const request = useRef<AbortController | null>(null);
+  const run = useCallback(async (operation: (signal: AbortSignal) => Promise<void>) => {
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setBusy(true);
+    setError(null);
+    try {
+      await operation(controller.signal);
+    } catch (reason) {
+      if (controller.signal.aborted) return;
+      const code = errorCode(reason);
+      if (code === "unauthorized") onUnauthorized();
+      else if (code !== "cancelled") setError(code);
+    } finally {
+      if (request.current === controller) request.current = null;
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }, [onUnauthorized]);
+  const load = useCallback((offset: number) => run(async (signal) => {
+    const page = await client.getPersonalCollections(offset, signal);
+    if (signal.aborted) return;
+    setItems((current) => offset ? [...current, ...page.items] : page.items);
+    setTotal(page.total);
+  }), [client, run]);
+  useEffect(() => {
+    void load(0);
+    return () => { request.current?.abort(); request.current = null; };
+  }, [load]);
+  const add = (collection: PersonalCollection) => run(async (signal) => {
+    const added = await client.editPersonalCollection({ action: "add", collection: collection.id, album }, signal);
+    memory.forget(`personalCollections:${collection.id}`);
+    if (!signal.aborted) setDone(`${added ? t.collectionAdded : t.collectionHasAlbum} ${collection.name}`);
+  });
+
+  return <RemoteDialog title={t.addToCollection} onClose={onClose}>
+    {error ? <p className="error-message" role="alert">{errorText(locale, error) || t.actionUnavailable}</p> : null}
+    {busy ? <p className="muted" role="status">{t.loading}</p> : null}
+    {done ? <p role="status">{done}</p> : <>
+      {!items.length && !busy && !error ? <p className="muted">{t.noPersonalCollections} {t.collectionCreateHint}</p> : null}
+      <ul className="catalog-list">{items.map((item) => <li key={item.id}><button type="button" disabled={busy}
+        onClick={() => void add(item)}><span>{item.name || t.personalCollections}</span></button></li>)}</ul>
+    </>}
+    <div className="section-actions">
+      {!done && (items.length < total || error && !items.length) ? <button className="secondary-button" type="button" disabled={busy}
+        onClick={() => void load(items.length)}>{error ? t.retry : t.loadMore}</button> : null}
+      <button className="secondary-button" type="button" disabled={busy} onClick={onClose}>{done ? t.done : t.cancel}</button>
+    </div>
+  </RemoteDialog>;
+}
+
 function PersonalCollectionsPanel({ client, locale, enabled, selected, onSelect, onOpenAlbum, onUnauthorized }: {
   client: RemoteApiClient;
   locale: Locale;
@@ -2786,11 +3148,17 @@ function PersonalCollectionsPanel({ client, locale, enabled, selected, onSelect,
   onUnauthorized: () => void;
 }) {
   const t = copy[locale];
+  const memory = useContext(ListMemoryContext);
   const [list, setList] = useState<LibraryPage<PersonalCollection> | null>(null);
   const [detail, setDetail] = useState<PersonalCollectionDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<RemoteErrorCode | null>(null);
   const pending = useRef<AbortController | null>(null);
+  const editable = useContext(CollectionEditContext);
+  const [removing, setRemoving] = useState<PersonalCollectionMember | null>(null);
+  const [mutation, setMutation] = useState(false);
+  const changing = useRef<AbortController | null>(null);
+  useEffect(() => () => { changing.current?.abort(); changing.current = null; }, [selected]);
 
   const load = useCallback(async (id: string | null, offset = 0, revision?: string) => {
     pending.current?.abort();
@@ -2806,6 +3174,7 @@ function PersonalCollectionsPanel({ client, locale, enabled, selected, onSelect,
         }
         if (!controller.signal.aborted) setDetail(previous =>
           page.offset && previous?.revision === page.revision ? { ...page, items: [...previous.items, ...page.items] } : page);
+        return page;
       } else {
         const page = await client.getPersonalCollections(offset, controller.signal);
         if (!controller.signal.aborted) setList(previous =>
@@ -2826,12 +3195,55 @@ function PersonalCollectionsPanel({ client, locale, enabled, selected, onSelect,
   }, [client, onUnauthorized]);
 
   useEffect(() => {
-    setDetail(null);
-    void load(selected);
+    const open = selected ? memory.get<PersonalCollectionDetail>(`personalCollections:${selected}`) : undefined;
+    const known = selected ? undefined : memory.get<LibraryPage<PersonalCollection>>("personalCollections");
+    setDetail(open ?? null);
+    if (known) setList(known);
+    if (open || known) { setError(null); setLoading(false); }
+    else void load(selected);
     return () => { pending.current?.abort(); pending.current = null; };
-  }, [load, selected]);
+  }, [load, memory, selected]);
+  useEffect(() => { if (detail) memory.set(`personalCollections:${detail.id}`, detail); }, [detail, memory]);
+  useEffect(() => { if (list) memory.set("personalCollections", list); }, [list, memory]);
 
   const active = detail?.id === selected ? detail : null;
+  // Sent once: after any answer the list is read again, never the command.
+  const mutate = async (command: CollectionEdit) => {
+    if (!enabled || !editable || changing.current) return;
+    const controller = new AbortController();
+    changing.current = controller;
+    setMutation(true);
+    let failed: RemoteErrorCode | null = null;
+    try {
+      await client.editPersonalCollection(command, controller.signal);
+    } catch (reason) {
+      failed = errorCode(reason);
+    }
+    if (controller.signal.aborted) return;
+    setRemoving(null);
+    if (failed === "unauthorized") onUnauthorized();
+    else {
+      // As many albums as were on the screen, so that the list stays where it was.
+      const shown = detail?.items.length ?? 0;
+      let page = await load(command.collection);
+      while (page && page.offset + page.items.length < Math.min(shown, page.total) && page.items.length && !controller.signal.aborted) {
+        page = await load(command.collection, page.offset + page.items.length, page.revision);
+      }
+      if (failed && !controller.signal.aborted) setError(failed);
+    }
+    if (changing.current === controller) changing.current = null;
+    if (!controller.signal.aborted) setMutation(false);
+  };
+  const memberActions = (member: PersonalCollectionMember, index: number) => {
+    if (!editable || !active) return [];
+    const selection = { collection: active.id, revision: active.revision, item: member.id };
+    const above = active.items[index - 1]?.id, below = active.items[index + 1]?.id;
+    return [
+      { label: t.moveUp, disabled: !above || mutation, run: () => { if (above) void mutate({ action: "move", ...selection, target: above }); } },
+      { label: t.moveDown, disabled: !below || mutation, run: () => { if (below) void mutate({ action: "move", ...selection, target: below }); } },
+      { label: t.collectionRemove, disabled: mutation, run: () => setRemoving(member) },
+    ];
+  };
   return <section className="remote-section" aria-label={t.personalCollections}>
     <div className="section-heading">
       <div><h2>{active?.name || t.personalCollections}</h2>
@@ -2841,14 +3253,16 @@ function PersonalCollectionsPanel({ client, locale, enabled, selected, onSelect,
     </div>
     {selected ? active && <>
       {!active.total ? <p className="collection-message">{t.emptyPersonalCollection}</p> : null}
-      <div className="library-grid">{active.items.map((member) => {
+      <div className="library-grid">{active.items.map((member, index) => {
         const album = member.album;
         if (album) return <AlbumCard key={member.id} client={client} album={album} t={t} locale={locale}
           sourceName={member.source} enabled={enabled} onOpen={() => onOpenAlbum(album.id)}
-          onUnauthorized={onUnauthorized} playlistEdit={false} />;
+          onUnauthorized={onUnauthorized} playlistEdit={false} moreActions={memberActions(member, index)} />;
         const status = member.status === "unresolved" ? t.collectionMemberUnresolved : t.collectionMemberUnavailable;
         return <article className="library-card" key={member.id}>
-          <div className="library-cover"><AlbumArtwork client={client} artwork="" alt="" className="card-art" /></div>
+          <div className="library-cover"><AlbumArtwork client={client} artwork="" alt="" className="card-art" />
+            {editable ? <div className="cover-more"><ActionMenu label={`${t.moreActions} · ${member.title || status}`} disabled={!enabled || mutation}
+              actions={memberActions(member, index)} /></div> : null}</div>
           <div className="library-card-title">
             <strong>{member.title || status}</strong>
             <small>{[member.title && status, member.source, member.artist].filter(Boolean).join(" · ")}</small>
@@ -2869,8 +3283,15 @@ function PersonalCollectionsPanel({ client, locale, enabled, selected, onSelect,
         onClick={() => void load(null, list.items.length)}>{t.loadMorePersonalCollections}</button> : null}
     </>}
     {loading ? <p className="collection-message" role="status">{t.loading}</p> : null}
-    {error ? <p className="collection-message error-message" role="alert">{errorText(locale, error) || t.actionUnavailable}
-      <button className="secondary-button" type="button" disabled={loading} onClick={() => void load(selected)}>{t.retry}</button></p> : null}
+    {removing && active ? <RemoteDialog title={t.collectionRemove} onClose={() => { if (!mutation) setRemoving(null); }}>
+      <p>{t.collectionRemoveQuestion} <strong>{removing.title}</strong></p>
+      <div className="section-actions">
+        <button className="secondary-button" type="button" disabled={mutation} onClick={() => setRemoving(null)}>{t.cancel}</button>
+        <button className="primary-button" type="button" disabled={mutation || !enabled}
+          onClick={() => void mutate({ action: "remove", collection: active.id, revision: active.revision, item: removing.id, confirmed: true })}>{mutation ? t.loading : t.collectionRemove}</button>
+      </div>
+    </RemoteDialog> : null}
+    {error ? <ListError locale={locale} code={error} message={errorText(locale, error)} disabled={loading} onRetry={() => void load(selected)} /> : null}
   </section>;
 }
 
@@ -2885,7 +3306,13 @@ function PlaylistsPanel({ client, locale, enabled, editable, selected, onSelect,
   onUnauthorized: () => void;
 }) {
   const t = copy[locale];
-  const [list, setList] = useState<LibraryPage<RemotePlaylist> | null>(null);
+  const memory = useContext(ListMemoryContext);
+  const [list, setList] = useState<LibraryPage<RemotePlaylist> | null>(() => memory.get("playlists") ?? null);
+  const shown = useRef(0);
+  useEffect(() => {
+    shown.current = list?.items.length ?? 0;
+    if (list) memory.set("playlists", list);
+  }, [list, memory]);
   const [detail, setDetail] = useState<RemotePlaylistDetail | null>(null);
   const [dialog, setDialog] = useState<"create" | "rename" | "delete" | null>(null);
   const [name, setName] = useState("");
@@ -2918,7 +3345,9 @@ function PlaylistsPanel({ client, locale, enabled, editable, selected, onSelect,
           setDetail((current) => current && offset ? { ...next, items: [...current.items, ...next.items] } : next);
         }
       } else {
-        const next = await client.getPlaylists(offset, controller.signal);
+        // Back from a playlist: refresh as many as were loaded, so the list keeps its length and position.
+        const next = offset ? await client.getPlaylists(offset, controller.signal)
+          : await readPages((start) => client.getPlaylists(start, controller.signal), shown.current);
         if (!controller.signal.aborted) setList((current) =>
           offset && current ? { ...next, items: [...current.items, ...next.items] } : next);
       }
@@ -2974,9 +3403,9 @@ function PlaylistsPanel({ client, locale, enabled, editable, selected, onSelect,
   const title = dialog === "create" ? t.createPlaylist : dialog === "rename" ? t.renamePlaylist : t.deletePlaylist;
   const itemKey = detail ? { playlist: detail.id, revision: detail.revision } : null;
   const metadata = list?.items.find(({ id }) => id === selected);
-  const playableAll = detail && detail.total > 0 && (metadata
-    ? metadata.playableCount === metadata.trackCount
-    : detail.items.length === detail.total && detail.items.every(({ playable }) => playable));
+  // Unavailable tracks are skipped; only a list without any other track cannot play.
+  const playableAny = detail && detail.total > 0 && (metadata ? metadata.playableCount > 0
+    : detail.items.length < detail.total || detail.items.some(({ playable }) => playable));
 
   return <section className="remote-section">
     {selected ? detail && itemKey ? <>
@@ -2987,7 +3416,7 @@ function PlaylistsPanel({ client, locale, enabled, editable, selected, onSelect,
           { label: t.deletePlaylist, run: () => setDialog("delete") },
         ]} /> : null}
       </div>
-      {detail.total ? <button className="primary-button playlist-play-all" type="button" disabled={!available || !playableAll}
+      {detail.total ? <button className="primary-button playlist-play-all" type="button" disabled={!available || !playableAny}
         onClick={() => onPlay(detail.id, detail.revision)}><Play size={17} fill="currentColor" aria-hidden="true" />{t.playPlaylist}</button>
         : <p className="collection-message">{t.noPlaylistTracks}</p>}
       {metadata && metadata.playableCount !== metadata.trackCount ? <p className="collection-message">{t.unavailableTracks}</p> : null}
@@ -2998,7 +3427,7 @@ function PlaylistsPanel({ client, locale, enabled, editable, selected, onSelect,
         return <li className="track-action-row" key={item.id}>
           <button type="button" disabled={!available || !item.playable} onClick={() => onPlay(detail.id, detail.revision, item.index)}>
             <span className="album-track-number">{item.index + 1}</span>
-            <span className="album-track-copy"><strong>{item.title}</strong><small>{[item.artist, item.album, item.source].filter(Boolean).join(" · ")}</small></span>
+            <span className="album-track-copy"><strong>{item.title}</strong><small>{[!item.playable && t.unavailableTrack, item.artist, item.album, item.source].filter(Boolean).join(" · ")}</small></span>
             <span className="album-track-duration">{item.duration ? formatTime(item.duration) : ""}</span>
           </button>
           {editable ? <ActionMenu label={`${t.moreActions} · ${item.title}`} disabled={!canManage} actions={[
@@ -3030,8 +3459,8 @@ function PlaylistsPanel({ client, locale, enabled, editable, selected, onSelect,
         onClick={() => void load(null, list.items.length)}>{t.loadMore}</button> : null}
     </>}
     {loading || mutation ? <p className="collection-message" role="status">{t.loading}</p> : null}
-    {error && !dialog ? <p className="collection-message error-message" role="alert">{errorText(locale, error) || t.actionUnavailable}
-      <button className="secondary-button" type="button" disabled={loading || mutation} onClick={() => void load(selected)}>{t.retry}</button></p> : null}
+    {error && !dialog ? <ListError locale={locale} code={error} message={errorText(locale, error)} disabled={loading || mutation}
+      reloaded={selected !== null && detail !== null} onRetry={() => void load(selected)} /> : null}
     {dialog ? <RemoteDialog title={title} onClose={() => { if (!mutation) setDialog(null); }}>
       <form onSubmit={(event) => {
         event.preventDefault();
@@ -3109,14 +3538,14 @@ function RadioPanel({ client, locale, enabled, busy, onPlay, onUnauthorized }: {
   return <section className="remote-section"><div className="section-actions"><button className="icon-button" type="button" onClick={() => setAttempt((value) => value + 1)} aria-label={t.refresh}><RefreshCw size={17}/></button></div>
     <div className="collection-mode-switch"><button type="button" aria-pressed={mode === "search"} onClick={() => setMode("search")}>{t.stationSearch}</button><button type="button" aria-pressed={mode === "favorites"} onClick={() => setMode("favorites")}>{t.radioFavorites}</button></div>
     {mode === "search" ? <form className="radio-search-form" onSubmit={(event) => void runSearch(event)}><label><span>{t.stationName}</span><input value={name} maxLength={120} onChange={(event) => setName(event.currentTarget.value)} /></label><label><span>{t.country}</span><select value={country} onChange={(event) => setCountry(event.currentTarget.value)}><option value="">{t.anyCountry}</option>{filters?.countries.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}</select></label><label><span>{t.genre}</span><select value={genre} onChange={(event) => setGenre(event.currentTarget.value)}><option value="">{t.anyGenre}</option>{filters?.genres.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}</select></label><button className="primary-button" type="submit" disabled={searching || loading}><Search size={16}/>{searching ? t.loading : t.searchStations}</button></form> : null}
-    {error ? <p className="collection-message error-message" role="alert">{errorText(locale,error) || t.actionUnavailable}</p> : null}{loading && !filters ? <p className="collection-message">{t.loading}</p> : null}
+    {error ? <ListError locale={locale} code={error} message={errorText(locale, error)} disabled={loading} onRetry={() => setAttempt((value) => value + 1)} /> : null}{loading && !filters ? <p className="collection-message">{t.loading}</p> : null}
     {!loading && stations.length === 0 && !searching && !error ? <p className="empty-card"><Radio size={22}/>{mode === "favorites" ? t.noFavoritesAll : t.noRadioStations}</p> : null}
     <div className="station-list">{stations.map((station) => <article className="station-row" key={station.id}><span className="station-icon"><Radio size={19}/></span><span className="station-copy"><strong>{station.name}</strong><small>{[station.countryCode, station.tags.slice(0,3).join(" · "), station.codec && `${station.codec} ${station.bitrate ? `${station.bitrate} kbps` : ""}`].filter(Boolean).join(" · ") || (station.manual ? t.manualStation : t.radioDirectory)}</small></span><button className="icon-button favorite-toggle" type="button" disabled={!enabled || busy} onClick={() => void toggle(station)} aria-label={station.favorite ? t.removeStationFavorite : t.addStationFavorite} title={station.favorite ? t.removeStationFavorite : t.addStationFavorite}><Heart size={17} fill={station.favorite ? "currentColor" : "none"}/></button><button className="mini-play" type="button" disabled={!enabled || busy} onClick={() => onPlay(station.id)} aria-label={t.playStation} title={t.playStation}><Play size={17} fill="currentColor"/></button></article>)}</div>
     {mode === "search" && hasMore ? <button className="load-more" type="button" disabled={searching} onClick={() => void runSearch(undefined, offset, true)}>{searching ? t.loading : t.moreStations}</button> : null}
   </section>;
 }
 
-type RemoteAudioMutationCommand = Extract<RemoteCommand, { action: "audio_preset" | "audio_equalizer" | "audio_apply_preset" | "audio_apply_draft" | "audio_compare" | "audio_equipment_preset" | "audio_preset_create" | "audio_preset_update" }>;
+type RemoteAudioMutationCommand = Extract<RemoteCommand, { action: "audio_preset" | "audio_headphone" | "audio_equalizer" | "audio_apply_preset" | "audio_apply_draft" | "audio_compare" | "audio_equipment_preset" | "audio_preset_create" | "audio_preset_update" }>;
 type RemoteAudioOutcome = {
   command: RemoteAudioMutationCommand;
   failure: RemoteErrorCode | null;
@@ -3143,6 +3572,7 @@ function AudioPanel({ client, locale, snapshot, onUnauthorized, showControls }: 
   const commandRef = useRef(false);
   const [outcome, setOutcome] = useState<RemoteAudioOutcome | null>(null);
   const [presetApplyIntent, setPresetApplyIntent] = useState<RemotePresetApplyIntent | null>(null);
+  const [releasing, setReleasing] = useState<{ reference: AudioPresetRef } | { command: RemoteAudioMutationCommand } | null>(null);
   const presetApplyIntentRef = useRef<RemotePresetApplyIntent | null>(null);
   const updatePresetApplyIntent = (value: RemotePresetApplyIntent | null) => {
     presetApplyIntentRef.current = value;
@@ -3186,14 +3616,11 @@ function AudioPanel({ client, locale, snapshot, onUnauthorized, showControls }: 
   const choosePreset = async (reference: AudioPresetRef): Promise<boolean> => {
     const controls = info?.controls;
     if (!controls || commandRef.current || pending || loading || presetApplyIntentRef.current) return false;
-    const selected = remoteEqPresetReferenceMatches(controls.selectedPreset, reference);
-    if (info?.mode === "equalizer") {
-      const activeAndConfirmed = controls.runtime?.verified === true && controls.runtime.inPath === true;
-      if (!activeAndConfirmed || controls.runtime?.comparison || !controls.applyRevision) return false;
-      if (selected) {
-        if (controls.appliedSelected) return true;
-        return changeAudio({ action: "audio_apply_preset", revision: controls.applyRevision }, controls);
-      }
+    const choice = remoteEqPresetChoice(info?.mode, controls, reference);
+    if (choice === "blocked") return false;
+    if (choice === "done") return true;
+    if (choice === "apply") return changeAudio({ action: "audio_apply_preset", revision: controls.applyRevision! }, controls);
+    if (choice === "select_and_apply") {
       const intent: RemotePresetApplyIntent = {
         reference,
         selectionRevision: controls.presetRevision,
@@ -3204,8 +3631,33 @@ function AudioPanel({ client, locale, snapshot, onUnauthorized, showControls }: 
       if (!accepted) updatePresetApplyIntent(null);
       return accepted;
     }
-    if (selected) return true;
     return changeAudio({ action: "audio_preset", revision: controls.presetRevision, reference }, controls);
+  };
+
+  // A headphone leaves use only after the person agrees; the revision is read again at that moment.
+  const requestPreset = async (reference: AudioPresetRef): Promise<boolean> => {
+    if (info?.controls && remoteEqHeadphoneToRelease(info.controls, "audio_preset")
+      && !["blocked", "done"].includes(remoteEqPresetChoice(info.mode, info.controls, reference))) {
+      setReleasing({ reference });
+      return false;
+    }
+    return choosePreset(reference);
+  };
+  const requestAudio = async (command: RemoteAudioMutationCommand): Promise<boolean> => {
+    if (remoteEqHeadphoneToRelease(info?.controls, command.action)) {
+      setReleasing({ command });
+      return false;
+    }
+    return changeAudio(command);
+  };
+  const releaseHeadphone = () => {
+    const agreed = releasing;
+    const controls = info?.controls;
+    setReleasing(null);
+    if (!agreed || !controls) return;
+    if ("reference" in agreed) { void choosePreset(agreed.reference); return; }
+    const revision = agreed.command.action === "audio_preset" ? controls.presetRevision : controls.applyRevision;
+    if (revision) void changeAudio({ ...agreed.command, revision } as RemoteAudioMutationCommand, controls);
   };
   const media = snapshot?.media;
   const hasMedia = Boolean(media) && snapshot?.state !== "stop";
@@ -3238,6 +3690,7 @@ function AudioPanel({ client, locale, snapshot, onUnauthorized, showControls }: 
           const { command } = previous;
           const selected = value.controls?.selectedPreset;
           const confirmed = command.action === "audio_equalizer" ? value.mode === "equalizer"
+            : command.action === "audio_headphone" ? !!value.controls?.headphone
             : command.action === "audio_apply_preset" ? value.controls?.presetRevision === previous.presetRevision && value.controls?.appliedSelected === true
             : command.action === "audio_preset" ? !!selected && remoteEqPresetReferenceMatches(selected, command.reference)
             : command.action === "audio_apply_draft" ? remoteEqApplyDraftConfirmed(command, value.controls)
@@ -3249,7 +3702,7 @@ function AudioPanel({ client, locale, snapshot, onUnauthorized, showControls }: 
           const revisionsMoved = command.action === "audio_apply_preset" || command.action === "audio_apply_draft"
             ? value.controls?.applyRevision !== command.revision
             : command.action === "audio_compare" ? value.controls?.compareRevision !== command.revision
-              : command.action === "audio_equipment_preset" || command.action === "audio_preset_create" || command.action === "audio_preset_update"
+              : command.action === "audio_headphone" || command.action === "audio_equipment_preset" || command.action === "audio_preset_create" || command.action === "audio_preset_update"
                 ? value.controls?.presetRevision !== previous.presetRevision
                 : command.action === "audio_preset" ? value.controls?.presetRevision !== previous.presetRevision
                   : false;
@@ -3305,7 +3758,8 @@ function AudioPanel({ client, locale, snapshot, onUnauthorized, showControls }: 
     {info?.controls ? <RemoteEqualizerControls controls={info.controls} mode={info.mode ?? null}
       outputDevice={info.outputDevice || (info.route?.confirmedDestination === "system_default" ? t.systemDefault : t.audioUnknown)}
       locale={locale} snapshot={snapshot} pending={pending || !!presetApplyIntent} applyingPreset={!!presetApplyIntent} loading={loading} outcome={outcome}
-      onCommand={changeAudio} labels={{
+      onCommand={requestAudio} labels={{
+        headphoneChosen: t.headphoneChosen, headphoneBack: t.headphoneBack,
         activeMode: t.activeMode, equalizerActive: t.equalizerActive, directMode: t.directMode, sharedMode: t.sharedMode,
         audioUnknown: t.audioUnknown, outputDevice: t.outputDevice, systemDefault: t.systemDefault,
         enableEqualizer: t.enableEqualizer, audioPauseFirst: t.audioPauseFirst, selectedPreset: t.selectedPreset,
@@ -3337,7 +3791,15 @@ function AudioPanel({ client, locale, snapshot, onUnauthorized, showControls }: 
         groupMoods: t.groupMoods, groupTonal: t.groupTonal, groupOther: t.groupOther, associatedWith: t.associatedWith,
         preferredBadge: t.preferredBadge, advancedEditor: t.advancedEditor, backToPresets: t.backToPresets,
         presetSelectOnly: t.presetSelectOnly, presetApplyPending: t.presetApplyPending, presetBusy: t.presetBusy,
-      }} onChoosePreset={choosePreset} /> : <p className="collection-message">{t.audioUnknown}</p>}
+      }} onChoosePreset={requestPreset} /> : <p className="collection-message">{t.audioUnknown}</p>}
+    {releasing && info?.controls?.headphone ? <RemoteDialog title={t.headphoneInUse} onClose={() => setReleasing(null)}>
+      <p><strong>{remoteHeadphoneName(info.controls.headphone)}</strong></p>
+      <p>{info.mode === "equalizer" ? t.headphoneRelease : t.headphoneReleaseOff}</p>
+      <div className="section-actions">
+        <button className="secondary-button" type="button" onClick={() => setReleasing(null)}>{t.cancel}</button>
+        <button className="primary-button" type="button" disabled={pending} onClick={releaseHeadphone}>{t.headphoneUsePreset}</button>
+      </div>
+    </RemoteDialog> : null}
     {loading && !info ? <p className="collection-message" role="status">{t.loading}</p> : null}
     {error && !info ? <p className="collection-message error-message" role="alert">{errorText(locale, error) || t.actionUnavailable}</p> : null}
   </section>;
@@ -3354,6 +3816,7 @@ function AudioPanel({ client, locale, snapshot, onUnauthorized, showControls }: 
 }
 
 type RemoteEqLabels = {
+  headphoneChosen: string; headphoneBack: string;
   activeMode: string; equalizerActive: string; directMode: string; sharedMode: string; audioUnknown: string;
   outputDevice: string; enableEqualizer: string; audioPauseFirst: string; selectedPreset: string; applyPreset: string;
   applySavedPreset: string; createPreset: string; editPreset: string; presetApplied: string; noPresetApplied: string;
@@ -3497,7 +3960,7 @@ function RemoteEqualizerControls({ controls, mode, outputDevice, locale, snapsho
       : confirmedApplied ? { ...cloneRemoteEqPreset(confirmedApplied), preamp_db: controls.runtime?.protection?.effective_preamp_db ?? confirmedApplied.preamp_db } : null;
   const appliedReference = remoteEqAppliedPresetReference(controls, confirmedApplied);
   const appliedName = comparisonReference ? t.comparisonReference
-    : confirmedApplied ? (appliedReference ? presetName(appliedReference) ?? t.customApplied : t.customApplied)
+    : confirmedApplied ? remoteEqSoundingHeadphone(controls, confirmedApplied) ?? (appliedReference ? presetName(appliedReference) ?? t.customApplied : t.customApplied)
       : t.noPresetApplied;
   const confirmedPreamp = comparisonReference || comparisonEqualized
     ? comparison?.effective_gain_db
@@ -3514,7 +3977,8 @@ function RemoteEqualizerControls({ controls, mode, outputDevice, locale, snapsho
     const associations = profileAssociations(reference);
     const applied = !!confirmedApplied && !!preset && !!appliedReference
       && remoteEqPresetReferenceMatches(appliedReference, reference) && sameSettings(confirmedApplied, preset);
-    const selected = remoteEqPresetReferenceMatches(controls.selectedPreset, reference);
+    // The headphone in use has priority over the selected preset.
+    const selected = !controls.headphone && remoteEqPresetReferenceMatches(controls.selectedPreset, reference);
     const disabled = pending || loading || !!editing || outcomeLocked || !canChoosePreset;
     return <button key={`${reference.kind}:${reference.id}`} type="button"
       className={`remote-preset-row${applied ? " is-applied" : ""}${selected && !applied ? " is-selected" : ""}`}
@@ -3786,6 +4250,10 @@ function RemoteEqualizerControls({ controls, mode, outputDevice, locale, snapsho
       : <div className="remote-eq-no-response"><Equal size={24} aria-hidden="true" /><span>{equalizerInactive ? t.equalizerInactive : t.audioUnknown}</span></div>}
     {confirmedPreamp !== undefined && confirmedPreamp !== null ? <p className="remote-eq-preamp-summary">{t.preamp} <strong>{confirmedPreamp.toLocaleString(locale, { maximumFractionDigits: 2 })} {t.dbUnit}</strong></p> : null}
     {equalizerInactive ? <p className="remote-eq-page-note">{t.presetSelectOnly}</p> : null}
+    {controls.headphone && equalizerInactive ? <p className="remote-eq-page-note" role="status">{t.headphoneChosen} <strong>{remoteHeadphoneName(controls.headphone)}</strong></p> : null}
+    {controls.lastHeadphone && !controls.headphone && !comparison ? <button type="button" className="secondary-button"
+      disabled={pending || loading || outcomeLocked}
+      onClick={() => void onCommand({ action: "audio_headphone", revision: controls.presetRevision })}>{t.headphoneBack} {remoteHeadphoneName(controls.lastHeadphone)}</button> : null}
     {applyingPreset ? <p className="remote-eq-page-note" role="status">{t.presetApplyPending}</p> : null}
     {mode === "equalizer" && !equalizerConfirmed && !applyingPreset ? <p className="remote-eq-page-note" role="status">{t.loading}</p> : null}
     {comparison ? <p className="remote-eq-page-note" role="status">{comparison.interrupted ? t.comparisonInterrupted : t.presetBusy}</p> : null}
@@ -3936,6 +4404,7 @@ function SourcesPanel({ capabilities, locale, onSource }: { capabilities: Remote
   const labels: Record<string,string> = { albums: t.albums, artists: t.artists, genres: t.genreFilter, search: t.searchNav, favorites: t.favorites, playlists: t.playlists, explore: t.explore };
   return <section className="remote-section">
     <p className="source-browse-hint">{t.sourceBrowseHint}</p>
+    {capabilities?.unavailableSources?.length ? <p className="collection-message" role="status">{t.sourcesOffline} {capabilities.unavailableSources.join(", ")}</p> : null}
     {!capabilities?.sources.length ? <p className="collection-message">{t.sourceUnavailable}</p> : <div className="source-list">{capabilities.sources.map((source) => (
       <button className="source-card" type="button" key={source.id} onClick={() => onSource(source.id)}>
         <span className="station-icon"><Server size={21} aria-hidden="true" /></span>
@@ -3959,13 +4428,82 @@ function AboutPanel({ capabilities, locale }: { capabilities: RemoteCapabilities
   </section>;
 }
 
-function SettingsPanel({ capabilities, androidRemote, locale, setLocale, layout, setLayout, collectionLayout, setCollectionLayout, connection, snapshot, onDisconnect, onAudio }: {
+type DeviceAction = (command: RemoteCommand) => Promise<RemoteErrorCode | null>;
+
+function SleepTimerButton({ snapshot, connected, locale, onDevice }: {
+  snapshot: RemoteSnapshot | null; connected: boolean; locale: Locale; onDevice: DeviceAction;
+}) {
+  const t = copy[locale];
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const sleep = snapshot?.sleep;
+  if (!sleep) return null;
+  const left = sleepMinutesLeft(snapshot);
+  const label = left === null ? t.sleepTimer : `${t.sleepTimer}: ${t.sleepTimerLeft.replace("{n}", String(left))}`;
+  const choose = async (minutes: (typeof sleepChoices)[number] | null) => {
+    setBusy(true);
+    setError(null);
+    const code = await onDevice(makeSleepCommand(sleep, minutes));
+    setBusy(false);
+    if (code === null) setOpen(false);
+    else setError(code === "changed" ? t.deviceChanged : t.sleepTimerFailed);
+  };
+  return <>
+    <button className={"icon-button sleep-button" + (left === null ? "" : " armed")} type="button" disabled={!connected} aria-label={label} title={label}
+      onClick={() => { setError(null); setOpen(true); }}>
+      <Clock3 size={21} aria-hidden="true" />{left === null ? null : <span aria-hidden="true">{left}</span>}
+    </button>
+    {open ? <RemoteDialog title={t.sleepTimer} onClose={() => setOpen(false)}>
+      <p className="settings-dialog-copy">{left === null ? t.sleepTimerHelp : t.sleepTimerLeft.replace("{n}", String(left))}</p>
+      <div className="settings-dialog-options">
+        {sleepChoices.map((minutes) => <button className="settings-choice" type="button" key={minutes} disabled={busy || !connected} onClick={() => void choose(minutes)}>
+          <span>{t.sleepTimerOption.replace("{n}", String(minutes))}</span><ChevronRight size={18} aria-hidden="true" />
+        </button>)}
+        {left === null ? null : <button className="settings-choice" type="button" disabled={busy || !connected} onClick={() => void choose(null)}>
+          <span>{t.sleepTimerCancel}</span><X size={18} aria-hidden="true" />
+        </button>}
+      </div>
+      {error || sleep.phase === "failed" ? <p className="error-message" role="alert">{error || t.sleepTimerFailed}</p> : null}
+      <button className="secondary-button settings-dialog-close" type="button" onClick={() => setOpen(false)}>{t.closeDialog}</button>
+    </RemoteDialog> : null}
+  </>;
+}
+
+/** Asks once, with the name of the device. The command is never sent again by itself. */
+function PowerDialog({ power, operation, name, locale, onDevice, onClose }: {
+  power: RemotePower; operation: PowerAction; name: string; locale: Locale; onDevice: DeviceAction; onClose: () => void;
+}) {
+  const t = copy[locale];
+  const [outcome, setOutcome] = useState<"asking" | "sending" | "sent" | RemoteErrorCode>("asking");
+  const off = operation === "power_off";
+  const text = (value: string) => value.replace("{name}", name);
+  const send = async () => {
+    const command = makePowerCommand(power, operation);
+    if (!command) return;
+    setOutcome("sending");
+    setOutcome(await onDevice(command) ?? "sent");
+  };
+  const asking = outcome === "asking" || outcome === "sending";
+  return <RemoteDialog title={off ? t.powerOff : t.restart} onClose={onClose}>
+    {asking ? <p className="settings-dialog-copy">{text(off ? t.powerOffConfirm : t.restartConfirm)}</p>
+      : outcome === "sent" ? <p className="settings-dialog-copy" role="status">{text(off ? t.powerOffSent : t.restartSent)}</p>
+        : <p className="error-message" role="alert">{outcome === "changed" ? t.deviceChanged : t.deviceFailed}</p>}
+    {asking ? <button className="secondary-button" type="button" disabled={outcome === "sending"} onClick={() => void send()}>{off ? t.powerOff : t.restart}</button> : null}
+    <button className="secondary-button settings-dialog-close" type="button" disabled={outcome === "sending"} onClick={onClose}>{asking ? t.powerKeep : t.closeDialog}</button>
+  </RemoteDialog>;
+}
+
+function SettingsPanel({ onDevice, capabilities, androidRemote, locale, setLocale, layout, setLayout, collectionLayout, setCollectionLayout, connection, snapshot, onDisconnect, onAudio }: {
   capabilities: RemoteCapabilities | null; androidRemote: boolean; locale: Locale; setLocale: (locale: Locale) => void;
   layout: "cover" | "poster"; setLayout: (layout: "cover" | "poster") => void;
   collectionLayout: "standard" | "compact"; setCollectionLayout: (layout: "standard" | "compact") => void;
-  connection: Connection; snapshot: RemoteSnapshot | null; onDisconnect: () => void; onAudio: () => void;
+  connection: Connection; snapshot: RemoteSnapshot | null; onDisconnect: () => void; onAudio: () => void; onDevice: DeviceAction;
 }) {
   const t = copy[locale];
+  const [power, setPower] = useState<{ offer: RemotePower; operation: PowerAction } | null>(null);
+  const offer = connection === "connected" ? snapshot?.power : undefined;
+  const deviceName = capabilities?.serverName || t.serverName;
   const [dialog, setDialog] = useState<"language" | "collection" | "presentation" | "connection" | "about" | "security" | null>(null);
   const connectionText = connection === "connected" ? t.connected
     : connection === "reconnecting" ? t.connectionReconnecting
@@ -3990,6 +4528,9 @@ function SettingsPanel({ capabilities, androidRemote, locale, setLocale, layout,
         {row(Server, t.serverName, capabilities?.serverName || connectionText, () => setDialog("connection"))}
         {androidRemote ? <a className="settings-action" href="/remote/select-server"><Server size={19} aria-hidden="true" /><span className="settings-row-copy"><strong>{t.changeServer}</strong></span><ChevronRight size={18} aria-hidden="true" /></a>
           : row(Server, t.disconnect, t.serverName, onDisconnect)}
+        {offer ? offer.actions.map((operation) => <Fragment key={operation}>
+          {row(operation === "power_off" ? Power : RefreshCw, operation === "power_off" ? t.powerOff : t.restart, deviceName, () => setPower({ offer, operation }))}
+        </Fragment>) : null}
       </section>
       <section className="settings-group"><h2>{t.playbackSettings}</h2>
         {row(AudioLines, t.signalPath, snapshot?.audio_format ? formatAudioFormat(snapshot.audio_format, locale) || snapshot.audio_format : t.audioUnknown, onAudio)}
@@ -3999,6 +4540,7 @@ function SettingsPanel({ capabilities, androidRemote, locale, setLocale, layout,
         {row(Server, t.security, "HTTP", () => setDialog("security"))}
       </section>
     </div>
+    {power ? <PowerDialog power={power.offer} operation={power.operation} name={deviceName} locale={locale} onDevice={onDevice} onClose={() => setPower(null)} /> : null}
     {dialog ? <RemoteDialog title={title} onClose={() => setDialog(null)}>
       {dialog === "language" ? <div className="settings-dialog-options">
         {choice("English", locale === "en", () => { setLocale("en"); setDialog(null); })}
@@ -4016,7 +4558,7 @@ function SettingsPanel({ capabilities, androidRemote, locale, setLocale, layout,
         <p><strong>{t.desktopVersion}</strong><span>{capabilities?.desktopVersion || t.audioUnknown}</span></p>
         <p><strong>{t.protocolVersion}</strong><span>{capabilities?.protocolVersion || t.audioUnknown}</span></p>
       </div> : <p className="settings-dialog-copy">{t.settingsHttp}</p>}
-      <button className="secondary-button settings-dialog-close" type="button" onClick={() => setDialog(null)}>{t.cancel}</button>
+      <button className="secondary-button settings-dialog-close" type="button" onClick={() => setDialog(null)}>{t.closeDialog}</button>
     </RemoteDialog> : null}
   </section>;
 }
@@ -4037,7 +4579,6 @@ function MiniPlayer({
   artwork,
   locale,
   enabled,
-  playEnabled,
   onToggle,
   onNext,
   onOpenNow,
@@ -4047,7 +4588,6 @@ function MiniPlayer({
   artwork: string | null;
   locale: Locale;
   enabled: boolean;
-  playEnabled: boolean;
   onToggle: () => void;
   onNext: () => void;
   onOpenNow: () => void;
@@ -4077,7 +4617,7 @@ function MiniPlayer({
       <button
         type="button"
         className="mini-play"
-        disabled={!(playing ? enabled : playEnabled) || !snapshot?.media}
+        disabled={!enabled || !snapshot?.media}
         onClick={onToggle}
         aria-label={playing ? t.pause : t.play}
         title={playing ? t.pause : t.play}
@@ -4092,6 +4632,9 @@ function MiniPlayer({
 
 export default function App() {
   const client = useMemo(() => new RemoteApiClient(), []);
+  const listMemory = useMemo(() => new ListMemory(), []);
+  const scrollRestorer = useMemo(() => new ScrollRestorer(), []);
+  useEffect(() => { client.onFavorite = (id, favorite) => listMemory.setFavorite(id, favorite); }, [client, listMemory]);
   const queueController = useMemo(
     () => new RemoteQueueController((offset, signal) => client.getQueue(offset, signal)),
     [client],
@@ -4104,6 +4647,7 @@ export default function App() {
   const [locale, setLocale] = useState<Locale>(preferredLocale);
   const [paired, setPaired] = useState(false);
   const [connection, setConnection] = useState<Connection>("connecting");
+  const [offline, setOffline] = useState(globalThis.navigator?.onLine === false);
   const [snapshot, setSnapshot] = useState<RemoteSnapshot | null>(null);
   const [view, setView] = useState<View>("home");
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -4111,6 +4655,8 @@ export default function App() {
   const [homeShortcuts, setHomeShortcuts] = useState<RemoteHomeShortcut[]>(() =>
     parseRemoteHomeShortcuts(storageGet("sonante.remote.home-shortcuts.v1")));
   const [capabilities, setCapabilities] = useState<RemoteCapabilities | null>(null);
+  const [capabilitiesFailed, setCapabilitiesFailed] = useState(false);
+  const [capabilitiesAttempt, setCapabilitiesAttempt] = useState(0);
   const [selectedAlbum, setSelectedAlbum] = useState<string | null>(null);
   const [selectedArtist, setSelectedArtist] = useState<ArtistSelection | null>(null);
   const [selectedPlaylist, setSelectedPlaylist] = useState<string | null>(null);
@@ -4128,6 +4674,9 @@ export default function App() {
   const [currentArtwork, setCurrentArtwork] = useState({ key: "", url: null as string | null });
   const [queueArtwork, setQueueArtwork] = useState<Record<string, string>>({});
   const [remoteError, setRemoteError] = useState<RemoteErrorCode | null>(null);
+  const [listAction, setListAction] = useState(false);
+  const [skippedTracks, setSkippedTracks] = useState(0);
+  const [listRevision, setListRevision] = useState(0);
   const [pairCode, setPairCode] = useState(() => {
     const fragment = new URLSearchParams(globalThis.location?.hash.slice(1) || "");
     const value = fragment.get("code") || "";
@@ -4176,7 +4725,7 @@ export default function App() {
   const albumReturn = useRef<{ view: View; scroll: number } | null>(null);
   const artistReturn = useRef<Array<{ artist: ArtistSelection | null; album: string | null; view: View; librarySource: string | null; scroll: number; albumReturn: { view: View; scroll: number } | null }>>([]);
   const scrollPositions = useRef<Partial<Record<View, number>>>({});
-  const collectionNavigationMemory = useRef<CollectionNavigationMemory>({ section: "albums", filter: null, folderTrail: [], sort: "title" });
+  const collectionNavigationMemory = useRef<CollectionNavigationMemory>({ section: "albums", filter: null, folderTrail: [] });
   const lastQueueRefresh = useRef(0);
   const pollerRef = useRef<StatePoller | null>(null);
   const stateFailureCount = useRef(0);
@@ -4230,6 +4779,10 @@ export default function App() {
       storageSet("sonante.remote.token.v1", null);
       setSnapshot(null);
       backStack.current = [];
+      listMemory.clear();
+      scrollRestorer.cancel();
+      scrollPositions.current = {};
+      collectionNavigationMemory.current = { section: "albums", filter: null, folderTrail: [] };
       albumReturn.current = null;
       viewRef.current = "home";
       setView("home");
@@ -4245,32 +4798,64 @@ export default function App() {
       setConnection("connecting");
       setRemoteError(reason);
     },
-    [client, currentArtworkLoader, queueArtworkLoader, queueController],
+    [client, currentArtworkLoader, listMemory, queueArtworkLoader, queueController, scrollRestorer],
   );
 
   const t = copy[locale];
   const enabled = playbackEnabled(snapshot, connection === "connected", controlBusy);
-  const displayedError = view === "screen" ? null : errorText(locale, remoteError);
+  const canStart = startMusicEnabled(snapshot, connection === "connected", controlBusy);
+  const notice = connection === "connected" ? playbackNotice(snapshot) : null;
+  const errorScope = !paired ? "pairing" : listAction ? "list" : "queue";
+  const displayedError = view === "screen" ? null : errorText(locale, remoteError, errorScope);
   const librarySurface = libraryDetailSurface(selectedAlbum, selectedArtist !== null);
   const currentArtworkURL =
     currentArtwork.key === snapshot?.media ? currentArtwork.url : null;
 
+  const scrollTo = useCallback((top: number) => {
+    scrollRestorer.cancel();
+    if (!scrollParent) return;
+    if (top > 0) scrollRestorer.restore(scrollParent, top);
+    else scrollParent.scrollTo(0, 0);
+  }, [scrollParent, scrollRestorer]);
+  useEffect(() => {
+    if (!scrollParent) return;
+    const cancel = () => scrollRestorer.cancel();
+    const events = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+    for (const event of events) scrollParent.addEventListener(event, cancel, { passive: true });
+    return () => { for (const event of events) scrollParent.removeEventListener(event, cancel); };
+  }, [scrollParent, scrollRestorer]);
+
+  /** Keeps where the user was before leaving a screen. Behind an open album or playlist, that is the list's place. */
+  const leaveScreen = useCallback((): View => {
+    const from = albumReturn.current;
+    if (from) {
+      scrollPositions.current[from.view] = from.scroll;
+      return from.view;
+    }
+    if (scrollParent && !selectedPlaylist && !selectedPersonalCollection) {
+      scrollPositions.current[viewRef.current] = scrollParent.scrollTop;
+    }
+    return viewRef.current;
+  }, [scrollParent, selectedPersonalCollection, selectedPlaylist]);
+
   const updateView = useCallback((next: View) => {
+    if (next === "home") backStack.current = [];
     viewRef.current = next;
     setView(next);
     if (next === "queue") refreshQueue();
   }, [refreshQueue]);
 
   const setViewMode = useCallback((next: View) => {
-    if (scrollParent) scrollPositions.current[viewRef.current] = scrollParent.scrollTop;
-    if (next !== viewRef.current) backStack.current.push(viewRef.current);
+    const from = leaveScreen();
+    backStack.current = pushRoute(backStack.current, from, next);
+    if (next !== viewRef.current) listMemory.forget(next);
     setSelectedAlbum(null);
     setSelectedPlaylist(null);
     setSelectedPersonalCollection(null);
     albumReturn.current = null;
     updateView(next);
-    scrollParent?.scrollTo(0, 0);
-  }, [scrollParent, updateView]);
+    scrollTo(0);
+  }, [leaveScreen, listMemory, scrollTo, updateView]);
 
   const openAlbum = useCallback((id: string) => {
     const current = viewRef.current;
@@ -4278,8 +4863,8 @@ export default function App() {
     albumReturn.current = transition.returnTo;
     if (transition.view !== current) updateView(transition.view);
     setSelectedAlbum(transition.selectedAlbum);
-    scrollParent?.scrollTo(0, 0);
-  }, [scrollParent, updateView]);
+    scrollTo(0);
+  }, [scrollParent, scrollTo, updateView]);
 
   const openArtist = useCallback((reference: LibraryArtistReference, sourceId: string | null, sourceName?: string, albumCount?: number) => {
     if (!/^[a-f0-9]{64}$/u.test(reference.id) || !reference.name.trim()) return;
@@ -4295,15 +4880,16 @@ export default function App() {
     setSelectedAlbum(null);
     albumReturn.current = null;
     if (sourceId) setLibrarySource(sourceId);
+    listMemory.forget(`artist:${sourceId ?? "local"}:${reference.id}`);
     updateView("library");
-    scrollParent?.scrollTo(0, 0);
-  }, [librarySource, scrollParent, selectedAlbum, selectedArtist, updateView]);
+    scrollTo(0);
+  }, [librarySource, listMemory, scrollParent, scrollTo, selectedAlbum, selectedArtist, updateView]);
 
   useEffect(() => {
     const handler = (event: Event) => {
       const detail = (event as CustomEvent<{ artist?: LibraryArtistReference; sourceId?: string | null; sourceName?: string; albumCount?: number }>).detail;
       if (!detail?.artist || (detail.sourceId !== null && detail.sourceId !== undefined
-        && !/^(?:sqlite-[1-9][0-9]{0,8}|navidrome|plex-[a-f0-9]{64})$/u.test(detail.sourceId))) return;
+        && !/^(?:sqlite-[1-9][0-9]{0,8}|navidrome|jellyfin|plex-[a-f0-9]{64})$/u.test(detail.sourceId))) return;
       openArtist(detail.artist, detail.sourceId ?? null, detail.sourceName, detail.albumCount);
     };
     window.addEventListener("sonante-remote-open-artist", handler);
@@ -4316,7 +4902,7 @@ export default function App() {
       albumReturn.current = null;
       setSelectedAlbum(transition.selectedAlbum);
       updateView(transition.view);
-      requestAnimationFrame(() => scrollParent?.scrollTo(0, transition.scroll));
+      scrollTo(transition.scroll);
       return;
     }
     if (selectedArtist && viewRef.current === "library") {
@@ -4327,7 +4913,7 @@ export default function App() {
         albumReturn.current = previous.albumReturn;
         setLibrarySource(previous.librarySource);
         updateView(previous.view);
-        requestAnimationFrame(() => scrollParent?.scrollTo(0, previous.scroll));
+        scrollTo(previous.scroll);
       } else {
         setSelectedArtist(null);
       }
@@ -4335,18 +4921,35 @@ export default function App() {
     }
     if (viewRef.current === "playlists" && selectedPlaylist) {
       setSelectedPlaylist(null);
-      requestAnimationFrame(() => scrollParent?.scrollTo(0, scrollPositions.current.playlists ?? 0));
+      scrollTo(scrollPositions.current.playlists ?? 0);
       return;
     }
     if (viewRef.current === "personalCollections" && selectedPersonalCollection) {
       setSelectedPersonalCollection(null);
-      requestAnimationFrame(() => scrollParent?.scrollTo(0, scrollPositions.current.personalCollections ?? 0));
+      scrollTo(scrollPositions.current.personalCollections ?? 0);
       return;
     }
     const previousView = backStack.current.pop() ?? "home";
     updateView(previousView);
-    requestAnimationFrame(() => scrollParent?.scrollTo(0, scrollPositions.current[previousView] ?? 0));
-  }, [scrollParent, selectedAlbum, selectedArtist, selectedPlaylist, selectedPersonalCollection, updateView]);
+    scrollTo(scrollPositions.current[previousView] ?? 0);
+  }, [scrollTo, selectedAlbum, selectedArtist, selectedPlaylist, selectedPersonalCollection, updateView]);
+
+  const refreshLists = useCallback(() => {
+    const next = albumReturn.current?.view ?? viewRef.current;
+    listMemory.clear();
+    scrollPositions.current = {};
+    collectionNavigationMemory.current = { ...collectionNavigationMemory.current, section: "albums", filter: null, folderTrail: [] };
+    albumReturn.current = null;
+    artistReturn.current = [];
+    setSelectedAlbum(null);
+    setSelectedArtist(null);
+    setSelectedPlaylist(null);
+    setSelectedPersonalCollection(null);
+    setRemoteError(null);
+    setListRevision((value) => value + 1);
+    updateView(next);
+    scrollTo(0);
+  }, [listMemory, scrollTo, updateView]);
 
   const performRemoteBack = useCallback((): boolean => {
     if (screenOverlayOpen) { setScreenOverlayOpen(false); return true; }
@@ -4358,8 +4961,7 @@ export default function App() {
     const openMenu = Array.from(document.querySelectorAll("details[open]")).at(-1) as HTMLDetailsElement | undefined;
     if (openMenu) { openMenu.open = false; return true; }
     if (selectedArtist && viewRef.current === "library") { navigateBack(); return true; }
-    const collectionLevelOpen = albumReturn.current?.view !== "playlists"
-      && (viewRef.current === "library" || viewRef.current === "search") && (collectionNavigationMemory.current.filter !== null || collectionNavigationMemory.current.folderTrail.length > 0 || collectionNavigationMemory.current.section !== "albums");
+    const collectionLevelOpen = (viewRef.current === "library" || viewRef.current === "search") && (collectionNavigationMemory.current.filter !== null || collectionNavigationMemory.current.folderTrail.length > 0 || collectionNavigationMemory.current.section !== "albums");
     const action = resolveRemoteBackAction({
       dialogOpen: false,
       menuOpen: false,
@@ -4367,7 +4969,8 @@ export default function App() {
       albumDetailOpen: Boolean(selectedAlbum && albumReturn.current),
     playlistDetailOpen: (viewRef.current === "playlists" && selectedPlaylist !== null)
       || (viewRef.current === "personalCollections" && selectedPersonalCollection !== null),
-      routeDepth: backStack.current.length,
+      // Every screen has Home behind it, even when it was not opened from there.
+      routeDepth: viewRef.current === "home" ? 0 : Math.max(1, backStack.current.length),
     });
     if (action === "collection-level") {
       const event = new CustomEvent<{ handled: boolean }>("sonante-remote-back-layer", { detail: { handled: false } });
@@ -4401,7 +5004,8 @@ export default function App() {
 
   const openSearch = () => setViewMode("search");
   const openDestination = (next: View) => {
-    if (scrollParent) scrollPositions.current[viewRef.current] = scrollParent.scrollTop;
+    leaveScreen();
+    if (next !== viewRef.current || selectedAlbum || selectedArtist) listMemory.forget(next);
     backStack.current = next === "home" ? [] : ["home"];
     if (next === "library") setSearchTerm("");
     setSelectedAlbum(null);
@@ -4410,7 +5014,7 @@ export default function App() {
     setSelectedPlaylist(null);
     setSelectedPersonalCollection(null);
     albumReturn.current = null;
-    if (next !== view || selectedAlbum) scrollParent?.scrollTo(0, 0);
+    if (next !== view || selectedAlbum) scrollTo(0);
     updateView(next);
   };
 
@@ -4447,13 +5051,16 @@ export default function App() {
     operation: (isCurrent: () => boolean) => Promise<unknown>,
     queueChanged = false,
     feedback?: { onSuccess?: (result: unknown) => void; onFailure?: (code: RemoteErrorCode) => void },
-    playCommand = false,
+    startsMusic = false,
+    fromList = false,
   ) => {
-    const controlEnabled = playCommand ? playCommandEnabled : playbackEnabled;
+    const controlEnabled = startsMusic ? startMusicEnabled : playbackEnabled;
     if (controlInFlight.current || !controlEnabled(snapshot, connection === "connected", false)) return;
     controlInFlight.current = true;
     setControlBusy(true);
     setRemoteError(null);
+    setSkippedTracks(0);
+    setListAction(fromList);
     const ownAuth = authGeneration.current;
     try {
       const result = await operation(() => ownAuth === authGeneration.current);
@@ -4481,6 +5088,30 @@ export default function App() {
     }
   }, [connection, refreshQueue, snapshot, stopSession]);
 
+  // The timer and the power do not depend on playback. Sent once, and the state is read again.
+  const sendDevice = useCallback(async (command: RemoteCommand): Promise<RemoteErrorCode | null> => {
+    const ownAuth = authGeneration.current;
+    try {
+      await client.sendControl(command, requestId());
+      return null;
+    } catch (error) {
+      const code = errorCode(error);
+      if (ownAuth === authGeneration.current && code === "unauthorized") stopSession(code);
+      return code;
+    } finally {
+      if (ownAuth === authGeneration.current) pollerRef.current?.refresh();
+    }
+  }, [client, stopSession]);
+
+  const [audioRetrying, setAudioRetrying] = useState(false);
+  const retryAudio = async () => {
+    setAudioRetrying(true);
+    const code = await sendDevice({ action: "audio_retry" });
+    setAudioRetrying(false);
+    // "changed": the audio came back meanwhile, and the state just read again says so.
+    if (code && code !== "changed" && code !== "unauthorized") setRemoteError(code);
+  };
+
   const issueControl = useCallback((command: RemoteCommand) =>
     runPlaybackAction(async () => {
       try {
@@ -4489,7 +5120,7 @@ export default function App() {
         if (command.action === "shared_mute") pollerRef.current?.refresh();
         throw error;
       }
-    }, false, undefined, command.action === "play"), [client, runPlaybackAction]);
+    }), [client, runPlaybackAction]);
 
   const screenSelection = useRef<(ScreenSelection & {
     auth: number;
@@ -4581,12 +5212,15 @@ export default function App() {
       await client.sendControl({ action: "queue_add", album, placement, revision, ...selection }, requestId());
     }, true);
 
+  const addFromList = capabilities?.features.queueAdd && !queueUncertain(snapshot)
+    ? (album: string, selection: TrackSelection, placement: "end" | "next") => void addToQueue(album, selection, placement) : undefined;
+
   const playFromCollection = (album: string, index?: number, preparation?: LibraryAlbum["preparation"], track?: string) => {
     if (preparation !== "sacd") {
-      void runPlaybackAction(() => client.playLibraryAlbum(album, index, undefined, track), true);
+      void runPlaybackAction(() => client.playLibraryAlbum(album, index, undefined, track), true, undefined, true, true);
       return;
     }
-    if (controlInFlight.current || !playbackEnabled(snapshot, connection === "connected", false)) return;
+    if (controlInFlight.current || !startMusicEnabled(snapshot, connection === "connected", false)) return;
     clearSacdFeedbackTimers();
     const request = requestId();
     setSacdFeedback(startSacdPlaybackFeedback(request, album, index ?? null, snapshot?.media ?? ""));
@@ -4609,12 +5243,13 @@ export default function App() {
         setSacdFeedback((current) => transitionSacdPlaybackFeedback(current, { type: terminal, requestId: request }));
         dismissSacdFeedbackLater(request);
       },
-    });
+    }, true);
   };
   const playPlaylist = (playlist: string, revision: string, index?: number) =>
-    runPlaybackAction(() => client.playPlaylist(playlist, revision, index), true);
+    runPlaybackAction(() => client.playPlaylist(playlist, revision, index), true,
+      { onSuccess: (skipped) => setSkippedTracks(Number(skipped) || 0) }, true, true);
   const playRadioStation = (station: string) =>
-    runPlaybackAction(() => client.playRadio(station), true);
+    runPlaybackAction(() => client.playRadio(station), true, undefined, true, true);
 
   const handleLibraryUnauthorized = useCallback(() => stopSession("unauthorized"), [stopSession]);
   const openCurrentNavigation = useCallback(async (media: string, destination: "artist" | "album") => {
@@ -4640,13 +5275,22 @@ export default function App() {
     }
     if (connection !== "connected") return;
     const controller = new AbortController();
-    void client.getCapabilities(controller.signal).then((value) => {
-      if (!controller.signal.aborted) setCapabilities(value);
-    }).catch((reason: unknown) => {
-      if (!controller.signal.aborted && errorCode(reason) === "unauthorized") handleLibraryUnauthorized();
+    setCapabilitiesFailed(false);
+    void retryUntilRead((signal) => client.getCapabilities(signal), {
+      signal: controller.signal,
+      onValue: (value) => {
+        setCapabilitiesFailed(false);
+        // An equal answer keeps the same object, so the open list is not loaded again.
+        setCapabilities((current) => JSON.stringify(current) === JSON.stringify(value) ? current : value);
+      },
+      onFailure: (reason) => {
+        if (errorCode(reason) !== "unauthorized") { setCapabilitiesFailed(true); return true; }
+        handleLibraryUnauthorized();
+        return false;
+      },
     });
     return () => controller.abort();
-  }, [client, connection, handleLibraryUnauthorized, paired]);
+  }, [capabilitiesAttempt, client, connection, handleLibraryUnauthorized, paired]);
 
   const commitSeek = useCallback(
     (media: string, seconds: number) => {
@@ -4663,6 +5307,42 @@ export default function App() {
     },
     [connection, controlBusy, issueControl, snapshot],
   );
+
+  // A source that did not answer comes back by itself: ask again once a minute.
+  useEffect(() => {
+    if (connection !== "connected" || !capabilities?.unavailableSources?.length) return;
+    const timer = setTimeout(() => setCapabilitiesAttempt((value) => value + 1), 60_000);
+    return () => clearTimeout(timer);
+  }, [capabilities, capabilitiesAttempt, connection]);
+
+  // The message of a failed action belongs to the screen where it happened...
+  useEffect(() => {
+    if (tokenRef.current) setRemoteError(null);
+  }, [view, selectedAlbum, selectedArtist, selectedPlaylist, selectedPersonalCollection]);
+
+  // ...and leaves by itself when its cause is over. A server is asked again until it answers.
+  const errorContext = useRef({ snapshot, sources: capabilities?.sources });
+  errorContext.current = { snapshot, sources: capabilities?.sources };
+  useEffect(() => {
+    if (!remoteError || !paired || connection !== "connected") return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const review = async () => {
+      const { snapshot: current, sources } = errorContext.current;
+      if (document.hidden) { timer = setTimeout(() => void review(), 5_000); return; }
+      const step = actionErrorStep(remoteError, listAction, current);
+      let over = step === "clear";
+      if (step === "ask") {
+        const servers = (sources ?? []).filter((source) => !source.id.startsWith("sqlite-"));
+        over = await Promise.all(servers.map((source) => client.getLibraryAlbums(source.id, 0, controller.signal))).then(() => true, () => false);
+      }
+      if (controller.signal.aborted) return;
+      if (over) setRemoteError(null);
+      else timer = setTimeout(() => void review(), 5_000);
+    };
+    timer = setTimeout(() => void review(), ACTION_ERROR_READING_MS);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [client, connection, listAction, paired, remoteError]);
 
   const handlePair = useCallback(
     async (event: FormEvent<HTMLFormElement>) => {
@@ -4713,6 +5393,7 @@ export default function App() {
         }
         stateFailureCount.current = 0;
         setSnapshot(next);
+        setOffline(false);
         setConnection("connected");
         if (
           viewRef.current === "queue" &&
@@ -4752,26 +5433,28 @@ export default function App() {
       }
     };
     const online = () => {
+      setOffline(false);
       if (TOKEN.test(tokenRef.current)) {
         setConnection("reconnecting");
         connectionDiagnostic("network-online");
       }
-      poller.refresh();
+      poller.restart();
     };
-    const offline = () => {
+    const lost = () => {
+      setOffline(true);
       if (!TOKEN.test(tokenRef.current)) return;
       setConnection("reconnecting");
       connectionDiagnostic("network-offline");
     };
     document.addEventListener("visibilitychange", visibility);
     window.addEventListener("online", online);
-    window.addEventListener("offline", offline);
+    window.addEventListener("offline", lost);
     window.addEventListener("pagehide", visibility);
     window.addEventListener("pageshow", online);
     return () => {
       document.removeEventListener("visibilitychange", visibility);
       window.removeEventListener("online", online);
-      window.removeEventListener("offline", offline);
+      window.removeEventListener("offline", lost);
       window.removeEventListener("pagehide", visibility);
       window.removeEventListener("pageshow", online);
       poller.stop();
@@ -4825,7 +5508,8 @@ export default function App() {
     personalCollections: t.personalCollections, radio: t.radio,
     audio: t.signalPath, equalizer: t.equalizer, sources: t.sources, settings: t.settings, about: t.aboutSonante, screen: t.screen,
   };
-  const connectionLabel = connection === "connected" ? t.connectionActive
+  const connectionProblem = remoteConnectionProblem(connection, offline);
+  const connectionLabel = connectionProblem === "network" ? t.connectionNoNetwork : connection === "connected" ? t.connectionActive
     : connection === "reconnecting" ? t.connectionReconnecting
       : connection === "disconnected" ? t.connectionDisconnected : t.connectionPending;
   const nowCommand = (action: "play" | "pause" | "next") => {
@@ -4837,7 +5521,7 @@ export default function App() {
     stateFailureCount.current = 0;
     setConnection("reconnecting");
     connectionDiagnostic("manual-retry");
-    pollerRef.current?.refresh();
+    pollerRef.current?.restart();
   };
 
   const changeLocale = useCallback(() => {
@@ -4846,6 +5530,10 @@ export default function App() {
 
   const hasCapability = (key: string) => capabilities?.features[key] === true;
   const supportsSearch = capabilities?.sources.some((source) => source.capabilities?.includes("search")) ?? false;
+  const menuNotice = !capabilities && capabilitiesFailed && connection === "connected"
+    ? <p className="collection-message error-message" role="alert">{t.menuUnavailable}
+      <button className="secondary-button" type="button" onClick={() => setCapabilitiesAttempt((value) => value + 1)}>{t.retry}</button></p>
+    : null;
   const isAppliance = capabilities?.equipmentMode === "appliance";
   const drawerLink = (destination: View, label: string, Icon: typeof House, active = view === destination) => (
     <button className="remote-drawer-link" type="button" key={destination + label} aria-current={active ? "page" : undefined}
@@ -4853,6 +5541,9 @@ export default function App() {
   );
 
   return (
+    <ListMemoryContext.Provider value={listMemory}>
+    <CollectionEditContext.Provider value={capabilities?.features.collectionEdit === true}>
+    <RefreshListsContext.Provider value={refreshLists}>
     <SacdPreparationContext.Provider value={sacdFeedback}>
     <div className={"app-shell" + (androidRemote ? " android-remote" : "") + (collectionLayout === "compact" ? " collection-compact" : "")}>
       {paired ? <header className={`topbar paired${view === "equalizer" ? " equalizer-topbar" : ""}`}>
@@ -4942,19 +5633,27 @@ export default function App() {
             <p className="http-warning">{t.httpWarning}</p>
           </section>
         ) : (
-          <div className={"controller" + (view === "now" ? " now-controller" : "")}>
-            {displayedError ? <p className="error-message action-error" role="alert">{displayedError}</p> : null}
-            {connection === "connected" && snapshot?.state !== "play" && snapshot?.playback_error?.code === "output_busy"
-              ? <p className="error-message action-error" role="alert">{t.outputBusy}</p> : null}
+          <div key={listRevision} className={"controller" + (view === "now" ? " now-controller" : "")}>
+            {displayedError ? <ActionError locale={locale} message={displayedError} onClose={() => setRemoteError(null)}>
+              {remoteError === "changed" && listAction ? <button className="secondary-button" type="button" onClick={refreshLists}>{t.refreshList}</button> : null}</ActionError> : null}
+            {skippedTracks ? <p className="collection-message" role="status">
+              {skippedTracks === 1 ? t.skippedOne : t.skippedMany.replace("{count}", String(skippedTracks))}</p> : null}
+            {connectionProblem ? <p className="collection-message connection-problem" role="status">
+              {connectionProblem === "network" ? t.connectionNoNetwork : t.connectionClosed}
+              <button className="secondary-button" type="button" onClick={retryConnection}>{t.retry}</button></p> : null}
+            {notice ? <p className={notice === "outputBusy" ? "error-message action-error" : "collection-message"}
+              role={notice === "outputBusy" ? "alert" : "status"}>{t[notice]}
+              {audioRetryOffered(snapshot) ? <button className="secondary-button" type="button" disabled={audioRetrying} onClick={() => void retryAudio()}>{t.audioRetry}</button> : null}</p> : null}
             {view === "now" && sacdFeedback?.visible ? <SacdPreparationNotice feedback={sacdFeedback} locale={locale} /> : null}
 
+            {menuNotice}
             {view === "home" ? (
               <HomeDashboard client={client} capabilities={capabilities} locale={locale} onNavigate={setViewMode} searchTerm={searchTerm} currentMedia={snapshot?.media ?? ""}
                 onSearchChange={setSearchTerm} onSearchSubmit={openSearch} onOpenAlbum={openAlbum}
-                onPlay={(id, index, preparation) => playFromCollection(id, index, preparation)} enabled={enabled} onUnauthorized={handleLibraryUnauthorized}
+                onPlay={(id, index, preparation) => playFromCollection(id, index, preparation)} enabled={canStart} onListError={(code) => { setListAction(true); setRemoteError(code); }} onUnauthorized={handleLibraryUnauthorized}
                 playlistEdit={capabilities?.features.playlistEdit === true}
-                onAddToQueue={capabilities?.features.queueAdd ? (album, selection, placement) => void addToQueue(album, selection, placement) : undefined}
-                onPlayRecent={(selection) => void runPlaybackAction(() => client.playRecentListening(selection), true)}
+                onAddToQueue={addFromList}
+                onPlayRecent={(selection) => void runPlaybackAction(() => client.playRecentListening(selection), true, undefined, true, true)}
                 shortcuts={homeShortcuts} onShortcutsChange={changeHomeShortcuts} onOpenScreen={() => setScreenOverlayOpen(true)} />
             ) : view === "now" ? (
               <NowPlaying
@@ -4965,6 +5664,7 @@ export default function App() {
                 artworkLoader={currentArtworkLoader}
                 locale={locale}
                 layout={layout}
+                onDevice={sendDevice}
                 onControl={(command) => void issueControl(command)}
                 onSeek={commitSeek}
                 onVolume={commitVolume}
@@ -4984,23 +5684,25 @@ export default function App() {
                 enabled={enabled}
                 playback={snapshot}
                 onLoadMore={() => void queueController.loadMore()}
+                onRetry={() => refreshQueue()}
                 onEdit={capabilities?.features.queueEdit ? (command) => void issueControl(command) : undefined}
+                onClear={capabilities?.features.queueClear ? (revision) => void issueControl({ action: "queue_clear", revision }) : undefined}
                 onSelect={(track, revision) => {
                   const command = makeQueuePlayCommand(track.index, revision);
                   if (command) void issueControl(command);
                 }}
               />
             ) : view === "library" && librarySurface === "artist" && selectedArtist ? (
-              <ArtistPage client={client} artist={selectedArtist} locale={locale} enabled={enabled && !controlBusy}
+              <ArtistPage client={client} artist={selectedArtist} locale={locale} enabled={canStart}
                 onOpenAlbum={openAlbum} onPlay={(album, index, preparation) => playFromCollection(album, index, preparation)}
                 onUnauthorized={handleLibraryUnauthorized} playlistEdit={capabilities?.features.playlistEdit === true}
-                onAddToQueue={capabilities?.features.queueAdd ? (album, selection, placement) => void addToQueue(album, selection, placement) : undefined}
+                onAddToQueue={addFromList}
                 scrollParent={scrollParent} />
             ) : view === "library" || view === "search" ? (
               <CollectionPanel
                 client={client}
                 locale={locale}
-                enabled={enabled}
+                enabled={canStart}
                 capabilities={capabilities}
                 query={searchTerm}
                 onQueryChange={setSearchTerm}
@@ -5015,33 +5717,39 @@ export default function App() {
                 searchView={view === "search"}
                 navigationMemory={collectionNavigationMemory}
                 playlistEdit={capabilities?.features.playlistEdit === true}
-                onAddToQueue={capabilities?.features.queueAdd ? (album, selection, placement) => void addToQueue(album, selection, placement) : undefined}
+                onAddToQueue={addFromList}
                 scrollParent={scrollParent}
+                onRestoreScroll={scrollTo}
               />
             ) : view === "favorites" ? (
-              <FavoritesPanel client={client} locale={locale} enabled={enabled && !controlBusy} onOpenAlbum={openAlbum} onPlay={(album, index, preparation) => playFromCollection(album, index, preparation)} onUnauthorized={handleLibraryUnauthorized}
+              <FavoritesPanel client={client} locale={locale} enabled={canStart} onOpenAlbum={openAlbum} onPlay={(album, index, preparation) => playFromCollection(album, index, preparation)} onUnauthorized={handleLibraryUnauthorized}
                 playlistEdit={capabilities?.features.playlistEdit === true}
-                onAddToQueue={capabilities?.features.queueAdd ? (album, selection, placement) => void addToQueue(album, selection, placement) : undefined} />
+                onAddToQueue={addFromList} />
             ) : view === "explore" ? (
-              <ExplorePanel client={client} capabilities={capabilities} locale={locale} enabled={enabled && !controlBusy}
+              <ExplorePanel client={client} capabilities={capabilities} locale={locale} enabled={canStart}
                 source={exploreSource} onSourceChange={setExploreSource} onPlay={(album, index, preparation) => playFromCollection(album, index, preparation)} onOpenAlbum={openAlbum} onUnauthorized={handleLibraryUnauthorized}
                 playlistEdit={capabilities?.features.playlistEdit === true}
-                onAddToQueue={capabilities?.features.queueAdd ? (album, selection, placement) => void addToQueue(album, selection, placement) : undefined} />
+                onAddToQueue={addFromList} />
             ) : view === "playlists" ? (
-              <PlaylistsPanel client={client} locale={locale} enabled={enabled}
+              <PlaylistsPanel client={client} locale={locale} enabled={canStart}
                 editable={capabilities?.features.playlistEdit === true} selected={selectedPlaylist}
-                onSelect={(id) => { setSelectedPlaylist(id); scrollParent?.scrollTo(0, 0); }} onPlay={(id, revision, index) => void playPlaylist(id, revision, index)} onUnauthorized={handleLibraryUnauthorized} />
+                onSelect={(id) => {
+                  if (!selectedPlaylist) scrollPositions.current.playlists = scrollParent?.scrollTop ?? 0;
+                  setSelectedPlaylist(id);
+                  scrollTo(0);
+                }} onPlay={(id, revision, index) => void playPlaylist(id, revision, index)} onUnauthorized={handleLibraryUnauthorized} />
             ) : view === "personalCollections" ? (
-              <PersonalCollectionsPanel client={client} locale={locale} enabled={enabled}
+              <PersonalCollectionsPanel client={client} locale={locale} enabled={canStart}
                 selected={selectedPersonalCollection}
                 onSelect={(id) => {
                   scrollPositions.current.personalCollections = scrollParent?.scrollTop ?? 0;
+                  listMemory.forget(`personalCollections:${id}`);
                   setSelectedPersonalCollection(id);
-                  scrollParent?.scrollTo(0, 0);
+                  scrollTo(0);
                 }}
                 onOpenAlbum={openAlbum} onUnauthorized={handleLibraryUnauthorized} />
             ) : view === "radio" ? (
-              <RadioPanel client={client} locale={locale} enabled={enabled} busy={controlBusy} onPlay={(station) => void playRadioStation(station)} onUnauthorized={handleLibraryUnauthorized} />
+              <RadioPanel client={client} locale={locale} enabled={canStart} busy={controlBusy} onPlay={(station) => void playRadioStation(station)} onUnauthorized={handleLibraryUnauthorized} />
             ) : view === "audio" ? (
               <AudioPanel client={client} locale={locale} snapshot={snapshot} onUnauthorized={handleLibraryUnauthorized} showControls={false} />
             ) : view === "equalizer" ? (
@@ -5054,7 +5762,7 @@ export default function App() {
             ) : view === "about" ? (
               <AboutPanel capabilities={capabilities} locale={locale} />
             ) : (
-              <SettingsPanel capabilities={capabilities} androidRemote={androidRemote} locale={locale} setLocale={setLocale} layout={layout} setLayout={changeLayout} collectionLayout={collectionLayout} setCollectionLayout={changeCollectionLayout} connection={connection} snapshot={snapshot} onDisconnect={() => stopSession(null)} onAudio={() => setViewMode("audio")} />
+              <SettingsPanel onDevice={sendDevice} capabilities={capabilities} androidRemote={androidRemote} locale={locale} setLocale={setLocale} layout={layout} setLayout={changeLayout} collectionLayout={collectionLayout} setCollectionLayout={changeCollectionLayout} connection={connection} snapshot={snapshot} onDisconnect={() => stopSession(null)} onAudio={() => setViewMode("audio")} />
             )}
           </div>
         )}
@@ -5066,7 +5774,6 @@ export default function App() {
           artwork={currentArtworkURL}
           locale={locale}
           enabled={enabled}
-          playEnabled={playCommandEnabled(snapshot, connection === "connected", controlBusy)}
           onToggle={() => nowCommand(snapshot?.state === "play" ? "pause" : "play")}
           onNext={() => nowCommand("next")}
           onOpenNow={() => setViewMode("now")}
@@ -5092,6 +5799,7 @@ export default function App() {
             <button type="button" className="header-icon" onClick={() => setDrawerOpen(false)} aria-label={t.closeMenu}><X size={20} aria-hidden="true" /></button>
           </div>
           {androidRemote ? <a className="drawer-device-switch" href="/remote/select-server"><Server size={17} aria-hidden="true" />{t.changeServer}<ChevronRight size={17} aria-hidden="true" /></a> : null}
+          {menuNotice}
           <nav className="drawer-groups" aria-label={t.menu}>
             <details className="drawer-group" open><summary>{t.musicGroup}</summary><div className="drawer-group-links">
               {drawerLink("home", t.openHome, House)}
@@ -5132,5 +5840,8 @@ export default function App() {
       </div> : null}
     </div>
     </SacdPreparationContext.Provider>
+    </RefreshListsContext.Provider>
+    </CollectionEditContext.Provider>
+    </ListMemoryContext.Provider>
   );
 }

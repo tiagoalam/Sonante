@@ -10,7 +10,7 @@ use std::{
         Arc, Mutex, RwLock,
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 #[cfg(not(target_os = "linux"))]
 use std::net::TcpListener;
@@ -55,15 +55,10 @@ pub(crate) const DEFAULT_PORT: u16 = 8787;
 /// Keep the opt-in listener's initial port distinct from the installed profile.
 /// The service is still off by default and a port collision fails closed.
 pub(crate) const ISOLATED_PROFILE_DEFAULT_PORT: u16 = 8788;
-pub(crate) const CLIENT_LIFETIME: u64 = 30 * 24 * 3600;
+pub(crate) use crate::remote_access::LIFETIME as CLIENT_LIFETIME;
 pub(crate) const DISCOVERY_PROTOCOL_VERSION: &str = "1";
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-fn random_id() -> Result<String, String> {
+fn unix_now() -> u64 { crate::remote_access::now().seconds }
+pub(crate) fn random_id() -> Result<String, String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| "REMOTE_RANDOM")?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
@@ -121,6 +116,8 @@ pub(crate) struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_transport: Option<crate::signal_processing::OutputTransport>,
 }
+/// An older observation of the player is no longer taken as its state.
+const SNAPSHOT_LIFE: Duration = Duration::from_secs(6);
 #[derive(Serialize)]
 pub(crate) struct QueueTrack {
     pub occurrence: String,
@@ -162,6 +159,8 @@ pub(crate) enum EquipmentPresetEdit {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Command {
     AudioEqualizer { revision: String },
+    /// Back to the headphone adjustment that a preset took out of use.
+    AudioHeadphone { revision: String },
     AudioApplyPreset { revision: String },
     AudioApplyDraft { revision: String, preset: crate::equalizer::EqPreset },
     AudioCompare {
@@ -188,11 +187,19 @@ pub(crate) enum Command {
     SharedMute { muted: bool, context: String },
     QueuePlay { index: usize, revision: String },
     QueueRemove { occurrence: String, revision: String },
+    /// Asked again on the phone first. `revision` is the queue the person was looking at.
+    QueueClear { revision: String },
     QueueNext { occurrence: String, revision: String },
     QueueMove { occurrence: String, target: String, revision: String },
     QueueAdd { album: String, track: Option<String>, index: Option<usize>, placement: crate::audio::QueueInsertPlacement, revision: String },
     ToggleRandom { expected: crate::playback_options::PlaybackOptions },
     CycleRepeat { expected: crate::playback_options::PlaybackOptions },
+    /// `minutes: null` cancels. `revision` is the timer on the phone.
+    SleepTimer { minutes: Option<u32>, revision: u64 },
+    /// Restarts the audio engine of Sonante, while the state says that the audio needs it.
+    AudioRetry {},
+    /// `ticket` comes from the state and is good for one command.
+    Power { operation: crate::remote_power::Action, ticket: String },
 }
 impl Command {
     pub(crate) fn valid(&self) -> bool {
@@ -208,7 +215,7 @@ impl Command {
             Self::Seek { media: m, seconds } => {
                 media(m) && seconds.is_finite() && (0.0..=86400.0).contains(seconds)
             }
-            Self::AudioEqualizer { revision } | Self::AudioApplyPreset { revision } => media(revision),
+            Self::AudioEqualizer { revision } | Self::AudioHeadphone { revision } | Self::AudioApplyPreset { revision } => media(revision),
             Self::AudioApplyDraft { revision, preset } =>
                 media(revision) && crate::equalizer::validate_v1(preset).is_ok(),
             Self::AudioCompare { revision, side, token } => {
@@ -249,11 +256,14 @@ impl Command {
             Self::SharedMute { context, .. } => opaque(context),
             Self::QueueRemove { occurrence, revision } | Self::QueueNext { occurrence, revision } =>
                 opaque(occurrence) && queue_revision(revision),
+            Self::QueueClear { revision } => queue_revision(revision),
             Self::QueueMove { occurrence, target, revision } =>
                 opaque(occurrence) && opaque(target) && occurrence != target && queue_revision(revision),
             Self::QueueAdd { album, track, index, revision, .. } =>
                 opaque(album) && valid_track_selection(*index, track.as_deref()) && queue_revision(revision),
-            Self::ToggleRandom { .. } | Self::CycleRepeat { .. } => true,
+            Self::ToggleRandom { .. } | Self::CycleRepeat { .. } | Self::AudioRetry {} => true,
+            Self::SleepTimer { minutes, .. } => minutes.is_none_or(|minutes| [15, 30, 60].contains(&minutes)),
+            Self::Power { ticket, .. } => valid_id(ticket),
             Self::QueuePlay { index, revision } => {
                 *index < 100_000
                     && revision.len() == 67
@@ -394,6 +404,13 @@ pub(crate) trait Backend: Send + Sync + 'static {
     fn active(&self) -> bool;
     fn equipment(&self) -> Equipment { Equipment::default() }
     fn screen(&self) -> Option<Screen> { None }
+    fn sleep_timer(&self) -> Option<serde_json::Value> { None }
+    fn power(&self) -> Option<serde_json::Value> { None }
+    fn audio(&self) -> Option<serde_json::Value> { None }
+    /// A network folder of music did not come after the opening.
+    fn folders_missing(&self) -> bool { false }
+    /// Whether the interface in use is the appliance one.
+    fn keeps_idle_devices(&self) -> bool { false }
     fn credential_path(&self) -> Option<PathBuf> {
         None
     }
@@ -413,6 +430,11 @@ pub(crate) trait Backend: Send + Sync + 'static {
     fn library_action(&self, _path: &str, _body: &[u8], _current: Guard) -> Result<serde_json::Value, String> {
         Err("REMOTE_UNAVAILABLE".into())
     }
+}
+/// Playing an album, a playlist or a radio replaces the queue, and so repairs one that could not be
+/// confirmed. Every other command needs to know the queue.
+pub(crate) fn may_start_music(snapshot: &Snapshot) -> bool {
+    snapshot.available || snapshot.playback_error == Some(crate::audio::PlaybackDiagnostic::QueueUncertain)
 }
 pub(crate) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -438,6 +460,17 @@ pub(crate) fn public_error(error: &str) -> String {
         "audio_playing"
     } else if error == "EQ_DSD_CONVERSION_REQUIRES_AUTHORIZATION" {
         "desktop_required"
+    } else if error == crate::NO_PLAYABLE_PLAYLIST_ITEMS {
+        "nothing_playable"
+    } else if matches!(error, crate::SELECTED_PLAYLIST_ITEM_UNAVAILABLE | "PLAYBACK_SELECTED_TRACK_UNAVAILABLE") {
+        "track_unavailable"
+    } else if matches!(error, crate::jellyfin::SESSION | crate::jellyfin::AUTH) {
+        "source_session"
+    } else if matches!(error, crate::jellyfin::OFFLINE | crate::jellyfin::UNAVAILABLE | crate::jellyfin::TLS | crate::jellyfin::REDIRECT
+        | crate::jellyfin::RATE_LIMITED | crate::jellyfin::NOT_JELLYFIN) {
+        "source_offline"
+    } else if error == crate::jellyfin::CHANGED {
+        "changed"
     } else if error == "REMOTE_SCREEN_CHANGED" {
         "screen_changed"
     } else if error.contains("QUEUE_EDIT_CHANGED") || error.contains("REMOTE_CHANGED") || error == "SHARED_MUTE_CONTEXT_CHANGED" {
@@ -486,16 +519,20 @@ struct Client {
     id: String,
     name: String,
     until: u64,
+    /// The last attempt to write a renewal that failed.
+    renewal_failed: Option<Instant>,
     requests: VecDeque<Remembered>,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Auth {
     pair: Option<Pairing>,
     clients: BTreeMap<String, Client>,
+    /// On an appliance the phone may be the only control: a paired device keeps its access until it is
+    /// revoked, however long it is not used. The file is the same, with the same dates.
+    keep_idle: bool,
 }
 impl Auth {
     fn prune(&mut self, now: Instant) {
-        self.clients.retain(|_, v| v.until > unix_now());
         if self.pair.as_ref().is_some_and(|p| p.until <= now) {
             self.pair = None;
         }
@@ -539,7 +576,12 @@ impl Auth {
             return Err("pairing_failed".into());
         }
         if self.clients.len() >= 8 {
-            return Err("device_limit".into());
+            // Expired devices are kept, because the clock may be wrong, until
+            // another device needs the place. The longest unused goes first.
+            let now = unix_now();
+            let expired = self.clients.iter().filter(|(_, v)| !self.keep_idle && v.until <= now)
+                .min_by_key(|(_, v)| v.until).map(|(hash, _)| hash.clone());
+            self.clients.remove(&expired.ok_or("device_limit")?);
         }
         let token = secret()?;
         let id = random_id()?;
@@ -559,6 +601,7 @@ impl Auth {
                     name
                 },
                 until: unix_now() + CLIENT_LIFETIME,
+                renewal_failed: None,
                 requests: VecDeque::new(),
             },
         );
@@ -571,7 +614,7 @@ impl Auth {
             && self
                 .clients
                 .get(&digest(token.as_bytes()))
-                .is_some_and(|v| v.until > unix_now())
+                .is_some_and(|v| self.keep_idle || v.until > unix_now())
     }
     pub(crate) fn claim(
         &mut self,
@@ -649,7 +692,6 @@ impl Auth {
             clients: self
                 .clients
                 .iter()
-                .filter(|(_, v)| v.until > unix_now())
                 .map(|(hash, v)| SavedClient {
                     client_id: v.id.clone(),
                     token_hash: hash.clone(),
@@ -660,7 +702,6 @@ impl Auth {
         }
     }
     fn restore(saved: SavedClients) -> Result<Self, String> {
-        let now = unix_now();
         if saved.schema != 1 || saved.clients.len() > 8 {
             return Err("REMOTE_PREFERENCES".into());
         }
@@ -674,12 +715,9 @@ impl Auth {
                     .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
                 || record.name.chars().count() > 48
                 || record.name.chars().any(|c| c.is_control())
-                || record.expires_at > now.saturating_add(CLIENT_LIFETIME)
+                || record.expires_at > crate::remote_access::LATEST
             {
                 return Err("REMOTE_PREFERENCES".into());
-            }
-            if record.expires_at <= now {
-                continue;
             }
             let id = if record.client_id.is_empty() {
                 migrated_client_id(&record.token_hash)
@@ -697,6 +735,7 @@ impl Auth {
                         id,
                         name: record.name,
                         until: record.expires_at,
+                        renewal_failed: None,
                         requests: VecDeque::new(),
                     },
                 )
@@ -784,7 +823,7 @@ impl Shared {
     }
     pub(crate) fn pair(&self, code: &str, name: &str, origin: Option<std::net::IpAddr>) -> Result<String, String> {
         let _serial = self.auth_write.lock().map_err(|_| "busy")?;
-        let (token, hash, client, saved) = {
+        let (token, hash, client, saved, replaced) = {
             let mut auth = self.auth.lock().map_err(|_| "busy")?;
             let mut candidate = auth.clone();
             let result = candidate.pair(code, name, origin);
@@ -794,16 +833,51 @@ impl Shared {
             let token = result?;
             let hash = digest(token.as_bytes());
             let saved = candidate.saved();
+            let replaced = auth.clients.keys().find(|key| !candidate.clients.contains_key(*key)).cloned();
             let client = candidate.clients.remove(&hash).ok_or("unavailable")?;
-            (token, hash, client, saved)
+            (token, hash, client, saved, replaced)
         };
         self.save(&saved).map_err(|_| "unavailable")?;
-        self.auth
-            .lock()
-            .map_err(|_| "busy")?
-            .clients
-            .insert(hash, client);
+        let mut auth = self.auth.lock().map_err(|_| "busy")?;
+        if let Some(expired) = replaced { auth.clients.remove(&expired); }
+        auth.clients.insert(hash, client);
         Ok(token)
+    }
+    pub(crate) fn keep_idle(&self, keep: bool) {
+        if let Ok(mut auth) = self.auth.lock() { auth.keep_idle = keep; }
+    }
+    /// An authorized request counts as use. The date is written before it counts.
+    pub(crate) fn note_use(&self, token: &str) { self.note_use_at(token, crate::remote_access::now()); }
+    fn note_use_at(&self, token: &str, now: crate::remote_access::Now) {
+        use crate::remote_access::{corrected, renewed};
+        let hash = digest(token.as_bytes());
+        let due = |auth: &Auth| {
+            let mut next = Vec::new();
+            for (key, client) in &auth.clients {
+                if client.renewal_failed.is_some_and(|at| at.elapsed() < Duration::from_secs(3600)) { continue; }
+                let until = corrected(client.until, now).or_else(|| (*key == hash).then(|| renewed(client.until, now, auth.keep_idle)).flatten());
+                if let Some(until) = until { next.push((key.clone(), until)); }
+            }
+            next
+        };
+        if !self.auth.lock().is_ok_and(|auth| !due(&auth).is_empty()) { return; }
+        // Same order as a revocation, which is never undone by this write.
+        let Ok(_serial) = self.auth_write.lock() else { return; };
+        let Ok(mut auth) = self.auth.lock() else { return; };
+        let next = due(&auth);
+        if next.is_empty() { return; }
+        let mut candidate = auth.clone();
+        for (key, until) in &next {
+            if let Some(client) = candidate.clients.get_mut(key) { client.until = *until; client.renewal_failed = None; }
+        }
+        if self.save(&candidate.saved()).is_ok() {
+            *auth = candidate;
+        } else {
+            for (key, _) in &next {
+                if let Some(client) = auth.clients.get_mut(key) { client.renewal_failed = Some(Instant::now()); }
+            }
+            eprintln!("[Remote] access_renewal=unavailable");
+        }
     }
     pub(crate) fn revoke(&self) -> Result<(), String> {
         let _effects = EFFECT.lock().map_err(|_| "REMOTE_BUSY")?;
@@ -843,14 +917,12 @@ impl Shared {
             .and_then(|s| {
                 s.as_ref().map(|s| {
                     let mut v = s.snapshot.clone();
-                    if s.at.elapsed() > Duration::from_secs(6) {
+                    if s.at.elapsed() > SNAPSHOT_LIFE {
                         v.available = false;
                         v.volume_writable = false;
                         v.shared_mute_context = None;
-                        if v.playback_error == Some(crate::audio::PlaybackDiagnostic::OutputBusy) {
-                            // A stale observation cannot authorize a retry.
-                            v.playback_error = None;
-                        }
+                        // A stale observation authorizes nothing and does not tell what is wrong now.
+                        v.playback_error = None;
                     }
                     v
                 })
@@ -929,6 +1001,7 @@ pub(crate) struct Status {
     pub public_address_detected: Option<bool>,
     pub code: Option<String>,
     pub expires_in: u64,
+    pub idle_devices_expire: bool,
     pub devices: Vec<Device>,
 }
 #[derive(Clone, Serialize)]
@@ -936,6 +1009,8 @@ pub(crate) struct Device {
     pub id: String,
     pub name: String,
     pub expires_at: u64,
+    pub last_used_at: u64,
+    pub expired: bool,
 }
 impl State {
     pub(crate) fn isolated_profile() -> Self {
@@ -1128,6 +1203,15 @@ impl State {
             .as_ref()
             .map(|w| w.shared.clone())
     }
+    /// The player was observed before and is not any more.
+    pub(crate) fn silent(&self) -> bool {
+        self.shared().is_some_and(|shared| shared.snapshot.lock()
+            .is_ok_and(|value| value.as_ref().is_some_and(|value| value.at.elapsed() > SNAPSHOT_LIFE)))
+    }
+    /// The last observation, however old.
+    pub(crate) fn last(&self) -> Option<Snapshot> {
+        self.shared()?.snapshot.lock().ok()?.as_ref().map(|value| value.snapshot.clone())
+    }
     pub(crate) fn publish(&self, snapshot: Snapshot) {
         if !self.enabled.load(Ordering::Acquire) {
             return;
@@ -1140,6 +1224,9 @@ impl State {
                 });
             }
         }
+    }
+    pub(crate) fn keep_idle_devices(&self, keep: bool) {
+        if let Some(shared) = self.shared() { shared.keep_idle(keep); }
     }
     pub(crate) fn status(&self) -> Result<Status, String> {
         let runtime = self.runtime.lock().map_err(|_| "REMOTE_BUSY")?;
@@ -1171,12 +1258,15 @@ impl State {
             public_address_detected,
             code: None,
             expires_in: 0,
+            idle_devices_expire: true,
             devices: Vec::new(),
         };
         if let Some(worker) = running {
             let mut auth = worker.shared.auth.lock().map_err(|_| "REMOTE_BUSY")?;
             let now = Instant::now();
             auth.prune(now);
+            status.idle_devices_expire = !auth.keep_idle;
+            let today = unix_now();
             status.devices = auth
                 .clients
                 .values()
@@ -1184,6 +1274,8 @@ impl State {
                     id: client.id.clone(),
                     name: client.name.clone(),
                     expires_at: client.until,
+                    last_used_at: crate::remote_access::last_use(client.until),
+                    expired: !auth.keep_idle && client.until <= today,
                 })
                 .collect();
             if status.enabled {
@@ -1221,6 +1313,10 @@ impl Auth {
         self.begin().unwrap();
         let code = self.pair.as_ref().unwrap().code.clone();
         self.pair(&code, "Fixture", None).unwrap()
+    }
+    pub(crate) fn test_idle_for(&mut self, days: u64) {
+        let until = unix_now() + CLIENT_LIFETIME - days * 24 * 3600;
+        self.clients.values_mut().for_each(|client| client.until = until);
     }
 }
 #[cfg(test)]
@@ -1643,8 +1739,8 @@ mod tests {
             let p = std::env::temp_dir().join(format!(
                 "sonante-remote-auth-{}-{}",
                 std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
                     .as_nanos()
             ));
@@ -1773,11 +1869,115 @@ mod tests {
         for bad in [
             serde_json::json!({"schema":2,"clients":[]}),
             serde_json::json!({"schema":1,"clients":[{"token_hash":"not-a-hash","name":"Fixture","expires_at":unix_now()+10}]}),
-            serde_json::json!({"schema":1,"clients":[{"token_hash":"a".repeat(64),"name":"Fixture","expires_at":unix_now()+CLIENT_LIFETIME+100}]}),
+            serde_json::json!({"schema":1,"clients":[{"token_hash":"a".repeat(64),"name":"Fixture","expires_at":u64::MAX}]}),
         ] {
             std::fs::write(&file, serde_json::to_vec(&bad).unwrap()).unwrap();
             assert!(Shared::with_store(Some(file.clone())).is_err());
         }
+    }
+    #[test]
+    fn use_renews_the_access_in_the_file_and_never_undoes_a_revocation() {
+        use crate::remote_access::Now;
+        const DAY: u64 = 24 * 3600;
+        let dir = Scratch::new();
+        let file = dir.0.join("clients.json");
+        let shared = Shared::with_store(Some(file.clone())).unwrap();
+        let (used, idle) = (paired(&shared), paired(&shared));
+        let start = unix_now();
+        let until = |shared: &Shared, token: &str| shared.auth.lock().unwrap().clients.get(&digest(token.as_bytes())).map(|c| c.until);
+        let written = || std::fs::read(&file).unwrap();
+        let first = written();
+        shared.note_use_at(&used, Now { seconds: start + DAY / 2, confirmed: true });
+        assert_eq!(written(), first, "the first day writes nothing");
+        shared.note_use_at(&used, Now { seconds: start + 2 * DAY, confirmed: true });
+        let renewed = written();
+        shared.note_use_at(&used, Now { seconds: start + 2 * DAY + 60, confirmed: true });
+        assert_eq!(written(), renewed, "one write a day");
+        assert_eq!(until(&shared, &used), Some(start + 2 * DAY + CLIENT_LIFETIME));
+        assert!(until(&shared, &idle).unwrap() <= start + CLIENT_LIFETIME + 1, "only the device in use is renewed");
+        // Survives a restart, and a clock that starts in the past does not lose anyone.
+        let again = Shared::with_store(Some(file.clone())).unwrap();
+        assert_eq!(until(&again, &used), until(&shared, &used));
+        again.note_use_at(&used, Now { seconds: 1_000, confirmed: false });
+        assert_eq!(written(), renewed);
+        // Written while the date was a year ahead: back to 30 days once it is confirmed.
+        again.note_use_at(&used, Now { seconds: start + 20 * DAY, confirmed: true });
+        again.auth.lock().unwrap().clients.values_mut().for_each(|c| c.until = start + 365 * DAY + CLIENT_LIFETIME);
+        again.note_use_at(&used, Now { seconds: start, confirmed: true });
+        assert_eq!((until(&again, &used), until(&again, &idle)), (Some(start + CLIENT_LIFETIME), Some(start + CLIENT_LIFETIME)));
+        // Revoked in one instance: the next use does not bring it back.
+        let id = again.client_id_for_token(&used).unwrap();
+        again.revoke_client(&id).unwrap();
+        again.note_use_at(&used, Now { seconds: start + 5 * DAY, confirmed: true });
+        assert_eq!(until(&again, &used), None);
+        assert!(!String::from_utf8(written()).unwrap().contains(&digest(used.as_bytes())));
+    }
+    #[test]
+    fn on_an_appliance_only_a_revocation_ends_an_idle_access_and_the_file_keeps_its_dates() {
+        use crate::remote_access::Now;
+        const DAY: u64 = 24 * 3600;
+        let dir = Scratch::new();
+        let file = dir.0.join("clients.json");
+        let start = unix_now();
+        let tokens = {
+            let shared = Shared::with_store(Some(file.clone())).unwrap();
+            let tokens = (0..8).map(|_| paired(&shared)).collect::<Vec<_>>();
+            // Two of them were last used 400 and 31 days ago.
+            for (n, days) in [(0, 400), (1, 31)] {
+                shared.auth.lock().unwrap().clients.get_mut(&digest(tokens[n].as_bytes())).unwrap().until = start - days * DAY + CLIENT_LIFETIME;
+            }
+            let saved = shared.auth.lock().unwrap().saved();
+            shared.save(&saved).unwrap();
+            tokens
+        };
+        let written = std::fs::read(&file).unwrap();
+        let shared = Shared::with_store(Some(file.clone())).unwrap();
+        let allowed = |n: usize| shared.auth.lock().unwrap().allowed(&tokens[n]);
+        assert_eq!((allowed(0), allowed(1), allowed(2)), (false, false, true), "Desktop: 30 days");
+        shared.keep_idle(true);
+        assert!((0..8).all(allowed), "Appliance: idle for more than a year and still allowed");
+        assert_eq!(std::fs::read(&file).unwrap(), written, "changing the interface writes nothing");
+
+        // The device that is used counts as used today, also for the Desktop and for 0.9.0, which
+        // refuses the whole file if one date is more than 30 days ahead.
+        shared.note_use_at(&tokens[0], Now { seconds: start, confirmed: true });
+        shared.keep_idle(false);
+        assert_eq!((allowed(0), allowed(1)), (true, false), "back on the Desktop: only the one used in the last 30 days");
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(saved["clients"].as_array().unwrap().iter().all(|c| c["expires_at"].as_u64().unwrap() <= unix_now() + CLIENT_LIFETIME
+            && c.as_object().unwrap().len() == 4));
+
+        // Nobody loses the place for not being used, and a revocation still ends the access.
+        shared.keep_idle(true);
+        let pair = |shared: &Shared| {
+            let code = { let mut auth = shared.auth.lock().unwrap(); auth.begin().unwrap(); auth.pair.as_ref().unwrap().code.clone() };
+            shared.pair(&code, "New", None)
+        };
+        assert_eq!(pair(&shared).unwrap_err(), "device_limit");
+        let id = shared.client_id_for_token(&tokens[1]).unwrap();
+        shared.revoke_client(&id).unwrap();
+        assert!(!allowed(1));
+        shared.note_use_at(&tokens[1], Now { seconds: start, confirmed: true });
+        assert!(!allowed(1) && pair(&shared).is_ok());
+        shared.revoke().unwrap();
+        assert!(!(0..8).any(allowed));
+    }
+    #[test]
+    fn an_expired_device_stays_in_the_file_and_gives_its_place_to_a_new_one() {
+        let dir = Scratch::new();
+        let file = dir.0.join("clients.json");
+        let shared = Shared::with_store(Some(file.clone())).unwrap();
+        let tokens = (0..8).map(|_| paired(&shared)).collect::<Vec<_>>();
+        shared.auth.lock().unwrap().clients.get_mut(&digest(tokens[3].as_bytes())).unwrap().until = unix_now() - 1;
+        let saved = shared.auth.lock().unwrap().saved();
+        shared.save(&saved).unwrap();
+        let shared = Shared::with_store(Some(file)).unwrap();
+        assert_eq!(shared.auth.lock().unwrap().clients.len(), 8);
+        assert!(!shared.auth.lock().unwrap().allowed(&tokens[3]));
+        let new = paired(&shared);
+        let auth = shared.auth.lock().unwrap();
+        assert!(auth.allowed(&new) && !auth.clients.contains_key(&digest(tokens[3].as_bytes())));
+        assert!(tokens.iter().enumerate().filter(|(n, _)| *n != 3).all(|(_, t)| auth.allowed(t)));
     }
     #[test]
     fn remote_failed_credential_write_never_authorizes_or_returns_a_new_grant() {

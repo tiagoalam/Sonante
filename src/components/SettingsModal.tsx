@@ -29,11 +29,13 @@ import { SourcesSettings } from "./SourcesSettings";
 import { SqliteSourcesSettings } from "./SqliteSourcesSettings";
 import type { Source as SqliteSource, SqliteIndexProgress } from "../services/sqliteLibrary";
 import { SettingsPages, type SettingsPage } from "./SettingsPages";
+import { AutostartPreference } from "./AutostartPreference";
 import { RemoteControlSetting } from "./RemoteControlSetting";
 import { UpnpSetting } from "./UpnpSetting";
 import { ScrobblingSetting } from "./ScrobblingSetting";
 import { LyricsOnlinePreference } from "./LyricsOnlinePreference";
 import { UpdateCheckPreference } from "./UpdateCheckPreference";
+import { BackupSetting } from "./BackupSetting";
 import { AppearanceSetting } from "./AppearanceSetting";
 import { catalogErrorText } from "../utils/catalogErrorText";
 import type { InterfaceMode } from "../utils/interfaceMode";
@@ -731,6 +733,7 @@ export const SettingsModal: React.FC<Props> = ({
                   className="max-w-sm rounded-lg border border-[color:var(--theme-border-soft,#333)] bg-[var(--theme-surface-base,#121212)] px-3 py-2" />
                 <span className="settings-section-note">{t("remote.equipmentNameHelp")}</span>
               </label>
+              {!windowsPreview && <AutostartPreference disabled={readOnly || saving} />}
               <UpdateCheckPreference disabled={readOnly || saving} />
             </div>
             <div className="settings-section-list" data-settings-interface-mode>
@@ -757,6 +760,7 @@ export const SettingsModal: React.FC<Props> = ({
             >{t("settings.applianceAbout")}</button>}
           </>}
           appearance={<AppearanceSetting />}
+          backup={<BackupSetting readOnly={readOnly || nullOutputTestMode} />}
           network={<>
             <LyricsOnlinePreference disabled={readOnly || nullOutputTestMode} />
             {!readOnly && !nullOutputTestMode && <><UpnpSetting /><RemoteControlSetting /></>}

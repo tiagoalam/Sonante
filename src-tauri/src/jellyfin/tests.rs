@@ -3,19 +3,20 @@ use super::*;
 use std::io::{Read, Write};
 
 static LIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-const SERVER: &str = "0123456789abcdef0123456789abcdef";
-const USER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const ALBUM: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const ARTIST: &str = "cccccccccccccccccccccccccccccccc";
+pub(crate) const SERVER: &str = "0123456789abcdef0123456789abcdef";
+pub(crate) const USER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+pub(crate) const ALBUM: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+pub(crate) const ARTIST: &str = "cccccccccccccccccccccccccccccccc";
 const MUSIC: &str = "dddddddddddddddddddddddddddddddd";
-const TOKEN: &str = "PRIVATETOKEN123";
-fn song_id(n: usize) -> String { format!("{n:032x}") }
+pub(crate) const TOKEN: &str = "PRIVATETOKEN123";
+pub(crate) fn song_id(n: usize) -> String { format!("{n:032x}") }
 
-struct Request { method: String, path: String, query: std::collections::HashMap<String, String>, authorization: String, range: Option<String>, body: String }
-type Reply = (u16, &'static str, Vec<u8>, Vec<String>);
-struct Server { url: String, stop: Arc<AtomicBool>, seen: Arc<Mutex<Vec<String>>>, thread: Option<std::thread::JoinHandle<()>> }
+pub(crate) struct Request { pub(crate) method: String, pub(crate) path: String, pub(crate) query: std::collections::HashMap<String, String>, authorization: String, range: Option<String>, body: String }
+pub(crate) type Reply = (u16, &'static str, Vec<u8>, Vec<String>);
+pub(crate) struct Server { pub(crate) url: String, stop: Arc<AtomicBool>, seen: Arc<Mutex<Vec<String>>>, thread: Option<std::thread::JoinHandle<()>> }
 impl Server {
-    fn start(answer: impl Fn(&Request) -> Reply + Send + 'static) -> Self {
+    pub(crate) fn start(answer: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Self {
+        let answer = Arc::new(answer);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}/jelly/", listener.local_addr().unwrap());
@@ -23,11 +24,14 @@ impl Server {
         let (ended, log) = (stop.clone(), seen.clone());
         let thread = std::thread::spawn(move || while !ended.load(Ordering::Acquire) {
             let Ok((mut stream, _)) = listener.accept() else { std::thread::sleep(std::time::Duration::from_millis(2)); continue; };
+            let (answer, log) = (answer.clone(), log.clone());
+            std::thread::spawn(move || {
             stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
             let mut head = Vec::new(); let mut byte = [0];
             while !head.ends_with(b"\r\n\r\n") { if stream.read(&mut byte).unwrap_or(0) != 1 { break; } head.push(byte[0]); }
             let head = String::from_utf8(head).unwrap();
+            if head.is_empty() { return; }
             let header = |name: &str| head.lines().find_map(|line| line.split_once(": ").filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_owned()));
             let mut body = vec![0; header("content-length").map_or(0, |v| v.parse().unwrap())];
             stream.read_exact(&mut body).unwrap();
@@ -40,16 +44,17 @@ impl Server {
             let (status, mime, body, headers) = answer(&request);
             let _ = write!(stream, "HTTP/1.1 {status} Fixture\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n", body.len(), headers.iter().map(|h| format!("{h}\r\n")).collect::<String>());
             let _ = stream.write_all(&body);
+            });
         });
         Self { url, stop, seen, thread: Some(thread) }
     }
-    fn seen(&self) -> Vec<String> { self.seen.lock().unwrap().clone() }
+    pub(crate) fn seen(&self) -> Vec<String> { self.seen.lock().unwrap().clone() }
 }
 impl Drop for Server {
     fn drop(&mut self) { self.stop.store(true, Ordering::Release); let _ = self.thread.take().unwrap().join(); }
 }
-fn json(value: Value) -> Reply { (200, "application/json", value.to_string().into_bytes(), vec![]) }
-fn fail(status: u16) -> Reply { (status, "text/plain", b"Error processing request. PRIVATE".to_vec(), vec![]) }
+pub(crate) fn json(value: Value) -> Reply { (200, "application/json", value.to_string().into_bytes(), vec![]) }
+pub(crate) fn fail(status: u16) -> Reply { (status, "text/plain", b"Error processing request. PRIVATE".to_vec(), vec![]) }
 fn rows(rows: Vec<Value>, total: usize) -> Reply { json(serde_json::json!({"Items": rows, "TotalRecordCount": total, "StartIndex": 0})) }
 fn album_row(id: &str, name: &str) -> Value {
     serde_json::json!({"Id": id, "Name": name, "Type": "MusicAlbum", "ProductionYear": 1995, "ChildCount": 13, "RecursiveItemCount": 12,
@@ -63,7 +68,7 @@ fn song_row(n: usize, disc: Option<u32>, track: Option<u32>) -> Value {
     row
 }
 /// The whole server: only `Authorization` opens it, as in version 12.
-fn library(r: &Request) -> Reply {
+pub(crate) fn library(r: &Request) -> Reply {
     let path = r.path.strip_prefix("/jelly/").unwrap();
     if path == "System/Info/Public" { return json(serde_json::json!({"Id": SERVER, "Version": "12.4.0", "ProductName": "Jellyfin Server"})); }
     if path == "Users/AuthenticateByName" {
@@ -109,8 +114,11 @@ fn credentials(server: &str, user: &str, session: &str) -> Credentials {
     Credentials { connection_id: session.into(), server: server.into(), server_id: SERVER.into(), user_id: user.into(), username: "pessoa".into(), token: TOKEN.into(), device_id: "device".into() }
 }
 /// Puts a connection in place with the source turned on, and undoes both.
-struct Active { _lock: tokio::sync::MutexGuard<'static, ()>, connection: Arc<Connection> }
+pub(crate) struct Active { _lock: tokio::sync::MutexGuard<'static, ()>, connection: Arc<Connection> }
 impl Active {
+    /// The connection "session" to this server, as the Remote finds it.
+    pub(crate) async fn session(server: &Server) -> Self { Self::open(credentials(&server.url, USER, "session")).await }
+    pub(crate) async fn at(url: &str) -> Self { Self::open(credentials(url, USER, "session")).await }
     async fn open(c: Credentials) -> Self {
         let lock = LIVE.lock().await;
         crate::music_sources::test_enable_jellyfin(true);
@@ -251,7 +259,7 @@ async fn an_opened_album_plays_the_original_file_through_the_local_address() {
 }
 
 fn track(session: &str, account: &str, song: &str) -> TrackMetadata {
-    TrackMetadata { title: "Faixa".into(), artist: "Ana".into(), album: "Álbum".into(), uri: String::new(), thumb: None, plex_image: None, duration: Some(60.),
+    TrackMetadata { title: "Faixa".into(), artist: "Ana".into(), album: "Álbum".into(), uri: String::new(), thumb: None, plex_image: None, duration: Some(4.),
         media_locator: Some(MediaLocator::Jellyfin { connection_id: session.into(), song_id: song.into(), account_id: Some(account.into()) }) }
 }
 
@@ -330,19 +338,76 @@ fn favorites_are_kept_apart_by_account_and_travel_in_the_portable_backup() {
     assert_eq!(portable_favorites_snapshot(dir.path()).unwrap_err(), STORAGE);
 }
 
+#[tokio::test]
+async fn a_phone_that_lost_access_does_not_change_the_favorites() {
+    let server = Server::start(library);
+    let _active = Active::session(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let set = |enabled, allowed: bool| favorite(dir.path().join(FAVORITES), "session", ALBUM.into(), enabled, Arc::new(move || allowed));
+    assert_eq!(set(true, true).await.unwrap()[0].title, "Da lata");
+    assert_eq!(set(false, false).await.err().unwrap(), CHANGED);
+    let account = scope(&credentials(&server.url, USER, "session"));
+    assert_eq!(favorites::read(&dir.path().join(FAVORITES), &account).unwrap().len(), 1);
+    assert!(set(false, true).await.unwrap().is_empty());
+    assert!(server.seen().iter().all(|line| line.starts_with("GET ")), "favorites stay on this computer");
+}
+
+#[tokio::test]
+async fn a_collection_keeps_the_server_the_person_and_the_album_and_survives_a_new_connection() {
+    let server = Server::start(library);
+    let account = scope(&credentials(&server.url, USER, "first"));
+    let saved = {
+        let _active = Active::session(&server).await;
+        let saved = collection_capture("session", &account, ALBUM).await.unwrap();
+        assert_eq!((saved.source.as_str(), saved.title.as_str()), ("jellyfin", "Da lata"));
+        assert_eq!((saved.scope.clone(), saved.reference.clone()), (format!("v1:{account}"), format!("v1:{ALBUM}")));
+        let text = format!("{}{}{}{:?}", saved.scope, saved.reference, saved.title, saved.artist);
+        assert!([TOKEN, USER, SERVER, server.url.as_str(), "session"].iter().all(|private| !text.contains(private)), "{text}");
+        assert_eq!(collection_capture("session", &"0".repeat(64), ALBUM).await.err().unwrap(), CHANGED);
+        saved
+    };
+    assert_eq!(collection_resolve_target(&saved.scope, &saved.reference).await.err(), Some("unavailable"), "signed out");
+    // Another connection of the same person on the same server: the album opens again.
+    let _active = Active::open(credentials(&server.url, USER, "second")).await;
+    let album = collection_resolve_target(&saved.scope, &saved.reference).await.ok().unwrap();
+    assert_eq!((album.connection_id.as_str(), album.album_id.as_str()), ("second", ALBUM));
+    assert!(album.cover_id.is_some() && (album.current)());
+    assert!(!album.remote_album.unwrap().to_string().contains(TOKEN));
+    for (scope, reference) in [(format!("v1:{account}"), format!("v1:{}", "e".repeat(32))), ("v1:x".into(), saved.reference.clone()), (saved.scope.clone(), "v1:../x".into())] {
+        assert_eq!(collection_resolve_target(&scope, &reference).await.err(), Some("unresolved"), "{scope} {reference}");
+    }
+    let other = scope(&credentials(&server.url, ARTIST, "second"));
+    assert_eq!(collection_resolve_target(&format!("v1:{other}"), &saved.reference).await.err(), Some("unavailable"), "another person");
+}
+
 /// Read-only check against a real server, run by hand:
 /// `SONANTE_JELLYFIN_CHECK=/file cargo test --lib real_server -- --ignored --nocapture`.
 /// The file holds the address, the user name and the password, one per line.
 /// Nothing is printed but counts, and the session is ended at the end.
+/// SONANTE_JELLYFIN_CHECK names a file with [server,] user and password; without a server, the one on this computer.
+async fn real_server() -> (reqwest::Client, Credentials, String, Active) {
+    let text = std::fs::read_to_string(std::env::var_os("SONANTE_JELLYFIN_CHECK").unwrap()).unwrap();
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty()).collect::<Vec<_>>();
+    if lines.len() == 2 { lines.insert(0, "http://127.0.0.1:8096"); }
+    let http = client().unwrap();
+    let (c, version) = sign_in(&http, lines[0], lines[1], lines[2], random().unwrap()).await.unwrap();
+    let active = Active::open(c.clone()).await;
+    (http, c, version, active)
+}
+/// A session on that server for the Remote: its connection and what must never leave Sonante.
+pub(crate) struct RealSession { pub(crate) connection: String, pub(crate) private: Vec<String>, http: reqwest::Client, credentials: Credentials, _active: Active }
+impl RealSession {
+    pub(crate) async fn start() -> Self {
+        let (http, c, _, active) = real_server().await;
+        Self { connection: c.connection_id.clone(), private: vec![c.token.clone(), c.server.trim_end_matches('/').to_owned(), c.user_id.clone(), c.connection_id.clone()], http, credentials: c, _active: active }
+    }
+    pub(crate) async fn end(self) { api::logout(&self.http, &self.credentials).await.unwrap(); }
+}
+
 #[tokio::test]
 #[ignore = "needs a real Jellyfin server"]
 async fn real_server_reading_matches_the_files_on_disk() {
-    let text = std::fs::read_to_string(std::env::var_os("SONANTE_JELLYFIN_CHECK").unwrap()).unwrap();
-    let mut lines = text.lines();
-    let (server, username, password) = (lines.next().unwrap(), lines.next().unwrap(), lines.next().unwrap());
-    let http = client().unwrap();
-    let (c, version) = sign_in(&http, server, username, password, random().unwrap()).await.unwrap();
-    let active = Active::open(c.clone()).await;
+    let (http, c, version, active) = real_server().await;
     let id = || c.connection_id.clone();
     let mut albums = Vec::new();
     loop {
@@ -382,4 +447,197 @@ async fn real_server_reading_matches_the_files_on_disk() {
     println!("Jellyfin {version}: {} álbuns, {tracks} faixas, {} artistas, {} gêneros; {same} arquivos iguais ao disco; {formats:?}", albums.len(), artists.len(), genres.len());
     drop(active);
     api::logout(&http, &c).await.unwrap();
+}
+
+/// The network between Sonante and a server: it can be cut and mended, always at the same address.
+pub(crate) struct Cable { address: std::net::SocketAddr, target: String, open: Arc<Mutex<Vec<std::net::TcpStream>>>, up: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> }
+impl Cable {
+    pub(crate) fn to(server: &Server) -> Self {
+        let target = server.url.trim_start_matches("http://").split('/').next().unwrap();
+        let mut cable = Self { address: ([127, 0, 0, 1], 0).into(), target: target.into(), open: Default::default(), up: None };
+        cable.mend();
+        cable
+    }
+    pub(crate) fn url(&self) -> String { format!("http://{}/jelly/", self.address) }
+    pub(crate) fn mend(&mut self) {
+        let listener = std::net::TcpListener::bind(self.address).unwrap();
+        self.address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ended, open, target) = (stop.clone(), self.open.clone(), self.target.clone());
+        self.up = Some((stop, std::thread::spawn(move || while !ended.load(Ordering::Acquire) {
+            let Ok((near, _)) = listener.accept() else { std::thread::sleep(std::time::Duration::from_millis(2)); continue; };
+            near.set_nonblocking(false).unwrap();
+            let Ok(far) = std::net::TcpStream::connect(&target) else { continue; };
+            open.lock().unwrap().extend([near.try_clone().unwrap(), far.try_clone().unwrap()]);
+            for (mut from, mut to) in [(near.try_clone().unwrap(), far.try_clone().unwrap()), (far, near)] {
+                std::thread::spawn(move || { let _ = std::io::copy(&mut from, &mut to); let _ = to.shutdown(std::net::Shutdown::Write); });
+            }
+        })));
+    }
+    pub(crate) fn cut(&mut self) {
+        if let Some((stop, thread)) = self.up.take() { stop.store(true, Ordering::Release); thread.join().unwrap(); }
+        for stream in self.open.lock().unwrap().drain(..) { let _ = stream.shutdown(std::net::Shutdown::Both); }
+    }
+}
+impl Drop for Cable { fn drop(&mut self) { self.cut(); } }
+
+/// Silence in a file of this many seconds.
+pub(crate) fn wav(seconds: u32) -> Vec<u8> {
+    let size = seconds * 176_400;
+    let mut wav = b"RIFF".to_vec(); wav.extend((size + 36).to_le_bytes()); wav.extend(b"WAVEfmt "); wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes()); wav.extend(2u16.to_le_bytes()); wav.extend(44_100u32.to_le_bytes()); wav.extend(176_400u32.to_le_bytes());
+    wav.extend(4u16.to_le_bytes()); wav.extend(16u16.to_le_bytes()); wav.extend(b"data"); wav.extend(size.to_le_bytes()); wav.resize(size as usize + 44, 0);
+    wav
+}
+
+struct Mpd(std::process::Child);
+impl Drop for Mpd { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
+
+/// A real MPD that opens no sound device: ALSA only knows what the private `alsa.conf` defines.
+fn silent_mpd(output: &str) -> (tempfile::TempDir, Mpd) {
+    let runtime = std::path::PathBuf::from(std::env::var_os("SONANTE_NULL_MPD").expect("SONANTE_NULL_MPD"));
+    let dir = tempfile::Builder::new().prefix("s").tempdir_in("/tmp").unwrap();
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    std::fs::create_dir(at("music")).unwrap();
+    std::fs::write(at("alsa.conf"), "").unwrap();
+    std::fs::write(at("conf"), format!("music_directory \"{}\"\nbind_to_address \"{}\"\nauto_update \"no\"\nzeroconf_enabled \"no\"\naudio_output {{\n {output}\n name \"silent\"\n mixer_type \"none\"\n}}\n", at("music"), at("socket"))).unwrap();
+    let mpd = Mpd(std::process::Command::new(&runtime).args(["--no-daemon", "--stderr", &at("conf")]).env_clear().env("HOME", dir.path()).env("ALSA_CONFIG_PATH", at("alsa.conf"))
+        .env("LD_LIBRARY_PATH", runtime.with_file_name("lib")).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(at("log")).unwrap()).spawn().unwrap());
+    for _ in 0..50 { if std::os::unix::net::UnixStream::connect(at("socket")).is_ok() { break; } std::thread::sleep(std::time::Duration::from_millis(100)); }
+    (dir, mpd)
+}
+
+/// The phone's play after an outage, with a real MPD on a null output: no sound device is opened.
+#[test]
+#[ignore = "SONANTE_NULL_MPD=<mpd-direct of a private runtime>"]
+fn a_queue_of_a_server_that_went_away_plays_from_the_phone_when_it_is_back() { outage(false); }
+
+#[test]
+#[ignore = "SONANTE_NULL_MPD=<mpd-direct of a private runtime>"]
+fn a_queue_of_a_server_that_went_away_plays_from_the_phone_in_shared_mode() { outage(true); }
+
+fn outage(shared: bool) {
+    let (dir, _mpd) = silent_mpd("type \"null\"");
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let nap = || std::thread::sleep(std::time::Duration::from_millis(100));
+
+    let server = Server::start(|r| if r.path.ends_with("/File") { (200, "audio/wav", wav(3), vec![]) } else { library(r) });
+    let mut cable = Cable::to(&server);
+    let active = tauri::async_runtime::block_on(Active::at(&cable.url()));
+    let track = |n: usize| TrackMetadata { title: format!("Faixa {n}"), artist: String::new(), album: String::new(), uri: String::new(), thumb: None, plex_image: None, duration: Some(3.),
+        media_locator: Some(MediaLocator::Jellyfin { connection_id: "session".into(), account_id: Some(scope(&active.connection.credentials)), song_id: song_id(n) }) };
+    let album = |range: std::ops::RangeInclusive<usize>| -> (Vec<_>, Vec<_>) {
+        range.map(|n| (track(n), active.connection.stream(&song_id(n)).unwrap())).unzip()
+    };
+    let (tracks, uris) = album(1..=3);
+    let mut engine = crate::audio::AudioEngine::new(&at("socket"), &at("music"));
+    let seen = |engine: &crate::audio::AudioEngine| crate::remote_bridge::phone_snapshot(&engine.get_status().unwrap());
+    let until = |engine: &crate::audio::AudioEngine, state: &str| {
+        for _ in 0..100 { let now = seen(engine); if now.state == state && (state == "stop" || now.elapsed > 0.) { return now; } nap(); }
+        panic!("never reached {state}: {}", std::fs::read_to_string(at("log")).unwrap());
+    };
+    // What the phone does: its play is only accepted while the player is available and still on the same media.
+    let play = |engine: &mut crate::audio::AudioEngine| {
+        let now = seen(engine);
+        assert!(now.available, "the phone keeps its play button after {:?}", now.playback_error);
+        crate::remote_bridge::media_matches(engine, &now.media).unwrap();
+        engine.play(shared)
+    };
+    engine.play_tracks(tracks, uris, 0).unwrap();
+    until(&engine, "play");
+    cable.cut();
+    let stopped = until(&engine, "stop");
+    assert_eq!(stopped.playback_error, Some(crate::audio::PlaybackDiagnostic::PlaybackError));
+    // Still away: the attempt fails, which only the shared mode waits to see, and nothing is lost.
+    let away = play(&mut engine);
+    assert!(away.is_ok() || shared, "{away:?}");
+    until(&engine, "stop");
+    cable.mend();
+    for _ in 0..10 { nap(); assert_eq!(seen(&engine).state, "stop", "nothing plays by itself"); }
+    play(&mut engine).unwrap();
+    let playing = until(&engine, "play");
+    assert!(playing.available && playing.playback_error.is_none() && playing.title.starts_with("Faixa"));
+
+    // Every control that starts music, each one right after an outage of its own.
+    let mut wrong = Vec::new();
+    for (action, expected) in [("play", "Faixa 2"), ("next", "Faixa 3"), ("previous", "Faixa 1"), ("queue", "Faixa 3"), ("album", "Faixa 5")] {
+        let (tracks, uris) = album(1..=3);
+        // MPD opens the next track ahead, so the first two are heard and the third one fails.
+        engine.play_tracks(tracks, uris, 0).unwrap();
+        until(&engine, "play");
+        cable.cut();
+        let stopped = until(&engine, "stop");
+        cable.mend();
+        let started = std::time::Instant::now();
+        let result = crate::remote_bridge::media_matches(&engine, &stopped.media).and_then(|()| match action {
+            "play" => engine.play(shared),
+            "next" => engine.next(shared),
+            "previous" => engine.previous(shared),
+            "queue" => engine.queue_edit_snapshot().and_then(|queue| {
+                assert_eq!(queue.tracks.len(), 3);
+                let index = engine.playable_queue_position(2).unwrap();
+                engine.play_index(index, shared)
+            }),
+            _ => { let (tracks, uris) = album(4..=6); engine.play_tracks(tracks, uris, 1) }
+        });
+        let took = started.elapsed();
+        let mut now = seen(&engine);
+        for _ in 0..20 { if now.state == "play" && now.elapsed > 0. { break; } nap(); now = seen(&engine); }
+        println!("stopped with {:?}; shared={shared} {action}: {result:?} in {took:?}; {} {:?} {:?}", stopped.playback_error, now.state, now.title, now.playback_error);
+        if stopped.playback_error.is_none() || result.is_err() || now.state != "play" || now.title != expected || !now.available || now.playback_error.is_some() { wrong.push(action); }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// An output that is switched off and on again. The ALSA name does not exist until the private
+/// configuration defines it as ALSA's own silent plugin, so no sound device is ever opened.
+#[test]
+#[ignore = "SONANTE_NULL_MPD=<mpd-direct of a private runtime>"]
+fn an_output_that_was_away_plays_from_the_phone_when_it_is_back() {
+    use crate::audio::PlaybackDiagnostic::OutputUnavailable;
+    let (dir, _mpd) = silent_mpd("type \"alsa\"\n device \"sonante_test\"");
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    // ALSA reads the file again only when its time changed by whole seconds.
+    let changes = std::cell::Cell::new(0);
+    let connected = |on: bool| {
+        std::fs::write(at("alsa.conf"), if on { "pcm.sonante_test { type null }\n" } else { "" }).unwrap();
+        changes.set(changes.get() + 1);
+        std::fs::File::options().write(true).open(at("alsa.conf")).unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(changes.get() * 10)).unwrap();
+    };
+    let nap = || std::thread::sleep(std::time::Duration::from_millis(100));
+    let server = Server::start(|r| if r.path.ends_with("/File") { (200, "audio/wav", wav(3), vec![]) } else { library(r) });
+    let active = tauri::async_runtime::block_on(Active::at(&server.url));
+    let album = || -> (Vec<_>, Vec<_>) { (1..=3).map(|n| (TrackMetadata { title: format!("Faixa {n}"), artist: String::new(), album: String::new(), uri: String::new(), thumb: None, plex_image: None, duration: Some(3.),
+        media_locator: Some(MediaLocator::Jellyfin { connection_id: "session".into(), account_id: Some(scope(&active.connection.credentials)), song_id: song_id(n) }) },
+        active.connection.stream(&song_id(n)).unwrap())).unzip() };
+    let mut engine = crate::audio::AudioEngine::new(&at("socket"), &at("music"));
+    let seen = |engine: &crate::audio::AudioEngine| crate::remote_bridge::phone_snapshot(&engine.get_status().unwrap());
+    for action in ["play", "next", "previous", "queue", "album"] {
+        nap();
+        let (tracks, uris) = album();
+        engine.play_tracks(tracks, uris, 0).unwrap();
+        let mut away = seen(&engine);
+        for _ in 0..50 { if away.state != "play" && away.playback_error.is_some() { break; } nap(); away = seen(&engine); }
+        assert_eq!((away.playback_error, away.available), (Some(OutputUnavailable), true), "{} {}", away.state, std::fs::read_to_string(at("log")).unwrap());
+        connected(true);
+        for _ in 0..5 { nap(); let now = seen(&engine); assert_eq!((now.state, now.playback_error), (away.state.clone(), away.playback_error), "nothing plays by itself"); }
+        crate::remote_bridge::media_matches(&engine, &away.media).unwrap();
+        match action {
+            "play" => engine.play(false),
+            "next" => engine.next(false),
+            "previous" => engine.previous(false),
+            "queue" => engine.queue_edit_snapshot().and_then(|_| engine.play_index(2, false)),
+            _ => { let (tracks, uris) = album(); engine.play_tracks(tracks, uris, 1) }
+        }.unwrap();
+        // The silent plugin has no clock: the queue may already have run to its end.
+        let mut now = seen(&engine);
+        for _ in 0..20 { if now.playback_error.is_none() { break; } nap(); now = seen(&engine); }
+        println!("{action}: away in {}; now {} {:?} {:?}", away.state, now.state, now.title, now.playback_error);
+        assert!(now.playback_error.is_none() && now.available && now.state != "pause", "{action}");
+        connected(false);
+        crate::audio::AudioEngine::send_command_to_socket(&at("socket"), "stop").unwrap();
+    }
 }

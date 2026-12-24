@@ -29,8 +29,10 @@ test("source album cards collect only source-scoped identifiers and selection do
   assert.match(selection, /personalCollectionAddLocal\(collectionId, album\.albumId\)/);
   assert.match(selection, /personalCollectionAddPlex\(collectionId, album\.serverId, album\.libraryId, album\.ratingKey\)/);
   assert.match(selection, /personalCollectionAddSubsonic\(collectionId, album\.connectionId, album\.accountId, album\.albumId\)/);
+  assert.match(selection, /personalCollectionAddJellyfin\(collectionId, album\.connectionId, album\.accountId, album\.albumId\)/);
+  assert.match(subsonic, /source: kind === 'jellyfin' \? "jellyfin" as const : "subsonic" as const/);
   assert.doesNotMatch(selection, /invoke\(|personal_collection_add_/);
-  for (const method of ["personal_collection_add_local", "personal_collection_add_plex", "personal_collection_add_subsonic", "personal_collection_resolve"]) assert.ok(service.includes(`"${method}"`));
+  for (const method of ["personal_collection_add_local", "personal_collection_add_plex", "personal_collection_add_subsonic", "personal_collection_add_jellyfin", "personal_collection_move", "personal_collection_resolve"]) assert.ok(service.includes(`"${method}"`));
 });
 
 test("mixed collection management resolves on demand and keeps pending snapshots visible but non-openable", () => {
@@ -54,6 +56,20 @@ test("mixed collection management resolves on demand and keeps pending snapshots
   assert.match(collections, /if \(selected\) void openCollection\(selected\)/);
   assert.match(app, /collectionSourceContext = useMemo\(\(\) => \(\{[\s\S]*?cacheRevision: JSON\.stringify\(\[sqliteSources\.map\(source => \[source\.id, source\.generation\]\)/);
   assert.doesNotMatch(collections, /personalCollectionRemove[\s\S]{0,150}(?:unavailable|unresolved)/);
+});
+
+test("Jellyfin albums keep their own artwork session, name and icon, and members can be reordered", () => {
+  const artwork = read("components/PersonalCollectionArtwork.tsx");
+  assert.match(artwork, /<RemoteSource kind=\{cover\.kind === "jellyfin" \? "jellyfin" : "navidrome"\}>/);
+  assert.match(collections, /subsonic: Database, jellyfin: Server/);
+  assert.match(collections, /personalCollectionMove\(selected\.id, member\.id, next\[to \+ 1\]\?\.id \?\? null\)/);
+  assert.match(collections, /aria-label=\{label\}/);
+  for (const language of ["en", "pt-BR"]) {
+    const { collections: texts } = JSON.parse(read(`locales/${language}.json`));
+    assert.equal(texts.sources.jellyfin, "Jellyfin");
+    for (const text of [texts.moveEarlier, texts.moveLater]) assert.match(text, /\{\{title\}\}/);
+    assert.ok(texts.errors.moveFailed);
+  }
 });
 
 test("personal collection overview uses a bounded, visible-only artwork mosaic", () => {

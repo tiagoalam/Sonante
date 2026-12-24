@@ -112,17 +112,15 @@ impl PlaylistStore {
         let file:PlaylistFile=serde_json::from_slice(bytes).map_err(|_|"BACKUP_COMPONENT_INVALID")?;
         serde_json::to_vec(&file).map_err(|_|"BACKUP_COMPONENT_INVALID".into())
     }
-    pub(crate) fn restore_portable(bytes:&[u8])->Result<Vec<u8>,String>{
-        let canonical=Self::canonical_portable(bytes)?;
-        let mut file:PlaylistFile=serde_json::from_slice(&canonical).map_err(|_|"BACKUP_COMPONENT_INVALID")?;
-        for playlist in &mut file.playlists {
-            for item in &mut playlist.items {
-                if let MediaLocator::Local{uri}=&mut item.media_locator {
-                    *uri=crate::portable_backup::unresolved_local_reference(uri);
-                }
+    /// Rewrites the local references that `change` answers for; order and items stay.
+    pub(crate) fn remap(bytes: &[u8], change: &dyn Fn(&str) -> Option<String>) -> Result<Vec<u8>, String> {
+        let mut file: PlaylistFile = serde_json::from_slice(bytes).map_err(|_| "BACKUP_COMPONENT_INVALID")?;
+        for item in file.playlists.iter_mut().flat_map(|playlist| &mut playlist.items) {
+            if let MediaLocator::Local { uri } = &mut item.media_locator {
+                if let Some(changed) = change(uri) { *uri = changed; }
             }
         }
-        serde_json::to_vec(&file).map_err(|_|"BACKUP_COMPONENT_INVALID".into())
+        serde_json::to_vec(&file).map_err(|_| "BACKUP_COMPONENT_INVALID".into())
     }
 
     pub fn create(&self, name: &str) -> Result<Playlist, String> {

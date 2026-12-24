@@ -35,6 +35,7 @@ import type { NewPlaylistItem } from "../types/playlist";
 import type { LocalAlbum } from "../types/local";
 import { FavoriteLocalArtwork } from "./FavoriteLocalArtwork";
 import { localAlbumForFavorite, sqliteFavoriteUnavailable } from "../utils/favoriteArtwork";
+import { unresolvedBackupReference } from "../utils/backupPreferences";
 
 
 interface Props {
@@ -135,12 +136,12 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
   const moved = (fav: FavoriteAlbum) =>
     sqliteFavoriteUnavailable(fav, localAlbums, sqliteBacked, sqliteArtworkReady);
   const unavailableMessage = (fav: FavoriteAlbum) =>
-    moved(fav) ? t("favorites.movedAlert") : t("favorites.missingDiskAlert");
+    unresolvedBackupReference(fav.path_or_key) ? t("backup.unresolvedAlert") : moved(fav) ? t("favorites.movedAlert") : t("favorites.missingDiskAlert");
 
   const handleOpenAlbum = async (fav: FavoriteAlbum) => {
     if(!alive.current)return;
     if (!sourceEnabled(config, fav.source)) return;
-    if ((fav.source === "local" && fav.exists === false) || moved(fav)) {
+    if (fav.exists === false || moved(fav)) {
       alert(unavailableMessage(fav));
       return;
     }
@@ -180,7 +181,7 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
     e.stopPropagation();
     if (!isPlaybackAvailable) return;
     if (!sourceEnabled(config, fav.source)) return;
-    if ((fav.source === "local" && fav.exists === false) || moved(fav)) {
+    if (fav.exists === false || moved(fav)) {
       alert(unavailableMessage(fav));
       return;
     }
@@ -430,7 +431,7 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
         ) : (
           <div className="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-6">
             {filtered.map((fav) => {
-              const isMissing = (fav.source === "local" && fav.exists === false) || moved(fav) || isFavoriteFilesMissing(fav);
+              const isMissing = fav.exists === false || moved(fav) || isFavoriteFilesMissing(fav);
               return (
                 <div
                   key={JSON.stringify([fav.source, fav.id, fav.path_or_key])}
@@ -481,7 +482,7 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
                       <div data-theme-surface="contrast" className="absolute inset-0 bg-black/75 flex flex-col items-center justify-center p-3 text-center">
                         <AlertTriangle size={24} className="text-[color:var(--theme-fg-accent,#FFB020)] mb-1" />
                         <span className="text-[11px] font-bold text-[color:var(--theme-fg-primary,#ffffff)]">
-                          {t("favorites.missingDisk")}
+                          {t(unresolvedBackupReference(fav.path_or_key) ? "backup.unresolved" : "favorites.missingDisk")}
                         </span>
                       </div>
                     )}

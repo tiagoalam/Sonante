@@ -1,20 +1,24 @@
 # Sonante LAN remote — API v1 (beta)
 
 The desktop application remains the player. The web controller sends commands;
-no audio is streamed to the browser. Sonante Remote Android 0.1.0 uses this
-versioned HTTP API when paired with Sonante Linux 0.8.5 or newer. The initial web UI has
-artwork and poster layouts,
-transport, seeking, supported volume control, and a paginated playback queue.
-Library browsing and audio-reactive visualizers are outside this first phase.
+no audio is streamed to the browser. The Sonante Remote Android app opens this web UI,
+and app and page are updated separately: app 0.1.0 and 0.2.0 both work with Sonante
+0.9.0 and 0.9.1. The web UI has artwork and poster layouts, transport, seeking,
+supported volume control, a paginated playback queue, and library browsing by source,
+artist, genre, year, folder, playlist and collection.
+Audio-reactive visualizers are not included.
 
 ## Enable and pair
 
-In Sonante, enable **Remote control** in Preferences and apply an unprivileged port (default 8787). Open the displayed IPv4 address from a device on the same trusted local network. Sonante must remain running.
+In Sonante, enable **Sonante Remote** in Preferences → Network & Services and apply an unprivileged port (default 8787). Open the displayed IPv4 address from a device on the same trusted local network. Sonante must remain running.
 
 Generate a pairing code on the desktop. It lasts 120 seconds, permits one pairing,
 and closes after five incorrect guesses. The QR code contains the access URL and
 temporary code in the URL fragment; it contains no persistent bearer token.
-Up to eight authorized devices can connect. Pairing survives desktop restarts for up to 30 days. Only token hashes, device
+Up to eight authorized devices can connect. Pairing survives restarts and ends after 30 days without use; in the Appliance interface it only ends when it is revoked. While a device is in use
+its expiry is written at most once a day; the date of the last use is that expiry minus
+30 days. A clock that starts in the past, or jumps while Sonante is open, neither extends
+nor ends an access. Only token hashes, device
 names and absolute expiry times are saved in a private credentials file; bearer
 tokens remain in the browser. Revocation and disabling the listener clear saved
 credentials. Changing the port retains authorization, but browser storage belongs
@@ -72,8 +76,64 @@ its payload is refused. The web client does not automatically retry mutations.
 Failures return `{ "error": "<safe code>" }`: `unauthorized`, `origin`, `invalid`,
 `pairing_closed`, `pairing_failed`, `device_limit`, `busy`, `changed`,
 `desktop_required`, `unavailable`, or `artwork_missing`. Never show raw response
-or transport internals to users. Refresh after `changed`; pair again after
-`unauthorized`. A successful mutation is an acknowledgement, not an optimistic
+or transport internals to users. Refresh after `changed`.
+
+`unauthorized` (401) means only that the token was refused: missing, revoked or
+expired. While Sonante closes, restarts or changes network, a request with a valid
+token gets `unavailable` (503) instead. Because Sonante 0.9.0 and earlier could
+answer 401 at those moments, the web client confirms a 401 with one
+`GET /api/v1/state` before it erases the token, and never sends the command again.
+Pair again only after a confirmed `unauthorized`.
+
+After a lost connection the web client asks for the state again at growing
+intervals, up to 30 seconds, and at once when the network or the page returns.
+
+A source that does not answer is named instead of being hidden: `GET /api/v1/library/sources`
+and the favorites lists carry `unavailable`, and `GET /api/v1/library/capabilities` carries
+`unavailableSources`. Clients must ignore fields that they do not know.
+
+A source that fails has its own code: `source_offline` (no answer in time),
+`source_session` (the server refused the saved session; sign in again on the computer),
+`busy` (the server is slow and two reads are already waiting), `track_unavailable` and
+`nothing_playable` (no track of the playlist can play now). The other sources keep answering.
+
+Jellyfin is a library source like Subsonic, listed only while it is enabled. Its orders are
+`recent`, `name`, `artist` and `year`. Covers, lists and errors pass through Sonante: the
+server address, its token, user and item IDs are never sent to the client, only opaque IDs.
+
+A playlist starts with the tracks that can play. `skippedCount` in the reply says how many
+were left out, and each unavailable track is marked in the list.
+
+Personal collections hold Local, Plex, Subsonic and Jellyfin albums. While `collectionEdit` is
+true, `POST /api/v1/library/personal-collections/edit` accepts `{ "action": "add",
+"collection", "album" }` (`added` is false when it was already there), `{ "action": "move",
+"collection", "revision", "item", "target" }` (the item takes the place of the target) and
+`{ "action": "remove", "collection", "revision", "item", "confirmed": true }`. An old
+`revision` gets `changed`; read the collection again and do not repeat the command. An album
+opened from a collection is not accepted by `add`. Collections are created, renamed and
+deleted on the computer.
+
+An artist reference may carry `credit`: the text of the album credit when it joins several
+artists with "/" (Local only). Open the artist by its ID; show `credit` as the text.
+
+`audio_controls` carries `headphone` (in use) and `lastHeadphone` (the last one released while
+Sonante is open), each with `headphone`, `tune` and `preset`. Applying a preset releases the
+headphone; its saved tune is kept. `{ "action": "audio_headphone", "revision" }` returns to
+`lastHeadphone`. `revision` is refused with `changed` if the equalizer changed meanwhile.
+
+`GET /api/v1/state` carries `sleep` (`revision`, `phase`: `idle`, `armed`, `expired` or `failed`,
+and `remaining_ms`), the same timer as on the computer. `{ "action": "sleep_timer",
+"minutes": 15 | 30 | 60 | null, "revision" }` changes it; `null` cancels, and an old
+`revision` gets `changed`.
+
+It carries `power` (`ticket`, `actions`: `power_off`, `restart`) only when the option is on in
+Preferences (off by default) and the system allows the action without a password, through
+logind. `{ "action": "power", "operation", "ticket" }` works once: the ticket is discarded
+before the system is called and changes when Sonante opens again, so a command that arrives
+twice, or after the device is back, does nothing. Clients must ask for confirmation with the
+name of the device and never send it again by themselves.
+
+A successful mutation is an acknowledgement, not an optimistic
 playback snapshot; observe the next confirmed state.
 
 The listener uses bounded request sizes, deadlines, four request workers and

@@ -1,6 +1,6 @@
 # Sonante Remote for Android
 
-Sonante Remote 0.1.0 is available on [Google Play](https://play.google.com/store/apps/details?id=org.sonante.remote).
+The source here is version 0.2.0, not published yet. Sonante Remote 0.1.0 is available on [Google Play](https://play.google.com/store/apps/details?id=org.sonante.remote).
 Its [privacy policy](https://tiagoalam.github.io/Sonante/privacy.html) is available online.
 
 This standalone Kotlin app wraps the desktop's existing Sonante Remote web UI in
@@ -40,15 +40,30 @@ Install over USB with Android platform tools:
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-## Compatibility with Sonante Linux 0.8.3
+## Compatibility with Sonante Linux
 
-Sonante Remote 0.1.0 connects to Sonante Linux 0.8.3 when **Preferences →
-Network & Services → Remote control** is enabled. Connect the phone to the
+Sonante Remote 0.2.0 works with Sonante Linux 0.9.0 and 0.9.1, and Sonante Remote
+0.1.0 keeps working with Sonante 0.9.1. Enable **Preferences → Network & Services →
+Sonante Remote**. Connect the phone to the
 local network that can reach Sonante.
 Use **Find devices** or choose **Add a device manually** and enter the private
 IPv4 address and port shown in Sonante. Open the selected device and enter the
-temporary pairing code generated in Sonante. A single saved device reconnects
-automatically when local network access is available.
+temporary pairing code generated in Sonante. The app opens the last device used,
+or the only one saved, when local network access is available. If it does not
+answer within ten seconds, the device list opens with an explanation, and the
+device is tried again when the network or the app returns.
+
+## Back and the device list
+
+**Back** goes through the screens of the Remote and ends at its Home. Another
+**Back** at Home sends the app to the background without disconnecting.
+
+The change-device button opens the device list over the Remote, which stays
+connected. The current device comes first. It says "Connected" only while the
+page is receiving the state of Sonante; otherwise it says that it is
+reconnecting, waiting for the pairing code, or that the connection was lost.
+Selecting it, or **Back**, returns to the same screen. Only selecting another
+device ends the current connection.
 
 **Help and privacy** on the connection screen opens the official website,
 source repository, issue tracker, and privacy policy in an external app. The
@@ -76,7 +91,7 @@ server authentication.
 The WebView checks the exact selected HTTP origin for navigation and resource
 requests exposed by Android. It blocks observed subframe navigations, checks
 the top-level document again before displaying the initial page, and unloads
-the old document when returning to the device list. Sonante 0.8.3 also serves a
+the old document when another device is selected. Sonante also serves a
 restrictive content security policy and its API client rejects redirects.
 The WebView request hook sees only the initial URL of redirected resources,
 and the navigation override is not called for POST. These checks cannot

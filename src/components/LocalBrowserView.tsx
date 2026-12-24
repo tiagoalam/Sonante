@@ -68,7 +68,9 @@ import {
 } from "../utils/localAlbumNavigation";
 import {
   albumsForLocalArtist,
+  albumsForLocalComposer,
   deriveLocalArtists,
+  localArtistToOpen,
   filterAndSortLocalArtists,
   localArtistBucketFirstIndices,
   type LocalArtistSortMode,
@@ -435,6 +437,9 @@ const LocalAlbumCard: React.FC<{
 export type LocalSubview = "browser" | "metadata";
 export type LocalBrowserViewMode = "albums" | "artists" | "years" | "genres" | "folders";
 
+/** An album with one composer per track would push the tracks off the screen. */
+const ALBUM_COMPOSERS_SHOWN = 6;
+
 export interface LocalBrowserViewProps {
   subview?: LocalSubview;
   /** Remembered album order; without it the view starts at the default and keeps its own. */
@@ -452,6 +457,8 @@ export interface LocalBrowserViewProps {
   importPreviewRevision?: number | null;
   importArtworkCache?: ImportArtworkCache;
   initialArtist?: string | null;
+  /** Opens the albums of a composer, on the same page an artist uses. */
+  initialComposer?: string | null;
   onClearInitialArtist?: () => void;
   catalogRefreshRevision: number;
   isPlaybackAvailable: boolean;
@@ -525,6 +532,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   importPreviewRevision = null,
   importArtworkCache,
   initialArtist,
+  initialComposer,
   onClearInitialArtist,
   catalogRefreshRevision,
   isPlaybackAvailable,
@@ -611,7 +619,12 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     album: LocalAlbum;
     paths: { label: string | null; absolutePath: string }[];
   } | null>(null);
-  const [selectedArtist, setSelectedArtist] = useState<string | null>(playerTarget?.view === "artist" ? playerAlbum?.artist ?? null : initialArtist || null);
+  const [selectedPerson, setSelectedPerson] = useState<{ name: string; composer: boolean } | null>(() => {
+    const name = playerTarget?.view === "artist" ? playerAlbum && localArtistToOpen(playerAlbum, playerAlbum.artist) : initialArtist || initialComposer || null;
+    return name ? { name, composer: !initialArtist && playerTarget?.view !== "artist" } : null;
+  });
+  const selectedArtist = selectedPerson?.name ?? null, composerPage = selectedPerson?.composer ?? false;
+  const setSelectedArtist = (name: string | null | undefined, composer = false) => setSelectedPerson(name ? { name, composer } : null);
   const [trackState, setTrackState] = useState<AlbumTracksState>({ albumId: null, phase: "waiting", groups: [], error: null, catalogVersion: null });
   const tracksLoader = useMemo(() => createAlbumTracksLoader(createPlayerAlbumLookup(
     playerTarget, () => localAlbumCatalog.getSnapshot().albums, audioService.getLocalAlbumTracks,
@@ -759,12 +772,12 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   }, [selectedAlbum, artworkBlocked, sqliteBacked]);
 
   useEffect(() => {
-    if (initialArtist) {
-      setSelectedArtist(initialArtist);
+    if (initialArtist || initialComposer) {
+      setSelectedArtist(initialArtist || initialComposer, !initialArtist);
       setSelectedAlbum(null);
       setViewMode("artists");
     }
-  }, [initialArtist]);
+  }, [initialArtist, initialComposer]);
 
   useEffect(() => {
     if (!playerTarget) return;
@@ -778,8 +791,8 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     setSelectedSourceId(album.source_id ?? null);
     setSelectedAlbum(playerTarget.view === "album" ? album : null);
     setSelectedArtist(playerTarget.view === "artist"
-      ? playerTarget.artistName && album.artist_names?.includes(playerTarget.artistName)
-        ? playerTarget.artistName : album.artist
+      ? localArtistToOpen(album, playerTarget.artistName && album.artist_names?.includes(playerTarget.artistName)
+        ? playerTarget.artistName : album.artist)
       : null);
     setViewMode(playerTarget.view === "artist" ? "artists" : "albums");
   }, [playerTarget, playerAlbum, tagEditorAlbum, fileInfoTrack]);
@@ -1146,7 +1159,8 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     if (!catalog.loaded || sourceAlbums.length === 0) return;
     const format = audioOptions.formats.includes(audioFilter.format) ? audioFilter.format : "";
     const rate = audioOptions.rates.includes(Number(audioFilter.rate)) ? audioFilter.rate : "";
-    if (format !== audioFilter.format || rate !== audioFilter.rate) setAudioFilter({ format, rate });
+    const depth = audioOptions.depths.includes(Number(audioFilter.depth)) ? audioFilter.depth : "";
+    if (format !== audioFilter.format || rate !== audioFilter.rate || depth !== audioFilter.depth) setAudioFilter({ format, rate, depth });
   }, [audioOptions, audioFilter, catalog.loaded, sourceAlbums.length]);
   const genreFamilyLabels = useMemo(() => ({
     brazilian: t("localGenreFamilies.brazilian"),
@@ -1203,9 +1217,9 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   );
   const artistAlbums = useMemo(
     () => selectedArtist
-      ? sortLocalAlbums(albumsForLocalArtist(scopedAlbums, selectedArtist), "album-asc")
+      ? sortLocalAlbums((composerPage ? albumsForLocalComposer : albumsForLocalArtist)(scopedAlbums, selectedArtist), "album-asc")
       : [],
-    [scopedAlbums, selectedArtist],
+    [scopedAlbums, selectedArtist, composerPage],
   );
   const yearAlbums = useMemo(() => {
     const selected = unknownYearSelected
@@ -1288,7 +1302,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   const headerCount = selectedAlbum
     ? selectedAlbum.artist
     : selectedArtist
-      ? t("localBrowser.albumsCount", { count: artistAlbums.length })
+      ? `${composerPage ? `${t("localBrowser.composer")} · ` : ""}${t("localBrowser.albumsCount", { count: artistAlbums.length })}`
       : activeGenre !== null
         ? t("localBrowser.albumsCount", { count: genreAlbums.length })
       : selectedYear !== null || unknownYearSelected
@@ -1409,6 +1423,10 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
         options={[{ value: "", label: t("localBrowser.audioFilter.allRates") },
           ...audioOptions.rates.map(rate => ({ value: String(rate), label: audioRateName(rate, i18n.resolvedLanguage) }))]}
         onChange={rate => setAudioFilter(current => ({ ...current, rate }))} />}
+      {audioOptions.depths.length > 0 && <ToolbarSelect value={audioFilter.depth} label={t("localBrowser.audioFilter.depth")} className="max-w-44"
+        options={[{ value: "", label: t("localBrowser.audioFilter.allDepths") },
+          ...audioOptions.depths.map(depth => ({ value: String(depth), label: t("localBrowser.audioFilter.depthValue", { count: depth }) }))]}
+        onChange={depth => setAudioFilter(current => ({ ...current, depth }))} />}
       {audioFilterActive(audioFilter) && <>
         {scopedAlbums.length === 0 && <span role="status" className="text-[color:var(--theme-fg-muted,#888888)]">{t("localBrowser.audioFilter.empty")}</span>}
         <button type="button" onClick={() => setAudioFilter(NO_AUDIO_FILTER)}
@@ -1467,7 +1485,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
           ? "flex items-center justify-between gap-3 px-8 pt-8 pb-4"
           : "flex flex-wrap items-center justify-between gap-4 px-8 pt-8 pb-4"}>
         <div data-appliance-artist-hero={appliance && selectedArtist ? "true" : undefined} className="flex min-w-0 flex-1 items-center space-x-3">
-          {showContextBack && !(externalBackNavigation && (initialAlbumId && (!selectedAlbum || selectedAlbum.id === initialAlbumId) || initialArtist && !selectedAlbum)) && (
+          {showContextBack && !(externalBackNavigation && (initialAlbumId && (!selectedAlbum || selectedAlbum.id === initialAlbumId) || (initialArtist || initialComposer) && !selectedAlbum)) && (
             <SourceBack detail={appliance && Boolean(selectedAlbum || selectedArtist)} onBack={handleContextBack} label={t("localBrowser.back")} />
           )}
 
@@ -1602,7 +1620,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                 {selectedAlbumIsSacd ? <span className="text-base text-[color:var(--theme-fg-secondary,#CCCCCC)] font-medium">{selectedAlbum.artist || t("localBrowser.unknownArtist")}</span> : <button
                   type="button"
                   onClick={() => {
-                    setSelectedArtist(selectedAlbum.artist);
+                    setSelectedArtist(localArtistToOpen(selectedAlbum, selectedAlbum.artist));
                     setSelectedAlbum(null);
                     setViewMode("artists");
                     setSelectedGenre(null);
@@ -1615,6 +1633,21 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                 >
                   {selectedAlbum.artist}
                 </button>}
+                {(selectedAlbum.composers?.length ?? 0) > 0 && <p data-album-composers className="text-xs text-[color:var(--theme-fg-secondary,#CCCCCC)]">
+                  {t("localBrowser.composer")}: {selectedAlbum.composers!.slice(0, ALBUM_COMPOSERS_SHOWN).map((composer, index) => <React.Fragment key={composer}>{index > 0 && ", "}<button type="button"
+                    onClick={() => {
+                      setSelectedArtist(composer, true);
+                      setSelectedAlbum(null);
+                      setViewMode("artists");
+                      setSelectedGenre(null);
+                      setSelectedDecade(null);
+                      setSelectedYear(null);
+                      setUnknownYearSelected(false);
+                    }}
+                    title={t("localBrowser.composerAlbums", { name: composer })}
+                    className="cursor-pointer text-left transition-colors hover:text-[color:var(--theme-fg-accent,#E5A00D)]">{composer}</button></React.Fragment>)}
+                  {selectedAlbum.composers!.length > ALBUM_COMPOSERS_SHOWN && ` ${t("localBrowser.moreComposers", { count: selectedAlbum.composers!.length - ALBUM_COMPOSERS_SHOWN })}`}
+                </p>}
                 <p className="text-xs text-[color:var(--theme-fg-muted,#777777)]">
                   {selectedAlbum.year ? `${selectedAlbum.year} • ` : ""}
                   {t("localBrowser.trackCount", { count: tracksReady ? albumTracks.length : selectedAlbum.track_count })}
@@ -1812,7 +1845,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                 items={artistAlbums}
                 getItemKey={(album) => album.id}
                 scrollContainer={scrollContainer}
-                resetKey={JSON.stringify([activeSourceId, selectedArtist])}
+                resetKey={JSON.stringify([activeSourceId, selectedArtist, composerPage])}
                 renderItem={(album, carousel) => (
                   <LocalAlbumCard preferFullArtwork={carousel?.focused} layout={albumPresentation.layout === 'carousel' || albumPresentation.layout === 'shelf' ? 'grid' : albumPresentation.layout}
                     readEnabled={!metadataMode && catalog.loaded}

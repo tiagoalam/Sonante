@@ -122,6 +122,7 @@ mod platform {
     }
 
     fn open_root(root: &Path) -> Result<File> {
+        if !crate::mounts::admit(root) { return Err("source root is not mounted".into()); }
         let name = c_name(root.as_os_str())?;
         // O_NOFOLLOW prevents a final-component substitution. Comparing the
         // opened descriptor's procfs target with the canonical root also

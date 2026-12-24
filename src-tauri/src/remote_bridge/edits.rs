@@ -71,6 +71,25 @@ pub(super) fn edit_queue(app: &AppHandle, command: Command, current: &Guard) -> 
     remote::authorized_effect(current, || engine.edit_queue(&revision, action))
 }
 
+/// The same clear as the desktop button, on the queue the phone was showing: a queue that
+/// changed since then is refused, and nothing is cleared.
+pub(super) fn clear_queue(app: &AppHandle, revision: &str, current: &Guard) -> Result<(), String> {
+    let audio = app.state::<AudioState>();
+    let transactions = app.state::<ConfigTransactionState>();
+    let token = crate::admit_or_validate_playback(&audio.0, &transactions, None)?;
+    crate::finish_playback_effect(
+        &audio.0, &transactions, &token, crate::InitialPlaybackEffect::Clear,
+        |engine| clear_shown_queue(engine, revision, current),
+    )
+}
+
+pub(crate) fn clear_shown_queue(engine: &mut audio::AudioEngine, revision: &str, current: &Guard) -> Result<(), String> {
+    if queue_wire_revision(&engine.queue_edit_snapshot()?.revision) != revision {
+        return Err("QUEUE_EDIT_CHANGED".into());
+    }
+    remote::authorized_effect(current, || engine.clear_queue())
+}
+
 #[derive(serde::Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum PlaylistEdit {
@@ -293,7 +312,7 @@ impl Adapter {
             }
             Some(CurrentMedia::Plex { server_id, part_key, queue_index }) if music_sources::plex() => {
                 let queue = tauri::async_runtime::block_on(crate::get_queue_edit_snapshot(self.0.clone()))?;
-                let locator = super::current_plex_locator(&queue.tracks, queue_index, &server_id, &part_key)
+                let locator = super::playing_plex_locator(&queue, queue_index, &server_id, &part_key)
                     .ok_or("REMOTE_CHANGED")?;
                 let client = self.0.state::<PlexState>().0.lock().map_err(|_| "REMOTE_BUSY")?.clone();
                 if !client.navigation_server_is_selected(&server_id) { return Err("REMOTE_CHANGED".into()); }
@@ -302,15 +321,12 @@ impl Adapter {
                 Some(remember_plex_album(&media_state, &navigation.album)?)
             }
             Some(CurrentMedia::Navidrome { connection_id, song_id, .. }) if music_sources::navidrome() => {
-                let (active, account) = navidrome_context(&self.0)?.ok_or("REMOTE_SOURCE_DISABLED")?;
-                if active != connection_id { return Err("REMOTE_CHANGED".into()); }
-                let locator = audio::MediaLocator::Navidrome { connection_id: connection_id.clone(), song_id: song_id.clone(), account_id: Some(account.clone()) };
-                let navigation = tauri::async_runtime::block_on(crate::navidrome::navidrome_song_navigation(self.0.clone(), locator))?;
-                if navigation.account_id != account { return Err("REMOTE_CHANGED".into()); }
-                let detail = tauri::async_runtime::block_on(navidrome::navidrome_album(connection_id.clone(), navigation.album_id))?;
-                let detail = navidrome::remote_data(&connection_id, detail)?;
-                let album_value = detail.get("album").ok_or("REMOTE_UNAVAILABLE")?;
-                Some(remember_navidrome_album(&media_state, &connection_id, &account, album_value)?)
+                let (account, detail) = MusicServer::Subsonic.playing_album(&self.0, &connection_id, &song_id)?;
+                Some(MusicServer::Subsonic.remember(&media_state, &connection_id, &account, &detail["album"])?)
+            }
+            Some(CurrentMedia::Jellyfin { connection_id, song_id, .. }) if music_sources::jellyfin() => {
+                let (account, detail) = MusicServer::Jellyfin.playing_album(&self.0, &connection_id, &song_id)?;
+                Some(MusicServer::Jellyfin.remember(&media_state, &connection_id, &account, &detail["album"])?)
             }
             _ => None,
         };
@@ -335,19 +351,10 @@ impl Adapter {
         let Some(CurrentMedia::Navidrome { connection_id, song_id, .. }) = playback.current_media.clone() else {
             return Ok(serde_json::json!({"supported":false}));
         };
-        let (active_connection, account_id) = navidrome_context(&self.0)?.ok_or("REMOTE_SOURCE_DISABLED")?;
-        if active_connection != connection_id { return Err("REMOTE_CHANGED".into()); }
-        let locator = audio::MediaLocator::Navidrome {
-            connection_id: connection_id.clone(), account_id: Some(account_id.clone()), song_id: song_id.clone(),
-        };
-        let navigation = tauri::async_runtime::block_on(crate::navidrome::navidrome_song_navigation(self.0.clone(), locator))?;
-        if navigation.account_id != account_id { return Err("REMOTE_CHANGED".into()); }
-        let detail = tauri::async_runtime::block_on(navidrome::navidrome_album(connection_id.clone(), navigation.album_id))?;
-        let detail = navidrome::remote_data(&connection_id, detail)?;
-        let album_value = detail.get("album").ok_or("REMOTE_UNAVAILABLE")?;
+        let (account_id, detail) = MusicServer::Subsonic.playing_album(&self.0, &connection_id, &song_id)?;
         let songs = detail.get("songs").and_then(serde_json::Value::as_array).filter(|songs| songs.len() <= 500).ok_or("REMOTE_UNAVAILABLE")?;
         let (index, song) = songs.iter().enumerate().find(|(_, song)| song.get("id").and_then(serde_json::Value::as_str) == Some(song_id.as_str())).ok_or("REMOTE_CHANGED")?;
-        let album = remember_navidrome_album(self.0.state::<MediaState>().inner(), &connection_id, &account_id, album_value)?;
+        let album = MusicServer::Subsonic.remember(self.0.state::<MediaState>().inner(), &connection_id, &account_id, &detail["album"])?;
         let locator = audio::MediaLocator::Navidrome { connection_id, account_id: Some(account_id), song_id };
         let track = track_id(&album.id, &locator);
         let latest = tauri::async_runtime::block_on(crate::get_mpd_status_snapshot(self.0.clone(), None))?;
@@ -368,7 +375,7 @@ impl Adapter {
         }
         if !matches!(
             known_album(self.0.state::<MediaState>().inner(), &request.album)?,
-            RemoteAlbumRef::Navidrome { .. }
+            RemoteAlbumRef::Server { server: MusicServer::Subsonic, .. }
         ) {
             return Err("REMOTE_UNAVAILABLE".into());
         }
@@ -405,7 +412,7 @@ impl Adapter {
         if source.as_deref() != Some("navidrome") || limit != 8 {
             return Err("REMOTE_INVALID".into());
         }
-        let (connection, account) = navidrome_context(&self.0)?.ok_or("REMOTE_SOURCE_DISABLED")?;
+        let (connection, account) = MusicServer::Subsonic.context(&self.0)?.ok_or("REMOTE_SOURCE_DISABLED")?;
         let (ids, total) =
             tauri::async_runtime::block_on(navidrome::remote_starred(&connection, offset, limit))?;
         let mut items = Vec::new();
@@ -438,7 +445,7 @@ impl Adapter {
             if song["starred"] != true {
                 return Err("REMOTE_CHANGED".into());
             }
-            let album = remember_navidrome_album(&media, &connection, &account, &detail["album"])?;
+            let album = MusicServer::Subsonic.remember(&media, &connection, &account, &detail["album"])?;
             let locator = audio::MediaLocator::Navidrome {
                 connection_id: connection.clone(),
                 account_id: Some(account.clone()),

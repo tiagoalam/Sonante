@@ -2,7 +2,7 @@
     <string name="app_name">Sonante Remote</string>
     <string name="brand_remote">REMOTE</string>
     <string name="title">Connect to Sonante</string>
-    <string name="instructions">Sonante Remote controls Sonante running on another device. In Sonante, enable Remote control in Preferences → Network &amp; Services. Connect both devices to the same local network. If discovery finds nothing, enter the IP address and port shown in Sonante. Get the pairing code in Sonante.</string>
+    <string name="instructions">Sonante Remote controls Sonante running on another device. In Sonante, enable Sonante Remote in Preferences → Network &amp; Services. Connect both devices to the same local network. If discovery finds nothing, enter the IP address and port shown in Sonante. Get the pairing code in Sonante.</string>
     <string name="servers_title">Your Sonante devices</string>
     <string name="discovery_idle">Find Sonante devices on your local network.</string>
     <string name="discover_servers">Find devices</string>
@@ -55,10 +55,8 @@
     <string name="local_permission_cancel">Cancel</string>
     <string name="local_permission_denied">Local network permission is required to connect. Allow it in Android app permissions, then try again.</string>
     <string name="server_prefix">SERVER</string>
-    <string name="reconnect">Reconnect</string>
     <string name="change_server">Choose device</string>
     <string name="loading">Connecting to Sonante…</string>
-    <string name="unavailable">Sonante is unavailable at this address. Check the server and network, then retry.</string>
     <string name="remote_network_changed">The network changed. Reconnect to Sonante when the new network is ready.</string>
     <string name="retry">Try again</string>
     <string name="external_blocked">Navigation outside the selected Sonante server is blocked.</string>
@@ -73,4 +71,10 @@
     <string name="open_app_settings">Open Android settings</string>
     <string name="pairing_clear_failed">Could not clear the local pairing. Try again.</string>
     <string name="pairing_cleanup_pending">Wait for local pairing cleanup before connecting.</string>
+    <string name="return_to_remote">Return to Remote</string>
+    <string name="current_connected">Connected</string>
+    <string name="current_reconnecting">Reconnecting…</string>
+    <string name="current_lost">Connection lost</string>
+    <string name="current_pairing">Waiting for the pairing code</string>
+    <string name="server_not_answering">%1$s did not answer. Check that Sonante is open, with Sonante Remote enabled, and that this device is on the same network. Then select it to try again.</string>
 </resources>

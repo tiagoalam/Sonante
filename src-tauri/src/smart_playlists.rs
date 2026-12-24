@@ -211,6 +211,21 @@ pub enum Action {
         id: String,
     },
 }
+/// The rules for the portable backup and how many could not go in.
+pub(crate) fn portable_snapshot(path: &Path) -> Result<(Vec<u8>, u64), String> {
+    let mut store = load(path)?;
+    let before = store.playlists.len();
+    store.playlists.retain(|playlist| !crate::portable_backup::is_sensitive(playlist));
+    let omitted = (before - store.playlists.len()) as u64;
+    serde_json::to_vec(&store).map(|bytes| (bytes, omitted)).map_err(|_| STORAGE.into())
+}
+/// How many smart playlists there are, or a refusal of the whole list.
+pub(crate) fn validate_portable(bytes: &[u8]) -> Result<usize, String> {
+    let store: Store = serde_json::from_slice(bytes).map_err(|_| STORAGE)?;
+    if bytes.len() as u64 > MAX_BYTES { return Err(STORAGE.into()); }
+    store.validate()?;
+    Ok(store.playlists.len())
+}
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

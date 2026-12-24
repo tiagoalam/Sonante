@@ -595,6 +595,15 @@ impl MpdSupervisor {
         }
     }
 
+    pub(crate) fn health(&self) -> &MpdHealth { &self.health }
+
+    /// The level to give back to a new engine if this one is lost: MPD would start at 100%.
+    pub(crate) fn note_software_volume(&mut self, volume: &crate::audio::VolumeStatus) {
+        if self.volume_backend == VolumeBackend::MpdSoftware && volume.available {
+            self.shared_software_volume = Some(volume.value.min(100));
+        }
+    }
+
     pub(crate) fn mark_available(&mut self) -> MpdHealth {
         if self.process.is_some() {
             self.health = MpdHealth::Available;
@@ -1081,7 +1090,7 @@ decoder {{
     }
 
     fn null_test_output_section() -> String {
-        "audio_output {\n    type \"null\"\n    name \"Sonante Isolated Null Test\"\n}\n".into()
+        "audio_output {\n    type \"null\"\n    name \"Sonante Isolated Null Test\"\n    mixer_type \"software\"\n}\n".into()
     }
 
     fn mpd_route_config(
@@ -3003,6 +3012,28 @@ mod tests {
         for invalid in ["", ".", "..", "Music/Other", "/Music"] {
             assert_eq!(MpdSupervisor::valid_source_id(invalid), None, "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn a_folder_that_is_not_mounted_yet_makes_the_engine_wait_for_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let library = scratch.path().join("library");
+        let music = scratch.path().join("music");
+        fs::create_dir(&music).unwrap();
+        let folders = [music.to_str().unwrap().to_owned()];
+        MpdSupervisor::reconcile_library_symlinks(&library, &folders).unwrap();
+        let mounted = scratch.path().join("mounted");
+        fs::rename(&music, &mounted).unwrap();
+        // The folder is not there, or it is the empty one under the mount.
+        let absent = MpdSupervisor::reconcile_library_symlinks(&library, &folders).map(|_| ()).unwrap_err();
+        fs::create_dir(&music).unwrap();
+        let empty = MpdSupervisor::reconcile_library_symlinks(&library, &folders).map(|_| ()).unwrap_err();
+        for error in [&absent, &empty] { assert!(crate::engine_source_retry::waits_for_source(error), "{error}"); }
+        // It is mounted: the same library, with the same identity.
+        fs::remove_dir(&music).unwrap();
+        fs::rename(&mounted, &music).unwrap();
+        assert!(!MpdSupervisor::reconcile_library_symlinks(&library, &folders).unwrap().changed);
+        assert!(!crate::engine_source_retry::waits_for_source("Falha ao iniciar o MPD: No such file or directory"));
     }
 
     #[test]

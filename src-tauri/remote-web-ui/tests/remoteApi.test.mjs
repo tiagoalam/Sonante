@@ -18,7 +18,8 @@ import {
   makeVolumeCommand,
   makeSharedMuteCommand,
   playbackEnabled,
-  playCommandEnabled,
+  playbackNotice,
+  startMusicEnabled,
   queuePresentation,
   queueRemovalProtected,
   remoteConnectionFailureState,
@@ -788,6 +789,33 @@ test("personal collection pages keep member availability and use opaque track id
 });
 
 
+test("personal collections accept Jellyfin and are edited once, only with opaque identities", async () => {
+  const [collection, album, item, target] = ["1", "2", "3", "4"].map((digit) => digit.repeat(64));
+  const sent = [];
+  let reply = { accepted: true, id: collection, added: true };
+  const client = new RemoteApiClient(async (path, init) => {
+    if (init.method !== "POST") return Response.json({ id: collection, name: "Fixture", revision: media, offset: 0, limit: 8, total: 1,
+      items: [{ id: item, title: "Da lata", artist: "Ana", source: "Jellyfin", status: "unavailable", album: null }] });
+    sent.push([path, JSON.parse(init.body)]);
+    return Response.json(reply, { status: reply.error ? 409 : 200 });
+  });
+  client.setToken(token);
+  assert.equal((await client.getPersonalCollection(collection)).items[0].source, "Jellyfin");
+  assert.equal(await client.editPersonalCollection({ action: "add", collection, album }), true);
+  reply = { ...reply, added: false };
+  assert.equal(await client.editPersonalCollection({ action: "add", collection, album }), false, "it was already there");
+  await client.editPersonalCollection({ action: "move", collection, revision: media, item, target });
+  await client.editPersonalCollection({ action: "remove", collection, revision: media, item, confirmed: true });
+  assert.ok(sent.every(([path]) => path === "/api/v1/library/personal-collections/edit"));
+  assert.equal(sent.length, 4);
+  await assert.rejects(client.editPersonalCollection({ action: "add", collection, album: "../private" }));
+  await assert.rejects(client.editPersonalCollection({ action: "move", collection, revision: "", item, target }));
+  assert.equal(sent.length, 4, "refused before the network");
+  reply = { error: "changed" };
+  await assert.rejects(client.editPersonalCollection({ action: "remove", collection, revision: media, item, confirmed: true }), (error) => error.code === "changed");
+  assert.equal(sent.length, 5, "never sent again by itself");
+});
+
 test("queue removal protects the active row across page and playback observations", () => {
   assert.equal(queueRemovalProtected(0, null, { index: 0, state: "play" }), true);
   assert.equal(queueRemovalProtected(0, null, { index: 0, state: "pause" }), true);
@@ -802,13 +830,88 @@ test("queue removal protects the active row across page and playback observation
   assert.match(app, /action: "queue_remove"[^\n]+\n\s+disabled: queueRemovalProtected\(/);
 });
 
-test("confirmed output contention permits only an explicit Play retry on the current media", () => {
-  const snapshot = parseRemoteSnapshot(state({ available: false, state: "stop", playback_error: { code: "output_busy" } }));
-  assert.ok(snapshot);
-  assert.equal(playbackEnabled(snapshot, true, false), false);
-  assert.equal(playCommandEnabled(snapshot, true, false), true);
-  assert.equal(playCommandEnabled(snapshot, false, false), false);
-  assert.equal(playCommandEnabled(snapshot, true, true), false);
-  assert.equal(playCommandEnabled({ ...snapshot, media: "" }, true, false), false);
-  assert.equal(playCommandEnabled({ ...snapshot, playback_error: { code: "output_unavailable" } }, true, false), false);
+test("clearing the queue is asked again, says that the music stops, and needs a Sonante that knows it", () => {
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(app, /onClear=\{capabilities\?\.features\.queueClear \? \(revision\) => void issueControl\(\{ action: "queue_clear", revision \}\) : undefined\}/u);
+  // The button only opens the question. The command leaves from the question, for the queue that was asked about.
+  assert.match(app, /onClick=\{\(\) => setClearing\(page\.revision\)\}>\{t\.clearQueue\}/u);
+  assert.equal(app.match(/onClear\(/gu)?.length, 1);
+  assert.match(app, /clearing !== page\?\.revision \? <p className="error-message" role="alert">\{t\.clearQueueChanged\}/u);
+  assert.match(app, /clearQueueConfirm: "The music stops and all tracks leave the queue\./u);
+  assert.match(app, /clearQueueConfirm: "A música para e todas as faixas saem da fila\./u);
+});
+
+test("an uncertain queue leaves only the ways to start other music, and every failure has its own notice", () => {
+  const failed = (code, more) => parseRemoteSnapshot(state({ available: code !== "queue_uncertain", playback_error: { code }, ...more }));
+  const uncertain = failed("queue_uncertain", { state: "stop" });
+  assert.equal(playbackEnabled(uncertain, true, false), false);
+  assert.equal(startMusicEnabled(uncertain, true, false), true);
+  assert.equal(startMusicEnabled(uncertain, false, false), false);
+  assert.equal(startMusicEnabled(uncertain, true, true), false);
+  assert.equal(startMusicEnabled(parseRemoteSnapshot(state({ available: false })), true, false), false);
+
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  for (const [code, notice, whilePlaying] of [["output_busy", "outputBusy", null], ["output_unavailable", "outputUnavailable", null],
+    ["format_unsupported", "formatUnsupported", null], ["dop_unsupported", "dopRefused", null],
+    ["dsd_conversion_requires_authorization", "dsdRefused", null], ["queue_uncertain", "queueUncertain", "queueUncertain"],
+    ["persistence_failed", "queueNotSaved", "queueNotSaved"]]) {
+    for (const stopped of ["stop", "pause"]) assert.equal(playbackNotice(failed(code, { state: stopped })), notice);
+    assert.equal(playbackNotice(failed(code, { state: "play" })), whilePlaying);
+    assert.equal(app.match(new RegExp(`^    ${notice}: "`, "gmu"))?.length, 2, `${notice} in both languages`);
+  }
+  assert.equal(playbackNotice(failed("playback_error", { state: "stop" })), "trackFailed");
+  assert.equal(playbackNotice(failed("playback_error", { state: "play" })), null);
+  assert.equal(playbackNotice(parseRemoteSnapshot(state())), null);
+});
+
+test("a 401 ends the pairing only when a second query is refused too", async () => {
+  // Simulated fetch; the second query is always the state route, never the original command.
+  const paths = [];
+  let stateStatus = 200;
+  const client = new RemoteApiClient(async (path) => {
+    paths.push(String(path));
+    if (path === "/api/v1/state") {
+      return stateStatus === 200 ? Response.json(state()) : Response.json({ error: stateStatus === 401 ? "unauthorized" : "unavailable" }, { status: stateStatus });
+    }
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  });
+  client.setToken(token);
+  await assert.rejects(client.getLibraryAlbums("sqlite-1"), (error) => error.code === "unavailable");
+  await assert.rejects(client.sendControl({ action: "next", media }, "f".repeat(32)), (error) => error.code === "unavailable");
+  assert.equal(paths.filter((path) => path === "/api/v1/control").length, 1, "the command is not repeated");
+
+  stateStatus = 503;
+  await assert.rejects(client.getLibraryAlbums("sqlite-1"), (error) => error.code === "unavailable");
+
+  stateStatus = 401;
+  paths.length = 0;
+  const refused = await Promise.allSettled([client.getLibraryAlbums("sqlite-1"), client.getLibraryArtists("sqlite-1")]);
+  assert.deepEqual(refused.map(({ reason }) => reason.code), ["unauthorized", "unauthorized"]);
+  assert.equal(paths.filter((path) => path === "/api/v1/state").length, 1, "requests refused together share one confirmation");
+  paths.length = 0;
+  await assert.rejects(client.getState(), (error) => error.code === "unauthorized");
+  assert.equal(paths.length, 2, "the state poll is confirmed too");
+  client.close();
+});
+
+test("a playlist reports the tracks it skipped and each source failure keeps its own code", async () => {
+  const id = "a".repeat(64);
+  let answer = () => Response.json({ accepted: true, skippedCount: 3 });
+  const client = new RemoteApiClient(async () => answer());
+  client.setToken("b".repeat(64));
+  assert.equal(await client.playPlaylist(id, id), 3);
+  answer = () => Response.json({ accepted: true });
+  assert.equal(await client.playPlaylist(id, id), 0);
+  for (const code of ["source_session", "source_offline", "nothing_playable", "track_unavailable"]) {
+    answer = () => Response.json({ error: code }, { status: 503 });
+    await assert.rejects(client.playPlaylist(id, id), { code });
+  }
+});
+
+test("recently played tracks and favorites of Jellyfin are accepted", async () => {
+  const item = { selection: "c".repeat(64), title: "Faixa", artist: "Ana", album: "Da lata", source: "Jellyfin", playedAt: 1_700_000_000_000 };
+  const client = new RemoteApiClient(async (path) => Response.json(String(path).includes("history") ? { enabled: true, items: [item] } : { items: [], offset: 0, limit: 36, total: 0 }));
+  client.setToken("b".repeat(64));
+  assert.equal((await client.getRecentListening())[0].source, "Jellyfin");
+  assert.equal((await client.getLibraryFavorites(0, undefined, "jellyfin")).total, 0);
 });

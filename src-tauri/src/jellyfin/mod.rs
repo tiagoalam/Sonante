@@ -2,14 +2,16 @@
 //! opens before the source is used, the engine only receives a local address,
 //! and favorites and history never leave this computer.
 mod api;
+mod collections;
 mod discovery;
 mod library;
 mod store;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 use crate::audio::{MediaLocator, TrackMetadata};
 use crate::navidrome::{api::{Album, Song, SongFile}, favorites, proxy};
 use api::Credentials;
+pub(crate) use collections::{collection_capture, collection_resolve_target};
 pub(crate) use library::{available, bind_tracks, resolve_saved, storage_locator, with_bound_tracks};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,7 +37,7 @@ pub(crate) const RATE_LIMITED: &str = "JELLYFIN_RATE_LIMITED";
 pub(crate) const NOT_JELLYFIN: &str = "JELLYFIN_NOT_JELLYFIN";
 pub(crate) const UNSUPPORTED: &str = "JELLYFIN_VERSION_UNSUPPORTED";
 pub(crate) const STORAGE: &str = "JELLYFIN_STORAGE";
-const CHANGED: &str = "JELLYFIN_CONTEXT_CHANGED";
+pub(crate) const CHANGED: &str = "JELLYFIN_CONTEXT_CHANGED";
 const FAVORITES: &str = "jellyfin-favorites.json";
 const EVENT: &str = "jellyfin-configuration-changed";
 /// Same limits as the Subsonic source.
@@ -63,7 +65,11 @@ struct Connection {
     stop: Arc<tokio::sync::Notify>,
     covers: tokio::sync::Semaphore,
     details: Mutex<VecDeque<Detail>>,
+    /// Artists and genres read for the Remote, which shows them page by page.
+    lists: tokio::sync::Mutex<[Option<(std::time::Instant, Arc<Vec<Category>>)>; 2]>,
 }
+/// Id, name and number of albums.
+pub(crate) type Category = (String, String, Option<u32>);
 impl proxy::Upstream for Connection {
     fn active(&self) -> bool { Connection::active(self) }
     fn secret(&self) -> &str { &self.secret }
@@ -90,6 +96,7 @@ impl Connection {
             stop: Arc::new(tokio::sync::Notify::new()),
             covers: tokio::sync::Semaphore::new(3),
             details: Mutex::new(VecDeque::new()),
+            lists: Default::default(),
         });
         proxy::start(listener, Arc::downgrade(&connection), connection.stop.clone());
         Ok(connection)
@@ -305,6 +312,16 @@ impl Filter {
         }
     }
 }
+/// What the Remote may send to the phone: nothing that carries the token, the
+/// address of the server or of the local proxy.
+pub(crate) fn remote_data(connection_id: &str, value: impl Serialize) -> Result<Value, String> {
+    let c = current(connection_id)?;
+    let value = serde_json::to_value(value).map_err(|_| PROTOCOL)?;
+    crate::remote::validate_provider_text(&value, &[&c.credentials.token, &c.secret, &c.credentials.server, c.credentials.server.trim_end_matches('/')])?;
+    Ok(value)
+}
+pub(crate) use discovery::{remote_artist_albums, remote_categories};
+
 #[derive(Serialize)]
 pub(crate) struct Page { albums: Vec<Album>, offset: usize, more: bool, total: Option<usize> }
 
@@ -428,18 +445,28 @@ pub(crate) async fn jellyfin_favorites(app: AppHandle, connection_id: String) ->
 }
 #[tauri::command]
 pub(crate) async fn jellyfin_set_favorite(app: AppHandle, connection_id: String, id: String, enabled: bool) -> Result<Vec<Album>, String> {
-    if !api::id(&id) { return Err(INVALID.into()); }
+    set_favorite_guarded(app, connection_id, id, enabled, Arc::new(|| true)).await
+}
+/// `allowed` is the access of the phone that asked. It is checked again right before the change.
+pub(crate) async fn set_favorite_guarded(app: AppHandle, connection_id: String, id: String, enabled: bool, allowed: crate::remote::Guard) -> Result<Vec<Album>, String> {
     let _serial = state().serial.lock().await;
     owner(&app)?;
-    let c = current(&connection_id)?;
+    let albums = favorite(path().with_file_name(FAVORITES), &connection_id, id, enabled, allowed).await?;
+    owner(&app)?;
+    Ok(albums)
+}
+async fn favorite(file: std::path::PathBuf, connection_id: &str, id: String, enabled: bool, allowed: crate::remote::Guard) -> Result<Vec<Album>, String> {
+    if !api::id(&id) { return Err(INVALID.into()); }
+    let c = current(connection_id)?;
     // Removing remains possible while offline. Adding uses the server's own data.
     let album = if enabled { Some(detail(&c, &id).await?.album) } else { None };
-    current(&connection_id)?;
-    owner(&app)?;
+    current(connection_id)?;
     let account = scope(&c.credentials);
-    let albums = tauri::async_runtime::spawn_blocking(move || favorites::set(&path().with_file_name(FAVORITES), &account, &id, album)).await.map_err(|_| STORAGE)?.map_err(favorite_error)?;
-    owner(&app)?;
-    current(&connection_id)?;
+    let albums = tauri::async_runtime::spawn_blocking(move || {
+        if !allowed() { return Err(CHANGED.into()); }
+        favorites::set(&file, &account, &id, album).map_err(favorite_error)
+    }).await.map_err(|_| STORAGE)??;
+    current(connection_id)?;
     Ok(albums)
 }
 

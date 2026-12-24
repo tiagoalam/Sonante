@@ -20,6 +20,7 @@ test("selection is multi-source, scoped and toggles only the exact source identi
   assert.equal(toggleCollectionSelection(selected, first).length, 2);
   assert.notEqual(collectionSelectionKey(plex("server-a", "42")), collectionSelectionKey(plex("server-b", "42")));
   assert.notEqual(collectionSelectionKey(subsonic("connection-a", "42")), collectionSelectionKey(subsonic("connection-b", "42")));
+  assert.notEqual(collectionSelectionKey(subsonic("connection-a", "42")), collectionSelectionKey({ ...subsonic("connection-a", "42"), source: "jellyfin" }));
 });
 
 test("association reports per-album success, duplicate and failure without claiming global success", async () => {

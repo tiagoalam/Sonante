@@ -13,10 +13,11 @@ const sources = [
   { id: "sqlite-7", name: "Local · Música", artistId: "1".repeat(64), albumId: "4".repeat(64) },
   { id: `plex-${"b".repeat(64)}`, name: "Plex · Brasilidades", artistId: "2".repeat(64), albumId: "5".repeat(64) },
   { id: "navidrome", name: "Subsonic", artistId: "3".repeat(64), albumId: "6".repeat(64) },
+  { id: "jellyfin", name: "Jellyfin", artistId: "7".repeat(64), albumId: "8".repeat(64) },
 ];
 
 for (const source of sources) {
-  test(`artist card opens album detail, tracks, and mock playback for ${source.id.startsWith("plex-") ? "Plex" : source.id === "navidrome" ? "Subsonic" : "Local"}`, async () => {
+  test(`artist card opens album detail, tracks, and mock playback for ${source.id.startsWith("plex-") ? "Plex" : source.id.startsWith("sqlite-") ? "Local" : source.name}`, async () => {
     const artist = { id: source.artistId, name: "Same display name" };
     const album = {
       id: source.albumId,

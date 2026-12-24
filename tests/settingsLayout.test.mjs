@@ -40,10 +40,10 @@ test("settings categories classify every existing group without a General page",
   const pages = read("SettingsPages.tsx");
   const modal = read("SettingsModal.tsx");
   const ids = [...pages.matchAll(/id: "([a-z]+)" as const/g)].map(match => match[1]);
-  assert.deepEqual(ids, ["interface", "appearance", "audio", "sources", "network"]);
+  assert.deepEqual(ids, ["interface", "appearance", "audio", "sources", "network", "backup"]);
   assert.doesNotMatch(pages, /"general"|settings\.pages\.general/);
 
-  for (const prop of ["interfacePage", "appearance", "audio", "sources", "network"]) {
+  for (const prop of ["interfacePage", "appearance", "audio", "sources", "network", "backup"]) {
     assert.equal([...modal.matchAll(new RegExp(`^ {10}${prop}=\\{`, "gm"))].length, 1, `${prop} content is assigned once`);
     assert.match(pages, new RegExp(`content: ${prop}[, }]`), `${prop} has one matching page`);
   }
@@ -59,7 +59,7 @@ test("settings categories classify every existing group without a General page",
   for (const language of ["pt-BR", "en"]) {
     const locale = JSON.parse(readFileSync(new URL(`../src/locales/${language}.json`, import.meta.url), "utf8"));
     const labels = locale.settings.pages;
-    assert.deepEqual(Object.keys(labels).filter(key => ["interface", "appearance", "audio", "sources", "network"].includes(key)), ids);
+    assert.deepEqual(Object.keys(labels).filter(key => ["interface", "appearance", "audio", "sources", "network", "backup"].includes(key)), ids);
     assert.equal(Object.hasOwn(labels, "general"), false);
     assert.ok(ids.every(id => typeof labels[id] === "string" && labels[id].length > 0), `${language} labels every category`);
   }

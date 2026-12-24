@@ -221,7 +221,7 @@ export function ApplianceHome({ config, localAlbums, localReady, localCatalogErr
               resolved.push({ kind: "local", album, identity: JSON.stringify(["local", album.source_id ?? null, album.id]) });
             } else {
               const serverId = favorite.plex_image?.server_id ?? config.plex_server_id;
-              if (!serverId || !favorite.path_or_key) continue;
+              if (!serverId || !favorite.path_or_key || favorite.exists === false) continue;
               const album = { rating_key: favorite.path_or_key, title: favorite.title, artist: favorite.artist,
                 server_id: serverId, thumb: favorite.plex_image ?? undefined };
               resolved.push({ kind: "plex", album, identity: JSON.stringify(["plex", serverId, favorite.path_or_key]) });

@@ -77,7 +77,7 @@ function component(name, dependencies = {}) {
 function nodes(tree) {
   if (!React.isValidElement(tree)) return Array.isArray(tree) ? tree.flatMap(nodes) : [];
   const children = tree.type?.name === "SettingsPages"
-    ? [tree.props.interfacePage, tree.props.appearance, tree.props.audio, tree.props.sources, tree.props.network]
+    ? [tree.props.interfacePage, tree.props.appearance, tree.props.audio, tree.props.sources, tree.props.network, tree.props.backup]
     : tree.type?.name === "SourcesSettings" ? [tree.props.local, tree.props.plex] : tree.props.children;
   const rendered = ["AudioModeSelector", "AudioRouteStatus", "EqualizerToggle"].includes(tree.type?.name) ? tree.type(tree.props) : children;
   return [tree, ...nodes(rendered)];
@@ -124,6 +124,7 @@ async function modal(overrides = {}) {
   const plexService = { async getServers() { calls.servers++; return []; }, async createPin() { calls.pins++; return { id: 7, code: "fixture", auth_url: "https://example.invalid" }; }, async openExternalUrl() {} };
   const h = component("SettingsModal", {
     "./SettingsPages": { SettingsPages: function SettingsPages() {} },
+    "./BackupSetting": { BackupSetting: function BackupSetting() {} },
     "./AboutModal": { AboutModal: function AboutModal() {} },
     "./AudioModeSelector": { AudioModeSelector: function AudioModeSelector({ selected, onSelect, disabled = false, pendingSave = false, availableModes }) {
       return React.createElement("div", { role: "group", "data-audio-mode-selector": true }, [
@@ -142,6 +143,7 @@ async function modal(overrides = {}) {
     "../utils/usageMode": usageMode,
     "./UsageModeSetting": { UsageModeSetting: function UsageModeSetting() {} },
     "./UpdateCheckPreference": { UpdateCheckPreference: function UpdateCheckPreference() {} },
+    "./AutostartPreference": { AutostartPreference: function AutostartPreference() {} },
     "./ExperimentalFeatures": { ExperimentalFeaturesSetting: function ExperimentalFeaturesSetting() {} },
     "./UpnpSetting": { UpnpSetting: function UpnpSetting() {} },
     "./RemoteControlSetting": { RemoteControlSetting: function RemoteControlSetting() {} },
@@ -185,14 +187,14 @@ globalThis.document = { activeElement: null };
 globalThis.HTMLElement = class {};
 test.after(() => { globalThis.document = previousDocument; globalThis.HTMLElement = previousHTMLElement; });
 
-test("five settings categories stay mounted and support keyboard navigation", () => {
+test("six settings categories stay mounted and support keyboard navigation", () => {
   const h = component("SettingsPages");
-  const pageIds = ["interface", "appearance", "audio", "sources", "network"];
+  const pageIds = ["interface", "appearance", "audio", "sources", "network", "backup"];
   const contentProps = Object.fromEntries(pageIds.map(id => [id === "interface" ? "interfacePage" : id, React.createElement("input", { defaultValue: id })]));
   let tree = h.render(contentProps);
   const panels = () => nodes(tree).filter(node => node.props.role === "tabpanel");
   const tabs = () => nodes(tree).filter(node => node.props.role === "tab");
-  assert.equal(panels().length, 5);
+  assert.equal(panels().length, 6);
   assert.deepEqual(tabs().map(node => node.props.id.match(/tab-(.+)$/)?.[1]), pageIds);
   assert.deepEqual(panels().map(node => node.props.hidden), pageIds.map((_, index) => index !== 0));
   const retained = panels().map(node => node.props.children[1]);
@@ -205,13 +207,13 @@ test("five settings categories stay mounted and support keyboard navigation", ()
   }
   let focused = false, prevented = false;
   tabs()[0].props.ref({ focus() { focused = true; } });
-  tabs()[4].props.onKeyDown({ key: "ArrowDown", preventDefault() { prevented = true; } });
+  tabs()[5].props.onKeyDown({ key: "ArrowDown", preventDefault() { prevented = true; } });
   tree = h.render(contentProps);
   assert.equal(panels()[0].props.hidden, false);
   assert.equal(focused && prevented, true);
   tabs()[0].props.onKeyDown({ key: "End", preventDefault() {} }); tree = h.render(contentProps);
-  assert.equal(panels()[4].props.hidden, false);
-  tabs()[4].props.onKeyDown({ key: "Home", preventDefault() {} }); tree = h.render(contentProps);
+  assert.equal(panels()[5].props.hidden, false);
+  tabs()[5].props.onKeyDown({ key: "Home", preventDefault() {} }); tree = h.render(contentProps);
   assert.equal(panels()[0].props.hidden, false);
   const scroll = find(tree, node => node.props.className?.includes("overflow-y-auto"));
   scroll.props.ref.current = { scrollTop: 200 };
@@ -233,14 +235,14 @@ test("SQLite Settings opens on audio and keeps isolated pages inaccessible", () 
   });
   const tabs = nodes(tree).filter(node => node.props.role === "tab");
   const panels = nodes(tree).filter(node => node.props.role === "tabpanel");
-  assert.deepEqual(tabs.map(tab => tab.props.disabled === true), [true, true, false, true, true]);
-  assert.deepEqual(panels.map(panel => panel.props.hidden), [true, true, false, true, true]);
+  assert.deepEqual(tabs.map(tab => tab.props.disabled === true), [true, true, false, true, true, false]);
+  assert.deepEqual(panels.map(panel => panel.props.hidden), [true, true, false, true, true, true]);
   assert.equal(panels[3].props.children[1].props.inert, true);
   tabs[0].props.onClick();
   assert.deepEqual(nodes(h.render({
     initialPage: "sources", interfacePage: null, appearance: null, audio: null, sources: null, network: null,
     disabledPages: ["interface", "appearance", "sources", "network"],
-  })).filter(node => node.props.role === "tabpanel").map(panel => panel.props.hidden), [true, true, false, true, true]);
+  })).filter(node => node.props.role === "tabpanel").map(panel => panel.props.hidden), [true, true, false, true, true, true]);
   h.dispose();
 });
 
@@ -960,7 +962,7 @@ test("initial page survives config loading, tab selection survives rerenders, an
     const check = expected => {
       const tabs = nodes(tree).filter(node => node.props.role === "tab");
       const panels = nodes(tree).filter(node => node.props.role === "tabpanel");
-      assert.equal(tabs.length, 5); assert.equal(panels.length, 5);
+      assert.equal(tabs.length, 6); assert.equal(panels.length, 6);
       for (let i = 0; i < tabs.length; i++) {
         const active = tabs[i].props.id.endsWith(`-tab-${expected}`);
         assert.equal(tabs[i].props["aria-selected"], active);
@@ -1086,7 +1088,7 @@ test("interface language and usage mode are the Interface settings; appearance h
   assert.equal(primarySettings.props["data-settings-interface-primary"], true);
   assert.match(primarySettings.props.className, /settings-section-list/);
   const sections = React.Children.toArray(primarySettings.props.children);
-  assert.deepEqual(sections.map(section => section.type === "fieldset" ? "language" : section.type.name), ["language", undefined, "UpdateCheckPreference"]);
+  assert.deepEqual(sections.map(section => section.type === "fieldset" ? "language" : section.type.name), ["language", undefined, "AutostartPreference", "UpdateCheckPreference"]);
   assert.equal(pages.appearance.type.name, "AppearanceSetting");
   assert.match(sections[0].props.className, /settings-section/);
   const languageBlock = sections[0];

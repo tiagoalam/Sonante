@@ -362,6 +362,9 @@ small, .muted { color: var(--muted); }
 .cover-play { bottom: 4px; }
 .cover-action:focus-visible, .cover-more .action-menu > summary:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 .cover-more { position: absolute; inset-inline-start: 4px; top: 4px; z-index: 1; }
+/* The open menu stays above the buttons of the cards below it. */
+.cover-more:focus-within { z-index: 3; }
+.cover-more:has(> .action-menu[open]) { z-index: 3; }
 .cover-more .action-menu > summary { position: relative; display: grid; place-items: center; width: 48px; height: 48px; padding: 0; border: 0; border-radius: 50%; color: #fff; background: transparent; touch-action: manipulation; }
 .cover-more .action-menu-items { inset-inline-start: 0; inset-inline-end: auto; top: 52px; }
 .search-group { display: grid; gap: 12px; }
@@ -397,6 +400,7 @@ small, .muted { color: var(--muted); }
 .text-action { min-height: 40px; padding: 4px 6px; border: 0; background: transparent; color: var(--gold); font-size: 13px; }
 .album-play-button { justify-self: start; }
 .queue-count { padding-inline: 6px; font-size: 13px; }
+.queue-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .queue-list li { border-bottom: 1px solid var(--line); }
 .queue-row.current { border-radius: 6px; background: var(--field); }
 .queue-row.current strong { color: var(--gold); }
@@ -443,7 +447,6 @@ small, .muted { color: var(--muted); }
 .track-info { display: grid; gap: 4px; width: 100%; min-width: 0; text-align: center; overflow-wrap: anywhere; }
 .track-title-row { display: flex; align-items: center; justify-content: center; gap: 4px; width: 100%; max-width: 100%; min-width: 0; }
 .track-title-row h2 { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
-.remote-dsd-consent-notice { margin-top: 8px; max-width: 56ch; padding: 9px 11px; border-left: 2px solid var(--gold); color: var(--muted); font-size: 12px; line-height: 1.45; }
 .now-view.layout-poster .track-title-row { justify-content: flex-start; }
 .track-info h2 { font-size: clamp(22px, 6vw, 28px); line-height: 1.14; }
 .artist-name { color: var(--muted); font-size: 15px; }
@@ -474,6 +477,7 @@ small, .muted { color: var(--muted); }
 .time-labels span { flex: 0 1 auto; min-width: 0; white-space: nowrap; }
 .play-controls, .player-tools { display: flex; align-items: center; justify-content: center; gap: 18px; min-width: 0; max-width: 100%; }
 .player-tools { flex-wrap: wrap; }
+.sleep-button.armed { display: inline-flex; align-items: center; justify-content: center; gap: 5px; width: auto; min-width: 48px; padding: 0 9px; color: var(--gold); font-size: 13px; }
 .play-controls { margin-top: 10px; gap: clamp(24px, 9vw, 54px); }
 .play-button {
   display: grid;
@@ -520,6 +524,9 @@ small, .muted { color: var(--muted); }
 }
 .error-message { color: var(--danger); }
 .action-error { padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+div.action-error { display: flex; align-items: center; gap: 4px; padding-block: 0; padding-inline-end: 0; }
+div.action-error p { flex: 1; min-width: 0; margin: 0; padding-block: 10px; }
+div.action-error .icon-button { flex: none; }
 
 .source-list, .station-list, .playlist-grid, .info-grid, .settings-grid { display: grid; gap: 8px; }
 .source-card, .station-row, .playlist-card {
@@ -1020,4 +1027,19 @@ small, .muted { color: var(--muted); }
   .screen-backdrop { align-items: center; }
   .screen-overlay-panel { margin: auto; }
   .screen-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* The same drawing with at least 44 px to touch: only the area that answers grows. */
+.topbar.paired :is(.header-icon, .connection-indicator), .text-action, .album-detail p .artist-inline, .now-view .artist-inline { position: relative; }
+.topbar.paired :is(.header-icon, .connection-indicator)::after, .text-action::after,
+.album-detail p .artist-inline::after, .now-view .artist-inline::after { content: ""; position: absolute; inset: -2px; }
+.topbar.paired .header-actions .header-icon::after { inset: -2px -2px -6px; }
+.topbar.paired .connection-indicator::after { inset: -2px -5px -8px; }
+.album-detail p .artist-inline::after, .now-view .artist-inline::after { inset: -6px 0; }
+@media (max-width: 380px) {
+  /* The five tabs and the longest order fit without being cut. */
+  .catalog-tabs { gap: 0; justify-content: space-between; }
+  .catalog-tabs button { padding-inline: 4px; min-width: max(44px, max-content); }
+  .catalog-sort { gap: 6px; }
+  .catalog-sort select { max-width: none; flex: 0 1 auto; padding-inline: 6px 2px; font-size: 13px; }
 }

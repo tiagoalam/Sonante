@@ -20,7 +20,7 @@ export type NavidromeCategoryCache = Map<string, { revision: number; rows: Rows 
 type Rows = { id: string; name: string; album_count: number | null }[] | number[];
 
 /** Artists, decades, years or genres of a Subsonic or Jellyfin server, read when the tab opens. */
-export function NavidromeCategories({ connectionId, category, place, search, revision, cache, scrollContainer, onPlace, onArtist, onCount, onBusy }: {
+export function NavidromeCategories({ connectionId, category, place, search, revision, cache, scrollContainer, onPlace, onArtist, onCount, onBusy, onAvailability }: {
   connectionId: string; category: NavidromeCategory; place: NavidromePlace; search: string;
   /** Changes when the person asks to update the library. */
   revision: number;
@@ -28,6 +28,8 @@ export function NavidromeCategories({ connectionId, category, place, search, rev
   scrollContainer: HTMLElement | null;
   onPlace: (place: NavidromePlace) => void; onArtist: (id: string) => void;
   onCount: (count: number | null) => void; onBusy: (busy: boolean) => void;
+  /** The server answered or did not, as the album list tells. */
+  onAvailability?: (phase: "ready" | "error") => void;
 }) {
   const { kind, service: navidromeService, t } = useRemoteSource();
   const [retry, setRetry] = useState(0);
@@ -42,8 +44,8 @@ export function NavidromeCategories({ connectionId, category, place, search, rev
     const read: Promise<Rows> = category === "artists" ? navidromeService.artists(connectionId)
       : category === "genres" ? navidromeService.genres(connectionId).then(rows => rows.map(row => ({ id: row.name, ...row })))
         : navidromeService.years(connectionId, place.decade);
-    read.then(rows => { if (live) { cache.set(key, { revision, rows }); setRead(value => value + 1); } })
-      .catch(cause => { if (live) { setError(navidromeError(cause)); logRemoteError(kind, "catalog", cause); } })
+    read.then(rows => { if (live) { onAvailability?.("ready"); cache.set(key, { revision, rows }); setRead(value => value + 1); } })
+      .catch(cause => { if (live) { onAvailability?.("error"); setError(navidromeError(cause)); logRemoteError(kind, "catalog", cause); } })
       .finally(() => { if (live) onBusy(false); });
     return () => { live = false; onBusy(false); };
   }, [key, revision, retry]);

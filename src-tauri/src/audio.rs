@@ -527,6 +527,13 @@ pub enum PlaybackDiagnostic {
 }
 
 impl PlaybackDiagnostic {
+    /// The output, or the Equalizer before it, did not open: MPD waits paused and keeps the error
+    /// until it is told to forget it. In Shared only the Equalizer refuses a track.
+    fn refused_by_output(self, is_shared: bool) -> bool {
+        matches!(self, Self::DopUnsupported | Self::DsdConversionRequiresAuthorization)
+            || !is_shared && matches!(self, Self::OutputBusy | Self::OutputUnavailable | Self::FormatUnsupported)
+    }
+
     fn from_mpd_error(error: &str) -> Self {
         if error.contains("SONANTE_EQ_DSD_CONVERSION_NOT_AUTHORIZED") {
             return Self::DsdConversionRequiresAuthorization;
@@ -1153,6 +1160,9 @@ pub struct AudioEngine {
     playback_intent: u64,
     eq_intervention:Arc<AtomicU64>,
     direct_playback:Option<Arc<crate::direct_playback::Gate>>,
+    /// MPD id, plus one, of the last song that was seen making progress. MPD forgets its current song
+    /// when the tracks after it fail to open, and this is where the user was.
+    last_song: AtomicU64,
 }
 
 const QUEUE_STRUCTURE_RESERVED: u8 = 1;
@@ -3699,7 +3709,7 @@ impl AudioEngine {
             restored_resume,
             startup_restore,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None,
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(),
         }
     }
 
@@ -4786,6 +4796,32 @@ impl AudioEngine {
 
     pub(crate) fn engine_unavailable(&self) -> bool {
         self.startup_restore == StartupQueueRestore::EngineUnavailable
+    }
+
+    /// The engine will be replaced by an empty one. The queue in use becomes what a saved queue is at
+    /// the opening of Sonante: to be put back, stopped, at `place`, the last one known to be playing.
+    /// Streams without a lasting address, such as a radio, are left out as they are then.
+    pub(crate) fn expect_new_engine(&mut self, place: Option<(CurrentMedia, f64)>) -> Result<(), String> {
+        self.ensure_queue_structure_available()?;
+        self.invalidate_playback_intents();
+        if self.startup_restore == StartupQueueRestore::CacheUnreadable {
+            self.retry_startup_queue_restore();
+            return Ok(());
+        }
+        let current = place.and_then(|(media, elapsed)| (0..self.queue.len())
+            .find(|index| self.current_media_for_queue_index(Some(*index)).as_ref() == Some(&media)).map(|index| (index, elapsed)))
+            .or_else(|| self.restored_resume.map(|saved| (saved.queue_index, saved.elapsed)));
+        let kept: Vec<_> = self.queue_preview().into_iter().filter(|entry| Self::durable_queue_entry(&entry.track).is_some()).collect();
+        self.restored_resume = current.and_then(|(playing, elapsed)| {
+            kept.iter().position(|entry| entry.playback_index == Some(playing))
+                .map(|queue_index| PlaybackResumeSnapshot { queue_index, elapsed: elapsed.max(0.0), state: PlaybackState::Paused })
+        });
+        self.queue = kept.into_iter().map(|entry| entry.track).collect();
+        self.unavailable_occurrences.clear();
+        self.last_song.store(0, Ordering::Relaxed);
+        self.queue_coherent = true;
+        self.startup_restore = if self.queue.is_empty() { StartupQueueRestore::Ready } else { StartupQueueRestore::Pending };
+        Ok(())
     }
 
     /// The queue was rebuilt and checked in a newly confirmed engine.
@@ -6095,8 +6131,8 @@ impl AudioEngine {
     fn enqueue_tracks_with_io(&mut self, mut tracks: Vec<TrackMetadata>, uris: Vec<String>, placement: QueueInsertPlacement,
         mut send: impl FnMut(&str) -> Result<Vec<String>, String>, mut persist: impl FnMut(&Self) -> Result<(), String>) -> Result<usize, String> {
         self.ensure_queue_structure_available()?;
+        // A queue that was not saved is still the queue in use: the next save has it whole.
         self.ensure_startup_queue_ready()?;
-        self.ensure_queue_persisted()?;
         Self::validate_queue_insert_tracks(&tracks)?;
         // The receiver currently owns a single-item session. Do not invalidate
         // that established UPnP contract by extending its queue behind its back.
@@ -6219,14 +6255,13 @@ impl AudioEngine {
             }
         };
         // The complete staged structure and ranges are now proven. Update the
-        // logical queue and durable cache before resuming a playback we paused.
+        // logical queue and durable cache before resuming a playback we paused; a cache that could
+        // not be written is reported after that, never instead of it.
         self.shift_marks_for_insert(position, count);
         self.queue.splice(position..position, tracks);
         self.prune_queue_media_resources();
         if let Some(saved) = &mut self.restored_resume { if saved.queue_index >= position { saved.queue_index += count; } }
-        self.cache_persistence_pending = true;
-        persist(self).map_err(|_| "PLAYBACK_PERSISTENCE_FAILED".to_string())?;
-        self.cache_persistence_pending = false;
+        self.cache_persistence_pending = persist(self).is_err();
         if pause_for_range {
             if send("pause 0").is_err() {
                 self.mark_queue_uncertain();
@@ -6243,6 +6278,7 @@ impl AudioEngine {
                 return Err("CUE_QUEUE_CONFIRMED_RESUME_UNCONFIRMED".into());
             }
         }
+        if self.cache_persistence_pending { return Err("PLAYBACK_PERSISTENCE_FAILED".into()); }
         Ok(count)
     }
 
@@ -6277,7 +6313,7 @@ impl AudioEngine {
     }
 
     fn queue_edit_guard(&self) -> Result<(), String> {
-        self.ensure_queue_structure_available()?; self.ensure_startup_queue_ready()?; self.ensure_queue_persisted()?;
+        self.ensure_queue_structure_available()?; self.ensure_startup_queue_ready()?;
         if self.queue.iter().any(|track| matches!(track.media_locator, Some(MediaLocator::Upnp { .. } | MediaLocator::Radio { .. }))) { return Err("QUEUE_INSERT_UPNP_ACTIVE".into()); }
         Ok(())
     }
@@ -7438,16 +7474,30 @@ impl AudioEngine {
         // Nothing is queued and nothing is playing: report it instead of sending `play`.
         if state == PlaybackState::Stopped && self.queue.is_empty() { return Err("PLAYBACK_QUEUE_EMPTY".into()); }
         if let Some(command) = explicit_playback_command(state, ExplicitPlaybackRequest::Play) {
-            let retry_busy = !is_shared && state == PlaybackState::Paused && lines.iter()
+            let retry_output = state == PlaybackState::Paused && lines.iter()
                 .filter_map(|line| line.strip_prefix("error: ")).last()
-                .is_some_and(|error| PlaybackDiagnostic::from_mpd_error(error) == PlaybackDiagnostic::OutputBusy);
-            self.send_explicit_play(command, retry_busy)?;
+                .is_some_and(|error| PlaybackDiagnostic::from_mpd_error(error).refused_by_output(is_shared));
+            match self.interrupted_position(&lines) {
+                Some(index) => self.send_explicit_play(&format!("play {index}"), false)?,
+                None => self.send_explicit_play(command, retry_output)?,
+            }
         }
         self.verify_shared_play_resume_progress(is_shared, resume_context)
     }
 
-    fn send_explicit_play(&self, command: &str, retry_busy: bool) -> Result<(), String> {
-        if retry_busy {
+    /// Where the user was when the tracks after it failed to open: MPD ran to the end of the queue,
+    /// stopped with the error and forgot its current song, so a plain `play` would start the queue over.
+    fn interrupted_position(&self, status: &[String]) -> Option<usize> {
+        let has = |name: &str| status.iter().any(|line| line.starts_with(name));
+        let id = self.last_song.load(Ordering::Relaxed).checked_sub(1).filter(|_| has("state: stop") && has("error: ") && !has("song: "))?;
+        // The id survives queue edits; a song that left the queue is no longer a place in it.
+        self.send_command(&format!("playlistid {id}")).ok()?.iter()
+            .find_map(|line| line.strip_prefix("Pos: ")?.parse().ok())
+            .filter(|index| *index < self.queue.len())
+    }
+
+    fn send_explicit_play(&self, command: &str, retry_output: bool) -> Result<(), String> {
+        if retry_output {
             // MPD keeps the old output error on pause 0, even when audio resumes.
             // Remove it before the user's retry so any new refusal is observable.
             return self.send_command("command_list_begin\nclearerror\npause 0\ncommand_list_end").map(|_| ());
@@ -7519,10 +7569,14 @@ impl AudioEngine {
             match status.state.as_str() {
                 "play" => return self.send_command(if matches!(status.current_media, Some(CurrentMedia::Radio { .. })) { "stop" } else { "pause 1" }).map(|_| ()),
                 "pause" => self.send_explicit_play("pause 0",
-                    !is_shared && status.playback_error == Some(PlaybackDiagnostic::OutputBusy))?,
+                    status.playback_error.is_some_and(|error| error.refused_by_output(is_shared)))?,
                 _ => {
                     if self.queue.is_empty() { return Err("PLAYBACK_QUEUE_EMPTY".into()); }
-                    self.send_explicit_play("play", false)?
+                    let interrupted = if status.playback_error.is_some() { self.interrupted_position(&self.send_command("status")?) } else { None };
+                    match interrupted {
+                        Some(index) => self.send_explicit_play(&format!("play {index}"), false)?,
+                        None => self.send_explicit_play("play", false)?,
+                    }
                 }
             };
         }
@@ -7743,32 +7797,45 @@ impl AudioEngine {
         Self::recover_shared_stall(command, send_command, sleep)
     }
 
-    pub fn next(&mut self, is_shared: bool) -> Result<(), String> {
+    pub fn next(&mut self, is_shared: bool) -> Result<(), String> { self.change_track("next", is_shared) }
+
+    pub fn previous(&mut self, is_shared: bool) -> Result<(), String> { self.change_track("previous", is_shared) }
+
+    fn change_track(&mut self, command: &str, is_shared: bool) -> Result<(), String> {
         self.note_eq_intervention();
         self.invalidate_playback_intents();
         let socket_path = self.socket_path.clone();
         let gate=self.direct_playback.clone();
         let mut send_command = |command: &str| Self::send_with_gate(&socket_path,gate.as_deref(),command);
-        self.change_track_with(
-            "next",
+        let result = self.change_track_with(
+            command,
             is_shared,
             &mut send_command,
             &mut std::thread::sleep,
-        )
+        );
+        // ACK 55, "Not playing": MPD only changes tracks while it plays or is paused.
+        match result {
+            Err(error) if error.starts_with("ACK [55@") => self.play_neighbour(command == "next", is_shared, error),
+            result => result,
+        }
     }
 
-    pub fn previous(&mut self, is_shared: bool) -> Result<(), String> {
-        self.note_eq_intervention();
-        self.invalidate_playback_intents();
-        let socket_path = self.socket_path.clone();
-        let gate=self.direct_playback.clone();
-        let mut send_command = |command: &str| Self::send_with_gate(&socket_path,gate.as_deref(),command);
-        self.change_track_with(
-            "previous",
-            is_shared,
-            &mut send_command,
-            &mut std::thread::sleep,
-        )
+    /// Next and previous on a stopped queue start the neighbour of the track the user was on.
+    fn play_neighbour(&mut self, forward: bool, is_shared: bool, refused: String) -> Result<(), String> {
+        let single_stream = self.queue.len() == 1
+            && matches!(self.queue[0].media_locator, Some(MediaLocator::Upnp { .. } | MediaLocator::Radio { .. }));
+        if self.queue.is_empty() || single_stream { return Err(refused); }
+        let status = self.send_command("status")?;
+        let field = |name: &str| status.iter().find_map(|line| line.strip_prefix(name)?.parse::<usize>().ok());
+        let current = field("song: ");
+        let saved = self.restored_resume.filter(|saved| saved.valid_selection_for(self.queue.len())).map(|saved| saved.queue_index);
+        let shuffled = field("nextsong: ").filter(|next| saved.is_none() && field("random: ") == Some(1) && Some(*next) != current);
+        let target = saved.or(current).or_else(|| self.interrupted_position(&status)).map_or(0, |index| match (forward, shuffled) {
+            (true, Some(next)) => next,
+            (true, None) => (index + 1) % self.queue.len(),
+            (false, _) => index.saturating_sub(1),
+        });
+        self.play_index(target, is_shared)
     }
 
     fn validate_shared_playing_samples(
@@ -8521,6 +8588,9 @@ impl AudioEngine {
         if !self.queue_coherent && !is_protected_format_rejection { playback_error = Some(PlaybackDiagnostic::QueueUncertain); }
         else if self.cache_persistence_pending && !is_protected_format_rejection { playback_error = Some(PlaybackDiagnostic::PersistenceFailed); }
         let queue = if self.queue_coherent { self.queue.as_slice() } else { &[] };
+        if let Some(id) = song_id.filter(|_| state != "stop" && elapsed > 0.0) {
+            self.last_song.store(id.saturating_add(1), Ordering::Relaxed);
+        }
 
         // A queue rebuild can leave MPD stopped on its first entry even when
         // the coordinated transition preserved a different logical Stopped
@@ -11824,7 +11894,7 @@ mod tests {
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None,
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(),
         };
 
         assert_eq!(
@@ -12087,7 +12157,7 @@ mod tests {
                 restored_resume: None,
                 startup_restore: StartupQueueRestore::Ready,
                 queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None,
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(),
             };
             if command == "update" {
                 AudioEngine::update_library(&audio.socket_path).unwrap();
@@ -12108,7 +12178,7 @@ mod tests {
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None,
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(),
         };
         assert!(AudioEngine::update_library(&audio.socket_path).is_err());
         server.join().unwrap();
@@ -13232,7 +13302,7 @@ mod tests {
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None,
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(),
         }
     }
 
@@ -13991,12 +14061,12 @@ mod tests {
     fn queue_insert_validates_before_io_and_respects_existing_queue_guards() {
         for mode in 0..7 {
             let mut audio=engine_with_track("old/one.flac");let mut track=qi_track("new/a.flac");
-            match mode {0=>track.media_locator=None,1=>track.media_locator=Some(MediaLocator::Local{uri:"../bad.flac".into()}),2=>track.media_locator=Some(MediaLocator::Upnp{session_id:"private".into()}),3=>audio.cache_persistence_pending=true,4=>audio.startup_restore=StartupQueueRestore::Pending,5=>audio.queue_structure_reserved.store(1,Ordering::SeqCst),_=>audio.queue[0].media_locator=Some(MediaLocator::Upnp{session_id:"active".into()})}
+            match mode {0=>track.media_locator=None,1=>track.media_locator=Some(MediaLocator::Local{uri:"../bad.flac".into()}),2=>track.media_locator=Some(MediaLocator::Upnp{session_id:"private".into()}),3=>audio.mark_queue_uncertain(),4=>audio.startup_restore=StartupQueueRestore::Pending,5=>audio.queue_structure_reserved.store(1,Ordering::SeqCst),_=>audio.queue[0].media_locator=Some(MediaLocator::Upnp{session_id:"active".into()})}
             assert!(audio.enqueue_tracks_with_io(vec![track],vec!["new/a.flac".into()],QueueInsertPlacement::End,|_|panic!("guard before I/O"),|_|panic!("no persistence")).is_err());
         }
     }
     #[test]
-    fn queue_insert_persistence_failure_keeps_confirmed_live_queue_and_blocks_retries() {
+    fn queue_insert_persistence_failure_keeps_confirmed_live_queue_and_the_next_one_saves_it() {
         let mut audio=engine_with_track("old/one.flac");let before=qi_status(1,1,"play",Some(0),13.);let after=qi_status(2,2,"play",Some(1),0.);
         let mut track=qi_track("new/a.flac");track.media_locator=Some(MediaLocator::Plex{server_id:"s".into(),part_key:"/library/parts/p".into(),rating_key:None,file_path:None});
         let uri="http://fixture.invalid/a?X-Plex-Token=synthetic";
@@ -14004,7 +14074,52 @@ mod tests {
         assert_eq!(audio.enqueue_tracks_with_io(vec![track],vec![uri.into()],QueueInsertPlacement::End,|_|script.pop_front().unwrap(),|audio|{
             assert!(!String::from_utf8(AudioEngine::encode_queue_cache(&audio.queue).unwrap()).unwrap().contains("synthetic"));Err("disk full".into())}).unwrap_err(),"PLAYBACK_PERSISTENCE_FAILED");
         assert!(audio.queue_coherent);assert_eq!(audio.queue.len(),2);assert!(audio.cache_persistence_pending);
-        assert!(audio.enqueue_tracks_with_io(vec![qi_track("new/b.flac")],vec!["new/b.flac".into()],QueueInsertPlacement::End,|_|panic!("no duplicate retry"),|_|Ok(())).is_err());
+        // The next addition works, and saving it saves the whole queue.
+        let before=qi_status(2,2,"play",Some(1),1.);let live=qi_entries(&[("old/one.flac",10),(uri,20)]);
+        let mut script=qi_script(before,live,Ok(vec!["Id: 21".into()]),qi_status(3,3,"play",Some(1),1.),qi_entries(&[("old/one.flac",10),(uri,20),("new/b.flac",21)]));
+        let mut saved=0;
+        audio.enqueue_tracks_with_io(vec![qi_track("new/b.flac")],vec!["new/b.flac".into()],QueueInsertPlacement::End,|_|script.pop_front().unwrap(),|audio|{saved=audio.queue.len();Ok(())}).unwrap();
+        assert_eq!(saved,3);assert!(!audio.cache_persistence_pending);
+    }
+
+    #[test]
+    fn a_queue_that_waits_for_a_new_engine_keeps_its_place_and_leaves_live_streams_out() {
+        let queue = || {
+            let mut audio = engine_with_track("Source/a.flac");
+            audio.queue = vec![radio_track_fixture(), qi_track("Source/a.flac"), qi_track("Source/a.flac"), qi_track("Source/c.flac")];
+            audio.unavailable_occurrences = vec![(1, qi_track("Source/gone.flac"))];
+            audio
+        };
+        let titles = |audio: &AudioEngine| audio.queue.iter().map(|track| track.uri.clone()).collect::<Vec<_>>();
+        let place = |audio: &AudioEngine| audio.restored_resume.map(|saved| (saved.queue_index, saved.elapsed, saved.state));
+
+        // The second of two equal tracks was playing.
+        let mut audio = queue();
+        let playing = audio.current_media_for_queue_index(Some(2)).unwrap();
+        audio.expect_new_engine(Some((playing, 61.5))).unwrap();
+        assert_eq!(titles(&audio), ["Source/gone.flac", "Source/a.flac", "Source/a.flac", "Source/c.flac"]);
+        assert_eq!(place(&audio), Some((2, 61.5, PlaybackState::Paused)));
+        assert!(audio.unavailable_occurrences.is_empty() && audio.startup_queue_pending());
+        assert!(audio.ensure_startup_queue_ready().is_err(), "nothing plays before the queue is back");
+
+        // A radio was playing: there is no place to go back to.
+        let mut audio = queue();
+        let radio = audio.current_media_for_queue_index(Some(0)).unwrap();
+        audio.expect_new_engine(Some((radio, 900.))).unwrap();
+        assert_eq!(place(&audio), None);
+
+        // An uncertain queue is put back whole in an empty engine; a place already saved is kept.
+        let mut audio = queue();
+        audio.mark_queue_uncertain();
+        audio.restored_resume = Some(PlaybackResumeSnapshot { queue_index: 3, elapsed: 5., state: PlaybackState::Paused });
+        audio.expect_new_engine(None).unwrap();
+        assert_eq!((place(&audio), audio.queue_coherent), (Some((3, 5., PlaybackState::Paused)), true));
+
+        // Another operation holds the queue: it is not touched.
+        let mut audio = queue();
+        audio.queue_structure_reserved.store(1, Ordering::SeqCst);
+        assert!(audio.expect_new_engine(None).is_err());
+        assert_eq!(audio.queue.len(), 4);
     }
 
     #[test]
@@ -14215,7 +14330,48 @@ mod tests {
     }
 
     #[test]
-    fn queue_edit_persistence_failure_keeps_proved_live_order_and_pending_guard() {
+    fn the_phone_clears_the_queue_it_shows_like_the_desktop_and_leaves_a_changed_one_alone() {
+        use crate::remote_bridge::{clear_shown_queue, queue_wire_revision};
+        const STATUS: &str = "playlist: 2\nplaylistlength: 2\nstate: play\nsong: 0\nelapsed: 5\nOK\n";
+        const ENTRIES: &str = "file: Source/a.flac\nPos: 0\nId: 10\nfile: Source/b.flac\nPos: 1\nId: 11\nOK\n";
+        let reads = || vec![("status", STATUS), ("playlistinfo", ENTRIES), ("status", STATUS)];
+        let engine = |answers| {
+            let (socket, server) = fake_album_mpd(answers);
+            let mut audio = engine_with_track("Source/a.flac");
+            audio.queue.push(qi_track("Source/b.flac"));
+            audio.unavailable_occurrences = vec![(2, qi_track("Source/gone.flac"))];
+            audio.socket_path = socket;
+            (audio, server)
+        };
+        let paired: crate::remote::Guard = Arc::new(|| true);
+        let (mut audio, server) = engine(reads());
+        let shown = queue_wire_revision(&audio.queue_edit_snapshot().unwrap().revision);
+        server.join().unwrap();
+
+        // Accepted: only `clear`, which also stops the music. No play, no volume.
+        let (mut audio, server) = engine([reads(), vec![("clear", "OK\n")]].concat());
+        clear_shown_queue(&mut audio, &shown, &paired).unwrap();
+        server.join().unwrap();
+        let from_phone = (audio.queue.len(), audio.unavailable_occurrences.len(), audio.restored_resume.is_none(), audio.queue_coherent);
+        let (mut audio, server) = engine(vec![("clear", "OK\n")]);
+        audio.clear_queue().unwrap();
+        server.join().unwrap();
+        assert_eq!(from_phone, (0, 0, true, true));
+        assert_eq!(from_phone, (audio.queue.len(), audio.unavailable_occurrences.len(), audio.restored_resume.is_none(), audio.queue_coherent));
+
+        // Another queue than the one on the phone, or a phone no longer paired: MPD gets no `clear`.
+        for (revision, guard, refused) in [
+            (queue_wire_revision("q2:older"), paired.clone(), "QUEUE_EDIT_CHANGED"),
+            (shown, Arc::new(|| false) as crate::remote::Guard, "REMOTE_CHANGED"),
+        ] {
+            let (mut audio, server) = engine(reads());
+            assert_eq!(clear_shown_queue(&mut audio, &revision, &guard).unwrap_err(), refused);
+            server.join().unwrap();
+            assert_eq!(audio.queue.len(), 2);
+        }
+    }
+    #[test]
+    fn queue_edit_persistence_failure_keeps_proved_live_order_and_the_queue_in_use() {
         let mut audio=engine_with_track("Source/a.flac");audio.queue.push(qi_track("Source/b.flac"));
         let before=qi_status(1,2,"play",Some(0),4.);let old=qi_entries(&[("Source/a.flac",10),("Source/b.flac",11)]);
         let revision=AudioEngine::queue_revision(&AudioEngine::parse_mpd_queue_status(&before).unwrap(),&AudioEngine::parse_mpd_queue_entries(&old).unwrap(), &[]);
@@ -14223,6 +14379,42 @@ mod tests {
         script.insert(3, Ok(qi_status(1,2,"play",Some(0),4.1)));
         assert_eq!(audio.edit_queue_with_io(&revision,QueueEditAction::Remove{index:1},|_|script.pop_front().unwrap(),|_|Err("disk full".into())).unwrap_err(),"PLAYBACK_PERSISTENCE_FAILED");
         assert!(audio.cache_persistence_pending);assert!(audio.queue_coherent);assert_eq!(audio.queue.len(),1);
+        // Picking an item of the queue reads it first, and playing does not need the disk.
+        let (socket,server)=fake_album_mpd(vec![
+            ("status".into(),"playlist: 2\nplaylistlength: 1\nstate: pause\nsong: 0\nelapsed: 5\nOK\n".into()),
+            ("playlistinfo".into(),"file: Source/a.flac\nPos: 0\nId: 10\nOK\n".into()),
+            ("status".into(),"playlist: 2\nplaylistlength: 1\nstate: pause\nsong: 0\nelapsed: 5\nOK\n".into()),
+            ("play 0".into(),"OK\n".into())]);
+        audio.socket_path=socket;
+        assert_eq!(audio.queue_edit_snapshot().unwrap().tracks.len(),1);
+        audio.play_index(0,false).unwrap();server.join().unwrap();
+    }
+
+    #[test]
+    fn a_cue_added_while_the_queue_cannot_be_saved_gives_the_music_back() {
+        let locator = format!("sqlite-cue://7/{}/2", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"Album/image.cue"));
+        let path = "/synthetic/Album/image.wav";
+        let uri = format!("sonante-cue-range://{}/501/1002", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(path));
+        let mut track = qi_track(&locator);
+        track.uri = uri.clone();
+        let mut audio = engine_with_track("old/one.flac");
+        let (mut state, mut version, mut ranged) = ("play", 1, false);
+        let mut entries = vec![("old/one.flac", 10)];
+        let result = audio.enqueue_tracks_with_io(vec![track], vec![uri], QueueInsertPlacement::Next, |command| match command {
+            "status" => Ok(qi_status(version, entries.len(), state, Some(0), 13.)),
+            "playlistinfo" => Ok(entries.iter().enumerate().flat_map(|(pos, (uri, id))| {
+                let mut lines = vec![format!("file: {uri}")];
+                if ranged && *id == 11 { lines.push("Range: 6.68-13.36".into()); }
+                lines.extend([format!("Pos: {pos}"), format!("Id: {id}")]); lines
+            }).collect()),
+            "pause 1" => { state = "pause"; Ok(vec![]) }
+            "pause 0" => { state = "play"; Ok(vec![]) }
+            command if command.contains("addid ") => { entries.push((path, 11)); version += 1; Ok(vec!["Id: 11".into()]) }
+            command if command.starts_with("rangeid 11 ") => { ranged = true; version += 1; Ok(vec![]) }
+            other => Err(format!("unexpected command: {other}")),
+        }, |_| Err("disk full".into()));
+        assert_eq!(result.unwrap_err(), "PLAYBACK_PERSISTENCE_FAILED");
+        assert_eq!((state, audio.queue.len(), audio.queue_coherent, audio.cache_persistence_pending), ("play", 2, true, true));
     }
 
     fn radio_track_fixture() -> TrackMetadata {
@@ -15200,6 +15392,24 @@ mod tests {
         assert!(status.current_media.is_some());
         assert_eq!(serde_json::to_string(&engine.queue).unwrap(), queue_before);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_dsd_track_the_equalizer_refused_is_tried_again_without_its_old_error() {
+        for code in ["SONANTE_EQ_DSD_CONVERSION_NOT_AUTHORIZED", "SONANTE_EQ_DOP_UNSUPPORTED"] {
+            let refused = format!("state: pause\nsong: 0\nelapsed: 4\nerror: Failed to filter for \"Sonante Shared EQ\" (fifo): {code}\nOK\n");
+            for resumed in ["state: pause\nsong: 0\nelapsed: 4\nOK\n".to_string(), refused.clone()] {
+                let (socket, server) = fake_mpd_script(vec![
+                    ("status".into(), Some(refused.clone())),
+                    ("command_list_begin\nclearerror\npause 0\ncommand_list_end".into(), Some("OK\n".into())),
+                    ("status".into(), Some(resumed)),
+                ]);
+                let mut engine = engine_with_track("local/faixa.dsf");
+                engine.socket_path = socket;
+                assert!(engine.play(true).is_err(), "it did not start and says so");
+                server.join().unwrap();
+            }
+        }
     }
 
     #[test]
@@ -17596,6 +17806,63 @@ mod tests {
     }
 
     #[test]
+    fn next_and_previous_start_the_neighbour_when_the_queue_is_stopped() {
+        const REFUSED: [&str; 2] = ["ACK [55@0] {next} Not playing\n", "ACK [55@0] {previous} Not playing\n"];
+        // (status of the stopped player, restored cursor, next, previous)
+        for (status, saved, targets) in [
+            ("state: stop\nsong: 1\nsongid: 8\nOK\n", None, ["play 2", "play 0"]),
+            ("state: stop\nsong: 2\nsongid: 9\nOK\n", None, ["play 0", "play 1"]),
+            ("state: stop\nsong: 0\nsongid: 7\nOK\n", None, ["play 1", "play 0"]),
+            ("state: stop\nrandom: 1\nsong: 0\nsongid: 7\nnextsong: 2\nOK\n", None, ["play 2", "play 0"]),
+            ("state: stop\nsong: 0\nsongid: 7\nOK\n", Some(1), ["play 2", "play 0"]),
+            ("state: stop\nOK\n", None, ["play 0", "play 0"]),
+        ] {
+            for (direction, command) in ["next", "previous"].into_iter().enumerate() {
+                let (socket, server) = fake_album_mpd(vec![(command, REFUSED[direction]), ("status", status), (targets[direction], "OK\n")]);
+                let mut engine = engine_with_track("local/faixa.flac");
+                engine.queue = vec![engine.queue[0].clone(); 3];
+                engine.socket_path = socket;
+                engine.restored_resume = saved.map(|queue_index| PlaybackResumeSnapshot { queue_index, elapsed: 9.0, state: PlaybackState::Paused });
+                if direction == 0 { engine.next(false) } else { engine.previous(false) }.unwrap();
+                server.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_queue_plays_again_from_where_the_user_was() {
+        const FAILED: &str = "state: stop\nerror: Failed to decode\nOK\n";
+        for (status, found, command) in [
+            (FAILED, "Pos: 2\nId: 9\nOK\n", "play 2"),
+            (FAILED, "ACK [50@0] {playlistid} No such song\n", "play"),
+            (FAILED, "Pos: 7\nId: 9\nOK\n", "play"),
+        ] {
+            for toggle in [false, true] {
+                let mut answers = vec![("status", status)];
+                if toggle { answers.push(("status", status)); }
+                answers.extend([("playlistid 9", found), (command, "OK\n")]);
+                let (socket, server) = fake_album_mpd(answers);
+                let mut engine = engine_with_track("local/faixa.flac");
+                engine.queue = vec![engine.queue[0].clone(); 3];
+                engine.socket_path = socket;
+                engine.last_song.store(10, Ordering::Relaxed);
+                if toggle { engine.toggle_play_pause(false) } else { engine.play(false) }.unwrap();
+                server.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn next_on_a_stopped_station_does_not_start_it() {
+        let (socket, server) = fake_album_mpd(vec![("next", "ACK [55@0] {next} Not playing\n")]);
+        let mut engine = engine_with_track("http://radio.test/stream");
+        engine.queue[0].media_locator = Some(MediaLocator::Radio { station_id: "fixture".into() });
+        engine.socket_path = socket;
+        assert!(engine.next(false).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
     fn synthetic_local_cover_is_runtime_only() {
         let dir = cover_test_dir();
         let album_dir = dir.join("Álbum");
@@ -17630,7 +17897,7 @@ mod tests {
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None,
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(),
         };
 
         assert_eq!(
@@ -17683,7 +17950,7 @@ mod tests {
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None,
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(),
         };
         let status = PlaybackStatus {
             snapshot_consistent: true,
@@ -17727,7 +17994,7 @@ mod tests {
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None,
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(),
         };
 
         assert!(matches!(
@@ -18729,7 +18996,7 @@ mod tests {
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None,
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(),
         };
         let first = engine
             .device_switch_queue_restore_commands(
@@ -19035,7 +19302,7 @@ mod tests {
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None,
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(),
         };
         assert!(engine.restore_after_device_switch(None, &[]).is_ok());
     }

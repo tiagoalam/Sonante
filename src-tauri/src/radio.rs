@@ -464,6 +464,25 @@ impl Store {
         self.favorites = Some(data);
         Ok(())
     }
+    /// The stations for the portable backup and how many could not go in.
+    pub(crate) fn portable_snapshot(path: &std::path::Path) -> Result<(Vec<u8>, u64), String> {
+        let mut store = Self::new(path.to_path_buf());
+        store.load()?;
+        let mut data = store.favorites.take().ok_or(STORE_ERROR)?;
+        let before = data.stations.len();
+        data.stations.retain(|station| !crate::portable_backup::is_sensitive(station));
+        let omitted = (before - data.stations.len()) as u64;
+        serde_json::to_vec(&data).map(|bytes| (bytes, omitted)).map_err(|_| STORE_ERROR.into())
+    }
+    /// How many stations there are, or a refusal of the whole list.
+    pub(crate) fn validate_portable(bytes: &[u8]) -> Result<usize, String> {
+        let data: Favorites = serde_json::from_slice(bytes).map_err(|_| STORE_ERROR)?;
+        let mut ids = std::collections::HashSet::new();
+        if data.version != 1 || bytes.len() > MAX_BODY || data.stations.len() > MAX_FAVORITES || data.stations.iter().any(|station| !station.valid() || !ids.insert(&station.id)) {
+            return Err(STORE_ERROR.into());
+        }
+        Ok(data.stations.len())
+    }
     pub fn list(&mut self) -> Result<Vec<Station>, String> {
         self.load()?;
         Ok(self.favorites.as_ref().unwrap().stations.clone())

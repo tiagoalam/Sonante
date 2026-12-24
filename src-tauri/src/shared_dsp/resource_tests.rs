@@ -433,3 +433,73 @@ fn a_handle_moved_to_join_is_not_evidence_of_worker_cleanup() {
     assert!(!state.worker_running.load(Ordering::Acquire));
     assert_eq!(state.stop(), Ok(()));
 }
+
+/// What the supervisor says about a route with no equalizer: confirmed, and no EQ pipe.
+pub(super) fn change_from(access: crate::audio_route::AudioAccess, dsp: &State) -> Result<(), String> {
+    use crate::audio_route::{AudioDestination, AudioProcessing, AudioRoute, RouteOperationState};
+    let route = AudioRoute { access, processing: AudioProcessing::Off, destination: match access {
+        crate::audio_route::AudioAccess::Exclusive => AudioDestination::Device("alsa:test".into()),
+        _ => AudioDestination::SystemDefault,
+    } };
+    let observation = crate::supervisor::AudioRouteObservation {
+        generation: 4, operation: RouteOperationState::Stable, applied: Some(route.clone()),
+        null_output_test: false, eq_pipe_configured: false,
+    };
+    crate::audio_transition::confirmed_effective_route(&observation, &dsp.snapshot()).map(|confirmed| assert_eq!(confirmed, route))
+}
+#[test]
+fn an_old_failure_does_not_refuse_a_change_once_the_equalizer_is_proven_off_and_clean() {
+    use crate::audio_route::AudioAccess::{Exclusive, Shared};
+    let changes = |state: &State| [Shared, Exclusive].map(|access| change_from(access, state).is_ok());
+    // 24/12: the session was cleaned, Sonante fell back to Shared, and the error stayed for the screen.
+    let (_parent, setup) = setup_fixture();
+    let state = State::new();
+    seed_actor(&state, setup);
+    state.stop().unwrap();
+    state.record_failure(Error::NodeMissing);
+    assert_eq!(changes(&state), [true, true]);
+    assert_eq!(state.snapshot().error, Some(Error::NodeMissing), "the screen still says what happened");
+
+    // Anything still in place, or not known to be over, keeps the refusal.
+    for change in [
+        |s: &mut Snapshot| s.phase = Phase::Error,
+        |s: &mut Snapshot| s.phase = Phase::Stopping,
+        |s: &mut Snapshot| s.phase = Phase::Preparing,
+        |s: &mut Snapshot| s.applied = Some(crate::equalizer::flat_preset()),
+        |s: &mut Snapshot| s.verified = true,
+        |s: &mut Snapshot| s.in_path = Some(true),
+    ] {
+        let before = state.snapshot();
+        let mut other = before.clone();
+        change(&mut other);
+        set(&state.snapshot, other);
+        assert_eq!(changes(&state), [false, false]);
+        set(&state.snapshot, before);
+    }
+    state.generation.store(31, Ordering::Release);
+    assert_eq!(changes(&state), [false, false], "a session is being prepared");
+    state.generation.store(0, Ordering::Release);
+    assert_eq!(changes(&state), [true, true]);
+
+    // The cleanup did not finish: refused until a stop that does finish.
+    let (_parent, setup) = setup_fixture();
+    let root = setup.root.clone();
+    fs::write(root.join("unresolved"), b"fixture").unwrap();
+    let state = State::new();
+    seed_actor(&state, setup);
+    assert!(state.stop().is_err());
+    state.record_failure(Error::NodeMissing);
+    assert_eq!(changes(&state), [false, false]);
+    // Not even an Off phase replaces the proof.
+    set(&state.snapshot, Snapshot { error: Some(Error::NodeMissing), ..Snapshot::default() });
+    assert_eq!(changes(&state), [false, false]);
+    fs::remove_file(root.join("unresolved")).unwrap();
+    state.stop().unwrap();
+    state.record_failure(Error::NodeMissing);
+    assert_eq!(changes(&state), [true, true]);
+
+    // A failure with no cleanup behind it proves nothing.
+    let state = State::new();
+    state.record_failure(Error::ControlFailed);
+    assert_eq!(changes(&state), [false, false]);
+}

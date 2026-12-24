@@ -286,7 +286,29 @@ fn valid_library_path(path: &str) -> bool {
         }
     }
 }
+/// A device erases its pairing on 401, so 401 is only for a token that is really refused.
+/// Closing, restarting or a changed network answer 503 while the token is still accepted.
 fn route(
+    req: Request,
+    local: SocketAddr,
+    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+    backend: Arc<dyn Backend>,
+    network_current: Guard,
+) -> Response {
+    let bearer = token(&req);
+    let reply = dispatch(req, local, stop.clone(), shared.clone(), backend.clone(), network_current.clone());
+    if reply.status < 400 || reply.status == 503 {
+        return reply;
+    }
+    let accepted = bearer.is_some_and(|token| shared.auth.lock().map_or(true, |auth| auth.allowed(&token)));
+    let serving = !stop.load(Ordering::Acquire) && network_current() && backend.active();
+    if accepted && (reply.status == 401 || !serving) {
+        return error(503, "unavailable");
+    }
+    reply
+}
+fn dispatch(
     req: Request,
     local: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -318,6 +340,7 @@ fn route(
     if !backend.active() || stop.load(Ordering::Acquire) || !network_current() {
         return error(503, "unavailable");
     }
+    shared.keep_idle(backend.keeps_idle_devices());
     if req.method == "POST" && req.path == "/api/v1/pair" {
         if !network_current() {
             return error(503, "network_changed");
@@ -361,12 +384,17 @@ fn route(
     if !current() {
         return error(401, "unauthorized");
     }
+    shared.note_use(&token);
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/v1/state") => {
             let mut snapshot = serde_json::to_value(shared.snapshot()).unwrap_or_default();
             if let Some(screen) = backend.screen() {
                 snapshot["screen"] = serde_json::to_value(screen).unwrap_or_default();
             }
+            if let Some(timer) = backend.sleep_timer() { snapshot["sleep"] = timer; }
+            if let Some(power) = backend.power() { snapshot["power"] = power; }
+            if let Some(audio) = backend.audio() { snapshot["audio"] = audio; }
+            if backend.folders_missing() { snapshot["folders_missing"] = true.into(); }
             response(200, snapshot)
         }
         ("GET", path) if path.starts_with("/api/v1/queue?") => {
@@ -526,8 +554,19 @@ fn route(
             }
         }
         #[cfg(not(windows))]
+        ("POST", "/api/v1/library/personal-collections/edit") => {
+            if !serde_json::from_slice::<crate::remote_bridge::CollectionEdit>(&req.body).is_ok_and(|edit| edit.valid()) {
+                return error(400, "invalid");
+            }
+            match backend.library_action(&req.path, &req.body, current.clone()) {
+                Ok(payload) if current() => response(200, payload),
+                Ok(_) => error(401, "unauthorized"),
+                Err(e) => error(409, &crate::remote::public_error(&e)),
+            }
+        }
+        #[cfg(not(windows))]
         ("POST", "/api/v1/library/history/play") => {
-            if !shared.snapshot().available { return error(409, "unavailable"); }
+            if !crate::remote::may_start_music(&shared.snapshot()) { return error(409, "unavailable"); }
             match backend.library_action(&req.path, &req.body, current.clone()) {
                 Ok(payload) if current() => response(200, payload),
                 Ok(_) => error(401, "unauthorized"),
@@ -586,12 +625,10 @@ fn route(
                 return error(400, "invalid");
             }
             let snapshot = shared.snapshot();
-            let busy_output_retry = matches!(&control.command, crate::remote::Command::Play { media }
-                if media == &snapshot.media
-                    && matches!(snapshot.state.as_str(), "pause" | "stop")
-                    && snapshot.playback_error == Some(crate::audio::PlaybackDiagnostic::OutputBusy));
-            if !matches!(&control.command, crate::remote::Command::ScreenLayout { .. })
-                && !snapshot.available && !busy_output_retry
+            if !matches!(&control.command, crate::remote::Command::ScreenLayout { .. }
+                    | crate::remote::Command::SleepTimer { .. } | crate::remote::Command::Power { .. }
+                    | crate::remote::Command::AudioRetry {})
+                && !snapshot.available
             {
                 return error(409, "unavailable");
             }
@@ -734,7 +771,8 @@ fn connection_on_binding(
             if let Some(line) = refusal_line(&path, &reply) { eprintln!("{line}"); }
             reply
         }
-        _ => error(503, "network_changed"),
+        Err(()) => error(400, "invalid"),
+        Ok(_) => error(503, "network_changed"),
     };
     if network_current() && !stop.load(Ordering::Acquire) {
         let _ = write_response(stream, reply);
@@ -800,6 +838,22 @@ pub(crate) fn serve(
     }
 }
 
+/// Waits for the next attempt after a network failure: 1, 2, 4, 8, 16 and then always 30 seconds.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Retry { failures: u32, at: Option<Instant> }
+#[cfg(target_os = "linux")]
+impl Retry {
+    fn delay(failures: u32) -> Duration {
+        Duration::from_secs((1_u64 << failures.saturating_sub(1).min(5)).min(30))
+    }
+    fn failed(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        self.at = Some(Instant::now() + Self::delay(self.failures));
+    }
+    fn due(&self) -> bool { self.at.is_some_and(|at| Instant::now() >= at) }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn serve_network(
     initial: crate::remote_network_runtime::Bindings,
@@ -814,6 +868,33 @@ pub(crate) fn serve_network(
     serving: Arc<AtomicBool>,
     effective_enabled: Arc<AtomicBool>,
 ) {
+    let (id, equipment) = (instance_id.clone(), backend.clone());
+    let build = move |next| crate::remote_network_runtime::Bindings::build(
+        port, &id, equipment.active(), &equipment.equipment(), next,
+    );
+    serve_bindings(initial, monitor, port, instance_id, stop, shared, backend, generation,
+        active_addresses, serving, effective_enabled, build);
+}
+
+/// A network problem closes the listeners and tries again; only `stop` ends the service.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn serve_bindings(
+    initial: crate::remote_network_runtime::Bindings,
+    mut monitor: crate::remote_network_runtime::NetworkMonitor,
+    port: u16,
+    instance_id: String,
+    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+    backend: Arc<dyn Backend>,
+    generation: Arc<AtomicU64>,
+    active_addresses: Arc<RwLock<Vec<std::net::Ipv4Addr>>>,
+    serving: Arc<AtomicBool>,
+    effective_enabled: Arc<AtomicBool>,
+    build: impl Fn(u64) -> std::io::Result<crate::remote_network_runtime::Bindings>,
+) {
+    let mut rebuild = Retry::default();
+    let mut watch = Retry::default();
     let mut bindings = Some(initial);
     let mut advertised_equipment = None;
     let mut identity_checked = Instant::now();
@@ -830,12 +911,22 @@ pub(crate) fn serve_network(
             }
         }
 
-        match monitor.changed() {
-            None => {
-                eprintln!("[Remote] network_monitor=unavailable");
-                break;
-            }
-            Some(true) => {
+        let changed = match monitor.changed() {
+            Some(changed) => changed,
+            // The watcher ended. The current listeners go on while it is started again, and
+            // a change may have been missed, so a new watcher always reads the network again.
+            None if watch.at.is_none() || watch.due() => match monitor.restart() {
+                Ok(()) => { watch = Retry::default(); true }
+                Err(problem) => {
+                    eprintln!("[Remote] network_monitor=unavailable kind={:?}", problem.kind());
+                    watch.failed();
+                    false
+                }
+            },
+            None => false,
+        };
+        match changed || rebuild.due() {
+            true => {
                 // Make all accepted requests from the previous topology stale
                 // before unregistering mDNS or dropping their listeners.
                 let next = crate::remote_network_runtime::next_generation();
@@ -846,14 +937,9 @@ pub(crate) fn serve_network(
                 }
                 effective_enabled.store(false, Ordering::Release);
                 drop(bindings.take());
-                match crate::remote_network_runtime::Bindings::build(
-                    port,
-                    &instance_id,
-                    backend.active(),
-                    &backend.equipment(),
-                    next,
-                ) {
+                match build(next) {
                     Ok(new_bindings) => {
+                        rebuild = Retry::default();
                         if let Ok(mut addresses) = active_addresses.write() {
                             *addresses = new_bindings.addresses.clone();
                         }
@@ -863,12 +949,13 @@ pub(crate) fn serve_network(
                         bindings = Some(new_bindings);
                     }
                     Err(problem) => {
+                        rebuild.failed();
                         effective_enabled.store(false, Ordering::Release);
                         eprintln!("[Remote] network_refresh=unavailable kind={:?}", problem.kind());
                     }
                 }
             }
-            Some(false) => {}
+            false => {}
         }
 
         let Some(active) = bindings.as_ref() else {
@@ -932,7 +1019,9 @@ pub(crate) fn serve_network(
                         tasks.push(task);
                     }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                // The other side gave up before being answered; the listener is fine.
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted) => {}
                 Err(_) => {
                     listener_failed = true;
                     break;
@@ -948,7 +1037,8 @@ pub(crate) fn serve_network(
                 addresses.clear();
             }
             drop(bindings.take());
-            break;
+            rebuild.failed();
+            continue;
         }
         if active.listeners.is_empty() {
             thread::sleep(Duration::from_millis(25));
@@ -1011,6 +1101,7 @@ mod tests {
         fn active(&self) -> bool {
             self.enabled.load(Ordering::Acquire)
         }
+        fn audio(&self) -> Option<serde_json::Value> { Some("failed".into()) }
         fn queue(&self, offset: usize) -> Result<crate::remote::QueuePage, String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(crate::remote::QueuePage {
@@ -1121,7 +1212,7 @@ mod tests {
             peer: None,
         }
     }
-    fn run(req: Request, shared: Arc<Shared>, backend: Arc<Fake>) -> Response {
+    fn run(req: Request, shared: Arc<Shared>, backend: Arc<impl Backend>) -> Response {
         route(
             req,
             "192.168.1.20:8787".parse().unwrap(),
@@ -1132,26 +1223,91 @@ mod tests {
         )
     }
     #[test]
-    fn busy_output_allows_only_an_authenticated_play_retry_for_the_current_media() {
+    fn an_uncertain_queue_leaves_the_phone_only_the_ways_to_start_other_music() {
         let (shared, backend, token) = scene();
-        {
+        let state = |available: bool, error: crate::audio::PlaybackDiagnostic| {
             let mut stamped = shared.snapshot.lock().unwrap();
             let snapshot = &mut stamped.as_mut().unwrap().snapshot;
-            snapshot.available = false;
-            snapshot.state = "pause".into();
-            snapshot.playback_error = Some(crate::audio::PlaybackDiagnostic::OutputBusy);
-        }
-        let send = |token: &str, action: &str, media: &str, id: u32| {
-            let body = serde_json::json!({"request_id": format!("retry-{id:03}"), "command": {"action": action, "media": media}});
-            run(request("POST", "/api/v1/control", token, Some(body)), shared.clone(), backend.clone())
+            (snapshot.available, snapshot.playback_error) = (available, Some(error));
         };
-        assert_eq!(send("", "play", &"a".repeat(64), 1).status, 401);
-        assert_eq!(send(&token, "next", &"a".repeat(64), 2).status, 409);
-        assert_eq!(send(&token, "play", &"b".repeat(64), 3).status, 409);
-        assert_eq!(send(&token, "play", &"a".repeat(64), 4).status, 200);
-        shared.snapshot.lock().unwrap().as_mut().unwrap().at = Instant::now() - Duration::from_secs(7);
-        assert_eq!(send(&token, "play", &"a".repeat(64), 5).status, 409);
-        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        let id = std::cell::Cell::new(0);
+        let control = |token: &str, action: &str| {
+            id.set(id.get() + 1);
+            let body = serde_json::json!({"request_id": format!("retry-{:03}", id.get()), "command": {"action": action, "media": "a".repeat(64)}});
+            run(request("POST", "/api/v1/control", token, Some(body)), shared.clone(), backend.clone()).status
+        };
+        let start = |token: &str, path: &str, body: serde_json::Value| run(request("POST", path, token, Some(body)), shared.clone(), backend.clone());
+        let recent = || serde_json::json!({"selection": "a".repeat(64)});
+        let refused = |reply: Response| String::from_utf8_lossy(&reply.body).contains("\"unavailable\"") && reply.status == 409;
+
+        state(false, crate::audio::PlaybackDiagnostic::QueueUncertain);
+        for action in ["play", "next", "previous", "pause"] { assert_eq!(control(&token, action), 409); }
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(start("", "/api/v1/library/history/play", recent()).status, 401);
+        start(&token, "/api/v1/library/history/play", recent());
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1, "new music replaces the uncertain queue");
+
+        state(true, crate::audio::PlaybackDiagnostic::OutputBusy);
+        for action in ["play", "next", "previous", "pause"] { assert_eq!(control(&token, action), 200); }
+        assert_eq!(control("", "next"), 401);
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 5);
+
+        // An old observation authorizes nothing and no longer says what is wrong.
+        for error in [crate::audio::PlaybackDiagnostic::OutputBusy, crate::audio::PlaybackDiagnostic::QueueUncertain] {
+            state(error == crate::audio::PlaybackDiagnostic::OutputBusy, error);
+            shared.snapshot.lock().unwrap().as_mut().unwrap().at = Instant::now() - Duration::from_secs(7);
+            assert_eq!(shared.snapshot().playback_error, None);
+            assert_eq!(control(&token, "play"), 409);
+            assert!(refused(start(&token, "/api/v1/library/history/play", recent())));
+        }
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn the_interface_in_use_decides_on_each_request_whether_an_idle_device_is_let_in() {
+        struct Screen(Arc<Fake>, AtomicBool);
+        impl Backend for Screen {
+            fn active(&self) -> bool { true }
+            fn keeps_idle_devices(&self) -> bool { self.1.load(Ordering::SeqCst) }
+            fn queue(&self, offset: usize) -> Result<crate::remote::QueuePage, String> { self.0.queue(offset) }
+            fn control(&self, command: crate::remote::Command, current: Guard) -> Result<(), String> { self.0.control(command, current) }
+            fn artwork(&self, key: &str, current: Guard) -> Result<Option<(String, Vec<u8>)>, String> { self.0.artwork(key, current) }
+            fn queue_artwork(&self, key: &str, current: Guard) -> Result<Option<(String, Vec<u8>)>, String> { self.0.queue_artwork(key, current) }
+        }
+        let (shared, fake, token) = scene();
+        shared.auth.lock().unwrap().test_idle_for(40);
+        let backend = Arc::new(Screen(fake, AtomicBool::new(false)));
+        let status = || run(request("GET", "/api/v1/state", &token, None), shared.clone(), backend.clone()).status;
+        assert_eq!(status(), 401);
+        backend.1.store(true, Ordering::SeqCst);
+        assert_eq!(status(), 200);
+        let id = shared.client_id_for_token(&token).unwrap();
+        shared.revoke_client(&id).unwrap();
+        assert_eq!(status(), 401);
+    }
+
+    #[test]
+    fn the_audio_can_be_tried_again_while_the_player_is_not_available() {
+        let (shared, backend, token) = scene();
+        for (index, snapshot) in [Some(false), None].into_iter().enumerate() {
+            match snapshot {
+                Some(available) => shared.snapshot.lock().unwrap().as_mut().unwrap().snapshot.available = available,
+                None => *shared.snapshot.lock().unwrap() = None,
+            }
+            let body = |more: serde_json::Value| {
+                let mut command = serde_json::json!({"action": "audio_retry"});
+                command.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                serde_json::json!({"request_id": format!("audio-retry-{index}"), "command": command})
+            };
+            let send = |token: &str, more| run(request("POST", "/api/v1/control", token, Some(body(more))), shared.clone(), backend.clone()).status;
+            assert_eq!(send("", serde_json::json!({})), 401);
+            assert_eq!(send(&token, serde_json::json!({"volume": 100})), 400);
+            assert_eq!(send(&token, serde_json::json!({})), 200);
+            assert_eq!(send(&token, serde_json::json!({})), 200);
+            assert_eq!(backend.effects.load(Ordering::SeqCst), index + 1, "asked once, done once");
+        }
+        let seen = run(request("GET", "/api/v1/state", &token, None), shared, backend);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&seen.body).unwrap()["audio"], "failed");
     }
 
     #[test]
@@ -1262,6 +1418,61 @@ mod tests {
         stop.store(true, Ordering::Release);
         server.join().unwrap();
         assert_eq!((scrolled, queued), (370, true));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_network_problem_closes_the_listeners_only_until_the_next_attempt() {
+        // Simulated layer: loopback listeners, a fake network change and a port that is
+        // refused once. Also covers a watcher that ended and a malformed request.
+        use std::{io::{Read, Write}, net::TcpStream};
+        assert_eq!([1, 2, 3, 4, 5, 6, 60].map(|failures| Retry::delay(failures).as_secs()), [1, 2, 4, 8, 16, 30, 30]);
+        for watcher_ends in [false, true] {
+            let first = crate::remote_network_runtime::next_generation();
+            let bindings = crate::remote_network_runtime::Bindings::loopback_fixture(0, first).unwrap();
+            let address = bindings.listeners[0].listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let (monitor, change) = if watcher_ends {
+                (crate::remote_network_runtime::NetworkMonitor::ended_for_test(stop.clone()), None)
+            } else {
+                let (monitor, change) = crate::remote_network_runtime::NetworkMonitor::with_sender_for_test(stop.clone());
+                (monitor, Some(change))
+            };
+            let (shared, backend, _) = scene();
+            let builds = Arc::new(AtomicUsize::new(0));
+            let (server_stop, server_builds) = (stop.clone(), builds.clone());
+            let server = thread::spawn(move || serve_bindings(
+                bindings, monitor, address.port(), "0123456789abcdef0123456789abcdef".into(), server_stop, shared, backend,
+                Arc::new(AtomicU64::new(first)), Arc::new(RwLock::new(vec![std::net::Ipv4Addr::LOCALHOST])),
+                Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)),
+                move |next| if server_builds.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(std::io::ErrorKind::AddrInUse.into())
+                } else {
+                    crate::remote_network_runtime::Bindings::loopback_fixture(address.port(), next)
+                },
+            ));
+            if let Some(change) = &change { change.send(()).unwrap(); }
+            let ask = |request: String| {
+                let mut client = TcpStream::connect(address).ok()?;
+                client.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+                client.write_all(request.as_bytes()).ok()?;
+                let mut head = [0; 12];
+                client.read_exact(&mut head).ok()?;
+                Some(String::from_utf8_lossy(&head).into_owned())
+            };
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while builds.load(Ordering::SeqCst) < 2 && Instant::now() < deadline { thread::sleep(Duration::from_millis(20)); }
+            let mut answer = None;
+            while answer.is_none() && Instant::now() < deadline {
+                answer = ask(format!("GET /style.css HTTP/1.1\r\nHost: {address}\r\n\r\n"));
+            }
+            let malformed = ask("GET / HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n".into());
+            let running = !server.is_finished();
+            stop.store(true, Ordering::Release);
+            server.join().unwrap();
+            assert!(running, "the service must survive (watcher_ends={watcher_ends})");
+            assert_eq!(answer.as_deref(), Some("HTTP/1.1 200"), "watcher_ends={watcher_ends}");
+            assert_eq!(malformed.as_deref(), Some("HTTP/1.1 400"));
+        }
     }
     #[test]
     fn a_refused_library_request_is_logged_without_query_values_or_keys() {
@@ -1441,6 +1652,70 @@ mod tests {
     }
 
     #[test]
+    fn closing_sonante_answers_unavailable_and_only_a_refused_token_answers_unauthorized() {
+        // The desktop starts closing while a request is being served: the phone must not
+        // read that as a lost pairing. A revoked token is still refused with 401.
+        struct Closing(Arc<Fake>);
+        impl Closing {
+            fn close(&self) -> Result<serde_json::Value, String> {
+                self.0.enabled.store(false, Ordering::Release);
+                Err("REMOTE_CHANGED".into())
+            }
+        }
+        impl Backend for Closing {
+            fn active(&self) -> bool { self.0.active() }
+            fn queue(&self, offset: usize) -> Result<crate::remote::QueuePage, String> {
+                self.0.enabled.store(false, Ordering::Release);
+                self.0.queue(offset)
+            }
+            fn control(&self, _command: crate::remote::Command, _current: Guard) -> Result<(), String> {
+                self.close().map(|_| ())
+            }
+            fn artwork(&self, key: &str, current: Guard) -> Result<Option<(String, Vec<u8>)>, String> {
+                self.0.artwork(key, current)
+            }
+            fn queue_artwork(&self, key: &str, current: Guard) -> Result<Option<(String, Vec<u8>)>, String> {
+                self.0.queue_artwork(key, current)
+            }
+            fn library(&self, _path: &str, _current: Guard) -> Result<serde_json::Value, String> {
+                self.0.enabled.store(false, Ordering::Release);
+                Ok(serde_json::json!({"items": []}))
+            }
+            fn library_play(&self, _album: &str, _index: Option<usize>, _track: Option<&str>, _current: Guard) -> Result<Option<String>, String> {
+                self.close().map(|_| None)
+            }
+            fn library_action(&self, _path: &str, _body: &[u8], _current: Guard) -> Result<serde_json::Value, String> {
+                self.close()
+            }
+        }
+        let key = "a".repeat(64);
+        let (shared, fake, token) = scene();
+        let backend = Arc::new(Closing(fake.clone()));
+        let send = |bearer: &str, method: &str, path: &str, body: Option<serde_json::Value>| {
+            fake.enabled.store(true, Ordering::Release);
+            let reply = route(request(method, path, bearer, body), "192.168.1.20:8787".parse().unwrap(),
+                Arc::new(AtomicBool::new(false)), shared.clone(), backend.clone(), Arc::new(|| true));
+            (reply.status, serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap()["error"].clone())
+        };
+        let requests = [
+            ("GET", "/api/v1/queue?offset=0", None),
+            ("GET", "/api/v1/library/rediscovery?source=local", None),
+            ("GET", "/api/v1/library/favorites?source=all&offset=0&limit=36", None),
+            ("POST", "/api/v1/library/play", Some(serde_json::json!({"album": key}))),
+            ("POST", "/api/v1/library/favorites/toggle", Some(serde_json::json!({"album": key, "enabled": true}))),
+            ("POST", "/api/v1/control", Some(serde_json::json!({
+                "request_id": "closing-001", "command": {"action": "pause", "media": key}
+            }))),
+        ];
+        for (method, path, body) in requests.clone() {
+            assert_eq!(send(&token, method, path, body), (503, "unavailable".into()), "{path}");
+        }
+        shared.revoke().unwrap();
+        for (method, path, body) in requests {
+            assert_eq!(send(&token, method, path, body), (401, "unauthorized".into()), "{path}");
+        }
+    }
+    #[test]
     fn rediscovery_route_requires_a_current_pairing_and_a_local_query() {
         const PATH: &str = "/api/v1/library/rediscovery?source=local";
         let (shared, backend, token) = scene();
@@ -1542,6 +1817,8 @@ mod tests {
             serde_json::json!({"action":"queue_move","occurrence":album,"target":album,"revision":revision}),
             serde_json::json!({"action":"queue_remove","occurrence":"/private.flac","revision":revision}),
             serde_json::json!({"action":"cycle_repeat","expected":{"repeat":false,"random":false,"single":"unsupported"}}),
+            serde_json::json!({"action":"queue_clear"}),
+            serde_json::json!({"action":"queue_clear","revision":"b".repeat(64)}),
         ] {
             assert_eq!(req("/api/v1/control", serde_json::json!({"request_id":"new-test-001","command":command})).status,400);
         }
@@ -1550,8 +1827,16 @@ mod tests {
             serde_json::json!({"action":"add","playlist":album,"revision":album,"album":album,"uri":"http://fixture.invalid/"}),
             serde_json::json!({"action":"create","name":"bad\nname"}),
         ] { assert_eq!(req("/api/v1/library/playlists/edit",body).status,400); }
+        for body in [
+            serde_json::json!({"action":"remove","collection":album,"revision":album,"item":album,"confirmed":false}),
+            serde_json::json!({"action":"add","collection":album,"album":"v1:private"}),
+        ] { assert_eq!(req("/api/v1/library/personal-collections/edit",body).status,400); }
         assert_eq!(req("/api/v1/library/favorites/track",serde_json::json!({"album":album,"track":"fake/path","enabled":true})).status,400);
         assert_eq!(backend.effects.load(Ordering::SeqCst),0);
+        // The same request twice, as a phone does after a lost answer, clears once.
+        let clear = || req("/api/v1/control", serde_json::json!({"request_id":"clear-test-001","command":{"action":"queue_clear","revision":revision}}));
+        assert_eq!((clear().status, clear().status), (200, 200));
+        assert_eq!(backend.effects.load(Ordering::SeqCst), 1);
     }
     #[test]
     fn remote_queue_endpoint_preserves_a_legitimate_empty_queue_as_a_valid_response() {
@@ -1631,6 +1916,11 @@ mod tests {
             serde_json::json!({"action":"audio_compare","revision":revision,"side":"finish","token":"cmp_1_1"}),
             serde_json::json!({"action":"audio_equipment_preset","revision":revision,"id":"fixture-dac",
                 "edit":"add","reference":{"kind":"built_in","id":"flat"}}),
+            serde_json::json!({"action":"audio_headphone","revision":revision}),
+            serde_json::json!({"action":"sleep_timer","minutes":30,"revision":0}),
+            serde_json::json!({"action":"sleep_timer","minutes":null,"revision":1}),
+            serde_json::json!({"action":"power","operation":"restart","ticket":"0".repeat(32)}),
+            serde_json::json!({"action":"audio_retry"}),
         ].into_iter().enumerate() {
             let body = serde_json::json!({"request_id":format!("eq-command-{number}"),"command":command});
             let send = |bearer| {
@@ -1647,12 +1937,16 @@ mod tests {
             serde_json::json!({"action":"audio_compare","revision":revision,"side":"equalized","token":"stale"}),
             serde_json::json!({"action":"audio_equipment_preset","revision":revision,"id":"fixture-dac",
                 "edit":"remove","reference":null}),
+            serde_json::json!({"action":"audio_headphone","revision":"old"}),
+            serde_json::json!({"action":"sleep_timer","minutes":45,"revision":0}),
+            serde_json::json!({"action":"power","operation":"restart","ticket":""}),
+            serde_json::json!({"action":"power","operation":"halt","ticket":"0".repeat(32)}),
         ] {
             let body = serde_json::json!({"request_id":"invalid-eq-command","command":command});
             assert_eq!(run(request("POST", "/api/v1/control", &token, Some(body)),
                 shared.clone(), backend.clone()).status, 400);
         }
-        assert_eq!(backend.calls.load(Ordering::SeqCst), 5);
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 10);
     }
 
     #[test]
@@ -1792,7 +2086,7 @@ mod tests {
                 backend.clone()
             )
             .status,
-            409
+            503
         );
         assert_eq!(backend.effects.load(Ordering::SeqCst), 0);
     }

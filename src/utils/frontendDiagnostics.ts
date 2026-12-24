@@ -2,7 +2,7 @@ import type { ThumbnailDiagnostic } from "./localAlbumThumbnails";
 
 // DevTools diagnostics only. UI errors remain unchanged.
 const operations = [
-  "player.request", "plex.album-play", "search.local", "search.plex", "search.navidrome", "search.jellyfin",
+  "player.request", "backup.status", "backup.operation", "backup.preferences", "plex.album-play", "search.local", "search.plex", "search.navidrome", "search.jellyfin",
   "libraryRecovery.cancel", "navidrome.catalog", "navidrome.play", "jellyfin.catalog", "jellyfin.play", "app.bootstrap", "app.view-load", "app.now-playing-listener", "app.window-title",
   "artist.load", "artist.play", "artwork.album-load", "artwork.search-album",
   "artwork.folder-load", "artwork.local-enrich", "audio.health",
@@ -23,7 +23,7 @@ const operations = [
   "plex.pin-status", "plex.quick-play", "plex.search",
   "plex.servers-discover", "queue.clear", "queue.load",
   "queue.play-index", "settings.load", "settings.local-folders-save", "sqlite-library.add-index",
-  "sqlite-library.initial-index-refresh", "sqlite-library.initial-index-status", "sqlite-library.initial-index-retry", "sqlite-library.migration-backups",
+  "sqlite-library.initial-index-refresh", "sqlite-library.initial-index-status", "sqlite-library.initial-index-retry", "sqlite-library.migration-backups", "sqlite-library.details", "sqlite-library.track-composers",
   "sqlite-library.legacy-import", "sqlite-library.legacy-migration-status",
   "settings.pick-folder", "settings.reload", "settings.reload-confirmed",
   "remote.screen-listener", "remote.screen-publish", "remote.interface-publish", "interface-mode.migrate", "interface-mode.change", "library-sort.save",

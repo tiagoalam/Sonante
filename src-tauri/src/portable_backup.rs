@@ -4,15 +4,33 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::{collections::HashSet, io::{Read, Write}, path::Path};
-static BACKUP_OPERATION:std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static BACKUP_OPERATION:std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const MAGIC: &[u8; 16] = b"SONANTE-BACKUP\0\x01";
 const MAX_MANIFEST: usize = 128 * 1024;
 const MAX_COMPONENTS: usize = 16;
 const MAX_COMPONENT_SIZE: u64 = 256 * 1024 * 1024;
-const MAX_ARCHIVE_SIZE: u64 = 384 * 1024 * 1024;
+pub(crate) const MAX_ARCHIVE_SIZE: u64 = 384 * 1024 * 1024;
 const FORMAT_VERSION: u32 = 1;
-const ARCHIVE_ERROR: &str = "BACKUP_INVALID";
+pub(crate) const ARCHIVE_ERROR: &str = "BACKUP_INVALID";
+
+pub(crate) const UNRESOLVED_LOCAL: &str = "sonante-unresolved-local://";
+pub(crate) const UNRESOLVED_PLEX: &str = "sonante-unresolved-plex://";
+
+/// A Plex album kept with the server it belongs to; on any other server its number is another album.
+pub(crate) fn unresolved_plex_reference(server:Option<&str>,reference:&str)->String {
+    format!("{UNRESOLVED_PLEX}{}/{}",server.map_or_else(||"-".to_owned(),|server|URL_SAFE_NO_PAD.encode(server)),URL_SAFE_NO_PAD.encode(reference))
+}
+/// The server, when known, and the original reference.
+pub(crate) fn original_plex_reference(value:&str)->Option<(Option<String>,String)> {
+    let (server,reference)=value.strip_prefix(UNRESOLVED_PLEX)?.split_once('/')?;
+    let text=|value:&str|String::from_utf8(URL_SAFE_NO_PAD.decode(value).ok()?).ok();
+    Some((if server=="-"{None}else{Some(text(server)?)},text(reference)?))
+}
+/// What an unresolved local reference was on the computer that wrote it.
+pub(crate) fn original_local_reference(value:&str)->Option<String> {
+    String::from_utf8(URL_SAFE_NO_PAD.decode(value.strip_prefix(UNRESOLVED_LOCAL)?).ok()?).ok()
+}
 
 pub(crate) fn unresolved_local_reference(reference:&str)->String {
     format!("sonante-unresolved-local://{}",URL_SAFE_NO_PAD.encode(reference.as_bytes()))
@@ -44,9 +62,12 @@ pub(crate) enum ComponentId {
     NavidromeFavorites,
     JellyfinFavorites,
     Headphones,
+    SmartPlaylists,
+    RadioFavorites,
+    LocalReferences,
 }
 
-/// In every backup this app writes. The others are there only when they have something.
+/// In every backup, since the first format. The others are there only when they have something.
 const ALWAYS_PRESENT: [ComponentId; 9] = [
     ComponentId::PortableSettings, ComponentId::InterfacePreferences, ComponentId::Favorites, ComponentId::Playlists, ComponentId::PersonalCollections,
     ComponentId::RecentTracks, ComponentId::ListeningEvents, ComponentId::EqualizerPresets, ComponentId::NavidromeFavorites,
@@ -62,9 +83,18 @@ pub(crate) enum OmissionReason { Unreadable, Unsafe, TooLarge }
 pub(crate) struct Omission { pub id: ComponentId, pub title: &'static str, pub reason: OmissionReason, pub items: Option<u64> }
 
 #[derive(Debug)]
-pub(crate) struct CreatedBackup { pub archive: Vec<u8>, pub omitted: Vec<Omission> }
+pub(crate) struct CreatedBackup {
+    pub archive: Vec<u8>,
+    pub omitted: Vec<Omission>,
+    /// Local music that could not be read now: it comes back on this computer, and on no other.
+    pub local_without_proof: usize,
+}
 
 impl ComponentId {
+    pub(crate) const ALL: [Self; 14] = [
+        Self::PortableSettings, Self::InterfacePreferences, Self::Favorites, Self::Playlists, Self::PersonalCollections, Self::RecentTracks, Self::ListeningEvents,
+        Self::EqualizerPresets, Self::NavidromeFavorites, Self::JellyfinFavorites, Self::Headphones, Self::SmartPlaylists, Self::RadioFavorites, Self::LocalReferences,
+    ];
     fn title(self) -> &'static str {
         match self {
             Self::PortableSettings => "Preferências gerais portáveis",
@@ -78,6 +108,9 @@ impl ComponentId {
             Self::NavidromeFavorites => "Favoritos Subsonic",
             Self::JellyfinFavorites => "Favoritos Jellyfin",
             Self::Headphones => "Meus fones",
+            Self::SmartPlaylists => "Playlists inteligentes",
+            Self::RadioFavorites => "Rádios favoritas",
+            Self::LocalReferences => "Provas das músicas locais",
         }
     }
     fn schema(self) -> u32 {
@@ -85,7 +118,7 @@ impl ComponentId {
             Self::ListeningEvents => 2,
             Self::PersonalCollections => 1,
             Self::PortableSettings | Self::InterfacePreferences => 1,
-            Self::Favorites | Self::Playlists | Self::RecentTracks | Self::EqualizerPresets | Self::NavidromeFavorites | Self::JellyfinFavorites | Self::Headphones => 1,
+            Self::Favorites | Self::Playlists | Self::RecentTracks | Self::EqualizerPresets | Self::NavidromeFavorites | Self::JellyfinFavorites | Self::Headphones | Self::SmartPlaylists | Self::RadioFavorites | Self::LocalReferences => 1,
         }
     }
 }
@@ -111,8 +144,8 @@ struct Manifest {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Component {
-    id: ComponentId,
-    bytes: Vec<u8>,
+    pub id: ComponentId,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -137,6 +170,8 @@ pub(crate) struct BackupComponentSummary {
     pub id: String,
     pub title: &'static str,
     pub size: u64,
+    /// How many things of its kind there are, once the content was checked.
+    pub items: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -147,9 +182,9 @@ pub(crate) struct ParsedBackup<'a> {
     pub digest: String,
 }
 
-fn sha256(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
+pub(crate) fn sha256(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
 
-fn now() -> Result<u64, String> {
+pub(crate) fn now() -> Result<u64, String> {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map(|v| v.as_secs()).map_err(|_| ARCHIVE_ERROR.into())
 }
@@ -201,7 +236,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ParsedBackup<'_>, String> {
     let raw_manifest = &bytes[cursor..cursor+manifest_size]; cursor += manifest_size;
     let actual_manifest_hash = Sha256::digest(raw_manifest);
     if expected_manifest_hash != actual_manifest_hash.as_slice() { return Err(ARCHIVE_ERROR.into()); }
-    let manifest: Manifest = serde_json::from_slice(raw_manifest).map_err(|_| ARCHIVE_ERROR)?;
+    // The hash matched, so a manifest that this version cannot read came from a newer one.
+    let manifest: Manifest = serde_json::from_slice(raw_manifest).map_err(|_| "BACKUP_INCOMPATIBLE")?;
     if manifest.format_version != FORMAT_VERSION || manifest.compatibility != "0.8.x"
         || manifest.components.is_empty() || manifest.components.len() > MAX_COMPONENTS
         || manifest.created_at == 0 || manifest.created_at > 253_402_300_799
@@ -228,7 +264,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ParsedBackup<'_>, String> {
         created_at: manifest.created_at,
         total_bytes: bytes.len() as u64,
         components: manifest.components.iter().map(|item| BackupComponentSummary {
-            id: format!("{:?}", item.id), title: item.id.title(), size: item.size,
+            id: format!("{:?}", item.id), items: None, title: item.id.title(), size: item.size,
         }).collect(),
         credentials_included: false,
         music_files_included: false,
@@ -271,6 +307,13 @@ pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let result = (|| {
         file.write_all(bytes).map_err(|_| "BACKUP_WRITE_FAILED")?;
         file.sync_all().map_err(|_| "BACKUP_DURABILITY_UNCERTAIN")?;
+        // Memory cards and sticks have no hard links, and network folders may have no exclusive rename.
+        let renamed = unsafe { libc::syscall(libc::SYS_renameat2, parent_file.as_raw_fd(), temp_name.as_ptr(), parent_file.as_raw_fd(), destination_name.as_ptr(), libc::RENAME_NOREPLACE) };
+        if renamed == 0 {
+            // Some of them refuse to flush a folder; the file itself is already on the disk.
+            return match parent_file.sync_all() { Err(error) if error.raw_os_error() != Some(libc::EINVAL) => Err("BACKUP_DURABILITY_UNCERTAIN".to_owned()), _ => Ok(()) };
+        }
+        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::AlreadyExists { return Err("BACKUP_DESTINATION_EXISTS".into()); }
         let linked = unsafe { libc::linkat(parent_file.as_raw_fd(), temp_name.as_ptr(), parent_file.as_raw_fd(), destination_name.as_ptr(), 0) };
         if linked != 0 { return Err(if std::io::Error::last_os_error().kind() == std::io::ErrorKind::AlreadyExists { "BACKUP_DESTINATION_EXISTS" } else { "BACKUP_PUBLISH_UNSUPPORTED" }.into()); }
         let unlinked = unsafe { libc::unlinkat(parent_file.as_raw_fd(), temp_name.as_ptr(), 0) };
@@ -284,33 +327,100 @@ pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InterfacePreferences { appearance: Option<String>, language: Option<String>, interface_mode: Option<String> }
+pub(crate) struct InterfacePreferences {
+    appearance: Option<String>, language: Option<String>, pub interface_mode: Option<String>,
+    /// The other choices the interface remembers. Absent in the first format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<std::collections::BTreeMap<String, String>>,
+}
 
-fn normalized_interface_preferences(raw:&str)->Result<Vec<u8>,String>{
+pub(crate) const LISTENING_SESSIONS: &str = "sonante.listeningSessions.v1";
+/// The same list as src/utils/backupPreferences.ts.
+const REMEMBERED: [&str; 16] = [
+    "sonante.album-presentation.v1.local", "sonante.album-presentation.v1.plex", "sonante.album-presentation.v1.navidrome",
+    "sonante.album-presentation.v1.jellyfin", "sonante.album-presentation.v1.collections",
+    "sonante.appliance.immersive-view", "sonante.appliance.instrument.vu.v1", "sonante.appliance.instrument.spectrum.v1",
+    "sonante.appliance.queue-open.v1", "sonante.appliance.shortcuts",
+    "sonante.nowPlaying.look.v1", "sonante.nowPlaying.lyrics.enabled.v1", "sonante.nowPlaying.psycho.v2",
+    "sonante.nowPlaying.queuePanels.v1", "sonante.nowPlaying.visualizerMode", "sonante.listeningSessions.v1",
+];
+
+pub(crate) fn normalized_interface_preferences(raw:&str)->Result<Vec<u8>,String>{
     let value:InterfacePreferences=serde_json::from_str(raw).map_err(|_|"BACKUP_PREFERENCES_INVALID")?;
     if value.appearance.as_deref().is_some_and(|v|!matches!(v,"dark"|"light"|"cyber"|"summer"|"zen"|"nocturne"))
         || value.language.as_deref().is_some_and(|v|!matches!(v,"en"|"pt-BR"))
-        || value.interface_mode.as_deref().is_some_and(|v|!matches!(v,"desktop"|"appliance")) { return Err("BACKUP_PREFERENCES_INVALID".into()); }
+        || value.interface_mode.as_deref().is_some_and(|v|!matches!(v,"desktop"|"appliance"))
+        || value.values.iter().flatten().any(|(key,text)|!REMEMBERED.contains(&key.as_str())||text.len()>if key==LISTENING_SESSIONS{6_000_000}else{16*1024}) { return Err("BACKUP_PREFERENCES_INVALID".into()); }
     serde_json::to_vec(&value).map_err(|_|"BACKUP_PREFERENCES_INVALID".into())
 }
 
-#[derive(Serialize, Deserialize)]
+/// What a person chose, and not what this computer is: folders, connections, audio output and
+/// the name of the equipment stay out.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PortableSettings {
+pub(crate) struct PortableSettings {
     version:u32,
     usage_mode:crate::config::UsageMode,
     sources:Option<crate::config::EnabledSources>,
     online_artwork_enabled:bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interface_mode:Option<crate::config::InterfaceMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    library_sort:Option<crate::config::LibrarySort>,
+}
+
+impl PortableSettings {
+    pub(crate) fn of(config:&crate::config::AppConfig)->Self {
+        Self{version:1,usage_mode:config.usage_mode,sources:config.sources,online_artwork_enabled:config.online_artwork_enabled,interface_mode:config.interface_mode,library_sort:Some(config.library_sort.clone())}
+    }
+    pub(crate) fn read(bytes:&[u8])->Result<Self,String> {
+        serde_json::from_slice(bytes).ok().filter(|settings:&Self|settings.version==1).ok_or_else(||"BACKUP_COMPONENT_INVALID".into())
+    }
+    /// The first format kept the interface mode only with the preferences of the interface.
+    pub(crate) fn fill_interface_mode(&mut self,mode:Option<&str>) {
+        if self.interface_mode.is_none(){self.interface_mode=match mode{Some("desktop")=>Some(crate::config::InterfaceMode::Desktop),Some("appliance")=>Some(crate::config::InterfaceMode::Appliance),_=>None};}
+    }
+    /// What this same profile had, choices never made included.
+    pub(crate) fn put_back(self,config:&mut crate::config::AppConfig) {
+        config.interface_mode=self.interface_mode;
+        self.apply(config);
+    }
+    pub(crate) fn apply(self,config:&mut crate::config::AppConfig) {
+        config.usage_mode=self.usage_mode;config.sources=self.sources;config.online_artwork_enabled=self.online_artwork_enabled;
+        // Absent in the first format, which says nothing about it.
+        if self.interface_mode.is_some(){config.interface_mode=self.interface_mode;}
+        if let Some(sort)=self.library_sort{config.library_sort=sort;}
+    }
 }
 
 fn settings_snapshot(config:&crate::config::AppConfig)->Result<Vec<u8>,String>{
-    serde_json::to_vec(&PortableSettings{version:1,usage_mode:config.usage_mode,sources:config.sources,online_artwork_enabled:config.online_artwork_enabled}).map_err(|_|ARCHIVE_ERROR.into())
+    serde_json::to_vec(&PortableSettings::of(config)).map_err(|_|ARCHIVE_ERROR.into())
+}
+
+/// What proves the local references of a backup, and which catalog and Plex server wrote it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LocalReferences {
+    version:u32,
+    pub mark:crate::sqlite_library::backup_links::CatalogMark,
+    pub plex_server_id:Option<String>,
+    pub proofs:std::collections::BTreeMap<String,crate::sqlite_library::backup_links::Proof>,
+}
+
+impl LocalReferences {
+    pub(crate) fn new(mark:crate::sqlite_library::backup_links::CatalogMark,plex_server_id:Option<String>,proofs:std::collections::BTreeMap<String,crate::sqlite_library::backup_links::Proof>)->Self {
+        Self{version:1,mark,plex_server_id,proofs}
+    }
+    pub(crate) fn read(bytes:&[u8])->Result<Self,String> {
+        serde_json::from_slice(bytes).ok().filter(|links:&Self|links.version==1&&links.proofs.len()<=500_000&&links.proofs.values().all(|proof|proof.is_valid()))
+            .ok_or_else(||"BACKUP_COMPONENT_INVALID".into())
+    }
 }
 
 fn validate_component(id: ComponentId, bytes: &[u8]) -> Result<(), String> {
     if id != ComponentId::ListeningEvents { reject_sensitive_json(bytes)?; }
     match id {
-        ComponentId::PortableSettings => { let settings:PortableSettings=serde_json::from_slice(bytes).map_err(|_|"BACKUP_COMPONENT_INVALID")?;if settings.version!=1{return Err("BACKUP_COMPONENT_INVALID".into());} }
+        ComponentId::PortableSettings => { PortableSettings::read(bytes)?; }
         ComponentId::InterfacePreferences => { let raw=std::str::from_utf8(bytes).map_err(|_|"BACKUP_COMPONENT_INVALID")?; normalized_interface_preferences(raw)?; }
         ComponentId::Favorites => { crate::favorites::FavoriteAlbum::validate_portable(bytes)?; }
         ComponentId::Playlists => { crate::playlists::PlaylistStore::validate_portable(bytes)?; }
@@ -347,6 +457,9 @@ fn validate_component(id: ComponentId, bytes: &[u8]) -> Result<(), String> {
         // Same file format as the Subsonic favorites.
         ComponentId::JellyfinFavorites => { crate::navidrome::validate_portable_favorites(bytes).map_err(|_|"BACKUP_COMPONENT_INVALID")?; }
         ComponentId::Headphones => { crate::headphones::store::validate_portable(bytes).map_err(|_|"BACKUP_COMPONENT_INVALID")?; }
+        ComponentId::SmartPlaylists => { crate::smart_playlists::validate_portable(bytes)?; }
+        ComponentId::RadioFavorites => { crate::radio::Store::validate_portable(bytes)?; }
+        ComponentId::LocalReferences => { LocalReferences::read(bytes)?; }
         ComponentId::NavidromeFavorites => { crate::navidrome::validate_portable_favorites(bytes).map_err(|_|"BACKUP_COMPONENT_INVALID")?; }
     }
     Ok(())
@@ -381,11 +494,11 @@ pub(crate) fn validate_components(parsed:&ParsedBackup<'_>)->Result<(),String>{
     Ok(())
 }
 
-fn write_private(path:&Path, bytes:&[u8], label:&str)->Result<(),String>{
+pub(crate) fn write_private(path:&Path, bytes:&[u8], label:&str)->Result<(),String>{
     crate::persistence::atomic_write_private_synced(path,bytes,label).map_err(|e|e.to_string())
 }
 
-fn remove_sqlite_sidecar(path:&Path)->Result<(),String>{
+pub(crate) fn remove_sqlite_sidecar(path:&Path)->Result<(),String>{
     use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(path){
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),
@@ -395,7 +508,7 @@ fn remove_sqlite_sidecar(path:&Path)->Result<(),String>{
     }
 }
 
-fn available_space(path:&Path)->Result<u64,String>{
+pub(crate) fn available_space(path:&Path)->Result<u64,String>{
     use std::os::unix::ffi::OsStrExt;
     let path=std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_|"BACKUP_SPACE_UNKNOWN")?;
     let mut stats=std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -404,7 +517,7 @@ fn available_space(path:&Path)->Result<u64,String>{
     (stats.f_bavail as u64).checked_mul(stats.f_frsize as u64).ok_or_else(||"BACKUP_SPACE_UNKNOWN".into())
 }
 
-fn ensure_private_dir(path:&Path)->Result<(),String>{
+pub(crate) fn ensure_private_dir(path:&Path)->Result<(),String>{
     use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(path){
         Ok(meta) if meta.is_dir()&&!meta.file_type().is_symlink()&&meta.uid()==unsafe{libc::geteuid()}&&meta.mode()&0o077==0=>Ok(()),
@@ -418,51 +531,23 @@ fn ensure_private_dir(path:&Path)->Result<(),String>{
     }
 }
 
-pub(crate) fn create_archive(config_dir:&Path,catalog:&crate::sqlite_library::SqliteLibraryState,config:&crate::config::AppConfig,preferences:&str)->Result<CreatedBackup,String>{
+/// `progress` receives how many local references were already proved, and the total.
+pub(crate) fn create_archive(config_dir:&Path,catalog:&crate::sqlite_library::SqliteLibraryState,config:&crate::config::AppConfig,preferences:&str,progress:&(dyn Fn(usize,usize)+Sync))->Result<CreatedBackup,String>{
     let _operation=BACKUP_OPERATION.lock().map_err(|_|"BACKUP_BUSY")?;
-    let (components,omitted)=create_components(config_dir,catalog,config,preferences)?;
+    let (mut components,omitted)=create_components(config_dir,catalog,config,preferences)?;
+    let (links,local_without_proof)=crate::backup_restore::references_of(&components,config_dir,catalog,config,progress)?;
+    let bytes=serde_json::to_vec(&links).map_err(|_|ARCHIVE_ERROR)?;
+    validate_component(ComponentId::LocalReferences,&bytes)?;
+    components.push(Component{id:ComponentId::LocalReferences,bytes});
     let archive=encode(components)?;
     let parsed=parse(&archive)?;validate_components(&parsed)?;
     if !config.plex_token.is_empty()&&archive.windows(config.plex_token.len()).any(|part|part==config.plex_token.as_bytes()){return Err("BACKUP_SENSITIVE_DATA".into());}
-    Ok(CreatedBackup{archive,omitted})
-}
-
-pub(crate) fn stage_archive(config_dir:&Path,archive:&[u8])->Result<BackupSummary,String>{
-    let _operation=BACKUP_OPERATION.lock().map_err(|_|"BACKUP_BUSY")?;
-    let parsed=parse(archive)?;validate_components(&parsed)?;
-    let state=config_dir.join("backup-restore-v1");ensure_private_dir(&state)?;
-    write_private(&state.join("staged.snb"),archive,"staged backup")?;
-    write_private(&state.join("staged-digest"),parsed.digest.as_bytes(),"staged backup digest")?;
-    Ok(parsed.summary)
+    Ok(CreatedBackup{archive,omitted,local_without_proof})
 }
 
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RestoreJournal { version:u32,state:String,target_digest:String,recovery_digest:String }
-
-pub(crate) fn arm_restore(config_dir:&Path,catalog:&crate::sqlite_library::SqliteLibraryState,config:&crate::config::AppConfig,preferences:&str,expected_digest:&str)->Result<BackupSummary,String>{
-    let _operation=BACKUP_OPERATION.lock().map_err(|_|"BACKUP_BUSY")?;
-    let state=config_dir.join("backup-restore-v1");ensure_private_dir(&state)?;
-    let archive=read_private_file(&state.join("staged.snb"),MAX_ARCHIVE_SIZE)?.ok_or("BACKUP_STAGE_MISSING")?;
-    let target=parse(&archive)?;validate_components(&target)?;
-    if target.digest!=expected_digest{return Err("BACKUP_STAGE_CHANGED".into());}
-    if let Some(raw)=read_private_file(&state.join("restore-journal.json"),16*1024)? {
-        let prior:RestoreJournal=serde_json::from_slice(&raw).map_err(|_|"BACKUP_RESTORE_STATE_INVALID")?;
-        if !matches!(prior.state.as_str(),"committed"|"rolled_back"|"acknowledged") {return Err("BACKUP_RESTORE_PENDING".into());}
-    }
-    let (components,omitted)=create_components(config_dir,catalog,config,preferences)?;
-    // Going back must be exact: nothing is replaced while part of it could not be kept.
-    if !omitted.is_empty(){return Err("BACKUP_RECOVERY_INCOMPLETE".into());}
-    let recovery=encode(components)?;
-    let recovery_parsed=parse(&recovery)?;validate_components(&recovery_parsed)?;
-    let target_events=component(&target,ComponentId::ListeningEvents).map_or(0,|v|v.len() as u64);
-    let recovery_events=component(&recovery_parsed,ComponentId::ListeningEvents).map_or(0,|v|v.len() as u64);
-    if available_space(config_dir)? < target_events.saturating_add(recovery_events).saturating_add(16*1024*1024){return Err("BACKUP_SPACE_INSUFFICIENT".into());}
-    let recovery_digest=sha256(&recovery);
-    write_private(&state.join("recovery.snb"),&recovery,"backup recovery generation")?;
-    write_private(&state.join("restore-journal.json"),&serde_json::to_vec(&RestoreJournal{version:1,state:"armed".into(),target_digest:target.digest.clone(),recovery_digest}).map_err(|_|ARCHIVE_ERROR)?,"backup restore journal")?;
-    Ok(target.summary)
-}
 
 fn apply_recovery_components(config_dir:&Path,catalog:&crate::sqlite_library::SqliteLibraryState,config:&mut crate::config::AppConfig,parsed:&ParsedBackup<'_>)->Result<(),String>{
     use ComponentId::*;
@@ -497,14 +582,13 @@ fn apply_recovery_components(config_dir:&Path,catalog:&crate::sqlite_library::Sq
     if let Some(bytes)=component(parsed,JellyfinFavorites){write_private(&path("jellyfin-favorites.json"),bytes,"jellyfin favorites")?;}
     if let Some(bytes)=component(parsed,Headphones){crate::headphones::store::restore_portable(config_dir,bytes).map_err(|_|"BACKUP_HEADPHONES_RESTORE_FAILED")?;}
     if let Some(bytes)=component(parsed,PortableSettings){
-        let settings:super::portable_backup::PortableSettings=serde_json::from_slice(bytes).map_err(|_|"BACKUP_COMPONENT_INVALID")?;
-        config.usage_mode=settings.usage_mode;config.sources=settings.sources;config.online_artwork_enabled=settings.online_artwork_enabled;
+        self::PortableSettings::read(bytes)?.apply(config);
         config.save_to_path(&path("config.json")).map_err(|_|"BACKUP_CONFIG_RESTORE_FAILED")?;
     }
     Ok(())
 }
 
-fn verify_active(config_dir:&Path,catalog:&crate::sqlite_library::SqliteLibraryState)->Result<(),String>{
+pub(crate) fn verify_active(config_dir:&Path,catalog:&crate::sqlite_library::SqliteLibraryState)->Result<(),String>{
     for (id,bytes) in [
         (ComponentId::Favorites,crate::favorites::FavoriteAlbum::portable_snapshot(&config_dir.join("favorites.json"))?.0),
         (ComponentId::Playlists,crate::playlists::PlaylistStore::new(config_dir.join("playlists.json")).portable_snapshot()?.0),
@@ -521,6 +605,7 @@ fn verify_active(config_dir:&Path,catalog:&crate::sqlite_library::SqliteLibraryS
     Ok(())
 }
 
+/// Only for a restore that a version before 0.9.1 left behind; new ones are in `backup_restore`.
 /// Called under the profile lease before history/event workers and playback are started.
 /// A failed/incomplete prior apply is rolled back from the retained prior generation.
 /// A portable event database is restored verbatim, including its original
@@ -580,7 +665,7 @@ pub(crate) fn startup_restore(
     })
 }
 
-fn read_private_file(path:&Path,limit:u64)->Result<Option<Vec<u8>>,String>{
+pub(crate) fn read_private_file(path:&Path,limit:u64)->Result<Option<Vec<u8>>,String>{
     use std::os::unix::fs::{MetadataExt,OpenOptionsExt};
     let file=match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC).open(path){Ok(f)=>f,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(_)=>return Err("BACKUP_SOURCE_UNAVAILABLE".into())};
     let meta=file.metadata().map_err(|_|"BACKUP_SOURCE_UNAVAILABLE")?;
@@ -669,8 +754,12 @@ pub(crate) fn create_components(config_dir:&Path,catalog:&crate::sqlite_library:
         add(ComponentId::EqualizerPresets,crate::equalizer::EqualizerStore::new(config_dir.join(paths[4])).portable_user_presets().map(|bytes|(bytes,0)).map_err(|_|"BACKUP_EQ_INVALID".into()));
         add(ComponentId::PersonalCollections,catalog.export_personal_collections().map(|bytes|(bytes,0)));
         add(ComponentId::NavidromeFavorites,crate::navidrome::portable_favorites_snapshot(config_dir));
-        // Only when there is something to keep: versions without this source
-        // refuse an archive that names it.
+        if config_dir.join("smart-playlists.json").symlink_metadata().is_ok() {
+            add(ComponentId::SmartPlaylists,crate::smart_playlists::portable_snapshot(&config_dir.join("smart-playlists.json")));
+        }
+        if config_dir.join("radio-favorites.json").symlink_metadata().is_ok() {
+            add(ComponentId::RadioFavorites,crate::radio::Store::portable_snapshot(&config_dir.join("radio-favorites.json")));
+        }
         if config_dir.join("jellyfin-favorites.json").symlink_metadata().is_ok() {
             add(ComponentId::JellyfinFavorites,crate::jellyfin::portable_favorites_snapshot(config_dir));
         }
@@ -681,6 +770,18 @@ pub(crate) fn create_components(config_dir:&Path,catalog:&crate::sqlite_library:
     })();
     let _=std::fs::remove_dir_all(staging);
     result
+}
+
+/// A restore as the versions before 0.9.1 left it: confirmed, with the previous data in an archive of its own.
+#[cfg(test)]
+fn leave_old_restore(dir:&Path,catalog:&crate::sqlite_library::SqliteLibraryState,config:&crate::config::AppConfig,preferences:&str,target:&[u8],phase:&str){
+    let state=dir.join("backup-restore-v1");ensure_private_dir(&state).unwrap();
+    let (components,omitted)=create_components(dir,catalog,config,preferences).unwrap();assert_eq!(omitted,[]);
+    let recovery=encode(components).unwrap();
+    write_private(&state.join("staged.snb"),target,"staged backup").unwrap();
+    write_private(&state.join("recovery.snb"),&recovery,"recovery").unwrap();
+    let journal=RestoreJournal{version:1,state:phase.into(),target_digest:sha256(target),recovery_digest:sha256(&recovery)};
+    write_private(&state.join("restore-journal.json"),&serde_json::to_vec(&journal).unwrap(),"journal").unwrap();
 }
 
 #[cfg(test)]
@@ -739,11 +840,9 @@ mod tests {
         write_private(&target.path().join("listening-history.json"),&serde_json::to_vec(&target_history).unwrap(),"history").unwrap();
         let mut target_config=crate::config::AppConfig::default();target_config.usage_mode=crate::config::UsageMode::Simple;target_config.save_to_path(&target.path().join("config.json")).unwrap();
         let preferences=r#"{"appearance":"dark","language":"en","interface_mode":"desktop"}"#;
-        let archive=create_archive(source.path(),&source_catalog,&source_config,preferences).unwrap().archive;
+        let archive=create_archive(source.path(),&source_catalog,&source_config,preferences,&|_,_|{}).unwrap().archive;
         assert!(!archive.windows(source_config.plex_token.len()).any(|part|part==source_config.plex_token.as_bytes()));
-        let expected=parse(&archive).unwrap().summary;
-        stage_archive(target.path(),&archive).unwrap();
-        arm_restore(target.path(),&target_catalog,&target_config,preferences,&expected.digest).unwrap();
+        leave_old_restore(target.path(),&target_catalog,&target_config,preferences,&archive,"armed");
         let staged:HistoryFile=serde_json::from_slice(&std::fs::read(target.path().join("listening-history.json")).unwrap()).unwrap();
         assert_eq!(staged.entries[0].track.title,"Current Recent");
         let mut config=target_config.clone();
@@ -769,11 +868,9 @@ mod tests {
         let old=HistoryFile{version:1,enabled:true,entries:vec![HistoryEntry{id:crate::listening_history::identity(&previous),played_at:1,track:previous}]};write_private(&target.path().join("listening-history.json"),&serde_json::to_vec(&old).unwrap(),"history").unwrap();
         target_config.save_to_path(&target.path().join("config.json")).unwrap();
         let preferences=r#"{"appearance":"dark","language":"en","interface_mode":"desktop"}"#;
-        let archive=create_archive(source.path(),&source_catalog,&source_config,preferences).unwrap().archive;let parsed=parse(&archive).unwrap();
-        stage_archive(target.path(),&archive).unwrap();arm_restore(target.path(),&target_catalog,&target_config,preferences,&parsed.digest).unwrap();
+        let archive=create_archive(source.path(),&source_catalog,&source_config,preferences,&|_,_|{}).unwrap().archive;
+        leave_old_restore(target.path(),&target_catalog,&target_config,preferences,&archive,"applying");
         let state=target.path().join("backup-restore-v1");
-        let mut journal:RestoreJournal=serde_json::from_slice(&std::fs::read(state.join("restore-journal.json")).unwrap()).unwrap();
-        journal.state="applying".into();write_private(&state.join("restore-journal.json"),&serde_json::to_vec(&journal).unwrap(),"journal").unwrap();
         let interrupted=HistoryFile{version:1,enabled:true,entries:vec![HistoryEntry{id:"partial".into(),played_at:1,track:track("Partial")} ]};
         write_private(&target.path().join("listening-history.json"),&serde_json::to_vec(&interrupted).unwrap(),"history").unwrap();
         let recovery_path = state.join("recovery.snb");
@@ -803,4 +900,16 @@ mod tests {
         let bytes=br#"{"version":1,"token":"private-value"}"#;
         assert_eq!(reject_sensitive_json(bytes).unwrap_err(),"BACKUP_SENSITIVE_DATA");
     }
+}
+
+/// What 0.8.x wrote: nine parts, no proofs and no word about the library.
+#[cfg(test)]
+pub(crate) fn first_format_for_tests(dir:&Path,catalog:&crate::sqlite_library::SqliteLibraryState,config:&crate::config::AppConfig,preferences:&str)->Vec<u8>{
+    let mut components=create_components(dir,catalog,config,preferences).unwrap().0;
+    let settings=components.iter_mut().find(|part|part.id==ComponentId::PortableSettings).unwrap();
+    let mut value:serde_json::Value=serde_json::from_slice(&settings.bytes).unwrap();
+    for field in ["interface_mode","library_sort"]{value.as_object_mut().unwrap().remove(field);}
+    settings.bytes=serde_json::to_vec(&value).unwrap();
+    assert_eq!(components.iter().map(|part|part.id).collect::<HashSet<_>>(),ALWAYS_PRESENT.into_iter().collect());
+    encode_as(components,"0.8.9").unwrap()
 }

@@ -1186,7 +1186,7 @@ mod tests {
             .unwrap()
             .generation;
         catalog.db.connection.execute_batch(
-            "DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE catalog_identity; DROP TABLE trash_origins; DROP TABLE unavailable_files; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=10;",
+            "DROP TABLE sacd_tracks; DROP TABLE sacd_areas; DROP TABLE sacd_images; DROP TABLE catalog_identity; DROP TABLE trash_origins; DROP TABLE unavailable_files; DROP TABLE IF EXISTS track_composers; DROP TABLE IF EXISTS track_details; DROP TABLE IF EXISTS file_observations; PRAGMA user_version=10;",
         ).unwrap();
         crate::ensure_schema(&mut catalog.db.connection).unwrap();
         assert_eq!(

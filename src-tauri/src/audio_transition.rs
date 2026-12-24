@@ -218,10 +218,13 @@ pub(crate) fn confirmed_effective_route(
         }
         route.processing = AudioProcessing::Equalizer;
     } else {
+        // After a failure Sonante falls back to Shared and keeps the error for the screen. That
+        // old error only stops counting when the equalizer is proven off and cleaned up.
+        let no_live_error = dsp.error.is_none() || (dsp.cleanup_proven && !dsp.verified);
         let dsp_off = dsp.phase == crate::shared_dsp::Phase::Off
             && dsp.applied.is_none()
             && dsp.comparison.is_none()
-            && dsp.error.is_none()
+            && no_live_error
             && dsp.in_path != Some(true);
         if !dsp_off {
             return Err("O estado do DSP não corresponde à rota de origem.".into());
@@ -396,6 +399,26 @@ mod tests {
         session.confirm_origin_restored(crate::audio::PlaybackState::Stopped);
         assert_eq!(session.result(), TransitionResult::OriginRestoredStopped);
         assert_eq!(session.confirmed_route(), Some(&origin));
+    }
+
+    /// An error with no finished cleanup behind it still refuses every coordinated change. The
+    /// case of 24/12, where the cleanup did finish, is in `shared_dsp::resource_tests`.
+    #[test]
+    fn a_dsp_failure_without_a_proven_cleanup_refuses_every_later_change() {
+        let dsp = crate::shared_dsp::State::new();
+        for access in [AudioAccess::Shared, AudioAccess::Exclusive] {
+            let route = route(access, AudioProcessing::Off);
+            let observation = AudioRouteObservation {
+                generation: 4, operation: RouteOperationState::Stable, applied: Some(route.clone()),
+                null_output_test: false, eq_pipe_configured: false,
+            };
+            assert_eq!(confirmed_effective_route(&observation, &crate::shared_dsp::State::new().snapshot()).unwrap(), route);
+            dsp.record_failure(crate::shared_dsp::Error::NodeMissing);
+            for _ in 0..3 {
+                let refused = confirmed_effective_route(&observation, &dsp.snapshot()).unwrap_err();
+                assert_eq!(crate::shared_dsp::diagnostics::failure_cause(&refused), "dsp_state_does_not_match_route");
+            }
+        }
     }
 
     #[test]

@@ -157,6 +157,25 @@ fn current(id: &str) -> Result<Arc<Connection>, String> {
         .cloned()
         .ok_or(CHANGED.into())
 }
+#[cfg(test)]
+static CONNECTION_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+/// The connection "session" to a server of a test, as the Remote finds it. Undone at the end.
+#[cfg(test)]
+pub(crate) struct TestSession(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+#[cfg(test)]
+impl TestSession {
+    pub(crate) fn open(server: &str) -> Self {
+        let lock = CONNECTION_STATE_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let credentials = Credentials { connection_id: "session".into(), server: server.into(), username: "pessoa".into(), password: "PRIVATE_PASSWORD".into(),
+            auth_method: api::AuthMethod::Password, api_version_index: Default::default() };
+        *state().current.lock().unwrap() = Some(Connection::open(credentials).unwrap());
+        Self(lock)
+    }
+}
+#[cfg(test)]
+impl Drop for TestSession {
+    fn drop(&mut self) { if let Some(connection) = state().current.lock().unwrap().take() { connection.retire(); } }
+}
 pub(crate) fn suspend() {
     let _ = replace(None);
     state().loaded.store(false, Ordering::Release);

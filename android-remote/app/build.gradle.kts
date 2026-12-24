@@ -14,9 +14,16 @@ android {
         applicationId = "org.sonante.remote"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    buildTypes {
+        // The test build installs next to the one from Google Play. The name is in src/debug/res.
+        debug {
+            applicationIdSuffix = ".dev"
+        }
     }
 
     compileOptions {

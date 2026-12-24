@@ -195,6 +195,7 @@ test("FavoritesView passes exact SQLite identity and keeps Plex artwork on its e
     "./QueueInsertionMenu": { useQueueInsertion: () => ({ trigger: () => null }) },
     "../utils/usePlaybackAttempt": { usePlaybackAttempt: () => ({}) },
     "../utils/favoriteArtwork": { localAlbumForFavorite, sqliteFavoriteUnavailable },
+    "../utils/backupPreferences": { unresolvedBackupReference: reference => reference.startsWith("sonante-unresolved-") },
     "../utils/favoriteAvailability": { guardFavoritePlayback: async (_fav, action) => (await action()) ? "played" : "skipped", isFavoriteFilesMissing: () => false },
     "./FavoriteLocalArtwork": { FavoriteLocalArtwork }, "./PlexImage": { PlexImage },
     "./LibrarySourceTabs": { LibrarySourceTabs: () => null },

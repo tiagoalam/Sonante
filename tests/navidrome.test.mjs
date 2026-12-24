@@ -292,10 +292,11 @@ test('Subsonic artists, years and genres load only when opened, show no number i
  }finally{f.dispose()}
 });
 test('a category that cannot be read says why, retries, and is never shown as empty',async()=>{
- let fail='NAVIDROME_OFFLINE';const f=await fixture({genres:()=>{if(fail)throw fail;return[];}});
+ let fail='NAVIDROME_OFFLINE';const phases=[];const f=await fixture({props:{onCatalogAvailability:phase=>phases.push(phase)},genres:()=>{if(fail)throw fail;return[];}});
  try{let tree=await f.settle();nodes(tree,n=>n.props?.['data-source-tab']==='genres')[0].props.onClick();tree=await f.settle();
   assert.equal(nodes(tree,n=>n.props?.['data-source-state'])[0].props['data-source-state'],'offline');assert.ok(!text(tree).includes(f.t('sourceBrowser.emptyGenres')));
   fail=null;f.button(tree,'sourceBrowser.retry').props.onClick();tree=await f.settle();assert.ok(text(tree).includes(f.t('sourceBrowser.emptyGenres')));
+  assert.deepEqual(phases.slice(-2),['error','ready'],'the mark of the source follows the retry');
  }finally{f.dispose()}
  const windows=await fixture({windowsPreview:true});try{const tree=await windows.settle();assert.equal(nodes(tree,n=>n.props?.['data-source-tab']).length,1);}finally{windows.dispose()}
 });

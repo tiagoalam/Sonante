@@ -170,17 +170,24 @@ impl FavoriteAlbum {
         serde_json::to_vec(&values).map_err(|_|"BACKUP_COMPONENT_INVALID".into())
     }
 
-    pub(crate) fn restore_portable(bytes:&[u8])->Result<Vec<u8>,String>{
-        let canonical=Self::canonical_portable(bytes)?;
-        let mut values:Vec<FavoriteAlbum>=serde_json::from_slice(&canonical).map_err(|_|"BACKUP_COMPONENT_INVALID")?;
+    /// Rewrites the identities that `change` answers for. Two favorites that become the same album are one.
+    pub(crate) fn remap(bytes: &[u8], change: &dyn Fn(&FavoriteAlbum, &str) -> Option<String>) -> Result<Vec<u8>, String> {
+        let mut values: Vec<FavoriteAlbum> = serde_json::from_slice(bytes).map_err(|_| "BACKUP_COMPONENT_INVALID")?;
         for value in &mut values {
-            if value.source=="local" {
-                value.path_or_key=crate::portable_backup::unresolved_local_reference(&value.path_or_key);
-                value.id=crate::portable_backup::unresolved_local_reference(&value.id);
-                value.exists=false;
-            }
+            let (id, path) = (change(value, &value.id), change(value, &value.path_or_key));
+            if id.is_none() && path.is_none() { continue; }
+            if let Some(id) = id { value.id = id; }
+            if let Some(path) = path { value.path_or_key = path; }
+            value.exists = !value.is_unresolved();
         }
-        serde_json::to_vec(&values).map_err(|_|"BACKUP_COMPONENT_INVALID".into())
+        let mut seen = std::collections::HashSet::new();
+        values.retain(|value| seen.insert((value.source.clone(), value.id.clone())));
+        serde_json::to_vec(&values).map_err(|_| "BACKUP_COMPONENT_INVALID".into())
+    }
+
+    /// Came from a backup and nothing here proves which album it is.
+    pub(crate) fn is_unresolved(&self) -> bool {
+        self.path_or_key.starts_with(crate::portable_backup::UNRESOLVED_LOCAL) || self.path_or_key.starts_with(crate::portable_backup::UNRESOLVED_PLEX)
     }
 
     fn load_all_from_path(path: &Path, config: Option<&AppConfig>) -> Result<Vec<FavoriteAlbum>, String> {
@@ -209,7 +216,7 @@ impl FavoriteAlbum {
                     fav.exists = exists;
                 }
             } else {
-                fav.exists = true;
+                fav.exists = !fav.is_unresolved();
             }
         }
 

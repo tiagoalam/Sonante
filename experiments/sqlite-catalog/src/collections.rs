@@ -3,7 +3,8 @@ use super::{Catalog, Connection};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const SCHEMA: &str = "CREATE TABLE personal_collections(\
+/// Schema 9 to 15. Kept as it was written: the migration to 16 rebuilds the members.
+pub(crate) const SCHEMA_V9: &str = "CREATE TABLE personal_collections(\
  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL CHECK(length(trim(name)) BETWEEN 1 AND 256),\
  created_ns INTEGER NOT NULL CHECK(created_ns>=0), updated_ns INTEGER NOT NULL CHECK(updated_ns>=0));\
  CREATE TABLE personal_collection_members(\
@@ -12,6 +13,67 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE personal_collections(\
  reference TEXT NOT NULL CHECK(length(reference) BETWEEN 1 AND 4096), title TEXT NOT NULL CHECK(length(trim(title)) BETWEEN 1 AND 1024),\
  artist TEXT, position INTEGER NOT NULL CHECK(position>=0),\
  UNIQUE(collection_id,source,scope,reference), UNIQUE(collection_id,position));";
+
+/// Schema 16: an album of any of the four sources can be a member.
+const MEMBER_COLUMNS: &str = "(\
+ id INTEGER PRIMARY KEY AUTOINCREMENT, collection_id INTEGER NOT NULL REFERENCES personal_collections(id) ON DELETE CASCADE,\
+ source TEXT NOT NULL CHECK(source IN ('local','plex','subsonic','jellyfin')), scope TEXT NOT NULL CHECK(length(scope) BETWEEN 1 AND 1024),\
+ reference TEXT NOT NULL CHECK(length(reference) BETWEEN 1 AND 4096), title TEXT NOT NULL CHECK(length(trim(title)) BETWEEN 1 AND 1024),\
+ artist TEXT, position INTEGER NOT NULL CHECK(position>=0),\
+ UNIQUE(collection_id,source,scope,reference), UNIQUE(collection_id,position));";
+const MEMBER_FIELDS: &str = "id,collection_id,source,scope,reference,title,artist,position";
+
+pub(crate) fn schema() -> String {
+    let (collections, _) = SCHEMA_V9.split_once("CREATE TABLE personal_collection_members").expect("the collections come first");
+    format!("{collections}CREATE TABLE personal_collection_members{MEMBER_COLUMNS}")
+}
+
+fn count(db: &Connection, sql: &str) -> Result<i64, String> {
+    db.query_row(sql, [], |row| row.get(0)).map_err(|error| error.to_string())
+}
+
+/// Rebuilds the members so that they accept Jellyfin; SQLite cannot change a
+/// CHECK in place. Dropping the old table with foreign keys on would delete
+/// the evidence of every local album through its cascade, so this refuses to
+/// run that way. `stage` is called after each step (tests cut the power there).
+pub(crate) fn rebuild_members(
+    tx: &rusqlite::Transaction<'_>, stage: &mut dyn FnMut(&'static str) -> Result<(), String>,
+) -> Result<(), String> {
+    if count(tx, "PRAGMA foreign_keys")? != 0 { return Err("collection members cannot be rebuilt with foreign keys on".into()); }
+    let sequence = tx.query_row(
+        "SELECT seq FROM sqlite_sequence WHERE name='personal_collection_members'", [], |row| row.get::<_, Option<i64>>(0),
+    ).optional().map_err(|error| error.to_string())?.flatten();
+    tx.execute_batch(&format!(
+        "CREATE TABLE personal_collection_members_v16{MEMBER_COLUMNS}\
+         INSERT INTO personal_collection_members_v16({MEMBER_FIELDS}) SELECT {MEMBER_FIELDS} FROM personal_collection_members;"
+    )).map_err(|error| format!("copy collection members: {error}"))?;
+    stage("members copied")?;
+    for (left, right) in [("personal_collection_members", "personal_collection_members_v16"), ("personal_collection_members_v16", "personal_collection_members")] {
+        if count(tx, &format!("SELECT count(*) FROM (SELECT {MEMBER_FIELDS} FROM {left} EXCEPT SELECT {MEMBER_FIELDS} FROM {right})"))? != 0 {
+            return Err("copied collection members do not match".into());
+        }
+    }
+    tx.execute_batch("DROP TABLE personal_collection_members;").map_err(|error| format!("replace collection members: {error}"))?;
+    stage("old members dropped")?;
+    tx.execute_batch("ALTER TABLE personal_collection_members_v16 RENAME TO personal_collection_members;")
+        .map_err(|error| format!("rename collection members: {error}"))?;
+    // A member id that was used and removed must never come back.
+    tx.execute("DELETE FROM sqlite_sequence WHERE name IN ('personal_collection_members','personal_collection_members_v16')", [])
+        .map_err(|error| error.to_string())?;
+    if let Some(sequence) = sequence {
+        tx.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('personal_collection_members',?1)", [sequence])
+            .map_err(|error| error.to_string())?;
+    }
+    stage("members renamed")
+}
+
+pub(crate) fn validate_sources(db: &Connection) -> Result<(), String> {
+    let sql = super::normalize_schema_sql(&super::schema_table_sql(db, "personal_collection_members")?);
+    if !sql.contains("check(sourcein('local','plex','subsonic','jellyfin'))") {
+        return Err("collection members do not accept every source".into());
+    }
+    Ok(())
+}
 
 // Paths are raw relative path bytes, preserving non-UTF-8 Linux names. The future
 // capture layer must validate that each path stays within its authorized root.
@@ -154,7 +216,7 @@ impl PortableCollections {
         let ids:std::collections::HashSet<_>=self.collections.iter().map(|c|c.id).collect();
         if ids.len()!=self.collections.len() || self.collections.iter().any(|c|c.id<0||c.name.trim().is_empty()||c.name.len()>256||c.created_ns<0||c.updated_ns<0) { return Err("COLLECTION_PORTABLE_INVALID".into()); }
         let member_ids:std::collections::HashSet<_>=self.members.iter().map(|m|m.id).collect();
-        if member_ids.len()!=self.members.len() || self.members.iter().any(|m|m.id<0||!ids.contains(&m.collection_id)||!matches!(m.source.as_str(),"local"|"plex"|"subsonic")||m.scope.is_empty()||m.scope.len()>1024||m.reference.is_empty()||m.reference.len()>4096||m.title.trim().is_empty()||m.title.len()>1024||m.position<0||m.artist.as_ref().is_some_and(|v|v.len()>1024)) { return Err("COLLECTION_PORTABLE_INVALID".into()); }
+        if member_ids.len()!=self.members.len() || self.members.iter().any(|m|m.id<0||!ids.contains(&m.collection_id)||!matches!(m.source.as_str(),"local"|"plex"|"subsonic"|"jellyfin")||m.scope.is_empty()||m.scope.len()>1024||m.reference.is_empty()||m.reference.len()>4096||m.title.trim().is_empty()||m.title.len()>1024||m.position<0||m.artist.as_ref().is_some_and(|v|v.len()>1024)) { return Err("COLLECTION_PORTABLE_INVALID".into()); }
         if self.snapshots.iter().any(|r|!member_ids.contains(&r.member_id)||r.version!=2||r.album_locator.is_empty()||r.album_locator.len()>16384)
             || self.files.iter().any(|r|!member_ids.contains(&r.member_id)||r.position<0||r.path.is_empty()||r.path.len()>16384||r.size<0||r.sample_sha256.len()!=32)
             || self.segments.iter().any(|r|!member_ids.contains(&r.member_id)||r.position<0||r.cue_path.is_empty()||r.cue_path.len()>16384||r.audio_path.is_empty()||r.audio_path.len()>16384||r.track<=0||r.start_frame.len()!=8||r.end_frame.as_ref().is_some_and(|v|v.len()!=8)||r.cue_size<0||r.cue_device.len()!=8||r.cue_inode.len()!=8) { return Err("COLLECTION_PORTABLE_INVALID".into()); }
@@ -312,7 +374,7 @@ impl Catalog {
         self.collection_add_with_evidence(id, item, Some(evidence), legacy_reference)
     }
     fn collection_add_with_evidence(&mut self, id: i64, item: NewMember, evidence: Option<&LocalEvidence>, legacy_reference: Option<&str>) -> Result<i64, String> {
-        if !matches!(item.source.as_str(), "local" | "plex" | "subsonic") {
+        if !matches!(item.source.as_str(), "local" | "plex" | "subsonic" | "jellyfin") {
             return Err("COLLECTION_INVALID_SOURCE".into());
         }
         identity(&item.scope, 1024)?;
@@ -406,6 +468,32 @@ impl Catalog {
             params![super::now_ns(), id],
         )
         .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+    /// Puts one member before another, or at the end. The positions are unique in
+    /// the table, so all of them first move out of the way.
+    pub fn collection_move(&mut self, id: i64, member: i64, before: Option<i64>) -> Result<(), String> {
+        if before == Some(member) { return Ok(()); }
+        let tx = self.db.connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        exists(&tx, id)?;
+        let current = {
+            let mut q = tx.prepare("SELECT id FROM personal_collection_members WHERE collection_id=? ORDER BY position,id").map_err(|e| e.to_string())?;
+            let rows = q.query_map([id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+        };
+        if !current.contains(&member) { return Err("COLLECTION_MEMBER_NOT_FOUND".into()); }
+        let mut order = current.iter().copied().filter(|other| *other != member).collect::<Vec<_>>();
+        let index = match before {
+            Some(before) => order.iter().position(|other| *other == before).ok_or("COLLECTION_MEMBER_NOT_FOUND")?,
+            None => order.len(),
+        };
+        order.insert(index, member);
+        if order == current { return Ok(()); }
+        tx.execute("UPDATE personal_collection_members SET position=position+(SELECT MAX(position)+1 FROM personal_collection_members WHERE collection_id=?1) WHERE collection_id=?1", [id]).map_err(|e| e.to_string())?;
+        for (position, member) in order.iter().enumerate() {
+            tx.execute("UPDATE personal_collection_members SET position=?1 WHERE id=?2", params![position as i64, member]).map_err(|e| e.to_string())?;
+        }
+        tx.execute("UPDATE personal_collections SET updated_ns=? WHERE id=?", params![super::now_ns(), id]).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }
     pub fn collection_member(&self, id: i64, member_id: i64) -> Result<Member, String> {

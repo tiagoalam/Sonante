@@ -46,6 +46,8 @@ struct Origin {
 }
 impl Origin {
     fn capture(root: &Path) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        if !sonante_sqlite_catalog::mounts::admit(root) { return Err(error("não foi possível confirmar a origem da pasta")); }
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
@@ -1400,6 +1402,8 @@ impl PreliminaryHistoricalContext {
                 match e.kind(){std::io::ErrorKind::NotFound=>RootNotFound,
                     std::io::ErrorKind::PermissionDenied=>RootPermissionDenied,_=>RootAccessUnconfirmed}
             }
+            #[cfg(target_os = "linux")]
+            if !sonante_sqlite_catalog::mounts::admit(root) { return RootNotFound; }
             let named=match fs::symlink_metadata(root){Ok(m)=>m,Err(e)=>return io_reason(e)};
             if !named.is_dir(){return RootUnsafe;}
             let held=match OpenOptions::new().read(true)
@@ -1733,6 +1737,8 @@ impl ReadonlyIdentitySnapshot {
             match e.kind() { std::io::ErrorKind::NotFound=>NotFound,
                 std::io::ErrorKind::PermissionDenied=>PermissionDenied, _=>IoError }
         }
+        #[cfg(target_os = "linux")]
+        if !sonante_sqlite_catalog::mounts::admit(root) { return Ok(NotFound); }
         let metadata_started = origin_meter.is_some().then(Instant::now);
         let metadata_result = fs::symlink_metadata(root);
         if let (Some(meter), Some(started)) = (origin_meter.as_deref_mut(), metadata_started) {

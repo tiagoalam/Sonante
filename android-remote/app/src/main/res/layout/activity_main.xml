@@ -7,6 +7,8 @@
 
     <ScrollView
         android:id="@+id/connectionScreen"
+        android:background="#101012"
+        android:clickable="true"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:fillViewport="true"
@@ -88,6 +90,19 @@
                     android:text="@string/instructions"
                     android:textColor="#A4A3A0"
                     android:textSize="14sp" />
+
+                <TextView
+                    android:id="@+id/serverNotice"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:accessibilityLiveRegion="polite"
+                    android:background="@drawable/remote_warning"
+                    android:lineSpacingExtra="3dp"
+                    android:padding="12dp"
+                    android:textColor="#F6F5F2"
+                    android:textSize="14sp"
+                    android:visibility="gone" />
 
                 <LinearLayout
                     android:id="@+id/serverList"
@@ -343,17 +358,6 @@
                     android:text="@string/loading"
                     android:textColor="#D8D6D1"
                     android:textSize="14sp" />
-
-                <Button
-                    android:id="@+id/retryButton"
-                    android:layout_width="wrap_content"
-                    android:layout_height="48dp"
-                    android:layout_marginTop="16dp"
-                    android:backgroundTint="#DFB749"
-                    android:text="@string/reconnect"
-                    android:textColor="#121212"
-                    android:textStyle="bold"
-                    android:visibility="gone" />
             </LinearLayout>
         </FrameLayout>
     </LinearLayout>

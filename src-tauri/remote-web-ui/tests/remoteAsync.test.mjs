@@ -180,7 +180,7 @@ test("Remote back navigation unwinds overlays and nested screens before the rout
   assert.equal(resolveRemoteBackAction(root), "exit");
   assert.equal(resolveRemoteBackAction({ ...root, routeDepth: 2 }), "route");
   assert.equal(resolveRemoteBackAction({ ...root, routeDepth: 2, albumDetailOpen: true }), "album-detail");
-  assert.equal(resolveRemoteBackAction({ ...root, routeDepth: 2, collectionLevelOpen: true, albumDetailOpen: true }), "collection-level");
+  assert.equal(resolveRemoteBackAction({ ...root, routeDepth: 2, collectionLevelOpen: true, albumDetailOpen: true }), "album-detail");
   assert.equal(resolveRemoteBackAction({ ...root, routeDepth: 2, menuOpen: true, collectionLevelOpen: true }), "close-menu");
   assert.equal(resolveRemoteBackAction({ ...root, routeDepth: 2, dialogOpen: true, menuOpen: true }), "close-dialog");
 });

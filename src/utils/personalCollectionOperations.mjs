@@ -2,7 +2,8 @@ export function collectionSelectionKey(album) {
   switch (album.source) {
     case "local": return JSON.stringify(["local", album.albumId]);
     case "plex": return JSON.stringify(["plex", album.serverId, album.libraryId, album.ratingKey]);
-    case "subsonic": return JSON.stringify(["subsonic", album.connectionId, album.accountId, album.albumId]);
+    case "jellyfin":
+    case "subsonic": return JSON.stringify([album.source, album.connectionId, album.accountId, album.albumId]);
   }
 }
 

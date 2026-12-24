@@ -63,10 +63,53 @@ export function playbackEnabled(snapshot: RemoteSnapshot | null, connected: bool
   return Boolean(snapshot && connected && snapshot.available && !busy);
 }
 
-export function playCommandEnabled(snapshot: RemoteSnapshot | null, connected: boolean, busy: boolean): boolean {
-  return playbackEnabled(snapshot, connected, busy)
-    || Boolean(connected && !busy && snapshot?.playback_error?.code === "output_busy"
-      && (snapshot.state === "stop" || snapshot.state === "pause") && MEDIA_KEY.test(snapshot.media));
+/** Sonante lost track of the queue. New music replaces it; nothing that depends on it is safe. */
+export const queueUncertain = (snapshot: RemoteSnapshot | null): boolean => snapshot?.playback_error?.code === "queue_uncertain";
+
+/** An album, a playlist or a radio: also the way out of a queue that could not be confirmed. */
+export function startMusicEnabled(snapshot: RemoteSnapshot | null, connected: boolean, busy: boolean): boolean {
+  return playbackEnabled(snapshot, connected, busy) || connected && !busy && queueUncertain(snapshot);
+}
+
+export type PlaybackNotice = "outputBusy" | "trackFailed" | "outputUnavailable" | "formatUnsupported" | "dopRefused" | "dsdRefused"
+  | "queueUncertain" | "queueNotSaved" | "audioStarting" | "audioWaitingSource" | "audioFailed" | "audioNotResponding"
+  | "foldersMissing" | "foldersMissingRestart";
+
+/** What went wrong with the playback, for the notice that tells it and what to do. */
+export function playbackNotice(snapshot: RemoteSnapshot | null): PlaybackNotice | null {
+  // Without the audio engine nothing else about the playback can be acted on.
+  if (snapshot?.audio) return ({ starting: "audioStarting", waiting_source: "audioWaitingSource", failed: "audioFailed",
+    not_responding: "audioNotResponding" } as const)[snapshot.audio];
+  const code = snapshot?.playback_error?.code;
+  if (!snapshot) return null;
+  // Music that plays from somewhere else is not covered by it.
+  if (!code) return !snapshot.folders_missing || snapshot.state === "play" ? null
+    : snapshot.power?.actions.includes("restart") ? "foldersMissingRestart" : "foldersMissing";
+  // These are about the queue and hold while the music plays.
+  if (code === "queue_uncertain") return "queueUncertain";
+  if (code === "persistence_failed") return "queueNotSaved";
+  // The others are about a track or an output that did not open. MPD waits in pause, except for a
+  // track that failed: it goes on to the next one.
+  if (code === "playback_error") return snapshot.state === "stop" ? "trackFailed" : null;
+  if (snapshot.state === "play") return null;
+  return ({ output_busy: "outputBusy", output_unavailable: "outputUnavailable", format_unsupported: "formatUnsupported",
+    dop_unsupported: "dopRefused", dsd_conversion_requires_authorization: "dsdRefused" } as const)[code];
+}
+
+/** Long enough to read the message of an action that failed. */
+export const ACTION_ERROR_READING_MS = 8_000;
+
+/**
+ * What to do with the message of an action that failed, once it was read: the servers may still be
+ * away ("ask"), it may need something from the user ("keep"), or it was only about that one request.
+ */
+export function actionErrorStep(code: string, listAction: boolean, snapshot: RemoteSnapshot | null): "keep" | "ask" | "clear" {
+  if (code === "desktop_required" || (code === "changed" && listAction)) return "keep";
+  const failure = snapshot?.playback_error?.code;
+  // A track that failed stays reported until the next play, and a queue that was not saved until it is:
+  // neither says that the server is still away.
+  if (!snapshot || (failure && failure !== "playback_error" && failure !== "persistence_failed")) return "keep";
+  return code === "source_offline" || code === "source_session" || code === "unavailable" ? "ask" : "clear";
 }
 
 export function volumeEnabled(snapshot: RemoteSnapshot | null, connected: boolean, busy: boolean): boolean {
@@ -75,6 +118,13 @@ export function volumeEnabled(snapshot: RemoteSnapshot | null, connected: boolea
 
 export function remoteConnectionFailureState(consecutiveFailures: number): "reconnecting" | "disconnected" {
   return Number.isFinite(consecutiveFailures) && consecutiveFailures >= 3 ? "disconnected" : "reconnecting";
+}
+
+/** Why the last received state may be old. Ended access is not here: it opens the pairing screen. */
+export function remoteConnectionProblem(connection: string, offline: boolean): "network" | "closed" | null {
+  if (connection === "connected") return null;
+  if (offline) return "network";
+  return connection === "disconnected" ? "closed" : null;
 }
 
 export function formatAudioFormat(value: string, locale: string): string | null {

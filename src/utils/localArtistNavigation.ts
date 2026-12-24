@@ -24,11 +24,28 @@ export function localArtistIdentity(name: string): string {
   return normalizeLocalNavigationText(name);
 }
 
+/** Who a credit of this album is listed under. The rule lives in `local_credits.rs`. */
+function artistsOfCredit(album: LocalAlbum, credit: string): readonly string[] {
+  const identity = localArtistIdentity(credit);
+  return album.split_credits?.find((split) => localArtistIdentity(split.credit) === identity)?.artists ?? [credit];
+}
+
+/** The artist page that a credit of the album opens: the first artist when it joins several. */
+export function localArtistToOpen(album: LocalAlbum, credit: string): string {
+  return artistsOfCredit(album, credit)[0] ?? credit;
+}
+
+/** The artists behind the credit shown on the album. */
+export function displayedLocalArtists(album: LocalAlbum): readonly string[] {
+  return artistsOfCredit(album, album.artist);
+}
+
 export function deriveLocalArtists(albums: readonly LocalAlbum[]): LocalArtistSummary[] {
   const grouped = new Map<string, LocalArtistSummary>();
   const albumIdsByArtist = new Map<string, Set<string>>();
   for (const album of albums) {
-    const names = [...new Set([...(album.artist_names ?? []), album.artist].map(name => name.trim()).filter(Boolean))];
+    const names = [...new Set([...(album.artist_names ?? []), album.artist]
+      .flatMap(credit => artistsOfCredit(album, credit)).map(name => name.trim()).filter(Boolean))];
     for (const name of names) {
       const id = localArtistIdentity(name);
       if (!id) continue;
@@ -47,6 +64,17 @@ export function deriveLocalArtists(albums: readonly LocalAlbum[]): LocalArtistSu
     }
   }
   return [...grouped.values()];
+}
+
+/** Composers, one entry per name, never mixed with the artists. */
+export function deriveLocalComposers(albums: readonly LocalAlbum[]): LocalArtistSummary[] {
+  return deriveLocalArtists(albums.filter(album => album.composers?.length)
+    .map(album => ({ ...album, artist: "", artist_names: album.composers, split_credits: undefined })));
+}
+
+export function albumsForLocalComposer(albums: readonly LocalAlbum[], composer: string): LocalAlbum[] {
+  const identity = localArtistIdentity(composer);
+  return albums.filter(album => album.composers?.some(name => localArtistIdentity(name) === identity));
 }
 
 export function filterAndSortLocalArtists(
@@ -82,6 +110,7 @@ export function albumsForLocalArtist(
   artistName: string,
 ): LocalAlbum[] {
   const identity = localArtistIdentity(artistName);
-  return albums.filter((album) => [album.artist, ...(album.artist_names ?? [])]
+  // The joined name also matches, so links made before the separation keep opening.
+  return albums.filter((album) => [album.artist, ...(album.artist_names ?? []), ...(album.split_credits ?? []).flatMap(({ artists }) => artists)]
     .some(name => localArtistIdentity(name) === identity));
 }

@@ -18,10 +18,38 @@ export type RemoteBackAction = "close-dialog" | "close-menu" | "collection-level
 export function resolveRemoteBackAction(context: RemoteBackContext): RemoteBackAction {
   if (context.dialogOpen) return "close-dialog";
   if (context.menuOpen) return "close-menu";
-  if (context.collectionLevelOpen) return "collection-level";
   if (context.albumDetailOpen) return "album-detail";
+  if (context.collectionLevelOpen) return "collection-level";
   if (context.playlistDetailOpen) return "playlist-detail";
   return context.routeDepth > 0 ? "route" : "exit";
+}
+
+/** Wait before the next automatic attempt: 1, 2, 4, 8, 16 and then always 30 seconds. */
+export function retryDelay(failures: number, limit = 30_000): number {
+  return Math.min(limit, 1_000 * 2 ** Math.max(0, Math.min(16, failures - 1)));
+}
+
+/** Reads until it succeeds, is cancelled, or `onFailure` says that trying again is pointless. */
+export async function retryUntilRead<T>(read: (signal: AbortSignal) => Promise<T>, options: {
+  signal: AbortSignal;
+  onValue: (value: T) => void;
+  onFailure: (reason: unknown) => boolean;
+  wait?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
+}): Promise<void> {
+  const wait = options.wait ?? ((milliseconds, signal) => new Promise<void>((resolve) => {
+    const timer = globalThis.setTimeout(resolve, milliseconds);
+    signal.addEventListener("abort", () => { globalThis.clearTimeout(timer); resolve(); }, { once: true });
+  }));
+  for (let failures = 1; !options.signal.aborted; failures += 1) {
+    try {
+      const value = await read(options.signal);
+      if (!options.signal.aborted) options.onValue(value);
+      return;
+    } catch (reason) {
+      if (options.signal.aborted || !options.onFailure(reason)) return;
+      await wait(retryDelay(failures), options.signal);
+    }
+  }
 }
 
 type ArtworkJob = {
@@ -227,6 +255,14 @@ export class StatePoller {
       return;
     }
     this.scheduleNext(0);
+  }
+
+  /** Asks again now, giving up a request that may be stuck on the previous network. */
+  restart(): void {
+    if (!this.active || this.paused || !this.canPoll()) return;
+    this.consecutiveFailures = 0;
+    this.activeController?.abort();
+    this.refresh();
   }
 
   private scheduleNext(delay: number): void {

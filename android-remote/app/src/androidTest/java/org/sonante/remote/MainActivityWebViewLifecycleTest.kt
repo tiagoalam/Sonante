@@ -261,7 +261,7 @@ class MainActivityWebViewLifecycleTest {
                             client.getOutputStream().write(headers.toByteArray(StandardCharsets.US_ASCII))
                             return@use
                         }
-                        val body = """<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>CORE-09 fixture</title><script>window.__core09Fixture='loaded';</script></head><body><main>Synthetic Android WebView fixture</main></body></html>"""
+                        val body = """<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>CORE-09 fixture</title><script>window.__core09Fixture='loaded';</script></head><body><main class="pair-card">Synthetic Android WebView fixture</main></body></html>"""
                         val bytes = body.toByteArray(StandardCharsets.UTF_8)
                         val output = client.getOutputStream()
                         output.write("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ${bytes.size}\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))

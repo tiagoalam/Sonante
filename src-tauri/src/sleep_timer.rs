@@ -38,6 +38,9 @@ impl Default for Timer {
     }
 }
 impl Timer {
+    fn require(&self, observed: Option<u64>) -> Result<(), String> {
+        if observed.is_some_and(|revision| revision != self.revision) { Err("REMOTE_CHANGED".into()) } else { Ok(()) }
+    }
     fn set(
         &mut self,
         minutes: Option<u32>,
@@ -141,11 +144,19 @@ pub async fn get_sleep_timer(app: AppHandle) -> Result<Snapshot, String> {
 }
 #[tauri::command]
 pub async fn set_sleep_timer(app: AppHandle, minutes: Option<u32>) -> Result<Snapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || set(app, minutes))
+    tauri::async_runtime::spawn_blocking(move || set(app, minutes, None))
         .await
         .map_err(|_| "SLEEP_TIMER_UNAVAILABLE".to_string())?
 }
-fn set(app: AppHandle, minutes: Option<u32>) -> Result<Snapshot, String> {
+/// The timer as the phone sees it: the same one as on this computer.
+pub(crate) fn current(app: &AppHandle) -> Option<Snapshot> {
+    Some(app.try_state::<State>()?.inner.lock().ok()?.snapshot(Instant::now()))
+}
+/// A phone changes only the timer that it was showing.
+pub(crate) fn set_observed(app: &AppHandle, minutes: Option<u32>, revision: u64) -> Result<(), String> {
+    set(app.clone(), minutes, Some(revision)).map(|_| ())
+}
+fn set(app: AppHandle, minutes: Option<u32>, observed: Option<u64>) -> Result<Snapshot, String> {
     let transactions = app.state::<crate::ConfigTransactionState>();
     if minutes.is_some() && (transactions.shutdown_requested() || transactions.shutdown_started()) {
         return Err("SLEEP_TIMER_UNAVAILABLE".into());
@@ -154,6 +165,7 @@ fn set(app: AppHandle, minutes: Option<u32>) -> Result<Snapshot, String> {
     // Setters serialize only this timer. Sleeping never holds these locks.
     let mut worker = state.worker.lock().map_err(|_| "SLEEP_TIMER_UNAVAILABLE")?;
     let mut timer = state.inner.lock().map_err(|_| "SLEEP_TIMER_UNAVAILABLE")?;
+    timer.require(observed)?;
     let next = timer.set(minutes, Instant::now())?;
     if let Some(previous) = worker.take() {
         previous.abort();
@@ -183,7 +195,7 @@ fn set(app: AppHandle, minutes: Option<u32>) -> Result<Snapshot, String> {
     Ok(snapshot)
 }
 pub(crate) fn shutdown(app: &AppHandle) {
-    if let Err(error) = set(app.clone(), None) {
+    if let Err(error) = set(app.clone(), None, None) {
         eprintln!(
             "[SleepTimer] shutdown_unavailable {}",
             crate::diagnostics::error_summary(&error)
@@ -263,6 +275,21 @@ mod tests {
         assert_eq!(timer.generation, current);
         assert_eq!(timer.phase, Phase::Armed);
         assert_eq!(Timer::default().phase, Phase::Idle);
+    }
+    #[test]
+    fn a_phone_changes_only_the_timer_it_was_showing() {
+        let now = Instant::now();
+        let mut timer = Timer::default();
+        let shown = timer.snapshot(now).revision;
+        timer.require(Some(shown)).unwrap();
+        timer.set(Some(30), now).unwrap();
+        // The computer armed it meanwhile: an old "15 minutes" or "cancel" does not touch it.
+        assert_eq!(timer.require(Some(shown)).unwrap_err(), "REMOTE_CHANGED");
+        assert_eq!(timer.phase, Phase::Armed);
+        timer.require(Some(timer.snapshot(now).revision)).unwrap();
+        timer.require(None).unwrap();
+        assert_eq!(serde_json::to_value(timer.snapshot(now)).unwrap(),
+            serde_json::json!({"revision": 1, "phase": "armed", "remaining_ms": 1_800_000}));
     }
     #[test]
     fn canceled_replaced_or_early_deadlines_cannot_enter_the_transport_effect() {

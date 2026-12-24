@@ -2976,6 +2976,10 @@ pub(crate) mod mirror {
     }
 
     fn probe_root_blocking(configured: &Path) -> Result<PathBuf, String> {
+        #[cfg(target_os = "linux")]
+        if !sonante_sqlite_catalog::mounts::admit(configured) {
+            return Err(format!("A root local não está acessível ({}): não montada", configured.display()));
+        }
         let root = fs::canonicalize(configured).map_err(|error| {
             format!("Falha ao resolver root local ({}): {error}", configured.display())
         })?;
@@ -2988,6 +2992,15 @@ pub(crate) mod mirror {
             format!("A root local não está acessível ({}): {error}", root.display())
         })?;
         Ok(root)
+    }
+
+    /// For a caller that asks again and again: a probe that is still stuck in the kernel has its answer
+    /// already, and another one would only take the place of a folder that works.
+    pub(crate) fn probe_configured_roots_again(configured_roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+        if INFLIGHT_ROOT_PROBES.load(std::sync::atomic::Ordering::Acquire) >= configured_roots.len().max(1) {
+            return Err(format!("A root local {}", crate::engine_source_retry::ROOT_TIMEOUT_MARK));
+        }
+        canonical_configured_roots(configured_roots)
     }
 
     pub(crate) fn canonical_configured_roots(configured_roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {

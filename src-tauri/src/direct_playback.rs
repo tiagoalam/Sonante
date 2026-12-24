@@ -40,6 +40,14 @@ impl Gate {
         ).is_ok()
     }
 
+    /// Holds playback while the engine is replaced, and returns the state to go back to if nothing
+    /// is done after all. None: a restoration is already going on.
+    pub(crate) fn begin_audio_restart(&self) -> Option<StartupPlayback> {
+        [StartupPlayback::Ready, StartupPlayback::RecoveryRequired].into_iter().find(|state| self.startup.compare_exchange(
+            *state as u8, StartupPlayback::Restoring as u8, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok())
+    }
+
     pub(crate) fn ensure_playback_allowed(&self, command: &str) -> Result<(), String> {
         if may_start(command) {
             match self.startup() {

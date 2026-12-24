@@ -1,5 +1,5 @@
 import type { LocalAlbum } from "../types/local";
-import { deriveLocalArtists, localArtistIdentity } from "./localArtistNavigation.ts";
+import { deriveLocalArtists, displayedLocalArtists, localArtistIdentity } from "./localArtistNavigation.ts";
 import { genreComparisonKey } from "./albumGenres.ts";
 import { deriveExploreGenres, exploreGenreNames } from "./exploreGenres.ts";
 import { exploreDiagnosticAlias, exploreDiagnosticText, logExploreDiagnostic } from "./frontendDiagnostics.ts";
@@ -126,7 +126,7 @@ export function createExploreSession(random = Math.random, now = () => new Date(
   const pool = () => availableInventory;
   const matchesGroup = (entry: ExploreEntry, group: ExploreGroup) => group.kind === "genre"
     ? genreSets.get(entry.key)?.has(group.value) === true
-    : localArtistIdentity(entry.album.artist) === group.artistId;
+    : displayedLocalArtists(entry.album).some(name => localArtistIdentity(name) === group.artistId);
   const renewSelection = (available: readonly ExploreEntry[], previous: readonly ExploreEntry[]) => {
     const oldKeys = new Set(previous.map(entry => entry.key));
     const groups = groupExplorePresentation(available, previous);

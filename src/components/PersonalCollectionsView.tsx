@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { AlertTriangle, ArrowLeft, CheckCircle2, Database, Disc3, Folder, Layers3, LoaderCircle, Pencil, Plus, Server, Trash2, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, ChevronLeft, ChevronRight, CheckCircle2, Database, Disc3, Folder, Layers3, LoaderCircle, Pencil, Plus, Server, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { sqliteLibrary, type PersonalCollection, type PersonalCollectionMember, type PersonalCollectionResolution } from "../services/sqliteLibrary";
 import { AlbumCatalog } from "./AlbumCatalog";
@@ -15,7 +15,7 @@ import {
   type CollectionMosaicCacheHit,
 } from "../utils/personalCollectionMosaic";
 
-const sourceIcons = { local: Folder, plex: Server, subsonic: Database } as const;
+const sourceIcons = { local: Folder, plex: Server, subsonic: Database, jellyfin: Server } as const;
 type Props = {
   onOpenAlbum: (member: PersonalCollectionMember, target: NonNullable<PersonalCollectionResolution["target"]>) => void;
   onContextChange?: () => void;
@@ -230,6 +230,20 @@ export function PersonalCollectionsView({ onOpenAlbum, onContextChange, requeste
     finally { setBusy(false); }
   };
 
+  const moveMember = async (member: PersonalCollectionMember, step: -1 | 1) => {
+    if (!selected || busy) return;
+    const from = members.findIndex(item => item.id === member.id), to = from + step;
+    if (from < 0 || to < 0 || to >= members.length) return;
+    const next = members.filter(item => item.id !== member.id);
+    next.splice(to, 0, member);
+    setBusy(true); setError(null);
+    try {
+      await sqliteLibrary.personalCollectionMove(selected.id, member.id, next[to + 1]?.id ?? null);
+      setMembers(next);
+    } catch { setError(t("collections.errors.moveFailed")); }
+    finally { setBusy(false); }
+  };
+
   const renderMember = (member: PersonalCollectionMember, carousel?: { focused: boolean }) => {
           const state = resolutions[member.id];
           const status = state?.result?.status === "available" && !state.result.target
@@ -247,6 +261,11 @@ export function PersonalCollectionsView({ onOpenAlbum, onContextChange, requeste
               {member.artist && <span className="album-card-caption mt-0.5 block truncate text-xs text-[color:var(--theme-fg-secondary,#999)]" title={member.artist}>{member.artist}</span>}
             </button>
             <button type="button" disabled={busy} onClick={event => { event.stopPropagation(); void removeMember(member); }} aria-label={t("collections.removeAlbum", { title: member.title })} title={t("collections.removeAlbum", { title: member.title })} className="absolute right-3 top-3 z-20 inline-flex h-7 w-7 items-center justify-center rounded-full bg-black/70 text-red-300 opacity-80 shadow-sm transition-opacity hover:bg-black hover:text-red-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-300 group-hover:opacity-100 disabled:opacity-40"><X size={14} /></button>
+            {!carousel && members.length > 1 && <span data-collection-order className="absolute left-3 top-3 z-20 flex gap-1 opacity-80 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+              {([-1, 1] as const).map(step => { const label = t(step < 0 ? "collections.moveEarlier" : "collections.moveLater", { title: member.title }), Arrow = step < 0 ? ChevronLeft : ChevronRight;
+                return <button key={step} type="button" disabled={busy || members[step < 0 ? 0 : members.length - 1]?.id === member.id} onClick={() => void moveMember(member, step)} aria-label={label} title={label}
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-black/70 text-white shadow-sm hover:bg-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:opacity-30"><Arrow size={14} /></button>; })}
+            </span>}
             <div className="mt-2 flex min-h-7 items-center justify-between gap-2 border-t border-[color:var(--theme-border-soft,#303030)] pt-1.5">
               <span className="inline-flex min-w-0 items-center gap-1.5 text-[11px] text-[color:var(--theme-fg-secondary,#aaa)]"><Icon size={12} /><span className="truncate">{t(`collections.sources.${member.source}`)}</span></span>
               {status === "available" ? <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-semibold text-emerald-400" role="status"><CheckCircle2 size={12} />{t("collections.status.available")}</span>

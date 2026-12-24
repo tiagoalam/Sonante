@@ -55,7 +55,7 @@ test("FavoritesView routes both play paths through the guard, shows movedAlert, 
   assert.equal((source.match(/runFavoritePlayback\(/g) ?? []).length, 2, "play all + quick play");
   assert.match(source, /outcome === "missing"[^\n]*alert\(t\("favorites\.movedAlert"\)\)/);
   assert.match(source, /moved\(fav\) \|\| isFavoriteFilesMissing\(fav\);/, "the mark only affects the card state");
-  assert.match(source, /\(fav\.source === "local" && fav\.exists === false\) \|\| moved\(fav\)\) \{\n\s+alert\(unavailableMessage\(fav\)\)/, "the catalog rule still decides blocking");
+  assert.match(source, /if \(fav\.exists === false \|\| moved\(fav\)\) \{\n\s+alert\(unavailableMessage\(fav\)\)/, "the catalog rule still decides blocking");
 });
 
 test("a disconnected source gets its own outcome, marks nothing, and says nothing was deleted in both languages", async () => {

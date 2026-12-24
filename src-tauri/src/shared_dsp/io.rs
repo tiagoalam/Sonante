@@ -833,12 +833,17 @@ impl Graph {
         }
         Ok(n)
     }
+    fn note_absent(&self, reason: &'static str, target: Option<&str>) {
+        let sinks = self.nodes.iter().filter(|node| node.class == "Audio/Sink").count();
+        diagnostics::node_absent(reason, target, sinks);
+    }
     pub fn default_sink(&self) -> Result<Node, Error> {
         if let Some(name) = &self.default {
             return match self.node(name, "Audio/Sink") {
                 Ok(node) => Ok(node.clone()),
                 Err(error) => {
                     if error == Error::NodeMissing {
+                        self.note_absent("default_sink_target_missing", Some(name));
                         diagnostics::graph_event(
                             "default_sink_target_missing",
                             serde_json::json!({"default_present": true, "audio_sink_count": self.nodes.iter().filter(|n| n.class == "Audio/Sink").count()}),
@@ -855,6 +860,7 @@ impl Graph {
         }
         let mut sinks = self.nodes.iter().filter(|n| n.class == "Audio/Sink");
         let Some(n) = sinks.next() else {
+            self.note_absent("default_sink_missing", None);
             diagnostics::graph_event("default_sink_missing", self.sanitized_summary(None, None));
             return Err(Error::SinkUnavailable);
         };
@@ -979,6 +985,7 @@ impl Graph {
             .node(&stream.name, "Stream/Output/Audio")
             .map_err(|error| {
                 if error == Error::NodeMissing {
+                    self.note_absent("owned_stream_missing", Some(&stream.name));
                     diagnostics::graph_event(
                         "owned_stream_missing",
                         self.sanitized_summary(Some(stream), Some(sink)),
@@ -988,6 +995,7 @@ impl Graph {
             })?;
         let dest = self.node(&sink.name, "Audio/Sink").map_err(|error| {
             if error == Error::NodeMissing {
+                self.note_absent("selected_sink_missing", Some(&sink.name));
                 diagnostics::graph_event(
                     "selected_sink_missing",
                     self.sanitized_summary(Some(stream), Some(sink)),
@@ -1063,6 +1071,7 @@ impl Graph {
             .node(&stream.name, "Stream/Output/Audio")
             .map_err(|error| {
                 if error == Error::NodeMissing {
+                    self.note_absent("owned_stream_missing_before_connect", Some(&stream.name));
                     diagnostics::graph_event(
                         "owned_stream_missing_before_connect",
                         self.sanitized_summary(Some(stream), Some(sink)),
@@ -1072,6 +1081,7 @@ impl Graph {
             })?;
         let current_sink = self.node(&sink.name, "Audio/Sink").map_err(|error| {
             if error == Error::NodeMissing {
+                self.note_absent("selected_sink_missing_before_connect", Some(&sink.name));
                 diagnostics::graph_event(
                     "selected_sink_missing_before_connect",
                     self.sanitized_summary(Some(stream), Some(sink)),
@@ -1332,6 +1342,39 @@ fn safe_command(program: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `pw-dump` that answers with a different graph each time it is asked.
+    fn answers(graphs: &[&str]) -> (tempfile::TempDir, Environment) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for (n, graph) in graphs.iter().enumerate() {
+            std::fs::write(dir.path().join(format!("graph{n}")), graph).unwrap();
+        }
+        let program = dir.path().join("pw-dump");
+        std::fs::write(&program, "#!/bin/sh\nd=${0%/*}\nn=$(/bin/cat \"$d/asked\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$d/asked\"\nexec /bin/cat \"$d/graph$n\"\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let env = Environment { vars: vec![("PATH".into(), dir.path().to_str().unwrap().into())] };
+        (dir, env)
+    }
+
+    /// What the hypothesis of 24/12 would look like: Shared EQ asks for the output once, and
+    /// one absent answer is final even if the output is back in the next graph. It is not what
+    /// happened that day: those changes were refused before any graph was read (see
+    /// `audio_transition::a_dsp_failure_kept_after_the_fallback_refuses_every_later_change`),
+    /// and Direct does not take the node away: it kept its id and serial over six changes.
+    #[test]
+    fn an_output_that_is_absent_in_the_only_look_is_reported_even_if_it_comes_back() {
+        const DEFAULT: &str = r#"{"id":9,"type":"PipeWire:Interface:Metadata","metadata":[{"key":"default.audio.sink","value":{"name":"alsa_output.usb-dac"}}]}"#;
+        const DAC: &str = r#"{"id":116,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"alsa_output.usb-dac","media.class":"Audio/Sink","object.serial":2278}}}"#;
+        const OTHER: &str = r#"{"id":50,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"alsa_output.pci-hdmi","media.class":"Audio/Sink","object.serial":60}}}"#;
+        let away = format!("[{DEFAULT},{OTHER}]");
+        let back = format!("[{DEFAULT},{OTHER},{DAC}]");
+        let (_dir, env) = answers(&[&away, &back]);
+        // Another output is there, and it is never used in place of the chosen one.
+        assert_eq!(env.graph().unwrap().default_sink().unwrap_err(), Error::NodeMissing);
+        assert_eq!(env.graph().unwrap().default_sink().unwrap().serial, 2278);
+    }
+
     fn fixture() -> Graph {
         Graph {
             nodes: vec![

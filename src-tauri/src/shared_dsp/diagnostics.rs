@@ -1,5 +1,8 @@
-//! Opt-in, private diagnostics for the integrated EQ activation path.
-//! Records only fixed stage/reason labels and explicitly sanitized summaries.
+//! Private diagnostics for the audio mode changes and the integrated EQ path.
+//! The step-by-step trace is opt-in. A failed change is always recorded, in every
+//! build, as one `audio_mode.failed` row, and a Shared EQ that stops by itself as one
+//! `audio_mode.dsp_failed` row. Records only fixed stage/reason labels and explicitly
+//! sanitized summaries.
 use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
@@ -27,6 +30,184 @@ static WRITER: OnceLock<Option<SyncSender<Vec<u8>>>> = OnceLock::new();
 static PROFILE_LOG_DIRECTORY: OnceLock<RwLock<Option<std::path::PathBuf>>> = OnceLock::new();
 static LAST_GRAPH_EVENT: OnceLock<Mutex<Option<(u64, &'static str, std::time::Instant)>>> =
     OnceLock::new();
+
+/// Where the change in progress is, kept in memory even when no trace is written, so
+/// that a failure can say at which step it happened and which node was missing.
+#[derive(Default)]
+struct Progress {
+    stage: Option<&'static str>,
+    /// The first step that failed; the rollback that follows must not replace it.
+    failed: Option<&'static str>,
+    node: Option<Value>,
+}
+static PROGRESS: Mutex<Progress> = Mutex::new(Progress { stage: None, failed: None, node: None });
+/// What the last Shared EQ failure was about. It outlives the attempt: the DSP keeps
+/// the error, and later changes can be refused because of it.
+static LAST_DSP_FAILURE: Mutex<Option<Value>> = Mutex::new(None);
+
+fn progress() -> std::sync::MutexGuard<'static, Progress> {
+    PROGRESS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Marks the step without writing anything.
+pub(crate) fn at_stage(stage: &'static str) {
+    progress().stage = Some(stage);
+}
+
+impl Progress {
+    fn note(&mut self, stage: &'static str, outcome: &'static str) {
+        match outcome {
+            "started" => self.stage = Some(stage),
+            "error" | "timeout" if self.failed.is_none() => self.failed = Some(stage),
+            _ => {}
+        }
+    }
+}
+
+/// The node a graph reason is about, without its name: the name carries the brand and
+/// can carry a serial number or a Bluetooth address.
+fn missing_node(reason: &'static str, target: Option<&str>, sinks: usize) -> Option<Value> {
+    let role = match reason {
+        "default_sink_target_missing" => "default_output",
+        "default_sink_missing" => "any_output",
+        "selected_sink_missing" | "selected_sink_missing_before_connect" => "output_in_use",
+        "owned_stream_missing" | "owned_stream_missing_before_connect"
+        | "owned_stream_node_missing" => "equalizer_stream",
+        _ => return None,
+    };
+    let bus = target.map(|name| {
+        let name = name.strip_prefix("alsa_output.").unwrap_or(name);
+        [("usb-", "usb"), ("pci-", "pci"), ("platform-", "platform"), ("bluez_", "bluetooth"),
+            ("raop_", "network"), ("sonante_eq_", "sonante")]
+            .iter().find(|(prefix, _)| name.starts_with(prefix)).map_or("other", |(_, bus)| *bus)
+    });
+    Some(json!({"role": role, "reason": reason, "bus": bus, "outputs_present": sinks}))
+}
+
+/// Remembers which node the graph did not have. Written only if the change fails.
+pub(crate) fn node_absent(reason: &'static str, target: Option<&str>, sinks: usize) {
+    if let Some(node) = missing_node(reason, target, sinks) {
+        progress().node = Some(node);
+    }
+}
+
+fn concerns_a_node(code: &str) -> bool {
+    matches!(code, "node_missing" | "sink_unavailable" | "runtime_start_failed")
+}
+
+/// The Shared EQ stopped by itself. Always recorded: this is also what makes the next
+/// changes fail when the DSP keeps the error.
+pub(crate) fn dsp_failed(error: super::Error) {
+    let code = safe_error_code(&error.to_string());
+    let node = if concerns_a_node(code) { progress().node.take() } else { None };
+    let details = json!({"cause": code, "node": node});
+    *LAST_DSP_FAILURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(details.clone());
+    emit_always(ACTIVE_TRACE.load(Ordering::Acquire), "audio_mode.dsp_failed", None, details);
+}
+
+/// Fixed messages, in Portuguese, that a mode change can return instead of a code.
+const MESSAGES: &[(&str, &str)] = &[
+    ("O estado do DSP não corresponde à rota de origem", "dsp_state_does_not_match_route"),
+    ("A rota EQ de origem não está confirmada", "eq_route_unconfirmed"),
+    ("A rota de áudio atual não está confirmada", "current_route_unconfirmed"),
+    ("O supervisor não confirmou a rota de origem", "origin_route_unconfirmed"),
+    ("A observação da rota de origem é inválida", "origin_route_invalid"),
+    ("A rota de origem não é válida", "origin_route_invalid"),
+    ("A rota de destino não é válida", "destination_route_invalid"),
+    ("A rota de áudio solicitada é inválida", "destination_route_invalid"),
+    ("A reserva de reprodução da transição não está disponível", "playback_reservation_missing"),
+    ("A sessão já possui uma reserva de reprodução", "playback_reservation_duplicated"),
+    ("A sessão não pertence à admissão da transição", "transition_admission_mismatch"),
+    ("A operação de áudio não pode ser admitida", "transition_not_admitted"),
+    ("Uma transição de áudio já está associada a esta operação", "transition_already_admitted"),
+    ("Coordenador de áudio indisponível", "coordinator_unavailable"),
+    ("Controle de Save indisponível", "coordinator_unavailable"),
+    ("Playback unavailable", "audio_state_unavailable"),
+    ("A aplicação está sendo encerrada", "application_closing"),
+    ("A fila ainda está sendo restaurada no MPD", "queue_still_restoring"),
+    ("A fila mudou durante a preparação da troca de saída", "queue_changed"),
+    ("A fila do MPD mudou durante a captura de rollback", "queue_changed"),
+    ("A fila não pôde ser restaurada no MPD", "queue_restore_failed"),
+    ("Biblioteca local em atualização no MPD", "library_updating"),
+    ("Cursor de retomada inválido para a fila atual", "playback_cursor_invalid"),
+    ("Status MPD", "mpd_status_invalid"),
+    ("Snapshot do MPD", "mpd_status_invalid"),
+    ("Handshake inválido", "mpd_handshake_invalid"),
+    ("O caminho do FIFO do analyzer", "analyzer_fifo_path_invalid"),
+    ("O MPD recusou o comando", "mpd_command_refused"),
+    ("Runtime MPD Direct do pacote não corresponde", "runtime_hash_mismatch"),
+    ("O motor MPD EQ não corresponde", "runtime_hash_mismatch"),
+    ("O motor MPD experimental não corresponde", "runtime_hash_mismatch"),
+    ("Motor MPD experimental indisponível", "mpd_runtime_unavailable"),
+    ("Runtime MPD privado não foi selecionado", "mpd_runtime_unavailable"),
+    ("Não foi possível conferir a identidade do MPD", "identity_unverified"),
+    ("O socket do MPD já está em uso", "socket_in_use_uncontrolled"),
+    ("Falha ao executar o processo do MPD", "spawn_failed"),
+    ("Falha ao encerrar a instância anterior do MPD", "previous_stop_failed"),
+    ("Falha ao consultar término do processo MPD", "previous_stop_failed"),
+    ("Falha ao ler config.json", "configuration_unavailable"),
+    ("Falha ao persistir configuração", "configuration_not_saved"),
+    ("Falha ao iniciar nova saída", "output_start_failed"),
+    ("Falha ao restaurar reprodução", "playback_restore_failed"),
+    ("Falha ao preparar troca de saída", "output_prepare_failed"),
+    ("Falha ao confirmar a aquisição Direct", "direct_acquisition_unconfirmed"),
+];
+
+/// The application's own codes, all written in capitals: `AUDIO_TRANSITION_...`.
+fn own_code(error: &str) -> Option<String> {
+    const FAMILIES: &[&str] = &["EQ", "AUDIO", "DSP", "ALSA", "MPD", "SONANTE", "REMOTE", "PLAYBACK",
+        "OUTPUT", "QUEUE", "MANAGED", "LIBRARY", "CONFIG", "DIRECT", "INTERFACE", "LOCAL", "SOURCE",
+        "STARTUP", "SQLITE", "SACD", "CUE", "RADIO", "UPNP", "SHARED", "NULL", "FIRST", "HEADPHONES"];
+    let words = || error.split([':', ';', ' ', '.']);
+    // The DSP writes its own as `EQ_GraphInvalid`.
+    if let Some(known) = words().map(safe_error_code).find(|code| *code != "unclassified") {
+        return Some(known.to_owned());
+    }
+    let codes = words().filter(|word| {
+        (5..=80).contains(&word.len())
+            && word.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+            && word.split_once('_').is_some_and(|(family, _)| FAMILIES.contains(&family))
+    });
+    // The first code is the cause, except for the wrapper that only says "not admitted".
+    let code = codes.clone().find(|code| *code != "DIRECT_PLAY_NOT_ADMITTED").or_else(|| codes.clone().next())?;
+    Some(code.to_ascii_lowercase())
+}
+
+/// The specific cause of a failure. It never returns "unclassified": a message nobody
+/// listed becomes `unlisted_<id>`, where the id is a digest that finds the message in
+/// the source code without writing its text, which could carry a path or a title.
+pub(crate) fn failure_cause(error: &str) -> String {
+    let known = safe_error_code(error);
+    if known != "unclassified" {
+        return known.to_owned();
+    }
+    if let Some(code) = own_code(error) {
+        return code;
+    }
+    if let Some((_, cause)) = MESSAGES.iter().find(|(text, _)| error.contains(text)) {
+        return (*cause).to_owned();
+    }
+    use sha2::Digest;
+    let digest = format!("{:x}", sha2::Sha256::digest(error.as_bytes()));
+    format!("unlisted_{}", &digest[..12])
+}
+
+fn failure_details(progress: &Progress, requested: &str, error: &str, dsp: Option<&super::Snapshot>, last_dsp: Option<Value>) -> Value {
+    let cause = failure_cause(error);
+    let node = progress.node.clone().filter(|_| concerns_a_node(&cause));
+    let kept = dsp.and_then(|dsp| dsp.error);
+    json!({
+        "requested_mode": requested,
+        "stage": progress.failed.or(progress.stage).unwrap_or("before_first_step"),
+        "cause": cause,
+        "error_hint": crate::diagnostics::error_summary(error),
+        "node": node,
+        // The DSP can still hold the error of an earlier failure and refuse this change.
+        "dsp_phase": dsp.map(|dsp| dsp.phase),
+        "dsp_kept_error": kept.map(|error| safe_error_code(&error.to_string())),
+        "dsp_kept_failure": last_dsp.filter(|_| kept.is_some()),
+    })
+}
 
 fn enabled() -> bool {
     enabled_for(std::env::var("SONANTE_EQ_DIAGNOSTICS").ok().as_deref())
@@ -146,12 +327,18 @@ impl Attempt {
         Self::begin_named("audio_mode", "audio_mode.received", true)
     }
 
+    /// Direct or Shared chosen by saving the output.
+    pub(crate) fn begin_output() -> Self {
+        Self::begin_named("output", "output.received", false)
+    }
+
     fn begin_named(
         operation: &'static str,
         start_stage: &'static str,
         force_for_homologation: bool,
     ) -> Self {
         let id = NEXT_TRACE.fetch_add(1, Ordering::Relaxed).max(1);
+        *progress() = Progress::default();
         let forced = force_for_homologation && cfg!(feature = "homologation-package");
         let active = enabled() || forced;
         if active {
@@ -187,14 +374,21 @@ impl Attempt {
         }
     }
 
-    pub(crate) fn finish(&mut self, outcome: &'static str, code: &'static str) {
+    /// Writes why the change failed. Always, with or without a trace.
+    pub(crate) fn failed(&self, requested: &str, error: &str, dsp: Option<&super::Snapshot>) {
+        let last_dsp = LAST_DSP_FAILURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let details = failure_details(&progress(), requested, error, dsp, last_dsp);
+        emit_always(self.id, "audio_mode.failed", Some(self.started.elapsed().as_millis()), details);
+    }
+
+    pub(crate) fn finish(&mut self, outcome: &'static str, code: &str) {
         if !self.active {
             return;
         }
-        let stage = if self.operation == "audio_mode" {
-            "audio_mode.finished"
-        } else {
-            "activation.finished"
+        let stage = match self.operation {
+            "audio_mode" => "audio_mode.finished",
+            "output" => "output.finished",
+            _ => "activation.finished",
         };
         self.event(
             stage,
@@ -230,6 +424,7 @@ pub(crate) fn event(
     elapsed_ms: Option<u128>,
     details: Value,
 ) {
+    progress().note(stage, outcome);
     let trace = ACTIVE_TRACE.load(Ordering::Acquire);
     let forced_audio_mode_event = FORCED_AUDIO_MODE_TRACE.load(Ordering::Acquire) == trace
         && (stage.starts_with("audio_mode.")
@@ -254,6 +449,13 @@ pub(crate) fn safe_error_code(error: &str) -> &'static str {
         "EQ_GraphInvalid" => "graph_invalid",
         "EQ_NodeMissing" => "node_missing",
         "EQ_SinkUnavailable" => "sink_unavailable",
+        "EQ_Busy" => "dsp_busy",
+        "EQ_RollbackFailed" => "dsp_rollback_failed",
+        "EQ_ComparisonStale" => "comparison_stale",
+        "EQ_ComparisonInterrupted" => "comparison_interrupted",
+        "EQ_ComparisonUnavailable" => "comparison_unavailable",
+        "EQ_TrialEnded" => "headphone_trial_ended",
+        "EQ_TrialNotPlaying" => "headphone_trial_not_playing",
         "EQ_RuntimeMissing" | "SONANTE_RUNTIME_MISSING" => "runtime_missing",
         "EQ_RuntimeUntrusted" | "SONANTE_RUNTIME_UNTRUSTED" => "runtime_untrusted",
         "EQ_CAMILLA_RUNTIME_MISSING" => "camilla_runtime_missing",
@@ -338,13 +540,25 @@ pub(crate) fn graph_event(reason: &'static str, details: Value) {
     }
 }
 
-fn emit_for(
+fn emit_for(trace: u64, stage: &'static str, outcome: &'static str, elapsed_ms: Option<u128>, details: Value) {
+    write_row(trace, stage, outcome, elapsed_ms, details, false);
+}
+
+fn emit_always(trace: u64, stage: &'static str, elapsed_ms: Option<u128>, details: Value) {
+    write_row(trace, stage, "error", elapsed_ms, details, true);
+}
+
+fn write_row(
     trace: u64,
     stage: &'static str,
     outcome: &'static str,
     elapsed_ms: Option<u128>,
     details: Value,
+    must_be_kept: bool,
 ) {
+    // Tests that make the DSP fail must never write in the profile of who runs them.
+    #[cfg(test)]
+    if PROFILE_LOG_DIRECTORY.get().is_none() { return; }
     let lock = WRITE_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock
         .lock()
@@ -378,9 +592,34 @@ fn emit_for(
     let Some(writer) = WRITER.get_or_init(start_writer).as_ref() else {
         return;
     };
-    // A full or disconnected writer drops this row; neither condition can
-    // block the caller or change the audio operation.
-    let _ = writer.try_send(bytes);
+    // A full or disconnected writer drops a trace row; neither condition can
+    // block the caller or change the audio operation. A failure row waits for its
+    // place on another thread instead.
+    if let Err(mpsc::TrySendError::Full(bytes)) = writer.try_send(bytes) {
+        if must_be_kept {
+            let writer = writer.clone();
+            let _ = thread::Builder::new().name("sonante-eq-diagnostics-late".into())
+                .spawn(move || { let _ = writer.send(bytes); });
+        }
+    }
+}
+
+/// The limit stays the same. A full log loses its older half, so that it can keep
+/// recording; `append_private` has just checked that the file is ours and private.
+fn append_within_limit(path: &std::path::Path, bytes: &[u8], limit: u64) -> Result<(), &'static str> {
+    match append_limited(path, bytes, limit) {
+        Err("size_limit") => {}
+        result => return result,
+    }
+    let log = fs::read(path).map_err(|_| "compact_read_failed")?;
+    let half = log.len().saturating_sub(usize::try_from(limit / 2).unwrap_or(usize::MAX));
+    let keep = log[half..].iter().position(|byte| *byte == b'\n').map_or(&[][..], |end| &log[half + end + 1..]);
+    let parent = path.parent().ok_or("profile_path_invalid")?;
+    let mut fresh = tempfile::Builder::new().prefix(".eq-diagnostics-").tempfile_in(parent)
+        .map_err(|_| "compact_create_failed")?;
+    fresh.write_all(keep).and_then(|_| fresh.as_file().sync_data()).map_err(|_| "compact_write_failed")?;
+    fresh.persist(path).map_err(|_| "compact_replace_failed")?;
+    append_limited(path, bytes, limit)
 }
 
 fn start_writer() -> Option<SyncSender<Vec<u8>>> {
@@ -391,7 +630,7 @@ fn start_writer() -> Option<SyncSender<Vec<u8>>> {
             while let Ok(bytes) = receiver.recv() {
                 let result = diagnostic_directory()
                     .map(|directory| directory.join(LOG_NAME))
-                    .and_then(|path| append_private(&path, &bytes));
+                    .and_then(|path| append_within_limit(&path, &bytes, MAX_LOG_BYTES));
                 if let Err(reason) = result {
                     eprintln!("[EQ-Diagnostics] log_write={reason}");
                 }
@@ -407,6 +646,10 @@ fn start_writer() -> Option<SyncSender<Vec<u8>>> {
 }
 
 pub(crate) fn append_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), &'static str> {
+    append_limited(path, bytes, MAX_LOG_BYTES)
+}
+
+fn append_limited(path: &std::path::Path, bytes: &[u8], limit: u64) -> Result<(), &'static str> {
     let parent = path.parent().ok_or("profile_path_invalid")?;
     let parent_meta = fs::symlink_metadata(parent).map_err(|_| "profile_unavailable")?;
     if !parent_meta.is_dir()
@@ -429,7 +672,7 @@ pub(crate) fn append_private(path: &std::path::Path, bytes: &[u8]) -> Result<(),
     {
         return Err("unsafe_file");
     }
-    if metadata.len().saturating_add(bytes.len() as u64) > MAX_LOG_BYTES {
+    if metadata.len().saturating_add(bytes.len() as u64) > limit {
         return Err("size_limit");
     }
     if metadata.mode() & 0o777 != 0o600 {
@@ -481,6 +724,119 @@ mod tests {
         assert!(!enabled_for(Some("0")));
         assert!(!enabled_for(Some("true")));
         assert!(enabled_for(Some("1")));
+    }
+
+    #[test]
+    fn a_failed_change_is_recorded_without_the_environment_variable() {
+        assert!(!enabled());
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        fs::create_dir(&profile).unwrap();
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+        set_experimental_profile_root(&profile);
+        let mut attempt = Attempt::begin_output();
+        attempt.failed("direct", "ALSA_DIRECT_DEVICE_BUSY: o dispositivo /dev/private continua ocupado", None);
+        attempt.finish("error", "output_save");
+        let log = profile.join("logs").join(LOG_NAME);
+        let mine = || fs::read_to_string(&log).unwrap_or_default().lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["trace"] == attempt.id).collect::<Vec<_>>();
+        for _ in 0..200 {
+            if !mine().is_empty() { break; }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let rows = mine();
+        assert_eq!(rows.len(), 1, "one row for the failure, no step-by-step trace");
+        assert_eq!((rows[0]["stage"].as_str(), rows[0]["outcome"].as_str()), (Some("audio_mode.failed"), Some("error")));
+        assert_eq!(rows[0]["details"]["cause"], "alsa_direct_device_busy");
+        assert_eq!(rows[0]["details"]["requested_mode"], "direct");
+        assert!(!rows[0].to_string().contains("private"));
+        assert_eq!(fs::symlink_metadata(&log).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_failure_says_the_first_failed_step_the_cause_and_the_missing_node_without_its_name() {
+        let mut progress = Progress::default();
+        progress.note("audio_mode.start_destination", "started");
+        progress.note("audio_mode.eq_dsp_prepare", "started");
+        progress.node = missing_node("default_sink_target_missing", Some("alsa_output.usb-Brand_DAC_SERIAL0042-00.analog-stereo"), 2);
+        progress.note("audio_mode.eq_dsp_prepare", "error");
+        progress.note("audio_mode.rollback.restore_origin", "started");
+        progress.note("audio_mode.rollback.restore_origin", "error");
+        let row = failure_details(&progress, "equalizer", "EQ_NodeMissing", None, None);
+        assert_eq!(row["stage"], "audio_mode.eq_dsp_prepare");
+        assert_eq!(row["cause"], "node_missing");
+        assert_eq!(row["node"], json!({"role": "default_output", "reason": "default_sink_target_missing", "bus": "usb", "outputs_present": 2}));
+        assert!(!row.to_string().contains("SERIAL0042") && !row.to_string().contains("Brand"));
+        // A node seen missing on the way does not explain a failure about something else.
+        assert_eq!(failure_details(&progress, "equalizer", "EQ_PIPE_UNSAFE", None, None)["node"], Value::Null);
+        assert_eq!(missing_node("owned_stream_missing", Some("sonante_eq_0011"), 1).unwrap()["bus"], "sonante");
+        assert_eq!(missing_node("default_sink_target_missing", Some("bluez_output.AA_BB_CC.1"), 0).unwrap()["bus"], "bluetooth");
+        assert!(missing_node("links_present_but_inactive", None, 1).is_none());
+    }
+
+    #[test]
+    fn a_change_refused_because_of_an_earlier_dsp_failure_says_so() {
+        // 24/12: the DAC went away while the EQ played, and every later change was refused at once.
+        let dsp = super::super::Snapshot { error: Some(super::super::Error::NodeMissing), ..Default::default() };
+        let earlier = json!({"cause": "node_missing", "node": missing_node("selected_sink_missing", Some("alsa_output.usb-x"), 1)});
+        let progress = Progress { stage: Some("audio_mode.origin_route_check"), ..Default::default() };
+        let error = "O estado do DSP não corresponde à rota de origem.";
+        let row = failure_details(&progress, "equalizer", error, Some(&dsp), Some(earlier.clone()));
+        assert_eq!(row["stage"], "audio_mode.origin_route_check");
+        assert_eq!(row["cause"], "dsp_state_does_not_match_route");
+        assert_eq!(row["dsp_kept_error"], "node_missing");
+        assert_eq!(row["dsp_kept_failure"]["node"]["role"], "output_in_use");
+        // With a DSP that holds nothing, the old failure is not blamed.
+        let row = failure_details(&progress, "equalizer", error, Some(&Default::default()), Some(earlier));
+        assert_eq!((&row["dsp_kept_error"], &row["dsp_kept_failure"]), (&Value::Null, &Value::Null));
+    }
+
+    #[test]
+    fn every_fixed_error_of_a_mode_change_has_a_specific_cause() {
+        for (name, source) in [
+            ("equalizer_commands", include_str!("../equalizer_commands.rs")),
+            ("audio_transition", include_str!("../audio_transition.rs")),
+            ("audio_transition_journal", include_str!("../audio_transition_journal.rs")),
+            ("supervisor", include_str!("../supervisor.rs")),
+        ] {
+            let source = source.split("#[cfg(test)]\nmod ").next().unwrap();
+            let mut seen = 0;
+            for start in ["Err(\"", "ok_or(\"", "map_err(|_| \"", "map_err(|_|\"", "ok_or_else(|| \""] {
+                for found in source.split(start).skip(1) {
+                    let text = found.split('"').next().unwrap();
+                    seen += 1;
+                    let cause = failure_cause(text);
+                    assert!(!cause.starts_with("unlisted_") && cause != "unclassified", "{name}: {text}");
+                }
+            }
+            assert!(seen > 0, "{name}");
+        }
+        for error in ["EQ_Busy", "EQ_RollbackFailed", "EQ_CleanupFailed", "EQ_NodeMissing", "AUDIO_TRANSITION_MPD_UNAVAILABLE"] {
+            assert!(!failure_cause(error).starts_with("unlisted_"), "{error}");
+        }
+        assert_eq!(failure_cause("Falha ao iniciar nova saída: ALSA_DIRECT_DEVICE_BUSY: ocupado. Estado anterior restaurado."), "alsa_direct_device_busy");
+        assert_eq!(failure_cause("DIRECT_PLAY_NOT_ADMITTED:PLAYBACK_SUPERSEDED"), "playback_superseded");
+        let unknown = failure_cause("Could not open /home/someone/Music/Title.flac");
+        assert!(unknown.starts_with("unlisted_") && unknown.len() == 21 && !unknown.contains("someone"), "{unknown}");
+    }
+
+    #[test]
+    fn a_full_log_loses_its_oldest_rows_and_never_passes_the_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.path().join(LOG_NAME);
+        let limit = 1000;
+        for number in 0..200 {
+            append_within_limit(&path, format!("{{\"row\":{number}}}\n").as_bytes(), limit).unwrap();
+            assert!(fs::metadata(&path).unwrap().len() <= limit);
+        }
+        let rows = fs::read_to_string(&path).unwrap().lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["row"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(rows, (rows[0]..200).collect::<Vec<_>>(), "whole rows, in order, up to the newest");
+        assert!(rows.len() > 30);
+        assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]

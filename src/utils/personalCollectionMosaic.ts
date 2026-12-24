@@ -41,8 +41,8 @@ export function collectionMosaicArtworkKey(
     const artwork = state?.result?.artwork;
     const artworkIdentity = artwork?.source === "plex"
       ? ["plex", artwork.image.server_id, artwork.image.path]
-      : artwork?.source === "subsonic"
-        ? ["subsonic", artwork.connection_id, artwork.cover_id]
+      : artwork?.source === "subsonic" || artwork?.source === "jellyfin"
+        ? [artwork.source, artwork.connection_id, artwork.cover_id]
         : null;
     return [member.id, state?.error ? "check-failed" : state?.result?.status ?? "pending",
       state?.result?.target ?? null, artworkIdentity, state?.result?.artwork_revision ?? null];

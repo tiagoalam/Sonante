@@ -436,6 +436,49 @@ impl EventDatabase {
     }
 }
 /// Writes through the real writer, so that backup tests see what the app stores.
+/// The same as `HistoryStore::remap`, in a copy of the play events that nobody else has open.
+pub(crate) fn remap_events(path: &std::path::Path, change: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    let mut connection = Connection::open(path).map_err(|_| ERROR)?;
+    let tx = connection.transaction().map_err(|_| ERROR)?;
+    let rows = tx.prepare("SELECT track_id,track_json FROM track_snapshots WHERE source='local'").map_err(|_| ERROR)?
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|_| ERROR)?
+        .collect::<rusqlite::Result<Vec<_>>>().map_err(|_| ERROR)?;
+    for (old, json) in rows {
+        let mut track: TrackMetadata = serde_json::from_str(&json).map_err(|_| ERROR)?;
+        let Some(MediaLocator::Local { uri }) = &mut track.media_locator else { continue };
+        let Some(changed) = change(uri) else { continue };
+        let (library, album) = if crate::portable_backup::is_unresolved_local_reference(&changed) { (None, None) } else { local_catalog_scope(&changed) };
+        *uri = changed;
+        let new = identity(&track);
+        let json = serde_json::to_string(&track).map_err(|_| ERROR)?;
+        // The new track may already have plays of its own: the plays are joined, never lost.
+        tx.execute("INSERT INTO track_snapshots(track_id,source,library_id,album_id,title,artist,album,track_json) VALUES(?1,'local',?2,?3,?4,?5,?6,?7) ON CONFLICT(track_id) DO NOTHING",
+            params![new, library, album, track.title, track.artist, track.album, json]).map_err(|_| ERROR)?;
+        if new == old { continue; }
+        tx.execute("UPDATE play_events SET track_id=?1 WHERE track_id=?2", params![new, old]).map_err(|_| ERROR)?;
+        tx.execute("DELETE FROM track_snapshots WHERE track_id=?1", [&old]).map_err(|_| ERROR)?;
+    }
+    tx.commit().map_err(|_| ERROR.into())
+}
+/// Copies the play events with what is still in their log, without changing them.
+pub(crate) fn copy_events(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
+    let source = Connection::open_with_flags(from, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| ERROR)?;
+    let mut copy = Connection::open(to).map_err(|_| ERROR)?;
+    rusqlite::backup::Backup::new(&source, &mut copy).map_err(|_| ERROR)?
+        .run_to_completion(256, std::time::Duration::from_millis(5), None).map_err(|_| ERROR)?;
+    copy.pragma_update(None, "journal_mode", "DELETE").map_err(|_| ERROR.into())
+}
+/// The local references and how many plays there are in a copy of the play events.
+pub(crate) fn event_references(path: &std::path::Path) -> Result<(Vec<String>, u64), String> {
+    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| ERROR)?;
+    let tracks = connection.prepare("SELECT track_json FROM track_snapshots WHERE source='local'").map_err(|_| ERROR)?
+        .query_map([], |row| row.get::<_, String>(0)).map_err(|_| ERROR)?
+        .collect::<rusqlite::Result<Vec<_>>>().map_err(|_| ERROR)?;
+    let plays: i64 = connection.query_row("SELECT count(*) FROM play_events", [], |row| row.get(0)).map_err(|_| ERROR)?;
+    let references = tracks.iter().filter_map(|json| serde_json::from_str::<TrackMetadata>(json).ok())
+        .filter_map(|track| match track.media_locator { Some(MediaLocator::Local { uri }) => Some(uri), _ => None }).collect();
+    Ok((references, plays.max(0) as u64))
+}
 #[cfg(test)]
 pub(crate) fn record_event_for_test(path: &std::path::Path, entry: &HistoryEntry) {
     EventDatabase::open(path).unwrap().record(entry).unwrap();
@@ -793,16 +836,16 @@ impl HistoryStore {
         for entry in &mut file.entries { entry.track=sanitized(&entry.track).ok_or("BACKUP_COMPONENT_INVALID")?; }
         serde_json::to_vec(&file).map_err(|_|"BACKUP_COMPONENT_INVALID".into())
     }
-    pub(crate) fn restore_portable(bytes:&[u8])->Result<Vec<u8>,String>{
-        let canonical=Self::canonical_portable(bytes)?;
-        let mut file:HistoryFile=serde_json::from_slice(&canonical).map_err(|_|"BACKUP_COMPONENT_INVALID")?;
+    /// Rewrites the local references that `change` answers for.
+    pub(crate) fn remap(bytes: &[u8], change: &dyn Fn(&str) -> Option<String>) -> Result<Vec<u8>, String> {
+        let mut file: HistoryFile = serde_json::from_slice(bytes).map_err(|_| "BACKUP_COMPONENT_INVALID")?;
         for entry in &mut file.entries {
-            if let Some(crate::audio::MediaLocator::Local{uri})=&mut entry.track.media_locator {
-                *uri=crate::portable_backup::unresolved_local_reference(uri);
-            }
-            entry.id=identity(&entry.track);
+            let Some(MediaLocator::Local { uri }) = &mut entry.track.media_locator else { continue };
+            let Some(changed) = change(uri) else { continue };
+            *uri = changed;
+            entry.id = identity(&entry.track);
         }
-        serde_json::to_vec(&file).map_err(|_|"BACKUP_COMPONENT_INVALID".into())
+        serde_json::to_vec(&file).map_err(|_| "BACKUP_COMPONENT_INVALID".into())
     }
 }
 pub(crate) fn observed_track(

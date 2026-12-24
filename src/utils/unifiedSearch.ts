@@ -3,15 +3,16 @@ import {navidromeQueueTrack} from "./navidromeTracks.ts";
 import type { LocalAlbum, LocalItem } from "../types/local";
 import type { PlexAlbum, PlexArtistResult, PlexSearchResults, PlexTrack } from "../types/plex";
 import type { TrackMetadata } from "../types/audio";
-import { deriveLocalArtists, type LocalArtistSummary } from "./localArtistNavigation.ts";
+import { deriveLocalArtists, deriveLocalComposers, type LocalArtistSummary } from "./localArtistNavigation.ts";
 import { normalizeLocalNavigationText } from "./localAlbumNavigation.ts";
 import { plexTrackArtist, plexTrackDurationSeconds } from "./plexTrackMetadata.ts";
 
 export type SearchSource = "all" | "local" | "plex" | "navidrome" | "jellyfin";
-export type SearchKind = "all" | "album" | "artist" | "track";
+export type SearchKind = "all" | "album" | "artist" | "composer" | "track";
 export type SearchRow =
   | { source: "local"; kind: "album"; key: string; album: LocalAlbum }
   | { source: "local"; kind: "artist"; key: string; artist: LocalArtistSummary }
+  | { source: "local"; kind: "composer"; key: string; artist: LocalArtistSummary }
   | { source: "local"; kind: "track"; key: string; track: LocalItem }
   | { source: "plex"; kind: "album"; key: string; album: PlexAlbum }
   | { source: "plex"; kind: "artist"; key: string; artist: PlexArtistResult }
@@ -31,7 +32,7 @@ export function searchQuery(value: string): string | null {
 }
 export function rowText(row: SearchRow): { title: string; subtitle: string } {
   if (row.kind === "album") return { title: row.album.title, subtitle: row.album.artist };
-  if (row.kind === "artist") return { title: row.artist.name, subtitle: "" };
+  if (row.kind === "artist" || row.kind === "composer") return { title: row.artist.name, subtitle: "" };
   if("connection" in row)return {title:row.track.title,subtitle:[row.track.artist,row.track.album].filter(Boolean).join(" · ")};
   return row.source === "local"
     ? { title: row.track.title || row.track.name, subtitle: [row.track.artist, row.track.album].filter(Boolean).join(" · ") }
@@ -51,6 +52,7 @@ export function localSearchIndex(albums: readonly LocalAlbum[]) {
   const rows: SearchRow[] = [
     ...albums.map(album => ({ source: "local", kind: "album", key: `local:album:${album.id}`, album }) as const),
     ...deriveLocalArtists(albums).map(artist => ({ source: "local", kind: "artist", key: `local:artist:${artist.id}`, artist }) as const),
+    ...deriveLocalComposers(albums).map(artist => ({ source: "local", kind: "composer", key: `local:composer:${artist.id}`, artist }) as const),
   ];
   const index = rows.map(row => ({ row, text: normalizeLocalNavigationText(Object.values(rowText(row)).join(" ")) }));
   return (query: string): SearchPreview => {
@@ -59,7 +61,7 @@ export function localSearchIndex(albums: readonly LocalAlbum[]) {
     const matches = index.filter(entry => terms.every(term => entry.text.includes(term))).map(entry => entry.row);
     const sorted = sortSearchRows(matches, query), result: SearchRow[] = [];
     let limited = false;
-    for (const kind of ["album", "artist"] as const) {
+    for (const kind of ["album", "artist", "composer"] as const) {
       const group = sorted.filter(row => row.kind === kind);
       result.push(...group.slice(0, SEARCH_PREVIEW_LIMIT)); limited ||= group.length > SEARCH_PREVIEW_LIMIT;
     }
