@@ -70,13 +70,10 @@ To build a dedicated player with an ARM64 board, read [Dedicated device](docs/AP
 
 Tell us how Sonante works with your system, your library and your DAC. [Report a problem](https://github.com/tiagoalam/Sonante/issues/new/choose) or read [how to contribute](CONTRIBUTING.md).
 
-### How AI is used
-
-Most of Sonante's code is written with AI coding assistants, directed by its maintainer, who decides what goes in and tests releases on real computers and audio equipment. [More about it](CONTRIBUTING.md#ai-assisted-work)
-
 ## For developers
 
-React, TypeScript, Tauri and Rust, with a private MPD engine and ALSA.
+React, TypeScript, Tauri and Rust, with a private MPD engine and ALSA. Development is [AI-assisted](CONTRIBUTING.md#ai-assisted-work), with releases tested on real equipment.
+
 [Linux guide and source builds](docs/LINUX_GUIDE.md) · [Remote API](docs/remote-control-api.md) · [UPnP receiver](docs/UPNP_RECEIVER.md) · [Gapless validation](docs/GAPLESS_VALIDATION.md) · [Changelog](CHANGELOG.md)
 
 [GNU GPL v3.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES)
