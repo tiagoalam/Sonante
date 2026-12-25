@@ -171,10 +171,10 @@ function translationCollector(tree, file, keys, mixSaveKeys) {
         && branch.whenTrue === call && ts.isIdentifier(branch.condition) && branch.condition.text === node.text;
       collect(declarations.get(node.text), guardedNullable || guarded);
     }
-    else if (["components/PlayerBar.tsx", "components/NowPlayingPresentation.tsx"].includes(file)
+    else if (["components/PlayerBar.tsx", "components/appliance/AppliancePlayer.tsx", "components/NowPlayingPresentation.tsx"].includes(file)
       && ts.isCallExpression(node) && node.getText(tree) === "muteLabel(status)") {
       const imported = tree.statements.some(statement => ts.isImportDeclaration(statement)
-        && statement.moduleSpecifier.text === "../utils/signalPath"
+        && /^(\.\.\/)+utils\/signalPath$/.test(statement.moduleSpecifier.text)
         && statement.importClause?.namedBindings && ts.isNamedImports(statement.importClause.namedBindings)
         && statement.importClause.namedBindings.elements.some(item => item.name.text === "muteLabel"
           && (item.propertyName?.text ?? item.name.text) === "muteLabel"));

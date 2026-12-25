@@ -373,7 +373,7 @@ export function NavidromeView({ available, albumSort, onAlbumSortChange, active 
             queueAction={albumQueue(album)} onContextMenu={event => { if (queueReady && (album.song_count ?? 0) <= 500) queueActions.open(event, albumRequest(album)); }}
             onOpen={actions.onOpen} onPlay={actions.onPlay} onFavorite={() => void favorite(album)} />;
     };
-    return <>{artistTarget && <>{queueActions.notice}{queueActions.menu}{favoriteError && <SourceState kind={failureState(favoriteError)} compact message={failureText(favoriteError)} />}</>}
+    return <>{artistTarget && <>{queueActions.menu}{favoriteError && <SourceState kind={failureState(favoriteError)} compact message={failureText(favoriteError)} />}</>}
     {artistTarget && <NavidromeArtistView library={{ presentation, onPresentation: changePresentation, renderAlbum: albumCard }} appliance={appliance} playbackStatus={playbackStatus} artist={artistTarget} available={available&&!starting&&!error} active={active&&!starting&&!error} revision={statusRetry} onBack={()=>setArtistTarget(null)} />}
     <section data-appliance-library={isApplianceLibraryRoot ? "true" : undefined} data-appliance-detail={appliance && albumId ? "album" : undefined} hidden={!!artistTarget} className={`${artistTarget ? 'hidden' : 'flex'} min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--theme-surface-base,#121212)]`}>
         {isApplianceLibraryRoot && <ApplianceLibraryToolbar title={t('appliance.library')} count={countLabel}
@@ -400,7 +400,7 @@ export function NavidromeView({ available, albumSort, onAlbumSortChange, active 
                 if (!albumId) catalogPosition.current = element.scrollTop;
                 if (!albumId && !category && !favoritesOnly && !feed.error && element.scrollHeight - element.scrollTop - element.clientHeight < 360) void feedRef.current?.loadMore();
             }} className={isApplianceLibraryRoot ? "appliance-library-content min-h-0 flex-1 overflow-y-auto" : "min-h-0 flex-1 overflow-y-auto px-8 py-6"}>
-                {!artistTarget && <>{queueActions.notice}{queueActions.menu}</>}
+                {!artistTarget && <>{queueActions.menu}</>}
                 {favoriteError && <div role="alert" className="mb-4 text-sm text-[color:var(--theme-fg-error,#f99)]"><p>{t('navidrome.favoritesFailed')} {t(`navidrome.errors.${favoriteError}`)}</p><button type="button" className={control + ' mt-2'} onClick={() => setFavoriteRevision(value => value + 1)}>{t('navidrome.retryFavorites')}</button></div>}
                 {albumId ? <>
                     <button data-appliance-detail-back type="button" className={control + ' mb-5 inline-flex items-center gap-2'} onClick={() => { if (onAlbumBack) { onAlbumBack(); return; } detailRequest.current++; setAlbumId(null); setDetail(null); setDetailError(null); setDetailLoading(false); }}><ArrowLeft size={16} />{backLabel ?? t('navidrome.back')}</button>

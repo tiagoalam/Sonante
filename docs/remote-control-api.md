@@ -3,7 +3,7 @@
 The desktop application remains the player. The web controller sends commands;
 no audio is streamed to the browser. The Sonante Remote Android app opens this web UI,
 and app and page are updated separately: app 0.1.0 and 0.2.0 both work with Sonante
-0.9.0 and 0.9.1. The web UI has artwork and poster layouts, transport, seeking,
+0.9.0, 0.9.1 and 0.9.2. The web UI has artwork and poster layouts, transport, seeking,
 supported volume control, a paginated playback queue, and library browsing by source,
 artist, genre, year, folder, playlist and collection.
 Audio-reactive visualizers are not included.
@@ -64,9 +64,9 @@ Commands are discriminated by `action`:
 | `queue_play` | `index`, `revision`: observed queue revision |
 
 Commands use existing native playback/configuration admission and source guards.
-They cannot resolve arbitrary music URLs, change output devices, confirm Direct
-gain policy, or edit preferences. Direct output can require confirmation on the
-desktop; unavailable equipment volume is disabled in the controller. Queue play
+They cannot resolve arbitrary music URLs or edit preferences. The audio output
+changes only through `output` (below), which runs the computer's own operations
+and needs the person's confirmation on the phone; unavailable equipment volume is disabled in the controller. Queue play
 checks the revision under the native audio lock before selecting the index.
 
 A request ID belongs to a paired client. The last 32 mutation results are retained
@@ -86,7 +86,10 @@ answer 401 at those moments, the web client confirms a 401 with one
 Pair again only after a confirmed `unauthorized`.
 
 After a lost connection the web client asks for the state again at growing
-intervals, up to 30 seconds, and at once when the network or the page returns.
+intervals, and at once when the network or the page returns. After eight seconds
+without a state it gives up the reads that are stuck and asks again. It loads the
+page again only if a plain request to the computer answers and the state still
+does not arrive.
 
 A source that does not answer is named instead of being hidden: `GET /api/v1/library/sources`
 and the favorites lists carry `unavailable`, and `GET /api/v1/library/capabilities` carries
@@ -132,6 +135,26 @@ logind. `{ "action": "power", "operation", "ticket" }` works once: the ticket is
 before the system is called and changes when Sonante opens again, so a command that arrives
 twice, or after the device is back, does nothing. Clients must ask for confirmation with the
 name of the device and never send it again by themselves.
+
+`GET /api/v1/output` answers `revision`, `mode` (`shared`, `equalizer`, `direct` or null),
+`device` and `devices` (opaque `key` and `name`), `playing`, `confirmPending`, `bypassDb`,
+`refusal`, `phase` (`idle`, `switching`, `done`, `failed`) and `reason`. `{ "action":
+"output", "target": "direct" | "shared" | "equalizer" | "confirm_direct", "device",
+"revision" }` asks for a change; `device` is a key from that answer and only goes with
+`direct`. An old `revision` gets `changed`.
+
+`GET /api/v1/lyrics` answers the lyrics of the current Local or Plex track: `kind` is
+`chosen` (picked on the computer), `local`, `online`, `not_found`, `offline`, `service`,
+`read_error`, `changed`, `none` or `unsupported`.
+
+While a music folder cannot be used, `GET /api/v1/state` carries `folder_problems`.
+`{ "action": "music_folder", "key", "operation": "use" | "remove" }` acts on one of them
+after a confirmation; the phone never sends a path.
+
+`GET /api/v1/library/explore?source=local` and `source=plex` answer the recently added
+albums of all folders or libraries. For Plex the computer keeps the last result in memory;
+`pending: true` means it is still reading, and the client asks again. On the favorites list,
+`source=desktop` is local and Plex together, in the computer's order.
 
 A successful mutation is an acknowledgement, not an optimistic
 playback snapshot; observe the next confirmed state.

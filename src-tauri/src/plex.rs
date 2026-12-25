@@ -4319,6 +4319,13 @@ impl PlexClient {
             .and_then(|snapshot| snapshot.identity.map(|identity| identity.machine_identifier))
     }
 
+    /// Tells one server and account from another, for what is kept in memory. Not a secret.
+    pub fn owner_mark(&self) -> Option<String> {
+        let snapshot = self.connection_manager.snapshot().ok()?;
+        let server = snapshot.identity?.machine_identifier;
+        Some(crate::remote::digest(format!("plex-owner-v1:{server}:{}", snapshot.account_token).as_bytes()))
+    }
+
     pub async fn resolve_track_navigation(
         &self,
         locator: &MediaLocator,

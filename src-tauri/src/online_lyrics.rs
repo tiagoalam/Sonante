@@ -27,6 +27,12 @@ pub struct LyricsQuery {
     cache_key: Option<String>,
 }
 
+impl LyricsQuery {
+    pub(crate) fn new(title: String, artist: String, album: String, duration: Option<u32>, cache_key: Option<String>) -> Self {
+        Self { title, artist, album, duration, cache_key }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LookupReply {
@@ -186,7 +192,7 @@ impl LyricsStore {
         atomic_json(&self.result_path(key), &envelope)
     }
 
-    fn load_choice(
+    pub(crate) fn load_choice(
         &self,
         media: &crate::audio::CurrentMedia,
     ) -> Result<Option<LyricsChoice>, String> {

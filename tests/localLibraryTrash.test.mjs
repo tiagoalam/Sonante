@@ -14,7 +14,7 @@ test("Local refresh reuses verify and keeps the existing per-operation progress 
   assert.match(service, /invoke<IndexResult>\("sqlite_library_verify_source", \{ sourceId, operationId \}\)/);
   assert.match(app, /sqlite-library-index-progress/);
   assert.match(app, /sqliteLibrary\.verify\(Number\(match\[1\]\), operationId\)/);
-  assert.match(browser, /sqliteBacked\s*\?\s*await onSqliteVerifySource\?\.\(source \?\? ""\)/);
+  assert.match(browser, /async sourceId => await onSqliteVerifySource\?\.\(sourceId\)/);
   assert.match(browser, /t\("sqliteLibrary\.refreshLibrary"\)/);
   assert.match(app, /onSqliteVerifySource=\{verifySqliteSource\}/);
 });
@@ -41,7 +41,7 @@ test("trash query and purge use backend eligibility, confirmation, source scope 
 test("library refresh is an optional Appliance shortcut and does not replace defaults", () => {
   assert.match(bootstrap, /DEFAULT_APPLIANCE_SHORTCUTS: readonly ApplianceShortcutId\[\] = \["direct", "equalizer", "favorites", "playlists", "radio", "history"\]/);
   assert.match(app, /sourceEnabled\(config, "local"\) \? \["library-refresh"\]/);
-  assert.match(app, /for \(const source of sqliteSources\) await verifySqliteSource/);
+  assert.match(app, /checkLibrarySources\(sqliteSources\.map\(.*\), verifySqliteSource\)/);
   assert.match(home, /id: "library-refresh"/);
   assert.doesNotMatch(home, /trashTitle|trashCount|purgeTrash/);
 });

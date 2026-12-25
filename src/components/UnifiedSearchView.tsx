@@ -270,7 +270,7 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
       </header>
       <div ref={scroll} onScroll={event => { if (!currentDetail) position.current = event.currentTarget.scrollTop; }} className="min-h-0 flex-1 overflow-y-auto px-6 py-6 sm:px-8">
         <PlaybackRequestNotice failure={request.failure} />
-        {queueActions.notice}{queueActions.menu}
+        {queueActions.menu}
         {!query || !localConfigured && !plexConfigured && !navConfigured && !jellyConfigured ? <div className="mx-auto max-w-xl py-16 text-center"><Search size={42} className="mx-auto mb-5 text-[color:var(--theme-fg-accent,#E5A00D)]" /><h2 className="text-lg font-semibold">{t("unifiedSearch.startTitle")}</h2><p className="mt-3 text-sm leading-relaxed text-[color:var(--theme-fg-muted,#888888)]">{t(localConfigured || plexConfigured || navConfigured || jellyConfigured ? "unifiedSearch.startHint" : "unifiedSearch.configureHint")}</p></div> : <>
           <div role="status" className="mb-5 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-[color:var(--theme-fg-muted,#888888)]">
             {showLocal && sourceStatus(t("explore.sources.local"), !localUnavailable && (!localReady || local.phase === "loading" || local.phase === "idle"), localUnavailable || local.phase === "error", local.value?.tracksUnavailable)}

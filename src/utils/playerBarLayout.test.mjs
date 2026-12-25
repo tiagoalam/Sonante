@@ -1,3 +1,4 @@
+import { volumeHook } from "./volumeHookForTests.mjs";
 import * as directVolumeHelpers from "./signalPath.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -50,6 +51,8 @@ async function fixture(language = "en", sharedMuteError = null, toggleError = nu
     "../utils/frontendDiagnostics": { logError(...args) { if (!sharedMuteError && !toggleError) assert.fail("Unexpected diagnostic"); diagnostics.push(args); } },
     "../services/audio": { audioService: Object.fromEntries(["togglePlay", "next", "previous", "seek", "setVolume", "setDirectMute", "setSharedMute", "changePlaybackOption"].map(name => [name, async (...args) => { calls.push([name, ...args]); if (name === "setSharedMute" && sharedMuteError) throw sharedMuteError; if (name === "togglePlay" && toggleError) throw toggleError; }])) },
   };
+  controlled["../utils/useVolumeControl"] = volumeHook({ react: controlled.react, i18n: controlled["react-i18next"],
+    audioService: controlled["../services/audio"].audioService, diagnostics: controlled["../utils/frontendDiagnostics"], helpers: controlled["../utils/signalPath"] });
   const PlaybackOptionsControls = compile("PlaybackOptionsControls", controlled);
   const PlayerBar = compile("PlayerBar", { ...controlled, "./PlaybackOptionsControls": { PlaybackOptionsControls }, "./playerBar.css": {} });
   const props = { status, health: { state: "available" }, route: { mode: "direct", endpoint: "hw:Fixture,0" }, isQueueOpen: false,

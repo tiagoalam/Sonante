@@ -3,7 +3,8 @@ import { SourceAudioBadges } from "./SourceAudioBadges";
 import type { PlayerSourceInfo } from "../types/sourceAudio";
 import { currentMediaKey } from "../utils/playerNavigation";
 import { PlaybackOptionsControls } from "./PlaybackOptionsControls";
-import { requiresDeviceVolumeControl, canToggleMute, muteLabel, directMuteRequest, sharedMuteRequest } from "../utils/signalPath";
+import { muteLabel } from "../utils/signalPath";
+import { useVolumeControl } from "../utils/useVolumeControl";
 import { SignalPath } from "./SignalPath";
 import { logError } from "../utils/frontendDiagnostics";
 import { isPlaybackSuperseded } from "../utils/playbackIntent";
@@ -72,8 +73,6 @@ export const PlayerBar: React.FC<Props> = ({
   const [seekValue, setSeekValue] = useState(0.0);
   const [failedCover, setFailedCover] = useState<string | null>(null);
   const [controlFailure, setControlFailure] = useState<ControlFailure | null>(null);
-  const [volumePreview, setVolumePreview] = useState<number | null>(null);
-  const volumePreviewTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const queueEmptyBaselineRef = useRef<string | null | undefined>(undefined);
   const isSeekingRef = useRef(false);
@@ -147,18 +146,6 @@ export const PlayerBar: React.FC<Props> = ({
       setControlFailure(null);
     }
   }, [controlFailure, status.elapsed, status.state, status.current_media]);
-
-  useEffect(() => {
-    if (volumePreview !== null && status.volume.available && status.volume.value === volumePreview) {
-      setVolumePreview(null);
-      if (volumePreviewTimer.current) clearTimeout(volumePreviewTimer.current);
-      volumePreviewTimer.current = null;
-    }
-  }, [status.volume.available, status.volume.value, volumePreview]);
-
-  useEffect(() => () => {
-    if (volumePreviewTimer.current) clearTimeout(volumePreviewTimer.current);
-  }, []);
 
   const reportControlFailure = (operation: Parameters<typeof logError>[0], error: unknown) => {
     if (isPlaybackSuperseded(error)) return;
@@ -291,35 +278,6 @@ export const PlayerBar: React.FC<Props> = ({
     };
   }, []);
 
-  const handleVolumeChange = async (val: number) => {
-    if (interactionDisabled || !isAvailable) return;
-    setVolumePreview(val);
-    if (volumePreviewTimer.current) clearTimeout(volumePreviewTimer.current);
-    volumePreviewTimer.current = setTimeout(() => {
-      setVolumePreview(null);
-      volumePreviewTimer.current = null;
-    }, 1200);
-    try {
-      await audioService.setVolume(val);
-    } catch (err) {
-      setVolumePreview(null);
-      if (volumePreviewTimer.current) clearTimeout(volumePreviewTimer.current);
-      volumePreviewTimer.current = null;
-      logError("player.volume", err);
-    }
-  };
-
-  const handleToggleMute = async () => {
-    if (interactionDisabled || !isAvailable || !canToggleMute(status)) return;
-    if (status.volume.backend === "direct_equipment") {
-      const request = directMuteRequest(status);
-      if (request) try { await audioService.setDirectMute(request); } catch (error) { logError("player.volume", error); window.alert(t("player.directControlFailed")); }
-      return;
-    }
-    const request=sharedMuteRequest(status);
-    if(request) try {await audioService.setSharedMute(request);} catch(error){logError("player.volume",error);window.alert(t("player.sharedMuteFailed"));}
-  };
-
   const formatTime = (secs: number) => {
     if (!secs || isNaN(secs) || secs < 0) return "0:00";
     const m = Math.floor(secs / 60);
@@ -337,11 +295,8 @@ export const PlayerBar: React.FC<Props> = ({
   const displayArtist = isNoTrack
     ? "Sonante"
     : status.artist || (status.album ? status.album : "Sonante");
-  const deviceVolume = requiresDeviceVolumeControl(route, status);
-  const isVolumeAvailable =
-    isAvailable && status.volume.available && canToggleMute(status);
-  const isMuted = status.volume.muted || status.volume.value === 0;
-  const displayedVolume = volumePreview ?? status.volume.value;
+  const { deviceVolume, isVolumeAvailable, isMuted, displayedVolume, setVolume, toggleMute } =
+    useVolumeControl(status, route, isAvailable, interactionDisabled);
   const volumeBackendLabel = t(`player.volumeBackend.${status.volume.backend}`);
   const volumeStatusLabel =
     isAvailable && status.volume.available && status.volume.backend !== "unavailable"
@@ -558,7 +513,7 @@ export const PlayerBar: React.FC<Props> = ({
         </div>
         <div data-player-volume-controls className={`player-compact-volume-controls min-w-0 items-center justify-center ${!deviceVolume && isVolumeAvailable ? "has-slider" : "external"}`}>
             <button
-              onClick={handleToggleMute}
+              onClick={toggleMute}
               disabled={interactionDisabled || !isVolumeAvailable}
               className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[color:var(--theme-border-soft,#2D2D2D)] text-[color:var(--theme-fg-muted,#888888)] transition-colors hover:bg-[var(--theme-surface-raised,#202020)] hover:text-[color:var(--theme-fg-primary,#ffffff)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[color:var(--theme-border-accent,#E5A00D)] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
               aria-label={t(muteLabel(status))}
@@ -577,7 +532,7 @@ export const PlayerBar: React.FC<Props> = ({
                 max={100}
                 value={displayedVolume}
                 disabled={interactionDisabled}
-                onChange={(e) => handleVolumeChange(parseInt(e.target.value, 10))}
+                onChange={(e) => setVolume(parseInt(e.target.value, 10))}
                 aria-label={t("player.volume")}
                 title={compactVolumeTitle}
                 className="player-compact-volume-slider h-1 min-w-0 bg-[var(--theme-surface-hover,#262626)] rounded-lg appearance-none cursor-pointer accent-[var(--theme-control-accent,#E5A00D)] disabled:opacity-35 disabled:cursor-not-allowed"

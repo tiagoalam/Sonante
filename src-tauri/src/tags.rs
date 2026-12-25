@@ -120,10 +120,27 @@ impl LocalTrackTagsError {
         )
     }
 
+    /// A CUE or SACD entry is part of one file holding several tracks.
+    pub(crate) fn virtual_track(sacd: bool) -> Self {
+        if sacd {
+            Self::unsupported(LocalTrackTagsErrorCode::UnsupportedFormat, "sacd", "Faixas de SACD não podem ser editadas.")
+        } else {
+            Self::unsupported(LocalTrackTagsErrorCode::CueVirtual, "cue_virtual", "Faixas virtuais CUE não possuem um arquivo individual editável.")
+        }
+    }
+
+    pub(crate) fn cue_sheet_folder() -> Self {
+        Self::unsupported(LocalTrackTagsErrorCode::UnsupportedFormat, "cue_sheet", "A folha CUE nesta pasta impede a edição segura.")
+    }
+
+    pub(crate) fn catalog_busy_or_changed() -> Self {
+        Self::new(LocalTrackTagsErrorCode::RevisionConflict, "A biblioteca mudou desde a inspeção do editor.")
+    }
+
     pub(crate) fn experimental_features_disabled() -> Self {
         Self::new(
             LocalTrackTagsErrorCode::ExperimentalFeaturesDisabled,
-            "Ative Acesso Antecipado nas configurações para usar o editor SQLite de tags.",
+            "Conclua a configuração inicial para editar tags.",
         )
     }
 
@@ -326,7 +343,7 @@ impl LocalAlbumTagBatchPreflightError {
     pub(crate) fn experimental_features_disabled() -> Self {
         Self::new(
             LocalAlbumTagBatchPreflightErrorCode::ExperimentalFeaturesDisabled,
-            "Ative Acesso Antecipado nas configurações para usar o editor SQLite de tags.",
+            "Conclua a configuração inicial para editar tags.",
         )
     }
 
@@ -960,18 +977,6 @@ pub(crate) fn update_sqlite_track_tags(
     patch: &LocalTrackTagUpdate,
 ) -> Result<LocalTrackTagWriteResult, LocalTrackTagsError> {
     validate_patch_values(patch)?;
-    if !matches!(patch.title, TagFieldUpdate::Unchanged)
-        || !matches!(patch.artist, TagFieldUpdate::Unchanged)
-        || !matches!(patch.track_number, TagFieldUpdate::Unchanged)
-        || !matches!(patch.track_total, TagFieldUpdate::Unchanged)
-        || !matches!(patch.disc_number, TagFieldUpdate::Unchanged)
-        || !matches!(patch.disc_total, TagFieldUpdate::Unchanged)
-    {
-        return Err(LocalTrackTagsError::new(
-            LocalTrackTagsErrorCode::InvalidTagUpdate,
-            "A edição SQLite permite somente Album, Album Artist, Date e Genre.",
-        ));
-    }
     let _write_guard = TAG_WRITE_LOCK.lock().map_err(|_| {
         transaction_error("Outra transação de tags deixou o estado de escrita indisponível.")
     })?;
@@ -3116,6 +3121,64 @@ mod tests {
             }
         }
         bytes[offset..].to_vec()
+    }
+
+    /// Every byte after the metadata blocks: the encoded audio, frame by frame.
+    fn flac_stream_info(path: &Path) -> Vec<u8> {
+        fs::read(path).unwrap()[8..42].to_vec()
+    }
+
+    #[test]
+    fn sqlite_track_edit_writes_title_artist_and_numbers_keeping_audio_and_references() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("track-edit");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("01.flac");
+        fs::write(&file, include_bytes!("../tests/fixtures/sine-8k-mono.flac")).unwrap();
+        let preserved = add_preserved_metadata(&file);
+        let audio = flac_audio_payload(&file);
+        let stream_info = flac_stream_info(&file);
+        let state = crate::sqlite_library::SqliteLibraryState::open(&temp.path().join("catalog/catalog.sqlite3")).unwrap();
+        state.add_and_index(&root).unwrap();
+        let album = state.local_browser_albums().unwrap().remove(0);
+        let uri = state.sqlite_tag_album_inspection(&album.id).unwrap().tracks[0].uri.clone();
+        let before = state.sqlite_track_tags(&uri).unwrap();
+        assert!(before.editable && before.writable);
+
+        let patch = LocalTrackTagUpdate {
+            title: TagFieldUpdate::Set("Depois".into()),
+            artist: TagFieldUpdate::Set("Outra artista".into()),
+            track_number: TagFieldUpdate::Set(3),
+            track_total: TagFieldUpdate::Set(9),
+            disc_number: TagFieldUpdate::Set(2),
+            disc_total: TagFieldUpdate::Set(2),
+            ..Default::default()
+        };
+        assert_eq!(state.update_sqlite_track(&uri, "stale", &patch).unwrap_err().code, LocalTrackTagsErrorCode::RevisionConflict);
+        let (written, path, reconciled) = state.update_sqlite_track(&uri, &before.revision, &patch).unwrap();
+        assert!(written.committed && reconciled);
+        assert_eq!(Path::new(&path), fs::canonicalize(&file).unwrap());
+
+        let after = state.sqlite_track_tags(&uri).unwrap();
+        assert_eq!((after.title.as_deref(), after.artist.as_deref()), (Some("Depois"), Some("Outra artista")));
+        assert_eq!((after.track_number, after.track_total, after.disc_number, after.disc_total), (Some(3), Some(9), Some(2), Some(2)));
+        assert_eq!(after.album, before.album);
+        assert_eq!(flac_audio_payload(&file), audio, "the encoded audio is byte for byte the same");
+        assert_eq!(flac_stream_info(&file), stream_info, "including the checksum of the decoded samples");
+        let mut edited = File::open(&file).unwrap();
+        let tagged = read_tagged_file(&mut edited, true).unwrap();
+        let tag = tagged.primary_tag().unwrap();
+        let written_keys = [ItemKey::TrackTitle, ItemKey::TrackArtist, ItemKey::TrackNumber, ItemKey::TrackTotal, ItemKey::DiscNumber, ItemKey::DiscTotal];
+        for item in preserved.0.iter().filter(|item| !written_keys.contains(&item.key())) {
+            assert!(tag.items().any(|kept| kept == item), "{:?} was not preserved", item.key());
+        }
+        assert_eq!(tag.pictures(), preserved.1.as_slice());
+        // The same locator still opens the file, so the queue, favorites and playlists keep it.
+        assert_eq!(state.sqlite_file_info(&uri).unwrap().codec, "FLAC");
+        assert_eq!(state.search_local_tracks("Depois").unwrap().tracks.len(), 1);
+        assert_eq!(state.sqlite_track_tags("sqlite-cue://1/x/1").unwrap_err().code, LocalTrackTagsErrorCode::CueVirtual);
+        fs::write(root.join("disc.cue"), "FILE \"01.flac\" WAVE\n").unwrap();
+        assert_eq!(state.sqlite_track_tags(&uri).unwrap_err().format.as_deref(), Some("cue_sheet"));
     }
 
     fn add_preserved_metadata(path: &Path) -> (Vec<TagItem>, Vec<Picture>) {

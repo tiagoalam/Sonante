@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.2 — stable release
+
+Sonante 0.9.2 brings a new Home to the Appliance and to the phone, with recently added albums in one tab per source and the last result on screen at once; lets the phone change the audio output and show the lyrics; reconnects the phone by itself (except after the Wi-Fi drops with the Signal Path open: then close the app and open it again); explains a music folder that was recreated; adds track tag editing and file information to the local collection; and adds volume, mute and sleep timer to the Appliance player. See the [release notes](docs/releases/0.9.2/README.md).
+
 ## 0.9.1 — stable release
 
 Sonante 0.9.1 brings Jellyfin, collections and queue clearing to the Remote, keeps the phone in control after a failure, adds a personal backup in Preferences, Jellyfin albums in personal collections, and bit depth and composers for local music. It can open with the system and then waits for music folders on the network, and it returns to Shared EQ after the DAC goes away. The library catalog is upgraded to version 16 after a full backup: Sonante 0.9.0 cannot open it without that copy. See the [release notes](docs/releases/0.9.1/README.md).

@@ -284,11 +284,13 @@ impl Adapter {
 
     pub(super) fn explore_added(&self, source: &str, current: &Guard) -> Result<Value, String> {
         let media = self.0.state::<MediaState>();
-        let mut added = if source.starts_with("sqlite-") && music_sources::local() {
+        let mut pending = false;
+        if !music_sources::plex() { media.plex_recent.forget(); }
+        let mut added = if (source == "local" || source.starts_with("sqlite-")) && music_sources::local() {
             let albums = local_album_snapshot(&self.0, &media)?;
             let mut recent = albums
                 .iter()
-                .filter(|album| album.source_id.as_deref() == Some(source))
+                .filter(|album| source == "local" || album.source_id.as_deref() == Some(source))
                 .filter_map(|album| {
                     Some((
                         crate::smart_playlists::local_added(album.added_at.as_deref())?,
@@ -302,6 +304,16 @@ impl Adapter {
                 .take(18)
                 .map(|(_, album)| project_album(&media, album))
                 .collect::<Result<Vec<_>, _>>()?
+        } else if source == "plex" && music_sources::plex() {
+            let client = self.0.state::<PlexState>().0.lock().map_err(|_| "REMOTE_BUSY")?.clone();
+            let (Some(server), Some(owner)) = (client.selected_server_id(), client.owner_mark()) else {
+                media.plex_recent.forget();
+                return Err("REMOTE_UNAVAILABLE".into());
+            };
+            let answer = media.plex_recent.read(&owner, std::sync::Arc::new(PlexLibraries { client, server }), 18,
+                plex_recent::Times::default())?;
+            pending = answer.pending;
+            answer.albums.iter().map(|album| remember_plex_album(&media, album)).collect::<Result<Vec<_>, _>>()?
         } else if source.starts_with("plex-") {
             let (client, section) = plex_source(&self.0, &media, source)?;
             let recent = tauri::async_runtime::block_on(client.get_discover_recent(
@@ -325,8 +337,33 @@ impl Adapter {
             return Err("REMOTE_CHANGED".into());
         }
         mark_remote_favorites(&self.0, &media, &mut added);
-        Ok(json!({"suggested":[],"added":added}))
+        Ok(json!({"suggested":[],"added":added,"pending":pending}))
     }
+}
+
+struct PlexLibraries { client: plex::PlexClient, server: String }
+
+impl plex_recent::Libraries<plex::PlexAlbum> for PlexLibraries {
+    fn libraries(&self) -> plex_recent::Reading<Vec<String>> {
+        let client = self.client.clone();
+        Box::pin(async move {
+            client.get_music_libraries().await.map(|list| list.into_iter().map(|library| library.key).collect()).map_err(|_| ())
+        })
+    }
+    fn recent(&self, library: String) -> plex_recent::Reading<Vec<(u64, plex::PlexAlbum)>> {
+        let (client, server) = (self.client.clone(), self.server.clone());
+        Box::pin(async move {
+            let recent = client.get_discover_recent(&server, &library, "en", 20).await.map_err(|_| ())?;
+            Ok(recent.items.into_iter().filter(|item| item.kind == "album")
+                .filter_map(|item| Some((item.added_at?, item.album?))).collect())
+        })
+    }
+}
+
+pub(super) fn newest<T>(mut dated: Vec<(u64, T)>, limit: usize) -> Vec<T> {
+    // Stable: equal dates keep the order the server gave.
+    dated.sort_by(|a, b| b.0.cmp(&a.0));
+    dated.into_iter().take(limit).map(|(_, value)| value).collect()
 }
 
 pub(super) fn signal_path(snapshot: &MpdStatusSnapshot) -> Option<Value> {
@@ -393,6 +430,12 @@ pub(super) fn signal_path(snapshot: &MpdStatusSnapshot) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn albums_of_several_libraries_are_ordered_by_date_together() {
+        let merged = newest(vec![(30, "a30"), (10, "a10"), (40, "b40"), (20, "b20"), (30, "b30")], 4);
+        assert_eq!(merged, ["b40", "a30", "b30", "b20"]);
+    }
 
     #[test]
     fn every_listed_local_artist_can_still_be_opened_after_paging_a_large_library() {

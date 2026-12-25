@@ -395,7 +395,23 @@ fn dispatch(
             if let Some(power) = backend.power() { snapshot["power"] = power; }
             if let Some(audio) = backend.audio() { snapshot["audio"] = audio; }
             if backend.folders_missing() { snapshot["folders_missing"] = true.into(); }
+            if let Some(folders) = backend.music_folders() { snapshot["folder_problems"] = folders; }
             response(200, snapshot)
+        }
+        ("GET", "/api/v1/output") => match backend.output() {
+            Ok(value) if current() => response(200, value),
+            Ok(_) => error(401, "unauthorized"),
+            Err(e) => error(409, &crate::remote::public_error(&e)),
+        },
+        ("GET", "/api/v1/lyrics") => {
+            if !crate::remote_lyrics::admit_request() {
+                return error(429, "busy");
+            }
+            match backend.lyrics() {
+                Ok(value) if current() => response(200, value),
+                Ok(_) => error(401, "unauthorized"),
+                Err(e) => error(409, &crate::remote::public_error(&e)),
+            }
         }
         ("GET", path) if path.starts_with("/api/v1/queue?") => {
             let offset = path
@@ -627,7 +643,8 @@ fn dispatch(
             let snapshot = shared.snapshot();
             if !matches!(&control.command, crate::remote::Command::ScreenLayout { .. }
                     | crate::remote::Command::SleepTimer { .. } | crate::remote::Command::Power { .. }
-                    | crate::remote::Command::AudioRetry {})
+                    | crate::remote::Command::AudioRetry {} | crate::remote::Command::MusicFolder { .. }
+                    | crate::remote::Command::Output { .. })
                 && !snapshot.available
             {
                 return error(409, "unavailable");
@@ -1599,6 +1616,23 @@ mod tests {
             200
         );
     }
+    #[test]
+    fn the_output_state_requires_a_paired_token() {
+        let (shared, backend, token) = scene();
+        assert_eq!(run(request("GET", "/api/v1/output", "", None), shared.clone(), backend.clone()).status, 401);
+        assert_eq!(run(request("GET", "/api/v1/output", &token, None), shared, backend).status, 409);
+    }
+
+    #[test]
+    fn lyrics_require_a_paired_token_and_take_nothing_from_the_phone() {
+        let (shared, backend, token) = scene();
+        assert_eq!(run(request("GET", "/api/v1/lyrics", "", None), shared.clone(), backend.clone()).status, 401);
+        // The route has no query: a path or a search text is not even a request it knows.
+        assert_eq!(run(request("GET", "/api/v1/lyrics?q=song", &token, None), shared.clone(), backend.clone()).status, 404);
+        let reply = run(request("GET", "/api/v1/lyrics", &token, None), shared, backend);
+        assert_eq!(reply.status, 409);
+    }
+
     #[test]
     fn queue_artwork_requires_a_paired_token_and_unknown_opaque_keys_stay_private() {
         let (shared, backend, token) = scene();

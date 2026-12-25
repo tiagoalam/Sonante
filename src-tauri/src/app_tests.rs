@@ -278,6 +278,122 @@ mod tests {
     }
 
     #[test]
+    fn catalog_tag_refresh_uses_the_engine_uri_and_ignores_folders_outside_its_library() {
+        let root = std::env::temp_dir().join(format!("sonante-tag-refresh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let music = root.join("discos/Música");
+        let library = root.join("library");
+        fs::create_dir_all(music.join("Álbum")).unwrap();
+        fs::create_dir_all(&library).unwrap();
+        symlink(&music, library.join("Música")).unwrap();
+        let inside = music.join("Álbum/faixa.flac");
+        let broken = music.join("Álbum/falha.flac");
+        let outside = root.join("outra/faixa.flac");
+        let paths = std::collections::HashMap::from([
+            ("sqlite-track://1/a".to_owned(), inside.to_str().unwrap().to_owned()),
+            ("sqlite-track://1/b".to_owned(), outside.to_str().unwrap().to_owned()),
+            ("sqlite-track://1/c".to_owned(), broken.to_str().unwrap().to_owned()),
+        ]);
+        let committed = |uri| album_batch_track(uri, tags::LocalAlbumTagBatchTrackOutcomeState::Committed, None);
+        let mut asked = Vec::new();
+        let result = complete_catalog_tag_batch(
+            album_batch_write_result(
+                vec![committed("sqlite-track://1/a"), committed("sqlite-track://1/b"), committed("sqlite-track://1/c")],
+                false,
+            ),
+            &paths,
+            &library,
+            |uri| {
+                asked.push(uri.to_owned());
+                if uri.ends_with("falha.flac") { Err(TargetedLibraryUpdateErrorCode::MpdUnavailable) } else { Ok(7) }
+            },
+        );
+        let mut single = Vec::new();
+        for file in [&inside, &outside] {
+            complete_catalog_track_update(tag_write_result(true), file.to_str().unwrap(), true, &library, |uri| {
+                single.push(uri.to_owned());
+                Ok(7)
+            }).unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(single, ["Música/Álbum/faixa.flac"]);
+        assert_eq!(asked, ["Música/Álbum/faixa.flac", "Música/Álbum/falha.flac"]);
+        assert_eq!(
+            result.tracks.iter().map(|track| track.mpd_refresh.state).collect::<Vec<_>>(),
+            [LocalAlbumTagMpdRefreshState::Accepted, LocalAlbumTagMpdRefreshState::NotNeeded, LocalAlbumTagMpdRefreshState::Failed],
+        );
+    }
+
+    /// The managed generation of a current profile: real directories, one link per file.
+    fn managed_library(folders: &[&str]) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let roots = folders.iter().map(|name| {
+            fs::create_dir_all(root.join(name).join("Álbum")).unwrap();
+            fs::write(root.join(name).join("Álbum/faixa.flac"), name).unwrap();
+            root.join(name)
+        }).collect::<Vec<_>>();
+        let library = root.join("library");
+        let local_media::mirror::ManagedGenerationPreparation::Prepared(prepared) = local_media::mirror::prepare_managed_generation(
+            &library, &root.join("library.next"), &roots, "test-tags").unwrap() else { panic!("prepared") };
+        local_media::mirror::publish_prepared_managed_generation(&library, &prepared).unwrap().cleanup_previous().unwrap();
+        (dir, root, library)
+    }
+
+    /// The states of the album refresh and of each single track refresh, with what the engine was asked.
+    fn refreshed(library: &Path, files: &[PathBuf]) -> (Vec<String>, Vec<LocalAlbumTagMpdRefreshState>, Vec<String>, Vec<(bool, bool)>) {
+        let paths = files.iter().enumerate()
+            .map(|(i, path)| (format!("sqlite-track://1/{i}"), path.to_str().unwrap().to_owned()))
+            .collect::<std::collections::HashMap<_, _>>();
+        let tracks = (0..files.len()).map(|i| album_batch_track(&format!("sqlite-track://1/{i}"),
+            tags::LocalAlbumTagBatchTrackOutcomeState::Committed, None)).collect();
+        let mut album = Vec::new();
+        let result = complete_catalog_tag_batch(album_batch_write_result(tracks, false), &paths, library, |uri| {
+            album.push(uri.to_owned());
+            Ok(7)
+        });
+        let mut single = Vec::new();
+        let outcomes = files.iter().map(|file| {
+            let update = complete_catalog_track_update(tag_write_result(true), file.to_str().unwrap(), true, library, |uri| {
+                single.push(uri.to_owned());
+                Ok(7)
+            }).unwrap();
+            (update.mpd_refresh.requested, update.mpd_refresh.success)
+        }).collect();
+        (album, result.tracks.iter().map(|track| track.mpd_refresh.state).collect(), single, outcomes)
+    }
+
+    #[test]
+    fn catalog_tag_refresh_reaches_the_engine_in_a_managed_library_with_two_folders() {
+        use LocalAlbumTagMpdRefreshState::{Accepted, NotNeeded};
+        let (_dir, root, library) = managed_library(&["Música", "Outras"]);
+        let manifest = local_media::mirror::read_manifest(&library).unwrap();
+        let id = |name: &str| manifest.sources.iter().find(|(_, path)| **path == root.join(name)).unwrap().0.clone();
+        let expected = [format!("{}/Álbum/faixa.flac", id("Música")), format!("{}/Álbum/faixa.flac", id("Outras"))];
+        let files = [root.join("Música/Álbum/faixa.flac"), root.join("Outras/Álbum/faixa.flac"),
+            root.join("fora/faixa.flac"), root.join("Música/Álbum/nova.flac")];
+        // The music folders may be on a network drive that is gone: only the generation is read.
+        fs::rename(root.join("Outras"), root.join("desligada")).unwrap();
+        let (album, states, single, outcomes) = refreshed(&library, &files);
+        assert_eq!(album, expected);
+        assert_eq!(states, [Accepted, Accepted, NotNeeded, NotNeeded]);
+        assert_eq!(single, expected);
+        assert_eq!(outcomes, [(true, true), (true, true), (false, true), (false, true)]);
+    }
+
+    #[test]
+    fn catalog_tag_refresh_with_an_unreadable_manifest_is_a_failure() {
+        let (_dir, root, library) = managed_library(&["Música"]);
+        fs::write(library.join(local_media::mirror::MANIFEST_NAME), "{").unwrap();
+        let (album, states, single, outcomes) = refreshed(&library, &[root.join("Música/Álbum/faixa.flac")]);
+        assert!(album.is_empty() && single.is_empty());
+        assert_eq!(states, [LocalAlbumTagMpdRefreshState::Failed]);
+        assert_eq!(outcomes, [(true, false)]);
+    }
+
+    #[test]
     fn album_batch_refresh_is_not_needed_without_a_commit() {
         let calls = Cell::new(0);
         let result = complete_local_album_tag_batch(

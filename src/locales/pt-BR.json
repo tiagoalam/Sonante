@@ -19,7 +19,10 @@
       "previousFavorites": "Álbuns favoritos anteriores",
       "nextFavorites": "Próximos álbuns favoritos",
       "previousRecent": "Adicionados recentemente anteriores",
-      "nextRecent": "Próximos adicionados recentemente"
+      "nextRecent": "Próximos adicionados recentemente",
+      "retry": "Tentar de novo",
+      "stale": "Não foi possível atualizar.",
+      "heard": { "loading": "Carregando o que você ouviu…", "error": "Não foi possível carregar os ouvidos recentemente.", "ready": "O que você ouvir aparecerá aqui." }
     },
     "title": "Sonante Appliance",
     "brand": "SONANTE",
@@ -1147,6 +1150,7 @@
     "moreComposers_one": "e mais {{count}}",
     "moreComposers_other": "e mais {{count}}",
     "checkLibrary": {
+      "failedNamed": "Não foi possível atualizar: {{names}}. Confira se a pasta está disponível e tente de novo.",
       "button": "Verificar alterações",
       "checking": "Verificando alterações…",
       "help": "Verificar alterações somente nesta biblioteca",
@@ -1242,7 +1246,34 @@
     "back": "Voltar",
     "album": "Álbum Local"
   },
+  "folderProblems": {
+    "title": "Pastas de música que não podem ser usadas",
+    "cause": {
+      "not_mounted": "Esta pasta de rede não está montada. Conecte-a ou remova-a do Sonante.",
+      "missing": "Esta pasta não está no lugar.",
+      "unreadable": "O Sonante não consegue ler esta pasta.",
+      "changed": "O que está neste caminho não é a pasta que o Sonante registrou: ela foi apagada e criada de novo, ou há outro disco no lugar."
+    },
+    "refusal": {
+      "empty": "Ela está vazia, por isso não pode ser usada.",
+      "no_known_files": "Nenhuma das músicas que o Sonante conhece desta pasta está nela, por isso não pode ser usada."
+    },
+    "use": "Usar a pasta atual",
+    "remove": "Remover a pasta",
+    "cancel": "Cancelar",
+    "working": "Aplicando…",
+    "confirm": {
+      "use": "Usar o que está nesta pasta agora? A biblioteca, a fila e os favoritos continuam como estão. A reprodução para enquanto o motor de áudio reinicia.",
+      "remove": "Remover esta pasta do Sonante? As faixas dela saem da biblioteca e da fila, depois de guardada uma cópia da fila. Nenhum arquivo de música é apagado. A reprodução para enquanto o motor de áudio reinicia."
+    },
+    "failed": {
+      "busy": "Há outra operação em andamento. Tente de novo em instantes.",
+      "other": "Não foi possível fazer isso. Confira a pasta e tente de novo."
+    }
+  },
   "tagEditor": {
+    "sacdUnsupported": "Esta faixa de SACD não pode ser editada: a imagem do disco guarda todas as faixas em um único arquivo.",
+    "cueSheetUnsupported": "Esta pasta tem uma folha CUE, por isso os arquivos dela não são editados: mudá-los poderia quebrar a folha.",
     "edit": "Editar tags",
     "editTrack": "Editar tags de {{title}}",
     "title": "Editar tags da faixa",
@@ -1500,6 +1531,7 @@
     "plexConnectionError": "Não foi possível conectar aos servidores do Plex.",
     "configPersistenceError": "Falha ao persistir a configuração.",
     "configPersistenceUncertain": "Não foi possível confirmar se a configuração foi gravada. Confira as preferências atuais antes de tentar novamente.",
+    "outputChangedRemotely": "A saída de áudio foi trocada pelo celular. Confira e salve de novo.",
     "outputStartError": "Não foi possível iniciar a nova saída de áudio.",
     "outputPositionNotRestored": "Saída aplicada e reprodução pausada. Não foi possível restaurar a posição anterior; escolha de onde retomar.",
     "outputConfigChangeError": "Falha ao alterar a saída/configuração.",
@@ -2639,6 +2671,7 @@
     "contextHint": "As teclas de reprodução funcionam fora de campos de texto e painéis de navegação. Busca, EQ, fila e diálogos têm suas próprias teclas. Tab percorre os controles; no filtro da fila, Esc limpa o filtro antes de fechar a fila."
   },
   "queueActions": {
+    "dismiss": "Fechar",
     "receiver": "Encerre a sessão UPnP antes de adicionar faixas à fila.",
     "title": "Adicionar à fila",
     "forTrack": "Opções de fila para {{title}}",
@@ -3571,8 +3604,7 @@
     "recover": "Recuperar fila"
   },
   "sqliteLibrary": {
-    "tagEditingUnavailable": "A edição individual não está disponível no catálogo SQLite. Ative Acesso Antecipado para editar álbuns; somente FLAC pode ser gravado nesta versão.",
-    "tagEditorRequiresEarlyAccess": "Ative Acesso Antecipado em Configurações para editar tags de álbuns.",
+    "tagEditorRequiresEarlyAccess": "Conclua a configuração inicial para editar tags de álbuns.",
     "artistAlbums": "{{count}} álbuns de {{artist}}",
     "snapshotTracks": "{{count}} faixas · catálogo salvo",
     "eyebrow": "SONANTE · BIBLIOTECA LOCAL",

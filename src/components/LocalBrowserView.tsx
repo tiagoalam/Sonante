@@ -8,6 +8,7 @@ import { readAlbumPresentation, saveAlbumPresentation, type AlbumLayout, type Al
 import { useTrackSelection } from "./TrackSelection";
 import { loadLocalAlbumQueue } from "../utils/queueAlbumLoader";
 import { useQueueInsertion } from "./QueueInsertionMenu";
+import { checkLibrarySources, librarySourcesToCheck } from "../utils/libraryCheck";
 import { localQueueTrack } from "../utils/queueActions";
 import { loadQueuedAlbum } from "../utils/queueAlbumLoader";
 import { usePlaybackAttempt } from "../utils/usePlaybackAttempt";
@@ -414,7 +415,7 @@ const LocalAlbumCard: React.FC<{
           <AlbumArtworkPlaceholder />
         );
   if (layout !== 'grid') return <div ref={cardRef} onContextMenu={event => { if (cardQueueAllowed) cardActions.open(event, albumRequest); }} className="relative h-full min-w-0">
-    {cardQueueAllowed && cardActions.menu}{cardQueueAllowed && cardActions.notice && <div className="absolute inset-x-0 bottom-0 z-20">{cardActions.notice}</div>}
+    {cardQueueAllowed && cardActions.menu}
     <AlbumCatalogRow title={album.title} artist={album.artist || t("localBrowser.unknownArtist")} year={album.year} trackCount={album.track_count}
       discCount={album.discs.length} genres={album.genres} library={album.source_label} addedAt={album.added_at}
       detailed={layout==='details'} artwork={layout==='list'?artwork:undefined} favorite={isFavorite}
@@ -429,7 +430,7 @@ const LocalAlbumCard: React.FC<{
     favorite={isFavorite} favoriteDisabled={sacdAlbum} readable={readEnabled} playable={albumCanPlay}
     collection={collectionSelection.enabled && collectionAlbum ? { selected: selectedForCollection, toggle: () => collectionSelection.toggle(collectionAlbum) } : null}
     queueAction={cardQueueAllowed ? cardActions.trigger(albumRequest) : null}
-    overlays={cardQueueAllowed && <>{cardActions.menu}{cardActions.notice}</>}
+    overlays={cardQueueAllowed && <>{cardActions.menu}</>}
     onContextMenu={event => { if (cardQueueAllowed) cardActions.open(event, albumRequest); }}
     onOpen={onClick} onPlay={onPlayQuick} onFavorite={event => onToggleFavorite(event, album, cover)} />;
 };
@@ -633,6 +634,12 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   // A check permits playback of confirmed tracks, not editing/inspecting a
   // generation while its writer owns it. Keep those existing guards strict.
   const catalogInspectionAllowed = !sqliteBacked && catalogConfirmed && !isLibraryUpdating && !catalog.manualCheckPlayback;
+  // The dialog itself says why a CUE or SACD entry cannot be edited.
+  const trackTagEditAllowed = sqliteBacked
+    ? !detailUnavailable && catalogConfirmed && !isLibraryUpdating && !sqliteIndexing && !catalog.mpdBusy && !catalog.saveBlocked && !catalog.manualCheckPlayback
+    : catalogInspectionAllowed;
+  // Reading a file's header works on either catalog.
+  const fileInfoAllowed = catalogConfirmed && !isLibraryUpdating && !catalog.manualCheckPlayback;
   const canDiagnoseAlbum = (albumId: string) => sqliteBacked
     ? sqliteLibraryDoctorAvailable(albumId, sqliteSources, sqliteIndexing, albums.map(album => album.id))
     : libraryDoctorAvailable(localAlbumCatalog.getSnapshot(), libraryUpdatingRef.current, albumId);
@@ -1031,7 +1038,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   };
 
   const [checkingLibrary, setCheckingLibrary] = useState(false);
-  const [checkFeedback, setCheckFeedback] = useState<{scope: string; kind: "updated" | "unchanged" | "failed" | "unconfirmed" | "other-source-unavailable"} | null>(null);
+  const [checkFeedback, setCheckFeedback] = useState<{scope: string; kind: "updated" | "unchanged" | "failed" | "unconfirmed" | "other-source-unavailable"; names?: string} | null>(null);
   useEffect(() => {
     if (!checkFeedback || typeof window === "undefined") return;
     const feedback = checkFeedback;
@@ -1080,7 +1087,6 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   const libraryCheckScope = JSON.stringify([configuredLocalFolders, activeSourceId]);
   const checkDisabled = checkingLibrary || !catalog.loaded || catalog.loading || catalog.saveBlocked
     || catalog.mpdBusy || !!catalog.error || (!sqliteBacked && isLibraryUpdating) || (!sqliteBacked && !isPlaybackAvailable)
-    || (sqliteBacked && !activeSourceId)
     || (sqliteBacked && sqliteIndexing)
     || !!(tagEditorAlbum || tagEditorTrack || doctorAlbum || fileInfoTrack);
   const artworkProgressVisible = artworkStatus.active || artworkStatus.outcome !== "idle";
@@ -1122,15 +1128,24 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     libraryCheckInFlight.current = true;
     const scope = libraryCheckScope;
     const source = activeSourceId ?? undefined;
+    let failedNames = "";
     setCheckingLibrary(true);
     setCheckFeedback(null);
     try {
-      const changed = sqliteBacked
-        ? await onSqliteVerifySource?.(source ?? "") ?? false
-        : await refreshCatalogAfterSuccessfulCheck(
-            () => audioService.checkLocalLibrary(source, configuredLocalFolders), () => localAlbumCatalog.requestRefresh(),
-          );
-      if (browserMounted.current) setCheckFeedback({scope, kind: changed ? "updated" : "unchanged"});
+      let changed: boolean;
+      if (sqliteBacked) {
+        const result = await checkLibrarySources(librarySourcesToCheck(activeSourceId, sourceOptions),
+          async sourceId => await onSqliteVerifySource?.(sourceId) ?? false);
+        for (const failure of result.failed) logError("library.check-changes", failure.error);
+        failedNames = result.failed.map(failure => failure.label).join(", ");
+        changed = result.changed;
+      } else {
+        changed = await refreshCatalogAfterSuccessfulCheck(
+          () => audioService.checkLocalLibrary(source, configuredLocalFolders), () => localAlbumCatalog.requestRefresh(),
+        );
+      }
+      if (browserMounted.current) setCheckFeedback(failedNames ? {scope, kind: "failed", names: failedNames}
+        : {scope, kind: changed ? "updated" : "unchanged"});
     } catch (error) {
       logError("library.check-changes", error);
       if (browserMounted.current) setCheckFeedback({scope, kind:
@@ -1398,10 +1413,11 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     title={t(checkingLibrary ? "localBrowser.checkLibrary.checking" : activeSourceId !== null || libraryPresentation.mode === "single" ? "localBrowser.checkLibrary.help" : "localBrowser.checkLibrary.helpAll")}
     compactLabel={activeSourceId !== null} onRefresh={handleLibraryCheck}>
     {checkFeedback?.scope === libraryCheckScope && <span role="status"
-      title={checkFeedback.kind === "other-source-unavailable" ? t("localBrowser.checkLibrary.otherSourceUnavailableHelp") : undefined}
+      title={checkFeedback.names ? t("localBrowser.checkLibrary.failedNamed", { names: checkFeedback.names })
+        : checkFeedback.kind === "other-source-unavailable" ? t("localBrowser.checkLibrary.otherSourceUnavailableHelp") : undefined}
       className={forAppliance ? "text-sm text-[color:var(--theme-fg-secondary,#bbb)]"
         : "absolute right-0 top-full z-10 max-w-60 truncate whitespace-nowrap rounded bg-[var(--theme-surface-panel,#1A1A1A)] px-1 text-[11px] text-[color:var(--theme-fg-muted,#888888)]"}>
-      {t(checkFeedback.kind === "unconfirmed" ? "windowsPort.errors.windows_library_check_unconfirmed"
+      {checkFeedback.names ? t("localBrowser.checkLibrary.failedNamed", { names: checkFeedback.names }) : t(checkFeedback.kind === "unconfirmed" ? "windowsPort.errors.windows_library_check_unconfirmed"
         : checkFeedback.kind === "updated" ? "localBrowser.checkLibrary.updated"
         : checkFeedback.kind === "unchanged" ? "localBrowser.checkLibrary.unchanged"
         : checkFeedback.kind === "other-source-unavailable" ? "localBrowser.checkLibrary.otherSourceUnavailable" : "localBrowser.checkLibrary.failed")}</span>}
@@ -1463,7 +1479,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     <main data-appliance-library={isApplianceLibraryRoot ? "true" : undefined}
       data-appliance-detail={appliance ? selectedAlbum ? "album" : selectedArtist ? "artist" : undefined : undefined}
       className="flex-1 flex flex-col overflow-hidden bg-[var(--theme-surface-base,#121212)] select-none">
-      {queueActions.notice}{queueActions.menu}
+      {queueActions.menu}
       {detailUnavailable && <div role="status" className="space-y-3 p-6 text-sm text-[color:var(--theme-fg-secondary,#BBBBBB)]">
         <p>{t("explore.detailUnavailable")}</p>
         <button type="button" disabled={Boolean(tagEditorAlbum || tagEditorTrack || doctorAlbum || fileInfoTrack)}
@@ -1809,20 +1825,20 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                       <ListPlus size={15} />
                     </button>
                     {selectedAlbumCanPlay && !selectedAlbumIsSacd ? queueActions.trigger(queueRequest(track, selectedAlbum)) : null}
-                    {!selectedAlbumIsSacd && <button type="button" disabled={!catalogInspectionAllowed} onClick={(event) => { event.stopPropagation(); setFileInfoTrack({ track: track, catalog: localAlbumCatalog.getSnapshot() }); }}
+                    {!selectedAlbumIsSacd && <button type="button" disabled={!fileInfoAllowed} onClick={(event) => { event.stopPropagation(); setFileInfoTrack({ track: track, catalog: localAlbumCatalog.getSnapshot() }); }}
                       title={t("fileInfo.title")} aria-label={t("fileInfo.forTrack", { title: track.title || track.name })}
                       className="rounded-md p-1.5 text-[color:var(--theme-fg-muted,#777777)] hover:bg-[var(--theme-surface-hover,#2A2A2A)] hover:text-[color:var(--theme-fg-accent,#E5A00D)]">
                       <Info size={14} />
                     </button>}
                     <button
                       type="button"
-                      disabled={sqliteBacked || !catalogInspectionAllowed}
+                      disabled={!trackTagEditAllowed}
                       onClick={(event) => {
                         event.stopPropagation();
-                        if (catalogInspectionAllowed) setTagEditorTrack(track);
+                        if (trackTagEditAllowed) setTagEditorTrack(track);
                       }}
                       className="rounded-md p-1.5 text-[color:var(--theme-fg-muted,#777777)] hover:bg-[var(--theme-surface-hover,#2A2A2A)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] disabled:cursor-not-allowed disabled:opacity-40"
-                      title={sqliteBacked ? t("sqliteLibrary.tagEditingUnavailable") : t("tagEditor.edit")}
+                      title={t("tagEditor.edit")}
                       aria-label={t("tagEditor.editTrack", { title: track.title || track.name })}
                     >
                       <Pencil size={14} />
@@ -2075,20 +2091,20 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                             <ListPlus size={15} />
                           </button>
                           {queueActions.trigger(queueRequest(item))}
-                          <button type="button" disabled={!catalogInspectionAllowed} onClick={(event) => { event.stopPropagation(); setFileInfoTrack({ track: item, catalog: localAlbumCatalog.getSnapshot() }); }}
+                          <button type="button" disabled={!fileInfoAllowed} onClick={(event) => { event.stopPropagation(); setFileInfoTrack({ track: item, catalog: localAlbumCatalog.getSnapshot() }); }}
                             title={t("fileInfo.title")} aria-label={t("fileInfo.forTrack", { title: item.title || item.name })}
                             className="rounded-md p-1.5 text-[color:var(--theme-fg-muted,#777777)] hover:bg-[var(--theme-surface-hover,#2A2A2A)] hover:text-[color:var(--theme-fg-accent,#E5A00D)]">
                             <Info size={14} />
                           </button>
                           <button
                             type="button"
-                            disabled={sqliteBacked || !catalogInspectionAllowed}
+                            disabled={!trackTagEditAllowed}
                             onClick={(event) => {
                               event.stopPropagation();
-                              if (catalogInspectionAllowed) setTagEditorTrack(item);
+                              if (trackTagEditAllowed) setTagEditorTrack(item);
                             }}
                             className="rounded-md p-1.5 text-[color:var(--theme-fg-muted,#777777)] hover:bg-[var(--theme-surface-hover,#2A2A2A)] hover:text-[color:var(--theme-fg-accent,#E5A00D)] disabled:cursor-not-allowed disabled:opacity-40"
-                            title={sqliteBacked ? t("sqliteLibrary.tagEditingUnavailable") : t("tagEditor.edit")}
+                            title={t("tagEditor.edit")}
                             aria-label={t("tagEditor.editTrack", { title: item.title || item.name })}
                           >
                             <Pencil size={14} />
@@ -2106,7 +2122,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
       </div>
       {fileInfoTrack && <LocalFileInfoModal path={fileInfoTrack.track.path}
         displayName={fileInfoTrack.track.title || fileInfoTrack.track.name}
-        available={catalogInspectionAllowed && localAlbumCatalog.getSnapshot() === fileInfoTrack.catalog}
+        available={fileInfoAllowed && localAlbumCatalog.getSnapshot() === fileInfoTrack.catalog}
         onClose={() => setFileInfoTrack(null)} />}
       {(tagEditorAlbum || tagEditorTrack || doctorAlbum || fileInfoTrack) && <span data-local-tag-dialog-open hidden />}
       {playlistItems && (
@@ -2170,7 +2186,10 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
         <LocalTagEditorModal
           path={tagEditorTrack.path}
           displayName={tagEditorTrack.title || tagEditorTrack.name}
-          onSaved={(tags) => handleLocalTagsSaved(tagEditorTrack.path, tags)}
+          onSaved={(tags) => {
+            handleLocalTagsSaved(tagEditorTrack.path, tags);
+            if (sqliteBacked) localAlbumCatalog.requestRefresh();
+          }}
           onClose={() => setTagEditorTrack(null)}
         />
       )}

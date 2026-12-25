@@ -2,33 +2,34 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Compass, Database, Disc3, GitCompareArrows, Headphones, Heart, History, Layers3, ListMusic, Play, Radio, RotateCcw, Settings, Settings2, SlidersHorizontal, Smartphone, Speaker, Tags, UsersRound, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { audioService } from "../../services/audio";
-import { favoritesService } from "../../services/favorites";
-import { historyService, type HistoryFile } from "../../services/history";
 import type { AppConfig } from "../../types/config";
 import type { LocalAlbum } from "../../types/local";
 import type { PlaybackStatus } from "../../types/audio";
 import { plexService } from "../../services/plex";
-import { remoteLibraries, type RemoteKind } from "../../services/navidrome";
-import { logRemoteError, RemoteSource } from "../source/RemoteSource";
+import { remoteLibraries } from "../../services/navidrome";
+import { RemoteSource } from "../source/RemoteSource";
 import { navidromeQueueTrack } from "../../utils/navidromeTracks";
 import { plexQueueTrack } from "../../utils/queueActions";
-import { logError } from "../../utils/frontendDiagnostics";
 import { usePlaybackAttempt } from "../../utils/usePlaybackAttempt";
-import { recentlyAddedLocalAlbums, recentlyHeardAlbums, type RecentlyHeardAlbum } from "../../utils/applianceHome";
 import { sourceEnabled } from "../../utils/musicSources";
 import { DEFAULT_APPLIANCE_SHORTCUTS, readApplianceShortcutPreference, saveApplianceShortcutPreference, type ApplianceShortcutId } from "../../utils/appBootstrap";
-import { localAlbumForMedia } from "../../utils/playerNavigation";
-import { resolveSqliteAlbumForTrack, loadLocalAlbumQueue } from "../../utils/queueAlbumLoader";
+import { loadLocalAlbumQueue } from "../../utils/queueAlbumLoader";
 import { audioModeForRoute, audioRouteStatusKind } from "../../utils/audioExperience";
+import { discoverLanguage } from "../../utils/plexDiscoverPresentation";
 import { LocalSearchAlbumArtwork } from "../SearchAlbumArtwork";
 import { PlaybackRequestNotice } from "../PlaybackRequestNotice";
 import { useQueueInsertion } from "../QueueInsertionMenu";
 import { TrackArtwork } from "../TrackArtwork";
 import { PlexImage } from "../PlexImage";
 import { Artwork as NavidromeArtwork } from "../NavidromeArtwork";
+import { ExploreSourceTabs } from "../ExploreSourceTabs";
 import type { HeardAlbum } from "../../utils/applianceHome";
-import { localAlbumForFavorite } from "../../utils/favoriteArtwork";
-import { APPLIANCE_HOME_ALBUM_LIMIT, carouselNavigation, carouselStep } from "../../utils/applianceAlbumCarousel.ts";
+import type { HomeItem } from "../../utils/homeCache";
+import { carouselNavigation, carouselStep } from "../../utils/applianceAlbumCarousel.ts";
+import { APPLIANCE_HEARD_LIMIT, useApplianceShelves, type RemoteConfigured, type ShelfStatus } from "./useApplianceShelves";
+
+/** Cards drawn invisibly while a shelf has nothing, so that its place is already the right size. */
+const PLACEHOLDERS = [0, 1, 2, 3, 4, 5];
 
 interface ApplianceAlbumCarouselProps {
   label: string;
@@ -37,9 +38,10 @@ interface ApplianceAlbumCarouselProps {
   children: ReactNode;
   className: string;
   sparse: boolean;
+  placeholder: boolean;
 }
 
-function ApplianceAlbumCarousel({ label, previousLabel, nextLabel, children, className, sparse }: ApplianceAlbumCarouselProps) {
+function ApplianceAlbumCarousel({ label, previousLabel, nextLabel, children, className, sparse, placeholder }: ApplianceAlbumCarouselProps) {
   const viewport = useRef<HTMLDivElement>(null);
   const container = useRef<HTMLDivElement>(null);
   const [navigation, setNavigation] = useState({ overflow: false, start: true, end: true });
@@ -78,11 +80,11 @@ function ApplianceAlbumCarousel({ label, previousLabel, nextLabel, children, cla
       behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
   };
 
-  return <div ref={container} className="appliance-album-carousel" data-home-sparse={sparse || undefined}
-    data-carousel-overflow={navigation.overflow || undefined}>
+  return <div ref={container} aria-hidden={placeholder || undefined} className="appliance-album-carousel" data-home-sparse={sparse || undefined}
+    data-carousel-overflow={navigation.overflow || undefined} data-carousel-placeholder={placeholder || undefined}>
     {navigation.overflow && <button type="button" className="appliance-album-carousel-arrow appliance-album-carousel-previous"
       aria-label={previousLabel} disabled={navigation.start} onClick={() => move(-1)}><ChevronLeft aria-hidden="true" /></button>}
-    <div ref={viewport} className={className} tabIndex={0} role="group" aria-label={label}>
+    <div ref={viewport} className={className} tabIndex={placeholder ? -1 : 0} role="group" aria-label={label}>
       {children}
     </div>
     {navigation.overflow && <button type="button" className="appliance-album-carousel-arrow appliance-album-carousel-next"
@@ -106,152 +108,20 @@ interface Props {
   onOpenShortcut: (shortcut: ApplianceShortcutId) => void;
   availableShortcuts: readonly ApplianceShortcutId[];
   audioModeBusy?: boolean;
+  remoteConfigured?: RemoteConfigured;
 }
 
 export function ApplianceHome({ config, localAlbums, localReady, localCatalogError, sqliteBacked, onlineArtworkEnabled,
   isLibraryUpdating, isPlaybackAvailable, playback, selectedOutputName, onOpenAlbum, onOpenShortcut,
-  availableShortcuts, onOpenHeardAlbum, audioModeBusy = false }: Props) {
-  const { t } = useTranslation();
-  const [history, setHistory] = useState<HistoryFile | null>(null);
-  const [recentlyHeard, setRecentlyHeard] = useState<RecentlyHeardAlbum[]>([]);
-  const [favoriteAlbums, setFavoriteAlbums] = useState<HeardAlbum[]>([]);
+  availableShortcuts, onOpenHeardAlbum, audioModeBusy = false, remoteConfigured = {} }: Props) {
+  const { t, i18n } = useTranslation();
   const [shortcutIds, setShortcutIds] = useState<ApplianceShortcutId[]>(() => readApplianceShortcutPreference());
   const [editingShortcuts, setEditingShortcuts] = useState(false);
   const [shortcutDraft, setShortcutDraft] = useState<ApplianceShortcutId[]>([]);
-  const [favoriteStatus, setFavoriteStatus] = useState<"loading" | "ready" | "error">("loading");
-  const heardAlbumCache = useRef(new Map<string, Promise<import("../../utils/applianceHome").ResolvedHeardAlbum | null>>());
+  const { tabs, tab, selectTab, recent, heard, favorites } = useApplianceShelves({ config, localAlbums, localReady,
+    localCatalogError, sqliteBacked, language: discoverLanguage(i18n?.language ?? "en"), remoteConfigured });
   const request = usePlaybackAttempt("appliance.home.continue-listening", "player.request");
-  const favoriteAlbumActions = useQueueInsertion(useMemo(() => ({}), [favoriteAlbums, config.sources]), isPlaybackAvailable);
-
-  useEffect(() => {
-    let current = true;
-    let unlisten: (() => void) | undefined;
-    const reload = () => {
-      void historyService.list()
-        .then(value => { if (current) setHistory(value); })
-        .catch(error => { if (current) logError("app.view-load", error); });
-    };
-    void historyService.subscribe(reload)
-      .then(stop => { if (current) { unlisten = stop; reload(); } else stop(); })
-      .catch(() => { if (current) reload(); });
-    return () => { current = false; unlisten?.(); };
-  }, []);
-
-  const localEnabled = sourceEnabled(config, "local");
-  const recentStatus = !localEnabled ? "ready" : localCatalogError ? "error" : localReady ? "ready" : "loading";
-  const recentAlbums = useMemo(() => sourceEnabled(config, "local") && localReady
-    ? recentlyAddedLocalAlbums(localAlbums, APPLIANCE_HOME_ALBUM_LIMIT) : [], [config.sources, localAlbums, localReady]);
-  useEffect(() => {
-    let current = true;
-    if (!history) { setRecentlyHeard([]); return () => { current = false; }; }
-    const sqliteAlbums = new Map<string, Promise<import("../../types/local").LocalAlbum | null>>();
-    const remoteStatus = new Map<RemoteKind, ReturnType<typeof remoteLibraries.navidrome.status>>();
-    const resolveAlbum = async (entry: import("../../services/history").HistoryEntry, albums: readonly LocalAlbum[]) => {
-      const locator = entry.track.media_locator;
-      if (!locator) return null;
-      const requestKey = JSON.stringify([locator.kind, locator]);
-      let cached = heardAlbumCache.current.get(requestKey);
-      if (!cached) {
-        const pending = (async () => {
-          if (locator.kind === "local") {
-            if (!localReady || !sourceEnabled(config, "local")) return null;
-            let album: LocalAlbum | null;
-            if (locator.uri.startsWith("sqlite-track://") || locator.uri.startsWith("sqlite-cue://")) {
-              let result = sqliteAlbums.get(locator.uri);
-              if (!result) {
-                result = resolveSqliteAlbumForTrack(locator.uri).then(value => albums.find(candidate => candidate.id === value.album.id) ?? null).catch(() => null);
-                sqliteAlbums.set(locator.uri, result);
-              }
-              album = await result;
-            } else album = localAlbumForMedia({ kind: "local", uri: locator.uri, queue_index: 0 }, albums);
-            return album ? { album: { kind: "local" as const, album,
-              identity: JSON.stringify(["local", album.source_id ?? null, album.id]) } } : null;
-          }
-          if (locator.kind === "plex") {
-            const navigation = await historyService.plexNavigation(entry.id);
-            const album = navigation.album;
-            if (!album.server_id || !album.library_id || !album.rating_key) return null;
-            return { album: { kind: "plex" as const, album,
-              identity: JSON.stringify(["plex", album.server_id, album.library_id, album.rating_key]) } };
-          }
-          if (locator.kind === "navidrome" || locator.kind === "jellyfin") {
-            const service = remoteLibraries[locator.kind];
-            const navigation = await service.songNavigation(locator);
-            let reading = remoteStatus.get(locator.kind);
-            if (!reading) { reading = service.status(); remoteStatus.set(locator.kind, reading); }
-            const status = await reading;
-            if (!status.connection_id || status.account_id !== navigation.account_id) return null;
-            const detail = await service.album(status.connection_id, navigation.album_id);
-            return { album: { kind: locator.kind, album: detail.album, connectionId: status.connection_id,
-              accountId: navigation.account_id,
-              identity: JSON.stringify([locator.kind, navigation.account_id, detail.album.id]) } };
-          }
-          return null;
-        })();
-        cached = pending.then(value => {
-          if (!value && heardAlbumCache.current.get(requestKey) === cached) heardAlbumCache.current.delete(requestKey);
-          return value;
-        }).catch(() => {
-          if (heardAlbumCache.current.get(requestKey) === cached) heardAlbumCache.current.delete(requestKey);
-          return null;
-        });
-        if (heardAlbumCache.current.size >= 120) heardAlbumCache.current.delete(heardAlbumCache.current.keys().next().value!);
-        heardAlbumCache.current.set(requestKey, cached);
-      }
-      return cached;
-    };
-    void recentlyHeardAlbums(history, config, localAlbums, resolveAlbum, 6, 60)
-      .then(entries => { if (current) setRecentlyHeard(entries); });
-    return () => { current = false; };
-  }, [history, config.sources, localAlbums, localReady]);
-  useEffect(() => {
-    let current = true;
-    const load = async () => {
-      const resolved: HeardAlbum[] = [];
-      let failed = false;
-      setFavoriteStatus("loading");
-      if (sourceEnabled(config, "local") || sourceEnabled(config, "plex")) {
-        try {
-          const favorites = await favoritesService.getFavorites();
-          for (const favorite of favorites) {
-            if (resolved.length >= APPLIANCE_HOME_ALBUM_LIMIT || !sourceEnabled(config, favorite.source)) continue;
-            if (favorite.source === "local") {
-              const album = localAlbumForFavorite(favorite, localAlbums, sqliteBacked);
-              if (!album) continue;
-              resolved.push({ kind: "local", album, identity: JSON.stringify(["local", album.source_id ?? null, album.id]) });
-            } else {
-              const serverId = favorite.plex_image?.server_id ?? config.plex_server_id;
-              if (!serverId || !favorite.path_or_key || favorite.exists === false) continue;
-              const album = { rating_key: favorite.path_or_key, title: favorite.title, artist: favorite.artist,
-                server_id: serverId, thumb: favorite.plex_image ?? undefined };
-              resolved.push({ kind: "plex", album, identity: JSON.stringify(["plex", serverId, favorite.path_or_key]) });
-            }
-          }
-        } catch (error) { failed = true; logError("favorites.load", error); }
-      }
-      for (const kind of ["navidrome", "jellyfin"] as const) if (resolved.length < APPLIANCE_HOME_ALBUM_LIMIT && sourceEnabled(config, kind)) {
-        try {
-          const status = await remoteLibraries[kind].status();
-          if (status.connection_id && status.account_id) {
-            const albums = await remoteLibraries[kind].favorites(status.connection_id);
-            for (const album of albums) {
-              if (resolved.length >= APPLIANCE_HOME_ALBUM_LIMIT) break;
-              resolved.push({ kind, album, connectionId: status.connection_id, accountId: status.account_id,
-                identity: JSON.stringify([kind, status.account_id, album.id]) });
-            }
-          }
-        } catch (error) { failed = true; logRemoteError(kind, "catalog", error); }
-      }
-      if (current) {
-        setFavoriteAlbums(resolved);
-        setFavoriteStatus(failed ? "error" : "ready");
-      }
-    };
-    void load();
-    return () => { current = false; };
-  }, [config.sources, config.plex_server_id, localAlbums, sqliteBacked]);
-  const favoritesState = favoriteStatus === "error" || (localEnabled && localCatalogError) ? "error"
-    : favoriteStatus === "loading" || (localEnabled && !localReady) ? "loading" : "ready";
+  const favoriteAlbumActions = useQueueInsertion(useMemo(() => ({}), [favorites.items.map(item => item.album.identity).join(), config.sources]), isPlaybackAvailable);
   const confirmedRoute = audioRouteStatusKind(playback.audio_route) === "uncertain"
     ? null : playback.audio_route?.route?.confirmed ?? null;
   const coordinated = playback.audio_route?.coordinatedMode;
@@ -317,6 +187,14 @@ export function ApplianceHome({ config, localAlbums, localReady, localCatalogErr
     return next;
   });
 
+  /** A kept card becomes live once its catalog or server is there again. */
+  const current = (card: HeardAlbum): { card: HeardAlbum; ready: boolean } => {
+    if (card.kind === "plex") return { card, ready: true };
+    if (card.kind !== "local") return { card, ready: !!card.connectionId };
+    const album = localReady ? localAlbums.find(candidate => candidate.id === card.album.id
+      && (candidate.source_id ?? null) === (card.album.source_id ?? null)) : undefined;
+    return album ? { card: { ...card, album }, ready: true } : { card, ready: false };
+  };
   const loadHeardAlbumQueue = async (heard: HeardAlbum) => {
     if (heard.kind === "local") return loadLocalAlbumQueue(heard.album);
     if (heard.kind === "plex") return (await plexService.getAlbumTracks(heard.album.rating_key)).map(track => plexQueueTrack(track, heard.album));
@@ -325,17 +203,34 @@ export function ApplianceHome({ config, localAlbums, localReady, localCatalogErr
       server: null, username: null }, song, heard.kind));
   };
   const openHeardAlbum = (heard: HeardAlbum) => {
-    if (!isPlaybackAvailable) return;
-    if (heard.kind === "local") onOpenAlbum(heard.album);
-    else onOpenHeardAlbum(heard);
+    const live = current(heard);
+    if (!live.ready) return;
+    if (live.card.kind === "local") return isPlaybackAvailable ? onOpenAlbum(live.card.album) : undefined;
+    if (isPlaybackAvailable) onOpenHeardAlbum(live.card);
   };
   const playHeardAlbum = (heard: HeardAlbum) => {
-    if (!isPlaybackAvailable || (heard.kind === "local" && heard.album.playback_available === false)) return;
+    const { card, ready } = current(heard);
+    if (!ready || !isPlaybackAvailable || (card.kind === "local" && card.album.playback_available === false)) return;
     void request.run(async intent => {
-      if (heard.kind === "navidrome" || heard.kind === "jellyfin") await remoteLibraries[heard.kind].play(heard.connectionId, heard.album.id, 0, intent);
-      else await audioService.playTracks(await loadHeardAlbumQueue(heard), 0, intent);
+      if (card.kind === "navidrome" || card.kind === "jellyfin") await remoteLibraries[card.kind].play(card.connectionId, card.album.id, 0, intent);
+      else await audioService.playTracks(await loadHeardAlbumQueue(card), 0, intent);
     });
   };
+  const artwork = (heard: HeardAlbum, className: string, fallback: ReactNode) => heard.kind === "local"
+    ? <LocalSearchAlbumArtwork album={heard.album} active localReady={localReady} sqliteBacked={sqliteBacked}
+        onlineArtworkEnabled={onlineArtworkEnabled} isLibraryUpdating={isLibraryUpdating} className={className} />
+    : heard.kind === "plex" ? heard.album.thumb ? <PlexImage image={heard.album.thumb} alt="" className={className} fallback={fallback} /> : fallback
+      : <RemoteSource kind={heard.kind}><NavidromeArtwork connection={heard.connectionId} id={heard.connectionId ? heard.album.cover_id : null} className={className} /></RemoteSource>;
+  const origin = (heard: HeardAlbum) => heard.kind === "local" ? t("history.local") : t(`history.${heard.kind}`);
+  const retryButton = (retry: () => void) => <button type="button" className="appliance-home-retry" onClick={retry}>{t("appliance.homeShelves.retry")}</button>;
+  /** What an empty shelf says, over the place kept for it. */
+  const message = (shelf: "favorites" | "recent" | "heard", state: ShelfStatus, retry: () => void) =>
+    <div className="appliance-home-section-status" data-state={state}>
+      <p role="status">{t(`appliance.homeShelves.${shelf}.${state}`)}</p>{state === "error" && retryButton(retry)}
+    </div>;
+  /** A failed update of a shelf that still shows what it had. */
+  const note = (items: readonly HomeItem[], state: ShelfStatus, retry: () => void) => items.length > 0 && state === "error"
+    ? <p className="appliance-home-section-note" role="status"><span>{t("appliance.homeShelves.stale")}</span>{retryButton(retry)}</p> : null;
 
   return <main className="appliance-home" aria-label={t("appliance.home")}>
     <header className="appliance-home-heading">
@@ -345,14 +240,8 @@ export function ApplianceHome({ config, localAlbums, localReady, localCatalogErr
       </p>
     </header>
 
-    <section className="appliance-home-shortcuts" aria-labelledby="appliance-home-shortcuts-title">
-      <div className="appliance-home-shortcuts-heading">
-        <h2 id="appliance-home-shortcuts-title">{t("appliance.quickActions")}</h2>
-        <button type="button" className="appliance-shortcut-customize" onClick={customizeShortcuts}
-          aria-label={t("appliance.shortcutSettings.open")} aria-expanded={editingShortcuts}>
-          <Settings2 aria-hidden="true" /><span>{t("appliance.shortcutSettings.customize")}</span>
-        </button>
-      </div>
+    <section className="appliance-home-shortcuts" aria-label={t("appliance.quickActions")}>
+      <div className="appliance-home-shortcuts-row">
       <nav aria-label={t("appliance.quickActions")} aria-busy={audioModeBusy}>
         {visibleShortcuts.map(({ id, label, Icon, active }) => <button key={id} type="button"
           data-appliance-shortcut={id} data-active={active ? "true" : undefined} aria-current={active ? "true" : undefined}
@@ -360,6 +249,11 @@ export function ApplianceHome({ config, localAlbums, localReady, localCatalogErr
           <Icon aria-hidden="true" /><span>{label}</span>
         </button>)}
       </nav>
+        <button type="button" className="appliance-shortcut-customize" onClick={customizeShortcuts}
+          aria-label={t("appliance.shortcutSettings.open")} aria-expanded={editingShortcuts}>
+          <Settings2 aria-hidden="true" /><span>{t("appliance.shortcutSettings.customize")}</span>
+        </button>
+      </div>
       {editingShortcuts && <section className="appliance-shortcut-editor" aria-label={t("appliance.shortcutSettings.title")}>
         <div className="appliance-shortcut-editor-heading">
           <div><h3>{t("appliance.shortcutSettings.title")}</h3><p>{t("appliance.shortcutSettings.count", { count: shortcutDraft.length })}</p></div>
@@ -388,87 +282,92 @@ export function ApplianceHome({ config, localAlbums, localReady, localCatalogErr
       </section>}
     </section>
 
-    <section className="appliance-home-section appliance-home-favorites" data-home-compact={!favoriteAlbums.length || undefined} aria-busy={favoritesState === "loading"} aria-labelledby="appliance-home-favorites-title">
-      <div className="appliance-home-section-heading"><h2 id="appliance-home-favorites-title">{t("favorites.title")}</h2>
-        <button type="button" className="appliance-home-view-all" onClick={() => onOpenShortcut("favorites")}>{t("appliance.viewAll")}</button></div>
-      {(favoritesState !== "ready" || favoriteAlbums.length === 0) && <p className="appliance-home-section-status" role="status" data-state={favoritesState}>
-        {t(`appliance.homeShelves.favorites.${favoritesState}`)}
-      </p>}
-      {favoriteAlbums.length > 0 && <ApplianceAlbumCarousel className="appliance-favorite-grid"
-        label={t("favorites.title")} previousLabel={t("appliance.homeShelves.previousFavorites")}
-        nextLabel={t("appliance.homeShelves.nextFavorites")} sparse={favoriteAlbums.length <= 2}>
-        {favoriteAlbums.map(heard => {
-          const album = heard.album;
-          const request = { track: { title: album.title, artist: album.artist, album: album.title }, scope: "album" as const,
-            current: () => sourceEnabled(config, heard.kind) && favoriteAlbums.some(item => item.identity === heard.identity),
-            load: () => loadHeardAlbumQueue(heard) };
-          const artwork = heard.kind === "local"
-            ? <LocalSearchAlbumArtwork album={heard.album} active localReady={localReady} sqliteBacked={sqliteBacked} onlineArtworkEnabled={onlineArtworkEnabled} isLibraryUpdating={isLibraryUpdating} className="appliance-favorite-artwork" />
-            : heard.kind === "plex" && heard.album.thumb ? <PlexImage image={heard.album.thumb} alt="" className="appliance-favorite-artwork" fallback={<Disc3 size={40} />} />
-              : heard.kind === "navidrome" || heard.kind === "jellyfin" ? <RemoteSource kind={heard.kind}><NavidromeArtwork connection={heard.connectionId} id={heard.album.cover_id} className="appliance-favorite-artwork" /></RemoteSource> : <Disc3 size={40} />;
-          const origin = heard.kind === "local" ? t("history.local") : t(`history.${heard.kind}`);
-          return <div key={heard.identity} className="appliance-favorite-card" onContextMenu={event => favoriteAlbumActions.open(event, request)}>
-            <div className="appliance-favorite-art" data-carousel-art><button type="button" className="appliance-favorite-cover" onClick={() => openHeardAlbum(heard)} aria-label={t("appliance.openRecentAlbum", { title: album.title })}>{artwork}</button>
-              <span className="appliance-favorite-queue">{favoriteAlbumActions.trigger(request)}</span>
-              <button type="button" className="appliance-favorite-play" onClick={() => playHeardAlbum(heard)} aria-label={t("common.playAlbum")} title={t("common.playAlbum")}><Play size={20} fill="currentColor" /></button></div>
-            <button type="button" className="appliance-favorite-copy" onClick={() => openHeardAlbum(heard)}><strong>{album.title}</strong><span>{album.artist}</span><small>{origin}</small></button>
-          </div>;
-        })}
-      </ApplianceAlbumCarousel>}
-      {favoriteAlbumActions.menu}{favoriteAlbumActions.notice}
-    </section>
-
-    {recentlyHeard.length > 0 && <section className="appliance-home-section appliance-home-heard" aria-labelledby="appliance-home-heard-title">
-      <div className="appliance-home-section-heading">
-        <h2 id="appliance-home-heard-title">{t("appliance.recentlyHeard")}</h2>
-        <button type="button" className="appliance-home-view-all" onClick={() => onOpenShortcut("history")}>{t("appliance.viewHistory")}</button>
-      </div>
-      <div className="appliance-heard-grid">
-        {recentlyHeard.map(({ album: heard, entry }) => {
-          const album = heard.album;
-          const artwork = heard.kind === "local"
-            ? <LocalSearchAlbumArtwork album={heard.album} active localReady={localReady} sqliteBacked={sqliteBacked}
-                onlineArtworkEnabled={onlineArtworkEnabled} isLibraryUpdating={isLibraryUpdating} className="appliance-heard-artwork" />
-            : heard.kind === "plex" && heard.album.thumb
-              ? <PlexImage image={heard.album.thumb} alt="" className="appliance-heard-artwork" fallback={<TrackArtwork track={entry.track} alt="" />} />
-              : heard.kind === "navidrome" || heard.kind === "jellyfin"
-                ? <RemoteSource kind={heard.kind}><NavidromeArtwork connection={heard.connectionId} id={heard.album.cover_id} className="appliance-heard-artwork" /></RemoteSource>
-                : <TrackArtwork track={entry.track} alt="" />;
-          const origin = heard.kind === "local" ? t("history.local") : t(`history.${heard.kind}`);
-          return <div key={heard.identity} className="appliance-heard-item" role="link" tabIndex={0}
-            aria-label={t("appliance.openRecentAlbum", { title: album.title })} onClick={() => openHeardAlbum(heard)}
-            onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openHeardAlbum(heard); } }}>
-            <span className="appliance-heard-art">{artwork}</span>
-            <span className="appliance-heard-copy"><strong>{album.title}</strong><span>{album.artist || t("appliance.artistUnavailable")}</span><small>{origin}</small></span>
-            <button type="button" className="appliance-heard-play" aria-label={t("common.playAlbum")} title={t("common.playAlbum")}
-              disabled={!isPlaybackAvailable || (heard.kind === "local" && heard.album.playback_available === false)}
-              onClick={event => { event.stopPropagation(); playHeardAlbum(heard); }}><Play aria-hidden="true" size={20} fill="currentColor" /></button>
-          </div>;
-        })}
-      </div>
-      <PlaybackRequestNotice failure={request.failure} />
-    </section>}
-
-    <section className="appliance-home-section appliance-home-recent" data-home-compact={!recentAlbums.length || undefined} aria-busy={recentStatus === "loading"} aria-labelledby="appliance-home-recent-title">
+    <section className="appliance-home-section appliance-home-recent" aria-busy={recent.status === "loading"} aria-labelledby="appliance-home-recent-title">
       <div className="appliance-home-section-heading">
         <h2 id="appliance-home-recent-title">{t("appliance.recentlyAdded")}</h2>
+        {note(recent.items, recent.status, recent.retry)}
+        {tabs.length > 1 && tab && <ExploreSourceTabs source={tab} sources={tabs} onChange={selectTab} compact />}
       </div>
-      {recentAlbums.length === 0 && <p className="appliance-home-section-status" role="status" data-state={recentStatus}>
-        {t(`appliance.homeShelves.recent.${recentStatus}`)}
-      </p>}
-      {recentAlbums.length > 0 && <ApplianceAlbumCarousel className="appliance-recent-grid"
-        label={t("appliance.recentlyAdded")} previousLabel={t("appliance.homeShelves.previousRecent")}
-        nextLabel={t("appliance.homeShelves.nextRecent")} sparse={recentAlbums.length <= 2}>
-        {recentAlbums.map(album => <button key={album.id} type="button" className="appliance-recent-album"
-          aria-label={t("appliance.openRecentAlbum", { title: album.title })} onClick={() => onOpenAlbum(album)}>
-          <span className="appliance-recent-art" data-carousel-art>
-            <LocalSearchAlbumArtwork album={album} active localReady={localReady} sqliteBacked={sqliteBacked}
-              onlineArtworkEnabled={onlineArtworkEnabled} isLibraryUpdating={isLibraryUpdating}
-              className="appliance-recent-artwork" />
-          </span>
-          <span className="appliance-recent-copy"><strong>{album.title}</strong><span>{album.artist}</span></span>
-        </button>)}
-      </ApplianceAlbumCarousel>}
+      <div className="appliance-home-shelf">
+        <ApplianceAlbumCarousel key={tab ?? "none"} className="appliance-recent-grid"
+          label={t("appliance.recentlyAdded")} previousLabel={t("appliance.homeShelves.previousRecent")}
+          nextLabel={t("appliance.homeShelves.nextRecent")} sparse={recent.items.length > 0 && recent.items.length <= 2} placeholder={!recent.items.length}>
+          {recent.items.length ? recent.items.map(({ album: card }) => <button key={card.identity} type="button" className="appliance-recent-album"
+            aria-label={t("appliance.openRecentAlbum", { title: card.album.title })}
+            onClick={() => { const live = current(card); if (live.card.kind === "local") { if (live.ready) onOpenAlbum(live.card.album); } else openHeardAlbum(card); }}>
+            <span className="appliance-recent-art" data-carousel-art>{artwork(current(card).card, "appliance-recent-artwork", <Disc3 size={40} />)}</span>
+            <span className="appliance-recent-copy"><strong>{card.album.title}</strong><span>{card.album.artist}</span></span>
+          </button>) : PLACEHOLDERS.map(index => <span key={index} className="appliance-recent-album">
+            <span className="appliance-recent-art" data-carousel-art />
+            <span className="appliance-recent-copy"><strong>{"\u00a0"}</strong><span>{"\u00a0"}</span></span>
+          </span>)}
+        </ApplianceAlbumCarousel>
+        {!recent.items.length && message("recent", recent.status, recent.retry)}
+      </div>
+    </section>
+
+    <section className="appliance-home-section appliance-home-heard" aria-busy={heard.status === "loading"} aria-labelledby="appliance-home-heard-title">
+      <div className="appliance-home-section-heading">
+        <h2 id="appliance-home-heard-title">{t("appliance.recentlyHeard")}</h2>
+        {note(heard.items, heard.status, heard.retry)}
+        <button type="button" className="appliance-home-view-all" onClick={() => onOpenShortcut("history")}>{t("appliance.viewHistory")}</button>
+      </div>
+      <div className="appliance-home-shelf">
+        <div className="appliance-heard-grid">
+          {heard.items.map(({ album: kept, played }) => {
+            const entry = heard.tracks.get(played?.id ?? "");
+            const { card, ready } = current(kept);
+            const album = card.album;
+            const fallback = <TrackArtwork track={entry ?? {}} alt="" />;
+            return <div key={card.identity} className="appliance-heard-item" role="link" tabIndex={0}
+              aria-label={t("appliance.openRecentAlbum", { title: album.title })} onClick={() => openHeardAlbum(kept)}
+              onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openHeardAlbum(kept); } }}>
+              <span className="appliance-heard-art">{artwork(card, "appliance-heard-artwork", fallback)}</span>
+              <span className="appliance-heard-copy"><strong>{album.title}</strong><span>{album.artist || t("appliance.artistUnavailable")}</span><small>{origin(card)}</small></span>
+              <button type="button" className="appliance-heard-play" aria-label={t("common.playAlbum")} title={t("common.playAlbum")}
+                disabled={!ready || !isPlaybackAvailable || (card.kind === "local" && card.album.playback_available === false)}
+                onClick={event => { event.stopPropagation(); playHeardAlbum(kept); }}><Play aria-hidden="true" size={20} fill="currentColor" /></button>
+            </div>;
+          })}
+          {Array.from({ length: Math.max(0, APPLIANCE_HEARD_LIMIT - heard.items.length) }, (_, index) =>
+            <div key={index} className="appliance-heard-item" data-placeholder aria-hidden="true">
+              <span className="appliance-heard-art" />
+              <span className="appliance-heard-copy"><strong>{"\u00a0"}</strong><span>{"\u00a0"}</span><small>{"\u00a0"}</small></span>
+            </div>)}
+        </div>
+        {!heard.items.length && message("heard", heard.status, heard.retry)}
+      </div>
+      <PlaybackRequestNotice failure={request.failure} />
+    </section>
+
+    <section className="appliance-home-section appliance-home-favorites" aria-busy={favorites.status === "loading"} aria-labelledby="appliance-home-favorites-title">
+      <div className="appliance-home-section-heading"><h2 id="appliance-home-favorites-title">{t("favorites.title")}</h2>
+        {note(favorites.items, favorites.status, favorites.retry)}
+        <button type="button" className="appliance-home-view-all" onClick={() => onOpenShortcut("favorites")}>{t("appliance.viewAll")}</button></div>
+      <div className="appliance-home-shelf">
+        <ApplianceAlbumCarousel className="appliance-favorite-grid"
+          label={t("favorites.title")} previousLabel={t("appliance.homeShelves.previousFavorites")}
+          nextLabel={t("appliance.homeShelves.nextFavorites")} sparse={favorites.items.length > 0 && favorites.items.length <= 2} placeholder={!favorites.items.length}>
+          {favorites.items.length ? favorites.items.map(({ album: kept }) => {
+            const { card, ready } = current(kept);
+            const album = card.album;
+            const queue = { track: { title: album.title, artist: album.artist, album: album.title }, scope: "album" as const,
+              current: () => sourceEnabled(config, card.kind) && favorites.items.some(item => item.album.identity === card.identity),
+              load: () => loadHeardAlbumQueue(card) };
+            return <div key={card.identity} className="appliance-favorite-card" onContextMenu={event => { if (ready) favoriteAlbumActions.open(event, queue); }}>
+              <div className="appliance-favorite-art" data-carousel-art><button type="button" className="appliance-favorite-cover" onClick={() => openHeardAlbum(kept)} aria-label={t("appliance.openRecentAlbum", { title: album.title })}>{artwork(card, "appliance-favorite-artwork", <Disc3 size={40} />)}</button>
+                {ready && <span className="appliance-favorite-queue">{favoriteAlbumActions.trigger(queue)}</span>}
+                <button type="button" className="appliance-favorite-play" disabled={!ready} onClick={() => playHeardAlbum(kept)} aria-label={t("common.playAlbum")} title={t("common.playAlbum")}><Play size={20} fill="currentColor" /></button></div>
+              <button type="button" className="appliance-favorite-copy" onClick={() => openHeardAlbum(kept)}><strong>{album.title}</strong><span>{album.artist}</span><small>{origin(card)}</small></button>
+            </div>;
+          }) : PLACEHOLDERS.map(index => <div key={index} className="appliance-favorite-card">
+            <div className="appliance-favorite-art" data-carousel-art />
+            <span className="appliance-favorite-copy"><strong>{"\u00a0"}</strong><span>{"\u00a0"}</span><small>{"\u00a0"}</small></span>
+          </div>)}
+        </ApplianceAlbumCarousel>
+        {!favorites.items.length && message("favorites", favorites.status, favorites.retry)}
+      </div>
+      {favoriteAlbumActions.menu}
     </section>
   </main>;
 }

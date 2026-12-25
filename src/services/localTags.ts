@@ -10,15 +10,17 @@ import type {
 } from "../types/localTags";
 
 export const localTagsService = {
-  get: (path: string): Promise<LocalTrackTags> =>
-    invoke<LocalTrackTags>("get_local_track_tags", { path }),
+  get: (path: string): Promise<LocalTrackTags> => path.startsWith("sqlite-")
+    ? invoke<LocalTrackTags>("sqlite_library_track_tags", { uri: path })
+    : invoke<LocalTrackTags>("get_local_track_tags", { path }),
 
   update: (
     path: string,
     expectedRevision: string,
     patch: LocalTrackTagUpdate,
-  ): Promise<LocalTrackTagUpdateResult> =>
-    invoke<LocalTrackTagUpdateResult>("update_local_track_tags", {
+  ): Promise<LocalTrackTagUpdateResult> => path.startsWith("sqlite-")
+    ? invoke<LocalTrackTagUpdateResult>("sqlite_library_track_tags_update", { uri: path, expectedRevision, patch })
+    : invoke<LocalTrackTagUpdateResult>("update_local_track_tags", {
       path,
       expectedRevision,
       patch,

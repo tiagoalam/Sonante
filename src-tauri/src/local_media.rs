@@ -2884,6 +2884,66 @@ pub(crate) mod mirror {
         Err(rename_exchange_error(std::io::Error::last_os_error()))
     }
 
+    /// Publishes a generation without the source at `root`, built only from the links that
+    /// are already published. No music folder is opened, so it works while one is missing or
+    /// was recreated. `None`: there is no managed generation holding that source.
+    pub(crate) fn remove_source_offline(
+        live: &Path,
+        staging: &Path,
+        root: &Path,
+        generation_id: &str,
+    ) -> Result<Option<ManagedMirrorPublication>, String> {
+        validate_sibling_paths(staging, live)?;
+        match fs::symlink_metadata(live.join(MANIFEST_NAME)) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        }
+        let mut manifest = read_manifest(live)?;
+        let previous_count = manifest.sources.len();
+        manifest.sources.retain(|_, path| path != root);
+        if manifest.sources.len() == previous_count {
+            return Ok(None);
+        }
+        manifest.generation_id = generation_id.to_string();
+        fs::DirBuilder::new().mode(0o700).create(staging).map_err(|error| error.to_string())?;
+        for source_id in manifest.sources.keys() {
+            copy_published_tree(&live.join(source_id), &staging.join(source_id))?;
+        }
+        write_manifest(staging, &manifest)?;
+        if read_manifest(staging)? != manifest {
+            return Err("O manifesto validado difere do manifesto gravado.".to_string());
+        }
+        let published = directory_identity(staging, "staging preparada")?;
+        let previous = directory_identity(live, "library existente")?;
+        let previous_kind = ManagedMirrorPreviousKind::Managed;
+        atomic_exchange(live, staging)?;
+        Ok(Some(ManagedMirrorPublication {
+            live_path: live.to_path_buf(),
+            staging_path: staging.to_path_buf(),
+            rollback: PublicationRollback::Exchange { published, previous, previous_kind },
+        }))
+    }
+
+    fn copy_published_tree(from: &Path, to: &Path) -> Result<(), String> {
+        let metadata = match fs::symlink_metadata(from) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.to_string()),
+        };
+        if metadata.file_type().is_symlink() {
+            return fs::read_link(from).and_then(|target| symlink(target, to)).map_err(|error| error.to_string());
+        }
+        if !metadata.is_dir() {
+            return Err("Entrada inesperada na biblioteca virtual.".to_string());
+        }
+        fs::DirBuilder::new().mode(0o700).create(to).map_err(|error| error.to_string())?;
+        for entry in sorted_entries(from)? {
+            copy_published_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn rollback_exchange(left: &Path, right: &Path) -> Result<(), String> {
         atomic_exchange(left, right)
     }

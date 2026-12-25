@@ -170,7 +170,7 @@ export const AlbumView: React.FC<Props> = ({
   return (
     <div data-appliance-detail={appliance ? "album" : undefined} className="flex-1 flex flex-col h-full bg-[var(--theme-surface-base,#121212)] overflow-hidden select-none">
       <PlaybackRequestNotice failure={request.failure} />
-      {queueActions.notice}{queueActions.menu}
+      {queueActions.menu}
       <div data-appliance-detail-back className="p-8 pb-4 border-b border-[color:var(--theme-border-soft,#222222)] flex items-center">
         <button
           onClick={onBack}

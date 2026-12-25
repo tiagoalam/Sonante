@@ -1,4 +1,5 @@
-import { validAudio, validPower, validSleep, type PowerAction, type RemoteAudio, type RemotePower, type RemoteSleep, type SleepMinutes } from "./remoteDevice.ts";
+import type { RemoteFolderProblem } from "./remoteDevice.ts";
+import { validAudio, validFolderProblems, validPower, validSleep, type PowerAction, type RemoteAudio, type RemotePower, type RemoteSleep, type SleepMinutes } from "./remoteDevice.ts";
 import type { EqPreset, EquipmentProfile, Protection } from "../../../src/types/equalizer";
 
 export type RemoteErrorCode =
@@ -66,6 +67,7 @@ export type RemoteSnapshot = {
   audio?: RemoteAudio;
   /** A network folder of music was not mounted in time when Sonante opened with the system. */
   folders_missing?: boolean;
+  folder_problems?: RemoteFolderProblem[];
 };
 
 export type QueueTrack = {
@@ -227,6 +229,8 @@ export type RemoteCommand =
   | { action: "toggle_random" | "cycle_repeat"; expected: PlaybackOptions }
   | { action: "sleep_timer"; minutes: SleepMinutes | null; revision: number }
   | { action: "audio_retry" }
+  | { action: "output"; target: "direct" | "shared" | "equalizer" | "confirm_direct"; device: string | null; revision: string }
+  | { action: "music_folder"; key: string; operation: "use" | "remove" }
   | { action: "power"; operation: PowerAction; ticket: string };
 
 function validAudioControls(value: AudioControls | null | undefined): boolean {
@@ -311,9 +315,10 @@ export type CollectionEdit =
   | { action: "remove"; collection: string; revision: string; item: string; confirmed: true };
 
 type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
-type RequestLane = "essential" | "background";
+type RequestLane = "essential" | "background" | "source";
 type PendingRemoteFetch = {
   lane: RequestLane;
+  path: string;
   controller: AbortController;
   execute: () => Promise<Response>;
   resolve: (response: Response) => void;
@@ -347,7 +352,7 @@ const PUBLIC_ERRORS = new Set<RemoteErrorCode>([
   "track_unavailable",
 ]);
 const ALLOWED_PATH =
-  /^\/api\/v1\/(?:state|pair|control|queue\?offset=\d{1,6}|artwork\/[a-f0-9]{64}|queue-artwork\/[a-f0-9]{64}|library\/(?:sources|capabilities|audio|albums(?:\?[^#]{1,256}|\/[a-f0-9]{64})|folders\?[^#]{1,256}|artists\?[^#]{1,256}|genres\?[^#]{1,256}|years\?[^#]{1,256}|search\?[^#]{1,256}|favorites\?[^#]{1,256}|history(?:\?[^#]{1,32}|\/play)|explore\?[^#]{1,256}|rediscovery\?source=local|current-navigation\?[^#]{1,128}|album-artwork\/[a-f0-9]{64}|play|favorites\/toggle|personal-collections(?:\/edit|\?offset=\d{1,6}&limit=36|\/[a-f0-9]{64}\?offset=\d{1,6}&limit=8)|playlists(?:\?[^#]{1,256}|\/[a-f0-9]{64}(?:\?[^#]{1,256})?|\/(?:play|edit))|radio\/(?:filters|favorites(?:\?[^#]{1,256})?|search\?[^#]{1,256}|play|favorite)))$/u;
+  /^\/api\/v1\/(?:state|lyrics|output|pair|control|queue\?offset=\d{1,6}|artwork\/[a-f0-9]{64}|queue-artwork\/[a-f0-9]{64}|library\/(?:sources|capabilities|audio|albums(?:\?[^#]{1,256}|\/[a-f0-9]{64})|folders\?[^#]{1,256}|artists\?[^#]{1,256}|genres\?[^#]{1,256}|years\?[^#]{1,256}|search\?[^#]{1,256}|favorites\?[^#]{1,256}|history(?:\?[^#]{1,32}|\/play)|explore\?[^#]{1,256}|rediscovery\?source=local|current-navigation\?[^#]{1,128}|album-artwork\/[a-f0-9]{64}|play|favorites\/toggle|personal-collections(?:\/edit|\?offset=\d{1,6}&limit=36|\/[a-f0-9]{64}\?offset=\d{1,6}&limit=8)|playlists(?:\?[^#]{1,256}|\/[a-f0-9]{64}(?:\?[^#]{1,256})?|\/(?:play|edit))|radio\/(?:filters|favorites(?:\?[^#]{1,256})?|search\?[^#]{1,256}|play|favorite)))$/u;
 
 function artworkDiagnostic(source: string, stage: string, values: Record<string, string | number>): void {
   try {
@@ -372,10 +377,13 @@ function remoteConnectionDiagnostic(event: string, values: Record<string, string
   } catch { /* diagnostics remain opt-in when storage is available */ }
 }
 
-function requestLane(path: string, hasBody: boolean): RequestLane {
+function requestLane(path: string, hasBody: boolean, apart = false): RequestLane {
   const endpoint = path.split("?", 1)[0];
-  return hasBody || endpoint === "/api/v1/state" || endpoint === "/api/v1/control"
-    || endpoint.startsWith("/api/v1/queue") ? "essential" : "background";
+  if (hasBody || endpoint === "/api/v1/state" || endpoint === "/api/v1/control"
+    || endpoint.startsWith("/api/v1/queue")) return "essential";
+  // The Home's reads of one server, which may take long or never answer, go apart from the rest so
+  // that they hold nothing else back; three, to leave the browser a connection for the essential.
+  return apart ? "source" : "background";
 }
 
 export class RemoteApiClient {
@@ -386,9 +394,12 @@ export class RemoteApiClient {
   private token = "";
   private closed = false;
   private readonly requests = new Set<AbortController>();
+  /** When each read began, to give up the ones a lost network left behind. */
+  private readonly reading = new Map<AbortController, { since: number; giveUp: () => void }>();
   private readonly pendingFetches: PendingRemoteFetch[] = [];
   private activeFetches = 0;
   private activeBackgroundFetches = 0;
+  private activeSourceFetches = 0;
   private confirmation: { token: string; refused: Promise<boolean> } | null = null;
 
   constructor(
@@ -402,6 +413,11 @@ export class RemoteApiClient {
   setToken(value: string): void {
     this.token = TOKEN.test(value) ? value : "";
     this.abortRequests();
+  }
+
+  /** Gives up the reads older than this. Commands are left alone: giving one up does not undo it. */
+  abortStale(olderThan: number, now = Date.now()): void {
+    for (const { since, giveUp } of [...this.reading.values()]) if (now - since >= olderThan) giveUp();
   }
 
   async pair(code: string, name: string): Promise<string> {
@@ -421,6 +437,16 @@ export class RemoteApiClient {
   async getState(signal?: AbortSignal): Promise<RemoteSnapshot> {
     const raw = await this.requestJson("/api/v1/state", undefined, signal);
     return parseRemoteSnapshot(raw);
+  }
+
+  /** Output of the PC: confirmed mode, devices present and the last change. */
+  async getOutput(signal?: AbortSignal): Promise<unknown> {
+    return this.requestJson("/api/v1/output", undefined, signal);
+  }
+
+  /** Lyrics of the current track: the PC decides which track and where to look. */
+  async getLyrics(signal?: AbortSignal): Promise<unknown> {
+    return this.requestJson("/api/v1/lyrics", undefined, signal);
   }
 
   async getQueue(offset: number, signal?: AbortSignal): Promise<QueuePage> {
@@ -499,10 +525,10 @@ export class RemoteApiClient {
     });
   }
 
-  async getLibraryFavorites(offset = 0, signal?: AbortSignal, source = "all"): Promise<LibraryPage<LibraryAlbum>> {
+  async getLibraryFavorites(offset = 0, signal?: AbortSignal, source = "all", apart = false): Promise<LibraryPage<LibraryAlbum>> {
     if (!Number.isSafeInteger(offset) || offset < 0 || offset >= 100_000) throw new RemoteApiError("invalid");
-    if (!["all", "local", "plex", "navidrome", "jellyfin"].includes(source)) throw new RemoteApiError("invalid");
-    const raw = await this.requestJson(`/api/v1/library/favorites?source=${source}&offset=${offset}&limit=36`, undefined, signal);
+    if (!["all", "desktop", "local", "plex", "navidrome", "jellyfin"].includes(source)) throw new RemoteApiError("invalid");
+    const raw = await this.requestJson(`/api/v1/library/favorites?source=${source}&offset=${offset}&limit=36`, undefined, signal, apart);
     const value = raw as { items?: unknown; offset?: unknown; limit?: unknown; total?: unknown; unavailable?: unknown } | null;
     if (!value || !Array.isArray(value.items) || value.offset !== offset || value.limit !== 36 || !Number.isSafeInteger(value.total)) throw new RemoteApiError("unavailable");
     return { items: value.items.map(parseLibraryAlbum), offset, limit: 36, total: value.total as number, unavailable: sourceNames(value.unavailable) };
@@ -685,12 +711,15 @@ export class RemoteApiClient {
     return { mode, items };
   }
 
-  async getLibraryExplore(signal?: AbortSignal, source = "navidrome"): Promise<{ suggested: LibraryAlbum[]; added: LibraryAlbum[] }> {
-    const raw = await this.requestJson(`/api/v1/library/explore?source=${parseSource(source)}`, undefined, signal);
-    const value = raw as { suggested?: unknown; added?: unknown } | null;
+  async getLibraryExplore(signal?: AbortSignal, source = "navidrome", apart = false): Promise<{ suggested: LibraryAlbum[]; added: LibraryAlbum[]; pending: boolean }> {
+    // "local" and "plex" are every local folder and every Plex library, newest first across them.
+    const key = source === "local" || source === "plex" ? source : parseSource(source);
+    const raw = await this.requestJson(`/api/v1/library/explore?source=${key}`, undefined, signal, apart);
+    // "pending": the PC is still reading this source; asking again brings more or newer albums.
+    const value = raw as { suggested?: unknown; added?: unknown; pending?: unknown } | null;
     if (!value || !Array.isArray(value.suggested) || !Array.isArray(value.added)
       || value.suggested.length > 18 || value.added.length > 18) throw new RemoteApiError("unavailable");
-    return { suggested: value.suggested.map(parseLibraryAlbum), added: value.added.map(parseLibraryAlbum) };
+    return { suggested: value.suggested.map(parseLibraryAlbum), added: value.added.map(parseLibraryAlbum), pending: value.pending === true };
   }
 
   async searchLibrary(query: string, source: string | null, signal?: AbortSignal): Promise<LibrarySearch> {
@@ -755,11 +784,11 @@ export class RemoteApiClient {
     this.abortRequests();
   }
 
-  private async requestJson(path: string, body?: unknown, signal?: AbortSignal): Promise<unknown> {
+  private async requestJson(path: string, body?: unknown, signal?: AbortSignal, apart = false): Promise<unknown> {
     if (path !== "/api/v1/pair" && path !== "/api/v1/control" && !ALLOWED_PATH.test(path)) {
       throw new RemoteApiError("invalid");
     }
-    return this.request(path, body, signal, false);
+    return this.request(path, body, signal, false, "unknown", apart);
   }
 
   private async getLibraryPage<T>(
@@ -810,10 +839,11 @@ export class RemoteApiClient {
     signal: AbortSignal | undefined,
     image: boolean,
     artworkSource = "unknown",
+    apart = false,
   ): Promise<unknown> {
     const token = this.token;
     try {
-      return await this.requestOnce(path, body, signal, image, artworkSource);
+      return await this.requestOnce(path, body, signal, image, artworkSource, apart);
     } catch (error) {
       if (!token || !(error instanceof RemoteApiError) || error.code !== "unauthorized") throw error;
       if (this.token !== token) throw new RemoteApiError("cancelled");
@@ -841,6 +871,7 @@ export class RemoteApiClient {
     signal: AbortSignal | undefined,
     image: boolean,
     artworkSource = "unknown",
+    apart = false,
   ): Promise<unknown> {
     if (this.closed) throw new RemoteApiError("cancelled");
 
@@ -848,6 +879,8 @@ export class RemoteApiClient {
     this.requests.add(controller);
     let timedOut = false;
     const abort = () => controller.abort();
+    // Given up by the watch, it fails as one that ran out of time, so no screen keeps waiting.
+    if (body === undefined) this.reading.set(controller, { since: Date.now(), giveUp: () => { timedOut = true; abort(); } });
     const timer = globalThis.setTimeout(() => { timedOut = true; abort(); }, this.timeoutMs);
     const requestStarted = globalThis.performance?.now?.() ?? Date.now();
     const category = requestCategory(path);
@@ -866,7 +899,7 @@ export class RemoteApiClient {
     if (body !== undefined) headers["Content-Type"] = "application/json";
 
     try {
-      const response = await this.scheduleFetch(path, body !== undefined, controller, () => this.fetcher(path, {
+      const response = await this.scheduleFetch(path, requestLane(path, body !== undefined, apart), controller, () => this.fetcher(path, {
           method: body === undefined ? "GET" : "POST",
           headers,
           body: body === undefined ? undefined : JSON.stringify(body),
@@ -946,14 +979,14 @@ export class RemoteApiClient {
     } finally {
       globalThis.clearTimeout(timer);
       this.requests.delete(controller);
+      this.reading.delete(controller);
       signal?.removeEventListener("abort", abort);
     }
   }
 
-  private scheduleFetch(path: string, hasBody: boolean, controller: AbortController, execute: () => Promise<Response>): Promise<Response> {
-    const lane = requestLane(path, hasBody);
+  private scheduleFetch(path: string, lane: RequestLane, controller: AbortController, execute: () => Promise<Response>): Promise<Response> {
     return new Promise((resolve, reject) => {
-      const pending: PendingRemoteFetch = { lane, controller, execute, resolve, reject, onAbort: () => undefined };
+      const pending: PendingRemoteFetch = { lane, path, controller, execute, resolve, reject, onAbort: () => undefined };
       pending.onAbort = () => {
         const index = this.pendingFetches.indexOf(pending);
         if (index < 0) return;
@@ -969,20 +1002,34 @@ export class RemoteApiClient {
   }
 
   private pumpFetches(): void {
-    while (this.activeFetches < 4) {
-      const index = this.pendingFetches.findIndex((item) => item.lane === "essential" || this.activeBackgroundFetches < 2);
+    for (;;) {
+      const fits = (item: PendingRemoteFetch) => item.lane === "source" ? this.activeSourceFetches < 3
+        : this.activeFetches < 4 && (item.lane === "essential" || this.activeBackgroundFetches < 2);
+      // The open tab goes ahead of the favorites still waiting.
+      let index = this.pendingFetches.findIndex((item) => item.lane === "source" && item.path.startsWith("/api/v1/library/explore") && fits(item));
+      if (index < 0) index = this.pendingFetches.findIndex(fits);
       if (index < 0) return;
       const [item] = this.pendingFetches.splice(index, 1);
       if (!item) return;
       item.controller.signal.removeEventListener("abort", item.onAbort);
       if (item.controller.signal.aborted) { item.reject(new RemoteApiError("cancelled")); continue; }
-      this.activeFetches += 1;
+      if (item.lane === "source") this.activeSourceFetches += 1;
+      else this.activeFetches += 1;
       if (item.lane === "background") this.activeBackgroundFetches += 1;
-      void Promise.resolve().then(item.execute).then(item.resolve, item.reject).finally(() => {
-        this.activeFetches -= 1;
+      let held = true;
+      const release = () => {
+        if (!held) return;
+        held = false;
+        item.controller.signal.removeEventListener("abort", given);
+        if (item.lane === "source") this.activeSourceFetches -= 1;
+        else this.activeFetches -= 1;
         if (item.lane === "background") this.activeBackgroundFetches -= 1;
         this.pumpFetches();
-      });
+      };
+      // A fetch may not settle after being given up; it must not keep its place for ever.
+      const given = () => { item.reject(new RemoteApiError("cancelled")); release(); };
+      item.controller.signal.addEventListener("abort", given, { once: true });
+      void Promise.resolve().then(item.execute).then(item.resolve, item.reject).finally(release);
     }
   }
 
@@ -1195,7 +1242,8 @@ export function parseRemoteSnapshot(value: unknown): RemoteSnapshot {
   }
   // A timer or a power offer that this page does not understand is not shown; playback goes on.
   return { ...snapshot, sleep: validSleep(snapshot.sleep), power: validPower(snapshot.power), audio: validAudio(snapshot.audio),
-    folders_missing: (snapshot as { folders_missing?: unknown }).folders_missing === true || undefined };
+    folders_missing: (snapshot as { folders_missing?: unknown }).folders_missing === true || undefined,
+    folder_problems: validFolderProblems(snapshot.folder_problems) };
 }
 
 export function parseQueuePage(value: unknown): QueuePage {

@@ -167,7 +167,7 @@ test("snapshot route follows confirmed config and shared presentation leaves pla
   assert.match(presentation, /<SignalPath route=\{props.snapshot\?\.route \?\? null\}/);
   const player = readFileSync(new URL("../components/PlayerBar.tsx", import.meta.url), "utf8");
   assert.match(player, /<footer className="player-compact-grid /);
-  for (const callback of ["handlePlayToggle", "handleSeekCommit", "handleNext", "handlePrevious", "handleVolumeChange", "onToggleQueue", "onNavigateToAlbum", "onNavigateToArtist"]) assert.ok(player.includes(callback));
+  for (const callback of ["handlePlayToggle", "handleSeekCommit", "handleNext", "handlePrevious", "setVolume", "toggleMute", "onToggleQueue", "onNavigateToAlbum", "onNavigateToArtist"]) assert.ok(player.includes(callback));
   const component = readFileSync(new URL("../components/SignalPath.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(component, /audioService|invoke\(|setInterval|setTimeout/);
 });

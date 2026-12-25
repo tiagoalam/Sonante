@@ -37,8 +37,8 @@ test("production launches the original Sonante UI with SQLite Local catalog read
   assert.doesNotMatch(browser, /groupingExplanation|groupingNotes/);
   assert.match(doctor, /report\.grouping_notes\.map/);
   assert.match(doctor, /sqliteLibrary\.groupingNotes\./);
-  assert.equal((browser.match(/disabled={!catalogInspectionAllowed}/g) || []).length, 2);
-  assert.match(browser, /sqliteBacked \? t\("sqliteLibrary\.tagEditingUnavailable"\) : t\("tagEditor\.edit"\)/);
+  assert.equal((browser.match(/disabled={!fileInfoAllowed}/g) || []).length, 2);
+  assert.equal((browser.match(/title={t\("tagEditor\.edit"\)}\n/g) || []).length >= 2, true);
   assert.match(browser, /sqliteLibraryDoctorAvailable/);
   assert.match(browser, /sqliteLibraryDoctorVersion/);
   assert.match(appRust, /sqlite_library_album_doctor/);

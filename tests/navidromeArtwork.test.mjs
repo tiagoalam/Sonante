@@ -1,3 +1,4 @@
+import { volumeHookFrom } from "../src/utils/volumeHookForTests.mjs";
 import { sourceEnabled } from "../src/utils/musicSources.ts";
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -8,7 +9,7 @@ import { queueItemArtwork } from '../src/utils/nowPlayingPresentation.ts';
 const read=file=>readFileSync(new URL('../src/'+file,import.meta.url),'utf8');
 function compile(file,deps) {
     const exports={};
-    new Function('require','exports',ts.transpileModule(read(file),{fileName:file,compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(id=>{assert.ok(id in deps,id);return deps[id]},exports);
+    new Function('require','exports',ts.transpileModule(read(file),{fileName:file,compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(id=>{if(id==='../utils/useVolumeControl')return volumeHookFrom(deps);assert.ok(id in deps,id);return deps[id]},exports);
     return exports;
 }
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return{promise,resolve,reject}};

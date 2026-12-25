@@ -1,6 +1,7 @@
 //! LAN commands share native playback admission, queue revisions and volume policy.
 mod edits;
 mod browse;
+mod plex_recent;
 pub(crate) use browse::local_artist_identity;
 mod album_sort;
 mod collection_suggestions;
@@ -55,6 +56,7 @@ pub(crate) struct MediaState {
     queue_art: Mutex<QueueArtworkIndex>,
     queue_marks: Mutex<Vec<usize>>,
     categories: browse::CategoryIndex,
+    plex_recent: std::sync::Arc<plex_recent::Recent<plex::PlexAlbum>>,
     artist_refs: Mutex<HashMap<String, (String, String)>>,
     local_folders: Mutex<HashMap<String, (String, Vec<String>)>>,
     library_albums: Mutex<HashMap<String, RemoteAlbumRef>>,
@@ -352,6 +354,47 @@ fn configured(app: &AppHandle) -> Result<(), String> {
         Ok(())
     }
 }
+type FolderProblems = Vec<crate::folder_recovery::FolderProblem>;
+/// The state is polled: it carries the last known answer and never waits for the folders.
+fn recent_folder_problems(app: &AppHandle) -> FolderProblems {
+    let app = app.clone();
+    crate::folder_recovery::WATCH.read(move || crate::local_folder_problems_now(&app).unwrap_or_default())
+}
+
+fn folder_key(folder: &str) -> String { remote::digest(format!("music-folder\0{folder}").as_bytes()) }
+
+fn folder_for_key(problems: &FolderProblems, key: &str) -> Option<String> {
+    problems.iter().find(|problem| folder_key(&problem.folder) == key).map(|problem| problem.folder.clone())
+}
+
+/// The last part of each path only: the rest may name the person who uses the computer.
+fn folder_list(problems: &FolderProblems) -> Option<serde_json::Value> {
+    (!problems.is_empty()).then(|| problems.iter().take(16).map(|problem| serde_json::json!({
+        "key": folder_key(&problem.folder),
+        "name": std::path::Path::new(&problem.folder).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
+        "cause": problem.cause, "refusal": problem.refusal, "can_use_current": problem.can_use_current,
+    })).collect::<Vec<_>>().into())
+}
+
+#[cfg(test)]
+#[test]
+fn the_phone_gets_a_folder_name_and_an_opaque_key_never_its_path() {
+    use crate::folder_recovery::{Cause, FolderProblem};
+    let problems = vec![FolderProblem { folder: "/home/someone/Music".into(), cause: Cause::Changed, refusal: None, can_use_current: true }];
+    let listed = folder_list(&problems).unwrap();
+    assert_eq!(listed[0]["name"], "Music");
+    assert_eq!(listed[0]["cause"], "changed");
+    assert!(!listed.to_string().contains("someone"));
+    let key = listed[0]["key"].as_str().unwrap();
+    assert!(remote::opaque(key));
+    assert_eq!(folder_for_key(&problems, key).as_deref(), Some("/home/someone/Music"));
+    assert_eq!(folder_for_key(&problems, &"0".repeat(64)), None);
+    assert!(folder_list(&Vec::new()).is_none());
+    let command: remote::Command = serde_json::from_value(serde_json::json!({"action":"music_folder","key":key,"operation":"use"})).unwrap();
+    assert!(command.valid());
+    assert!(serde_json::from_value::<remote::Command>(serde_json::json!({"action":"music_folder","key":key,"operation":"use","path":"/x"})).is_err());
+}
+
 fn require_network_services_enabled() -> Result<(), String> {
     network_services_enabled(crate::null_output_test_mode())
 }
@@ -820,6 +863,14 @@ fn shown_favorites(state: &MediaState, candidates: Vec<FavoriteCandidate>, offse
     Ok((page, total, plex_favorites))
 }
 
+/// Whether the favorites of this source include the local ones and the Plex ones of the PC's list.
+fn kept_favorite_kinds(source: &str) -> (bool, bool) {
+    (matches!(source, "all" | "desktop" | "local"), matches!(source, "all" | "desktop" | "plex"))
+}
+
+const HOME_FAVORITE_NAMES: std::time::Duration = std::time::Duration::from_secs(2);
+const HOME_FAVORITE_DETAILS: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn remote_favorites_page(
     app: &AppHandle,
     state: &MediaState,
@@ -827,7 +878,7 @@ fn remote_favorites_page(
     offset: usize,
     limit: usize,
 ) -> Result<serde_json::Value, String> {
-    if !matches!(source, "all" | "local" | "plex" | "navidrome" | "jellyfin") || limit != 36 {
+    if !matches!(source, "all" | "desktop" | "local" | "plex" | "navidrome" | "jellyfin") || limit != 36 {
         return Err("REMOTE_INVALID".into());
     }
     let mut unavailable = Vec::new();
@@ -835,13 +886,17 @@ fn remote_favorites_page(
     let mut local_albums = None;
     let mut plex_library_names = HashMap::<String, String>::new();
     let mut plex_libraries_loaded = false;
-    if source == "all" || source == "local" || source == "plex" {
+    // "desktop" is the list the PC itself keeps: local and Plex together, in its order. It is the
+    // phone's Home, so a Plex that is slow only leaves its albums without the extra details.
+    let desktop = source == "desktop";
+    let (with_local, with_plex) = kept_favorite_kinds(source);
+    if with_local || with_plex {
         let favorites = tauri::async_runtime::block_on(crate::get_favorites(None))?;
-        if source == "all" || source == "local" {
+        if with_local {
             local_albums = Some(local_album_reference_snapshot(app)?);
         }
         for favorite in favorites {
-            if favorite.source == "local" && (source == "all" || source == "local") && music_sources::local() {
+            if favorite.source == "local" && with_local && music_sources::local() {
                 if let Some(albums) = &local_albums {
                     let sqlite_id = favorite.path_or_key.strip_prefix("sqlite-album://");
                     if let Some(album) = albums.iter().find(|album| {
@@ -851,7 +906,7 @@ fn remote_favorites_page(
                         candidates.push(FavoriteCandidate::Local { album, exists: favorite.exists });
                     }
                 }
-            } else if favorite.source == "plex" && (source == "all" || source == "plex") && music_sources::plex() {
+            } else if favorite.source == "plex" && with_plex && music_sources::plex() {
                 let config_server = app.state::<ConfigState>().0.lock().map_err(|_| "REMOTE_BUSY")?.plex_server_id.clone();
                 let client = app.state::<PlexState>().0.lock().map_err(|_| "REMOTE_BUSY")?.clone();
                 let Some(server_id) = client.selected_server_id() else { continue; };
@@ -859,7 +914,12 @@ fn remote_favorites_page(
                     || !safe_plex_key(&favorite.path_or_key) { continue; }
                 let thumb = favorite.plex_image.filter(|image| image.is_valid() && image.server_id == server_id);
                 if !plex_libraries_loaded {
-                    for library in tauri::async_runtime::block_on(client.get_music_libraries()).unwrap_or_default() {
+                    let libraries = tauri::async_runtime::block_on(async {
+                        if !desktop { return client.get_music_libraries().await.unwrap_or_default(); }
+                        tokio::time::timeout(HOME_FAVORITE_NAMES, client.get_music_libraries()).await
+                            .ok().and_then(Result::ok).unwrap_or_default()
+                    });
+                    for library in libraries {
                         if safe_plex_key(&library.key) && !library.title.is_empty() && library.title.len() <= 256
                             && client.validate_remote_metadata(&server_id, &library.title).is_ok() {
                             plex_library_names.insert(library.key, clean(&library.title, 128));
@@ -911,7 +971,12 @@ fn remote_favorites_page(
                 });
             }
             let mut albums = HashMap::new();
-            while let Some(result) = jobs.join_next().await {
+            let until = tokio::time::Instant::now() + HOME_FAVORITE_DETAILS;
+            loop {
+                let next = if desktop {
+                    tokio::time::timeout_at(until, jobs.join_next()).await.ok().flatten()
+                } else { jobs.join_next().await };
+                let Some(result) = next else { break; };
                 if let Ok((item_id, server_id, Ok(album))) = result {
                     albums.insert(item_id, (server_id, album));
                 }
@@ -1449,6 +1514,20 @@ impl Backend for Adapter {
         serde_json::to_value(offer?).ok()
     }
     fn folders_missing(&self) -> bool { self.0.state::<crate::network_folders::State>().missing() }
+    fn music_folders(&self) -> Option<serde_json::Value> { folder_list(&recent_folder_problems(&self.0)) }
+    fn lyrics(&self) -> Result<serde_json::Value, String> { crate::remote_lyrics::current(&self.0) }
+    fn output(&self) -> Result<serde_json::Value, String> {
+        use crate::remote_output::{Driver, Phase};
+        // The engine and the supervisor are held while the output changes: the
+        // phone is answered at once, without reading them.
+        let phase = crate::remote_output::JOBS.phase();
+        let observed = if phase == Phase::Switching {
+            Default::default()
+        } else {
+            crate::remote_output::Pc(self.0.clone()).observe()?
+        };
+        Ok(crate::remote_output::view(&observed, phase))
+    }
     fn audio(&self) -> Option<serde_json::Value> { serde_json::to_value(crate::audio_restart::observe(&self.0)?).ok() }
     fn active(&self) -> bool {
         configured(&self.0).is_ok()
@@ -1516,6 +1595,22 @@ impl Backend for Adapter {
             return app.state::<crate::remote_power::State>().run(*operation, ticket, &current);
         }
         if let Command::AudioRetry {} = command { return crate::audio_restart::retry(app, &current); }
+        if let Command::Output { target, device, revision } = &command {
+            return crate::remote_output::request(&crate::remote_output::JOBS,
+                std::sync::Arc::new(crate::remote_output::Pc(app.clone())), *target, device.as_deref(), revision, current);
+        }
+        if let Command::MusicFolder { key, operation } = &command {
+            if !current() { return Err("REMOTE_CHANGED".into()); }
+            // Looked up again now: the key only names a folder that still has a problem.
+            let folder = folder_for_key(&crate::local_folder_problems_now(app)?, key).ok_or("REMOTE_CHANGED")?;
+            let action = match operation {
+                remote::MusicFolderOperation::Use => crate::FolderAction::UseCurrent,
+                remote::MusicFolderOperation::Remove => crate::FolderAction::Remove,
+            };
+            return crate::run_local_folder_action(app, &folder, action).map_err(|error| if error.ends_with(":no_problem") || error.ends_with(":not_eligible") {
+                "REMOTE_CHANGED".into()
+            } else if error.ends_with(":busy") { "REMOTE_BUSY".into() } else { error });
+        }
         transactions.operations.reject_playback()?;
         let audio = app.state::<AudioState>();
         audio.note_transport_intervention();
@@ -2037,7 +2132,7 @@ impl Backend for Adapter {
             if endpoint == "/api/v1/library/favorites" {
                 let params = query_parameters(path)?;
                 if params.keys().any(|key| !matches!(*key, "source" | "offset" | "limit"))
-                    || !params.get("source").is_some_and(|source| matches!(source.as_str(), "all" | "local" | "plex" | "navidrome" | "jellyfin"))
+                    || !params.get("source").is_some_and(|source| matches!(source.as_str(), "all" | "desktop" | "local" | "plex" | "navidrome" | "jellyfin"))
                 { return Err("REMOTE_INVALID".into()); }
                 let offset = params.get("offset").map(|value| value.parse::<usize>().ok().filter(|value| *value < 100_000).ok_or("REMOTE_INVALID".to_owned())).transpose()?.unwrap_or(0);
                 let limit = params.get("limit").map(|value| value.parse::<usize>().ok().filter(|value| *value == 36).ok_or("REMOTE_INVALID".to_owned())).transpose()?.unwrap_or(36);
@@ -2063,7 +2158,10 @@ impl Backend for Adapter {
             if endpoint == "/api/v1/library/explore" {
                 let params = query_parameters(path)?;
                 if params.len() != 1 { return Err("REMOTE_INVALID".into()); }
-                let source = parse_source_id(params.get("source").ok_or("REMOTE_INVALID")?)?;
+                let source = params.get("source").ok_or("REMOTE_INVALID")?;
+                // The Home asks for a whole kind at once: every local folder or every Plex library.
+                if source == "local" || source == "plex" { return self.explore_added(source, &current); }
+                let source = parse_source_id(source)?;
                 let Some(server) = MusicServer::from_source(&source) else { return self.explore_added(&source, &current); };
                 let (connection_id, account_id) = server.context(&self.0)?.ok_or("REMOTE_SOURCE_DISABLED")?;
                 let [mut suggested, mut added] = tauri::async_runtime::block_on(server.explore(media.inner(), &connection_id, &account_id))?;
@@ -3715,4 +3813,15 @@ fn remote_screen_revision_allows_one_request_until_appliance_confirms() {
         requested: false,
     };
     assert_eq!(state.confirmed.as_ref().unwrap().layout, Some(remote::ScreenLayout::Lyrics));
+}
+
+#[cfg(test)]
+mod home_favorite_tests {
+    #[test]
+    fn the_home_list_of_the_pc_has_local_and_plex_and_no_server() {
+        assert_eq!(super::kept_favorite_kinds("desktop"), (true, true));
+        for server in ["navidrome", "jellyfin"] {
+            assert_eq!(super::kept_favorite_kinds(server), (false, false));
+        }
+    }
 }

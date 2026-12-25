@@ -129,6 +129,17 @@ export function analyzeLocalTagForm(
 
 export type LocalTagSaveOutcome = "saved" | "saved_refresh_failed" | "not_committed";
 
+/** Why a track cannot be edited, for the dialog. CUE and SACD entries share one file. */
+export function localTagRefusalReason(error: unknown): string {
+  const { code, format } = (error && typeof error === "object" ? error : {}) as { code?: unknown; format?: unknown };
+  if (format === "sacd") return "sacdUnsupported";
+  if (format === "cue_sheet") return "cueSheetUnsupported";
+  if (code === "cue_virtual") return "cueUnsupported";
+  if (code === "unsupported_format") return "unsupported";
+  if (code === "file_not_found") return "fileMissing";
+  return "loadError";
+}
+
 export function localTagSaveOutcome(result: LocalTrackTagUpdateResult): LocalTagSaveOutcome {
   if (!result.committed) return "not_committed";
   return result.mpd_refresh.success ? "saved" : "saved_refresh_failed";

@@ -127,6 +127,11 @@ export function remoteConnectionProblem(connection: string, offline: boolean): "
   return connection === "disconnected" ? "closed" : null;
 }
 
+/** The one notice about the connection a page may show. "Reconnecting" waits until it has lasted. */
+export function remoteConnectionNotice(connection: string, offline: boolean, lasting: boolean): "network" | "closed" | "reconnecting" | null {
+  return remoteConnectionProblem(connection, offline) ?? (connection === "reconnecting" && lasting ? "reconnecting" : null);
+}
+
 export function formatAudioFormat(value: string, locale: string): string | null {
   const match = /^([1-9][0-9]{3,5}):([1-9][0-9]?):([1-9][0-9]?)$/u.exec(value.trim());
   if (!match) return null;

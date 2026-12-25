@@ -38,6 +38,7 @@ import {
   Library,
   ListMusic,
   Maximize2,
+  MicVocal,
   Monitor,
   Pause,
   Play,
@@ -102,12 +103,11 @@ import {
   StatePoller,
   resolveRemoteBackAction,
   retryUntilRead,
-  type QueueViewState,
-} from "./remoteAsync.ts";
+  type QueueViewState, panelPoll, watchReturn, followPending, stateWatch, STATE_STALE_MS, reloadStuckPage, reloadedView, outageEnded } from "./remoteAsync.ts";
 import { albumCardOpenHandler, artistNavigationDetail, beginAlbumNavigation, libraryDetailSurface, returnFromAlbum, type RemoteView } from "./remoteNavigation.ts";
-import { audioRetryOffered, makePowerCommand, makeSleepCommand, sleepChoices, sleepMinutesLeft, type PowerAction, type RemotePower } from "./remoteDevice.ts";
+import { audioRetryOffered, type RemoteFolderProblem, makePowerCommand, makeSleepCommand, sleepChoices, sleepMinutesLeft, type PowerAction, type RemotePower } from "./remoteDevice.ts";
 import { albumSortApplies, albumSortFor, albumSortLabelKey, albumSortModesFor, parseAlbumSorts, withAlbumSort, type AlbumSorts } from "./remoteSort.ts";
-import { defaultRemoteHomeShortcuts, homeSuggestions, parseRemoteHomeShortcuts, reorderRemoteHomeShortcut, updateRemoteHomeShortcut, type RemoteHomeShortcut } from "./remoteHome.ts";
+import { defaultRemoteHomeShortcuts, homeSuggestions, parseRemoteHomeShortcuts, reorderRemoteHomeShortcut, updateRemoteHomeShortcut, type RemoteHomeShortcut, HOME_TAB_STORAGE, homeRecentSources, homeServerNames, openHomeTab, type HomeSourceKind, homeFavoriteShelves, homeFavorites, type HomeFavoriteShelf } from "./remoteHome.ts";
 import { EqNumberInput } from "../../../src/components/EqNumberInput.tsx";
 import type { EqFilterType, EqPreset } from "../../../src/types/equalizer";
 import { flatPreset, responseDb, sameSettings, validDraft } from "../../../src/utils/equalizer";
@@ -132,13 +132,15 @@ import {
   startMusicEnabled,
   queuePresentation,
   remoteConnectionFailureState,
-  remoteConnectionProblem,
+  remoteConnectionProblem, remoteConnectionNotice,
   requestId,
   startSacdPlaybackFeedback,
   transitionSacdPlaybackFeedback,
   type SacdPlaybackFeedback,
   volumeEnabled,
 } from "./remoteModel.ts";
+import { RemoteLyrics } from "./RemoteLyrics.tsx";
+import { outputChoices, outputCommand, parseOutput, type OutputChoice, type OutputState } from "./remoteOutput.ts";
 import "./styles.css";
 
 const copy = {
@@ -426,6 +428,7 @@ const copy = {
     suggested: "Suggested for you",
     recentlyAdded: "Recently added",
     recentlyListened: "Recently played",
+    homeNotUpdated: "Could not update.",
     recentTrackUnavailable: "Track unavailable",
     noFavorites: "No Subsonic favorites are saved.",
     artistFilter: "Artist",
@@ -440,6 +443,48 @@ const copy = {
     refreshList: "Refresh the list",
     viewAll: "View all",
     closeDialog: "Close",
+    outputTitle: "Audio output",
+    outputShared: "Shared",
+    outputEqualizer: "Shared with equalizer",
+    outputDirect: "Exclusive (Direct)",
+    outputUse: "Use",
+    outputConfirmVolume: "Confirm the volume of Direct",
+    outputSwitching: "Changing the output…",
+    outputDone: "The output was changed.",
+    outputUnknown: "The PC has not confirmed the current output.",
+    outputRefused: "The output cannot be changed now.",
+    outputNoDevice: "No DAC is present.",
+    outputChanged: "The output changed on the PC. Check it and choose again.",
+    outputFailed: "The change failed; the previous mode was kept.",
+    outputReason_device_busy: "Another program is using the device.",
+    outputReason_device_unavailable: "The device is not available.",
+    outputReason_busy: "Sonante is busy with another operation.",
+    outputReason_equalizer: "The equalizer could not start.",
+    outputReason_revoked: "This phone lost access before the change.",
+    outputReason_failed: "Sonante could not open the new output.",
+    directVolumeChoiceTitle: "Enable Exclusive mode?",
+    directVolumeChoiceDescription: "The device may become exclusive to Sonante. Set the volume on the DAC or amplifier. If the switch succeeds, you can resume playback.",
+    directVolumeChoiceResumeDescription: "The device may become exclusive to Sonante. Playback will resume after the switch. Check the volume on the DAC or amplifier before continuing.",
+    directVolumeChoiceSafety: "Sonante does not lower volume gradually. Turn down the equipment before continuing.",
+    directVolumeChoiceCancel: "Cancel",
+    directVolumeChoiceContinue: "Continue",
+    bypassConfirmTitle: "Return to the original Shared level?",
+    bypassConfirmHelp: "Bypass removes about {{db}} dB of DSP attenuation. Sound can become louder. Keep your system/DAC at a comfortable level. Confirming removes Camilla and resumes only if this transition remains valid.",
+    confirmBypass: "Bypass at original level",
+    lyrics: "Lyrics",
+    lyricsLoading: "Looking for the lyrics…",
+    lyricsInstrumental: "This track is instrumental.",
+    lyricsOnline: "From LRCLIB",
+    lyricsLocal: "From the .lrc file",
+    lyricsFollow: "Follow the song",
+    lyricsRetry: "Try again",
+    lyrics_none: "Nothing is playing.",
+    lyrics_unsupported: "Lyrics are not available for this source.",
+    lyrics_not_found: "No lyrics for this track.",
+    lyrics_offline: "No connection.",
+    lyrics_service: "The lyrics service did not answer. Try again in a moment.",
+    lyrics_read_error: "The lyrics could not be read.",
+    lyrics_changed: "The track changed.",
     errorListChanged: "This list changed on Sonante. Refresh it and choose again.",
     sourcesOffline: "Not answering right now:",
     cover: "Artwork",
@@ -455,6 +500,19 @@ const copy = {
     preparingSacd: "Preparing SACD…",
     sacdPreparationFailed: "Could not prepare SACD playback.",
     sacdPreparationCancelled: "SACD preparation was cancelled.",
+    folderTitle: "A music folder cannot be used",
+    folderCause_not_mounted: "This network folder is not mounted. Connect it, or remove it.",
+    folderCause_missing: "This folder is not there.",
+    folderCause_unreadable: "Sonante cannot read this folder.",
+    folderCause_changed: "This is not the folder Sonante registered: it was deleted and created again, or another disk is there.",
+    folderRefusal_empty: "It is empty, so it cannot be used.",
+    folderRefusal_no_known_files: "None of the music Sonante knows from it is there, so it cannot be used.",
+    folderUse: "Use the current folder",
+    folderRemove: "Remove the folder",
+    folderConfirmUse: "Use what is in this folder now? The library, queue and favorites stay as they are. Playback stops while the audio restarts.",
+    folderConfirmRemove: "Remove this folder from Sonante? Its tracks leave the library and the queue, after a copy of the queue is kept. No music file is deleted. Playback stops while the audio restarts.",
+    folderCancel: "Cancel",
+    folderFailed: "That could not be done. Check the folder and try again.",
     audioStarting: "Sonante is starting the audio. Wait a moment.",
     foldersMissing: "A network music folder was not mounted in time. Check that the server is on; then close and reopen Sonante on the device it runs on.",
     foldersMissingRestart: "A network music folder was not mounted in time. Check that the server is on; then use “Restart the device” here, or reopen Sonante on it.",
@@ -857,6 +915,7 @@ const copy = {
     suggested: "Sugestões para você",
     recentlyAdded: "Adicionados recentemente",
     recentlyListened: "Ouvidos recentemente",
+    homeNotUpdated: "Não foi possível atualizar.",
     recentTrackUnavailable: "Faixa indisponível",
     noFavorites: "Nenhum favorito do Subsonic foi salvo.",
     artistFilter: "Artista",
@@ -871,6 +930,48 @@ const copy = {
     refreshList: "Atualizar a lista",
     viewAll: "Ver todos",
     closeDialog: "Fechar",
+    outputTitle: "Saída de áudio",
+    outputShared: "Compartilhado",
+    outputEqualizer: "Compartilhado com equalizador",
+    outputDirect: "Exclusivo (Direct)",
+    outputUse: "Usar",
+    outputConfirmVolume: "Confirmar o volume do Direct",
+    outputSwitching: "Trocando a saída…",
+    outputDone: "A saída foi trocada.",
+    outputUnknown: "O PC não confirmou a saída atual.",
+    outputRefused: "Não dá para trocar a saída agora.",
+    outputNoDevice: "Nenhum DAC presente.",
+    outputChanged: "A saída mudou no PC. Confira e escolha de novo.",
+    outputFailed: "A troca falhou; o modo anterior foi mantido.",
+    outputReason_device_busy: "Outro programa está usando o dispositivo.",
+    outputReason_device_unavailable: "O dispositivo não está disponível.",
+    outputReason_busy: "O Sonante está ocupado com outra operação.",
+    outputReason_equalizer: "O equalizador não pôde iniciar.",
+    outputReason_revoked: "Este celular perdeu o acesso antes da troca.",
+    outputReason_failed: "O Sonante não conseguiu abrir a nova saída.",
+    directVolumeChoiceTitle: "Ativar modo Exclusivo?",
+    directVolumeChoiceDescription: "O dispositivo pode ficar exclusivo para o Sonante. Ajuste o volume no DAC ou amplificador. Se a troca der certo, você poderá retomar a reprodução.",
+    directVolumeChoiceResumeDescription: "O dispositivo pode ficar exclusivo para o Sonante. A reprodução vai retomar depois da troca. Confira o volume no DAC ou amplificador antes de continuar.",
+    directVolumeChoiceSafety: "O Sonante não reduz o volume gradualmente. Abaixe o volume do equipamento antes de continuar.",
+    directVolumeChoiceCancel: "Cancelar",
+    directVolumeChoiceContinue: "Continuar",
+    bypassConfirmTitle: "Voltar ao nível original do Shared?",
+    bypassConfirmHelp: "O bypass remove cerca de {{db}} dB de atenuação do DSP. O som pode ficar mais alto. Mantenha sistema/DAC em nível confortável. Confirmar remove o Camilla e retoma somente se a transição continuar válida.",
+    confirmBypass: "Bypass no nível original",
+    lyrics: "Letra",
+    lyricsLoading: "Procurando a letra…",
+    lyricsInstrumental: "Esta faixa é instrumental.",
+    lyricsOnline: "Do LRCLIB",
+    lyricsLocal: "Do arquivo .lrc",
+    lyricsFollow: "Acompanhar a música",
+    lyricsRetry: "Tentar de novo",
+    lyrics_none: "Nada está tocando.",
+    lyrics_unsupported: "Não há letras para esta fonte.",
+    lyrics_not_found: "Esta faixa não tem letra.",
+    lyrics_offline: "Sem conexão.",
+    lyrics_service: "O serviço de letras não respondeu. Tente de novo em instantes.",
+    lyrics_read_error: "Não foi possível ler a letra.",
+    lyrics_changed: "A faixa mudou.",
     errorListChanged: "Esta lista mudou no Sonante. Atualize-a e escolha de novo.",
     sourcesOffline: "Não está respondendo agora:",
     cover: "Capa",
@@ -886,6 +987,19 @@ const copy = {
     preparingSacd: "Preparando SACD…",
     sacdPreparationFailed: "Não foi possível preparar a reprodução do SACD.",
     sacdPreparationCancelled: "A preparação do SACD foi cancelada.",
+    folderTitle: "Uma pasta de música não pode ser usada",
+    folderCause_not_mounted: "Esta pasta de rede não está montada. Conecte-a ou remova-a.",
+    folderCause_missing: "Esta pasta não está no lugar.",
+    folderCause_unreadable: "O Sonante não consegue ler esta pasta.",
+    folderCause_changed: "Esta não é a pasta que o Sonante registrou: ela foi apagada e criada de novo, ou há outro disco no lugar.",
+    folderRefusal_empty: "Ela está vazia, por isso não pode ser usada.",
+    folderRefusal_no_known_files: "Nenhuma das músicas que o Sonante conhece dela está ali, por isso não pode ser usada.",
+    folderUse: "Usar a pasta atual",
+    folderRemove: "Remover a pasta",
+    folderConfirmUse: "Usar o que está nesta pasta agora? A biblioteca, a fila e os favoritos continuam como estão. A reprodução para enquanto o áudio reinicia.",
+    folderConfirmRemove: "Remover esta pasta do Sonante? As faixas dela saem da biblioteca e da fila, depois de guardada uma cópia da fila. Nenhum arquivo de música é apagado. A reprodução para enquanto o áudio reinicia.",
+    folderCancel: "Cancelar",
+    folderFailed: "Não foi possível fazer isso. Confira a pasta e tente de novo.",
     audioStarting: "O Sonante está iniciando o áudio. Aguarde um instante.",
     foldersMissing: "Uma pasta de música da rede não foi montada a tempo. Confira se o servidor está ligado; depois, feche e reabra o Sonante no aparelho em que ele roda.",
     foldersMissingRestart: "Uma pasta de música da rede não foi montada a tempo. Confira se o servidor está ligado; depois, use “Reiniciar o aparelho” por aqui ou reabra o Sonante nele.",
@@ -1009,7 +1123,36 @@ const copy = {
 type Locale = keyof typeof copy;
 type TextKey = Exclude<keyof (typeof copy)["en"], "screenLayouts">;
 type View = RemoteView;
+const tabStore: Pick<Storage, "getItem" | "setItem" | "removeItem"> = {
+  getItem: (key) => { try { return globalThis.sessionStorage?.getItem(key) ?? null; } catch { return null; } },
+  setItem: (key, value) => { try { globalThis.sessionStorage?.setItem(key, value); } catch { /* the screen is not restored */ } },
+  removeItem: (key) => { try { globalThis.sessionStorage?.removeItem(key); } catch { /* nothing kept */ } },
+};
+/** A request of another kind than the ones that may be stuck. */
+const pcAnswers = () => new Promise<boolean>((resolve) => {
+  const request = new XMLHttpRequest();
+  request.open("GET", "/");
+  request.timeout = 5_000;
+  request.onload = () => resolve(request.status === 200);
+  request.onerror = request.ontimeout = () => resolve(false);
+  request.send();
+});
+
 type Connection = "connecting" | "connected" | "reconnecting" | "disconnected";
+
+/** How long the Remote reconnects before the page says so. */
+const RECONNECTING_NOTICE_MS = 10_000;
+
+/** True once `on` has held for `milliseconds` without a break. */
+function useLasting(on: boolean, milliseconds: number): boolean {
+  const [lasted, setLasted] = useState(false);
+  useEffect(() => {
+    if (!on) return;
+    const timer = globalThis.setTimeout(() => setLasted(true), milliseconds);
+    return () => { globalThis.clearTimeout(timer); setLasted(false); };
+  }, [on, milliseconds]);
+  return on && lasted;
+}
 
 /** Lists already on screen, so that going back does not start them again. */
 const ListMemoryContext = createContext(new ListMemory());
@@ -1424,7 +1567,9 @@ function NowPlaying({
   onOpenCurrentNavigation,
   optionsSupported,
   onDevice,
+  loadLyrics,
 }: {
+  loadLyrics: (signal: AbortSignal) => Promise<unknown>;
   onDevice: DeviceAction;
   snapshot: RemoteSnapshot | null;
   connected: boolean;
@@ -1450,6 +1595,7 @@ function NowPlaying({
     : [t.repeat, options?.repeat ? options.single === "on" ? t.singleMode : t.modeOn : t.modeOff].join(" · ");
   const volumeAllowed = volumeEnabled(snapshot, connected, busy);
   const playing = snapshot?.state === "play";
+  const [lyricsOpen, setLyricsOpen] = useState(false);
 
   useEffect(() => {
     if (!(import.meta as ImportMeta & { env: { DEV: boolean } }).env.DEV) return;
@@ -1586,6 +1732,9 @@ function NowPlaying({
           <button className="icon-button" type="button" onClick={onOpenQueue} aria-label={t.queue} title={t.queue}>
             <ListMusic size={22} aria-hidden="true" />
           </button>
+          <button className="icon-button" type="button" disabled={!connected} onClick={() => setLyricsOpen(true)} aria-label={t.lyrics} title={t.lyrics}>
+            <MicVocal size={21} aria-hidden="true" />
+          </button>
           <SleepTimerButton snapshot={snapshot} connected={connected} locale={locale} onDevice={onDevice} />
           {document.fullscreenEnabled ? <button className="icon-button" type="button" onClick={toggleFullscreen}
             aria-label={fullscreen ? t.exitFullscreen : t.fullscreen} title={fullscreen ? t.exitFullscreen : t.fullscreen}>
@@ -1593,6 +1742,11 @@ function NowPlaying({
           </button> : null}
         </div>
       </div>
+      {lyricsOpen ? <RemoteDialog title={t.lyrics} onClose={() => setLyricsOpen(false)}>
+        <RemoteLyrics load={loadLyrics} track={[snapshot?.media, snapshot?.title, snapshot?.artist].join("\u0000")}
+          elapsed={snapshot?.elapsed ?? 0} playing={playing} t={t} />
+        <button type="button" onClick={() => setLyricsOpen(false)}>{t.closeDialog}</button>
+      </RemoteDialog> : null}
     </section>
   );
 }
@@ -2587,8 +2741,10 @@ function AlbumCard({
   );
 }
 
+type ShelvesBySource = Partial<Record<HomeSourceKind, LibraryAlbum[]>>;
+type FavoriteShelves = Partial<Record<HomeFavoriteShelf, LibraryAlbum[]>>;
 type HomeShelves = {
-  recent: LibraryAlbum[]; favorites: LibraryAlbum[]; suggested: LibraryAlbum[]; listening: RecentListening[];
+  recent: ShelvesBySource; favorites: FavoriteShelves; suggested: LibraryAlbum[]; listening: RecentListening[] | null;
   rediscovery: Awaited<ReturnType<RemoteApiClient["getRediscovery"]>> | null;
 };
 
@@ -2647,18 +2803,32 @@ function HomeDashboard({
     { view: "queue", label: t.queue, icon: ListMusic, available: feature("queue") },
     { view: "screen", label: t.screen, icon: Monitor, available: capabilities?.equipmentMode === "appliance" },
   ];
-  const recentSource = capabilities?.sources.find((source) => source.capabilities?.includes("explore"))?.id;
+  const recentSources = homeRecentSources(capabilities);
+  const recentSourceKey = recentSources.join();
+  const firstSource = capabilities?.sources.find((source) => source.capabilities?.includes("explore"))?.id;
+  // Only the servers suggest albums; a local folder's answer has none.
+  const suggestionSource = firstSource === "navidrome" || firstSource === "jellyfin" ? firstSource : null;
   const favoritesAvailable = feature("favorites");
   const rediscoveryAvailable = hasSource("rediscovery");
   const memory = useContext(ListMemoryContext);
   const [kept] = useState(() => memory.get<HomeShelves>("home"));
-  const [recent, setRecent] = useState<LibraryAlbum[]>(kept?.recent ?? []);
-  const [favorites, setFavorites] = useState<LibraryAlbum[]>(kept?.favorites ?? []);
+  const [recentBySource, setRecent] = useState<ShelvesBySource>(kept?.recent ?? {});
+  const [favoritesBySource, setFavorites] = useState<FavoriteShelves>(kept?.favorites ?? {});
   const [suggested, setSuggested] = useState<LibraryAlbum[]>(kept?.suggested ?? []);
   const [rediscovery, setRediscovery] = useState<HomeShelves["rediscovery"]>(kept?.rediscovery ?? null);
-  const [listening, setListening] = useState<RecentListening[]>(kept?.listening ?? []);
-  useEffect(() => { memory.set("home", { recent, favorites, suggested, rediscovery, listening } satisfies HomeShelves); },
-    [favorites, listening, memory, recent, rediscovery, suggested]);
+  const [listening, setListening] = useState<RecentListening[] | null>(kept?.listening ?? null);
+  const [preferredTab, setPreferredTab] = useState(() => storageGet(HOME_TAB_STORAGE));
+  const tab = openHomeTab(recentSources, preferredTab);
+  const [recentFailed, setRecentFailed] = useState<HomeSourceKind | null>(null);
+  const [recentAttempt, setRecentAttempt] = useState(0);
+  const [favoritesPending, setFavoritesPending] = useState(true);
+  const [favoritesFailed, setFavoritesFailed] = useState(false);
+  const [favoritesAttempt, setFavoritesAttempt] = useState(0);
+  useEffect(() => { memory.set("home", { recent: recentBySource, favorites: favoritesBySource, suggested, rediscovery, listening } satisfies HomeShelves); },
+    [favoritesBySource, listening, memory, recentBySource, rediscovery, suggested]);
+  const recent = tab ? recentBySource[tab] : undefined;
+  const favoriteSources = homeFavoriteShelves(recentSources);
+  const favorites = homeFavorites(favoriteSources, favoritesBySource);
   const [favoriteBusy, setFavoriteBusy] = useState<string | null>(null);
   const [customizing, setCustomizing] = useState(false);
   const toggleHomeFavorite = async (id: string, favorite: boolean) => {
@@ -2667,39 +2837,85 @@ function HomeDashboard({
     onListError(null);
     try {
       await client.toggleFavorite(id, favorite);
-      const album = [...recent, ...favorites, ...(rediscovery?.items ?? [])].find((item) => item.id === id);
-      setRecent((items) => items.map((item) => item.id === id ? { ...item, favorite } : item));
-      setRediscovery((shelf) => shelf && { ...shelf, items: shelf.items.map((item) => item.id === id ? { ...item, favorite } : item) });
-      setFavorites((items) => favorite
-        ? album ? [{ ...album, favorite: true }, ...items.filter((item) => item.id !== id)] : items
-        : items.filter((item) => item.id !== id));
+      const marked = (items: LibraryAlbum[]) => items.map((item) => item.id === id ? { ...item, favorite } : item);
+      setRecent((bySource) => Object.fromEntries(Object.entries(bySource).map(([kind, items]) => [kind, marked(items)])));
+      setRediscovery((shelf) => shelf && { ...shelf, items: marked(shelf.items) });
+      const owner = favorite ? undefined : favoriteSources.find((kind) => favoritesBySource[kind]?.some((item) => item.id === id));
+      const album = [...recent ?? [], ...favorites, ...(rediscovery?.items ?? [])].find((item) => item.id === id);
+      const source: HomeFavoriteShelf | undefined = !favorite || !album ? owner
+        : album.sourceId === "navidrome" || album.sourceId === "jellyfin" ? album.sourceId : "desktop";
+      if (source) setFavorites((bySource) => ({ ...bySource, [source]: favorite
+        ? album ? [{ ...album, favorite: true }, ...(bySource[source] ?? []).filter((item) => item.id !== id)] : bySource[source] ?? []
+        : (bySource[source] ?? []).filter((item) => item.id !== id) }));
     } catch (reason) {
       const code = errorCode(reason);
       if (code === "unauthorized") onUnauthorized();
       else if (code !== "cancelled") onListError(code);
     } finally { setFavoriteBusy(null); }
   };
+  // A source that left takes what was kept of it along.
   useEffect(() => {
-    // What was on screen stays until the new answer arrives.
-    if (!recentSource) { setRecent([]); setSuggested([]); }
-    if (!favoritesAvailable) setFavorites([]);
-    if (!recentSource && !favoritesAvailable) return;
+    if (!capabilities) return;
+    const only = <T extends object>(bySource: T, kinds: readonly string[]): T =>
+      Object.keys(bySource).every((kind) => kinds.includes(kind)) ? bySource
+        : Object.fromEntries(Object.entries(bySource).filter(([kind]) => kinds.includes(kind))) as T;
+    setRecent((bySource) => only(bySource, recentSources));
+    setFavorites((bySource) => only(bySource, favoritesAvailable ? favoriteSources : []));
+    if (!suggestionSource) setSuggested([]);
+  }, [capabilities, favoritesAvailable, recentSourceKey, suggestionSource]);
+  // Only the open tab asks its source; what was on screen stays until the new answer arrives.
+  useEffect(() => {
+    setRecentFailed(null);
+    if (!tab) return;
     const controller = new AbortController();
-    if (recentSource) void client.getLibraryExplore(controller.signal, recentSource).then(({ added, suggested: recommendations }) => {
-      if (!controller.signal.aborted) setRecent(added.slice(0, 6));
+    let shown = Boolean(memory.get<HomeShelves>("home")?.recent[tab]?.length);
+    void followPending<LibraryAlbum>({
+      read: (signal) => client.getLibraryExplore(signal, tab, tab !== "local").then(({ added, pending }) => ({ items: added.slice(0, 6), pending })),
+      show: (items) => { shown = items.length > 0; setRecent((bySource) => ({ ...bySource, [tab]: items })); },
+      shown: () => shown,
+      signal: controller.signal,
+    }).catch((reason: unknown) => {
+      if (controller.signal.aborted) return;
+      if (errorCode(reason) === "unauthorized") onUnauthorized();
+      else setRecentFailed(tab);
+    });
+    return () => controller.abort();
+  }, [client, memory, onUnauthorized, recentAttempt, tab]);
+  // Suggestions are only shown before there is any listening history.
+  const wantsSuggestions = listening !== null && listening.length === 0;
+  useEffect(() => {
+    if (!suggestionSource || !wantsSuggestions) return;
+    const controller = new AbortController();
+    void client.getLibraryExplore(controller.signal, suggestionSource, true).then(({ suggested: recommendations }) => {
       if (!controller.signal.aborted) setSuggested(recommendations.slice(0, 6));
     }).catch((reason: unknown) => { if (!controller.signal.aborted && errorCode(reason) === "unauthorized") onUnauthorized(); });
-    if (favoritesAvailable) void client.getLibraryFavorites(0, controller.signal, "all").then(({ items }) => {
-      if (!controller.signal.aborted) setFavorites(items.slice(0, 6));
-    }).catch((reason: unknown) => { if (!controller.signal.aborted && errorCode(reason) === "unauthorized") onUnauthorized(); });
     return () => controller.abort();
-  }, [client, favoritesAvailable, onUnauthorized, recentSource]);
+  }, [client, onUnauthorized, suggestionSource, wantsSuggestions]);
+  // Each source's favorites appear as they arrive.
+  useEffect(() => {
+    if (!favoritesAvailable || !capabilities) return;
+    const controller = new AbortController();
+    setFavoritesPending(true);
+    setFavoritesFailed(false);
+    void Promise.all(favoriteSources.map((kind) => client.getLibraryFavorites(0, controller.signal, kind, true).then(({ items, unavailable }) => {
+      if (controller.signal.aborted) return;
+      if (unavailable?.length) setFavoritesFailed(true);
+      else setFavorites((bySource) => ({ ...bySource, [kind]: items.slice(0, 6) }));
+    }).catch((reason: unknown) => {
+      if (controller.signal.aborted) return;
+      if (errorCode(reason) === "unauthorized") onUnauthorized();
+      else setFavoritesFailed(true);
+    }))).then(() => { if (!controller.signal.aborted) setFavoritesPending(false); });
+    return () => controller.abort();
+  }, [capabilities, client, favoritesAttempt, favoritesAvailable, onUnauthorized, recentSourceKey]);
   useEffect(() => {
     const controller = new AbortController();
     void client.getRecentListening(6, controller.signal).then((items) => {
       if (!controller.signal.aborted) setListening(items);
     }).catch((reason: unknown) => {
-      if (!controller.signal.aborted && errorCode(reason) === "unauthorized") onUnauthorized();
+      if (controller.signal.aborted) return;
+      if (errorCode(reason) === "unauthorized") onUnauthorized();
+      else setListening((items) => items ?? []);
     });
     return () => controller.abort();
   }, [client, currentMedia, onUnauthorized]);
@@ -2713,7 +2929,21 @@ function HomeDashboard({
     });
     return () => controller.abort();
   }, [client, onUnauthorized, rediscoveryAvailable]);
-  const visibleSuggestions = homeSuggestions(listening.length > 0, recent, suggested);
+  const visibleSuggestions = listening ? homeSuggestions(listening.length > 0, recent ?? [], suggested) : [];
+  const card = (album: LibraryAlbum) => <AlbumCard key={album.id}
+    client={client} album={album} t={t} onOpen={albumCardOpenHandler(album.id, onOpenAlbum)} onPlay={onPlay}
+    onFavorite={toggleHomeFavorite} favoriteBusy={favoriteBusy === album.id} enabled={enabled} locale={locale}
+    onUnauthorized={onUnauthorized} onAddToQueue={onAddToQueue} playlistEdit={playlistEdit} />;
+  /** A strip of covers; while it has none its place is kept and says why. */
+  const strip = (name: string, albums: LibraryAlbum[] | undefined, loading: boolean, failed: boolean, retry: () => void) => <div className="home-shelf">
+    <div className="recent-grid recent-grid-scroll" role="group" aria-label={name} tabIndex={albums?.length ? 0 : -1} aria-busy={loading && !albums}>
+      {albums?.length ? albums.map(card) : [0, 1, 2].map((index) => <div key={index} className="library-card home-placeholder" aria-hidden="true">
+        <div className="library-cover"><div className="card-art" /></div><div className="library-card-title" /></div>)}
+    </div>
+    {!albums?.length ? <div className="home-shelf-message" role="status"><p>{failed ? t.errorUnavailable : loading && !albums ? t.loading : t.noAlbums}</p>
+      {failed ? <button type="button" className="secondary-button" onClick={retry}>{t.retry}</button> : null}</div>
+      : failed ? <p className="home-shelf-note" role="status">{t.homeNotUpdated} <button type="button" className="text-action" onClick={retry}>{t.retry}</button></p> : null}
+  </div>;
   return (
     <section className="home-view" aria-label={t.openHome}>
       <form className="home-search" onSubmit={(event) => { event.preventDefault(); onSearchSubmit(); }}>
@@ -2724,6 +2954,7 @@ function HomeDashboard({
       </form>
       <div className="section-heading home-shortcuts-heading"><h2>{t.homeShortcuts}</h2><button className="text-action" type="button" onClick={() => setCustomizing(true)}>{t.customizeHome}</button></div>
       <div className="home-card-grid">
+        {!capabilities ? shortcuts.map((shortcut) => <span className="home-action-card home-placeholder" key={shortcut} aria-hidden="true" />) : null}
         {shortcuts.flatMap((shortcut) => {
           const card = cards.find((item) => item.view === shortcut);
           return card?.available ? [card] : [];
@@ -2734,16 +2965,18 @@ function HomeDashboard({
           </button>
         ))}
       </div>
-      {recent.length ? <section className="remote-subsection">
-        <h2>{t.recentlyAdded}</h2>
-        <div className="recent-grid">{recent.map((album) => <AlbumCard key={album.id}
-          client={client} album={album} t={t} onOpen={albumCardOpenHandler(album.id, onOpenAlbum)} onPlay={onPlay}
-          onFavorite={toggleHomeFavorite} favoriteBusy={favoriteBusy === album.id} enabled={enabled} locale={locale}
-          onUnauthorized={onUnauthorized} onAddToQueue={onAddToQueue} playlistEdit={playlistEdit} />)}</div>
+      {!capabilities || tab ? <section className="remote-subsection" aria-labelledby="remote-recent-title">
+        <h2 id="remote-recent-title">{t.recentlyAdded}</h2>
+        {recentSources.length > 1 ? <div className="collection-mode-switch source-chips" role="group" aria-label={t.selectSource}>
+          {recentSources.map((kind) => <button type="button" key={kind} aria-pressed={kind === tab}
+            onClick={() => { setPreferredTab(kind); storageSet(HOME_TAB_STORAGE, kind); }}>{kind === "local" ? t.localSource : homeServerNames[kind]}</button>)}
+        </div> : null}
+        {strip(t.recentlyAdded, recent, !capabilities || recentFailed !== tab, recentFailed !== null && recentFailed === tab,
+          () => setRecentAttempt((value) => value + 1))}
       </section> : null}
-      {listening.length ? <section className="remote-subsection">
+      {listening === null || listening.length ? <section className="remote-subsection">
         <h2>{t.recentlyListened}</h2>
-        <ol className="album-track-list">{listening.map((item, index) => <li key={item.selection ?? `${item.playedAt}:${index}`}>
+        <ol className={"album-track-list" + (listening ? "" : " home-listening-pending")} aria-busy={!listening}>{(listening ?? []).map((item, index) => <li key={item.selection ?? `${item.playedAt}:${index}`}>
           <button type="button" disabled={!enabled || !item.selection}
             onClick={() => { if (item.selection) onPlayRecent(item.selection); }}>
             <Play size={17} aria-hidden="true" />
@@ -2755,17 +2988,12 @@ function HomeDashboard({
       </section> : null}
       {visibleSuggestions.length ? <section className="remote-subsection">
         <h2>{t.suggestedAlbums}</h2>
-        <div className="recent-grid">{visibleSuggestions.map((album) => <AlbumCard key={album.id}
-          client={client} album={album} t={t} onOpen={albumCardOpenHandler(album.id, onOpenAlbum)} onPlay={onPlay}
-          onFavorite={toggleHomeFavorite} favoriteBusy={favoriteBusy === album.id} enabled={enabled} locale={locale}
-          onUnauthorized={onUnauthorized} onAddToQueue={onAddToQueue} playlistEdit={playlistEdit} />)}</div>
+        <div className="recent-grid recent-grid-scroll" role="group" aria-label={t.suggestedAlbums} tabIndex={0}>{visibleSuggestions.map(card)}</div>
       </section> : null}
-      {favorites.length ? <section className="remote-subsection">
+      {!capabilities || favoritesAvailable ? <section className="remote-subsection">
         <div className="section-heading"><h2>{t.favorites}</h2><button type="button" className="text-action" onClick={() => onNavigate("favorites")}>{t.viewAll}</button></div>
-        <div className="recent-grid">{favorites.map((album) => <AlbumCard key={album.id}
-          client={client} album={album} t={t} onOpen={albumCardOpenHandler(album.id, onOpenAlbum)} onPlay={onPlay}
-          onFavorite={toggleHomeFavorite} favoriteBusy={favoriteBusy === album.id} enabled={enabled} locale={locale}
-          onUnauthorized={onUnauthorized} onAddToQueue={onAddToQueue} playlistEdit={playlistEdit} />)}</div>
+        {strip(t.favorites, favorites.length || !favoritesPending ? favorites : undefined, favoritesPending, favoritesFailed,
+          () => setFavoritesAttempt((value) => value + 1))}
       </section> : null}
       {rediscoveryAvailable && rediscovery?.items.length ? <section className="remote-subsection" aria-labelledby="remote-rediscovery-title">
         <h2 id="remote-rediscovery-title">{rediscovery.mode === "collection" ? t.collectionSuggestions : t.rediscover}</h2>
@@ -3008,6 +3236,44 @@ function RemoteDialog({ title, onClose, children }: {
     <h2>{title}</h2>
     {children}
   </dialog>;
+}
+
+function FolderProblems({ problems, locale, onDevice }: {
+  problems: RemoteFolderProblem[];
+  locale: Locale;
+  onDevice: (command: RemoteCommand) => Promise<RemoteErrorCode | null>;
+}) {
+  const t = copy[locale];
+  const [asking, setAsking] = useState<{ problem: RemoteFolderProblem; operation: "use" | "remove" } | null>(null);
+  const [working, setWorking] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const run = async () => {
+    if (!asking || working) return;
+    setWorking(true);
+    setFailed(false);
+    const code = await onDevice({ action: "music_folder", key: asking.problem.key, operation: asking.operation });
+    setWorking(false);
+    setAsking(null);
+    // "changed": the folder was dealt with meanwhile, and the state just read again says so.
+    if (code && code !== "changed" && code !== "unauthorized") setFailed(true);
+  };
+  return <section className="folder-problems" aria-label={t.folderTitle}>
+    {problems.map((problem) => <div key={problem.key} className="collection-message" role="alert">
+      <strong>{problem.name}</strong>
+      <p>{t[`folderCause_${problem.cause}`]}{problem.refusal ? ` ${t[`folderRefusal_${problem.refusal}`]}` : ""}</p>
+      {problem.can_use_current ? <button className="secondary-button" type="button" disabled={working}
+        onClick={() => setAsking({ problem, operation: "use" })}>{t.folderUse}</button> : null}
+      <button className="secondary-button" type="button" disabled={working}
+        onClick={() => setAsking({ problem, operation: "remove" })}>{t.folderRemove}</button>
+    </div>)}
+    {failed ? <p className="error-message" role="alert">{t.folderFailed}</p> : null}
+    {asking ? <RemoteDialog title={asking.operation === "use" ? t.folderUse : t.folderRemove} onClose={() => { if (!working) setAsking(null); }}>
+      <p><strong>{asking.problem.name}</strong></p>
+      <p>{asking.operation === "use" ? t.folderConfirmUse : t.folderConfirmRemove}</p>
+      <button className="secondary-button" type="button" disabled={working} onClick={() => setAsking(null)}>{t.folderCancel}</button>
+      <button className="secondary-button" type="button" disabled={working} onClick={() => void run()}>{asking.operation === "use" ? t.folderUse : t.folderRemove}</button>
+    </RemoteDialog> : null}
+  </section>;
 }
 
 function PlaylistPicker({ client, locale, selection, onClose, onUnauthorized }: {
@@ -3556,6 +3822,98 @@ type RemoteAudioOutcome = {
   baselineUserPresetIds?: string[];
 };
 
+function OutputPanel({ client, locale, onUnauthorized }: {
+  client: RemoteApiClient;
+  locale: Locale;
+  onUnauthorized: () => void;
+}) {
+  const t = copy[locale];
+  const [state, setState] = useState<OutputState | null>(null);
+  const [asking, setAsking] = useState<OutputChoice | null>(null);
+  const [error, setError] = useState<RemoteErrorCode | null>(null);
+  const [sending, setSending] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
+  // Not "fresh": what is shown may be old, and nothing can be changed from it.
+  const [link, setLink] = useState<"fresh" | "asking" | "lost">("asking");
+
+  useEffect(() => {
+    const poll = panelPoll({
+      read: async (signal) => parseOutput(await client.getOutput(signal)),
+      onValue: (value) => {
+        setState(value);
+        setLink("fresh");
+        return value?.phase === "switching" ? 1_000 : 5_000;
+      },
+      onFailure: (reason) => {
+        setLink("lost");
+        if (errorCode(reason) === "unauthorized") onUnauthorized();
+        return 5_000;
+      },
+    });
+    const unwatch = watchReturn(window, document, {
+      lost: () => setLink("lost"),
+      back: () => { setLink((value) => value === "fresh" ? "asking" : value); poll.restart(); },
+    });
+    return () => { unwatch(); poll.stop(); };
+  }, [attempt, client, onUnauthorized]);
+
+  const send = async (choice: OutputChoice) => {
+    setAsking(null);
+    setSending(true);
+    setError(null);
+    try {
+      await client.sendControl(outputCommand(choice), requestId());
+    } catch (reason) {
+      const code = errorCode(reason);
+      setError(code);
+      if (code === "unauthorized") onUnauthorized();
+    } finally {
+      setSending(false);
+      setLink("asking");
+      setAttempt((value) => value + 1);
+    }
+  };
+
+  if (!state) return error ? <p className="collection-message error-message" role="alert">{errorText(locale, error) || t.actionUnavailable}</p> : null;
+  const modeName = (mode: OutputState["mode"]) => mode === "shared" ? t.outputShared : mode === "equalizer" ? t.outputEqualizer : mode === "direct" ? t.outputDirect : null;
+  const label = (choice: OutputChoice) => choice.target === "shared" ? t.outputShared : choice.target === "equalizer" ? t.outputEqualizer
+    : choice.target === "confirm_direct" ? t.outputConfirmVolume : choice.device?.name ?? "";
+  const choices = outputChoices(state);
+  const direct = choices.filter((choice) => choice.target === "direct");
+  const others = choices.filter((choice) => choice.target !== "direct");
+  const button = (choice: OutputChoice) => <button key={choice.target + (choice.device?.key ?? "")} type="button" className="secondary-button"
+    disabled={sending || link !== "fresh"} onClick={() => setAsking(choice)}>{label(choice)}</button>;
+  return <section className="output-panel info-card" aria-label={t.outputTitle}>
+    <h3>{t.outputTitle}</h3>
+    {state.phase === "switching" ? null
+      : <p><strong>{modeName(state.mode) ?? t.outputUnknown}</strong>{state.mode === "direct" && state.device ? ` · ${state.device.name}` : ""}</p>}
+    {state.phase === "switching" ? <p role="status">{t.outputSwitching}</p> : null}
+    {state.phase === "done" && !error ? <p role="status">{t.outputDone}</p> : null}
+    {state.phase === "failed" && state.reason ? <p className="error-message" role="alert">{t.outputFailed} {t[`outputReason_${state.reason}`]}</p> : null}
+    {error ? <p className="error-message" role="alert">{error === "changed" ? t.outputChanged : errorText(locale, error) || t.actionUnavailable}</p> : null}
+    {state.refusal ? <p role="status">{t.outputRefused}</p> : null}
+    {others.length ? <div className="output-choices">{others.map(button)}</div> : null}
+    {state.mode && !state.refusal && state.phase !== "switching" ? <>
+      <small>{t.outputDirect}</small>
+      {direct.length ? <div className="output-choices">{direct.map(button)}</div> : state.devices.length ? null : <p>{t.outputNoDevice}</p>}
+    </> : null}
+    {asking ? <RemoteDialog title={asking.warning === "bypass" ? t.bypassConfirmTitle : asking.warning ? t.directVolumeChoiceTitle : label(asking)}
+      onClose={() => setAsking(null)}>
+      {asking.target === "direct" || asking.target === "confirm_direct" ? <p><strong>{asking.device?.name}</strong></p> : null}
+      {asking.warning === "bypass" ? <p>{t.bypassConfirmHelp.replace("{{db}}", Math.abs(state.bypassDb ?? 0).toFixed(1))}</p> : null}
+      {asking.warning === "direct" || asking.warning === "direct_resume" ? <>
+        <p>{asking.warning === "direct_resume" ? t.directVolumeChoiceResumeDescription : t.directVolumeChoiceDescription}</p>
+        <p role="note">{t.directVolumeChoiceSafety}</p>
+      </> : null}
+      <button type="button" className="secondary-button" onClick={() => setAsking(null)}>{t.directVolumeChoiceCancel}</button>
+      <button type="button" className="secondary-button" disabled={sending || link !== "fresh"} onClick={() => void send(asking)}>
+        {asking.warning === "bypass" ? t.confirmBypass : asking.warning ? t.directVolumeChoiceContinue : t.outputUse}
+      </button>
+    </RemoteDialog> : null}
+  </section>;
+}
+
 function AudioPanel({ client, locale, snapshot, onUnauthorized, showControls }: {
   client: RemoteApiClient;
   locale: Locale;
@@ -3663,14 +4021,17 @@ function AudioPanel({ client, locale, snapshot, onUnauthorized, showControls }: 
   const hasMedia = Boolean(media) && snapshot?.state !== "stop";
   const transportEpoch = snapshot?.output_transport?.epoch;
 
+  const pollRef = useRef<ReturnType<typeof panelPoll> | null>(null);
+  useEffect(() => watchReturn(window, document, { back: () => pollRef.current?.restart() }), []);
+
   useEffect(() => {
     if (pending) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    const refresh = async () => {
-      try {
-        const value = await client.getAudioInfo(controller.signal);
-        if (controller.signal.aborted || commandRef.current) return;
+    const poll = panelPoll({
+      read: (signal) => client.getAudioInfo(signal),
+      onValue: (value) => {
+        // A command on its way decides what is read next.
+        if (commandRef.current) return 8_000;
+        setLoading(false);
         setInfo(value);
         setError(null);
         const presetIntent = presetApplyIntentRef.current;
@@ -3709,21 +4070,19 @@ function AudioPanel({ client, locale, snapshot, onUnauthorized, showControls }: 
           if (previous.failure === "audio_changed") return null;
           return confirmed || revisionsMoved ? null : previous;
         });
-      } catch (reason) {
-        if (controller.signal.aborted) return;
+        // Refresh only within this view, with no overlapping requests.
+        return 8_000;
+      },
+      onFailure: (reason) => {
         const code = errorCode(reason);
         if (code === "unauthorized") onUnauthorized();
         else if (code !== "cancelled") setError(code);
-      } finally {
-        if (!controller.signal.aborted) {
-          setLoading(false);
-          // Refresh only within this view, with no overlapping requests.
-          timer = setTimeout(refresh, 8_000);
-        }
-      }
-    };
-    void refresh();
-    return () => { controller.abort(); clearTimeout(timer); };
+        setLoading(false);
+        return 8_000;
+      },
+    });
+    pollRef.current = poll;
+    return () => { pollRef.current = null; poll.stop(); };
   }, [attempt, client, media, onUnauthorized, pending, snapshot?.state, transportEpoch]);
 
   const details = info?.signalPathDetails;
@@ -3812,7 +4171,10 @@ function AudioPanel({ client, locale, snapshot, onUnauthorized, showControls }: 
       <li className="info-card" key={label}><small>{label}</small><strong>{value}</strong></li>
     ))}</ol> : !loading && !error ? <p className="collection-message">{t.audioUnknown}</p> : null}
   </section>;
-  return showControls ? controlsPanel : signalPathPanel;
+  return showControls ? controlsPanel : <>
+    <OutputPanel client={client} locale={locale} onUnauthorized={onUnauthorized} />
+    {signalPathPanel}
+  </>;
 }
 
 type RemoteEqLabels = {
@@ -4649,7 +5011,9 @@ export default function App() {
   const [connection, setConnection] = useState<Connection>("connecting");
   const [offline, setOffline] = useState(globalThis.navigator?.onLine === false);
   const [snapshot, setSnapshot] = useState<RemoteSnapshot | null>(null);
-  const [view, setView] = useState<View>("home");
+  // Where the page was when it had to be loaded again to get the connection back.
+  const [returned] = useState<View>(() => (reloadedView(tabStore) as View | null) ?? "home");
+  const [view, setView] = useState<View>(returned);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [screenOverlayOpen, setScreenOverlayOpen] = useState(false);
   const [homeShortcuts, setHomeShortcuts] = useState<RemoteHomeShortcut[]>(() =>
@@ -4720,14 +5084,15 @@ export default function App() {
   const tokenRef = useRef("");
   const authGeneration = useRef(0);
   const controlInFlight = useRef(false);
-  const viewRef = useRef<View>("home");
-  const backStack = useRef<View[]>([]);
+  const viewRef = useRef<View>(returned);
+  const backStack = useRef<View[]>(returned === "home" ? [] : ["home"]);
   const albumReturn = useRef<{ view: View; scroll: number } | null>(null);
   const artistReturn = useRef<Array<{ artist: ArtistSelection | null; album: string | null; view: View; librarySource: string | null; scroll: number; albumReturn: { view: View; scroll: number } | null }>>([]);
   const scrollPositions = useRef<Partial<Record<View, number>>>({});
   const collectionNavigationMemory = useRef<CollectionNavigationMemory>({ section: "albums", filter: null, folderTrail: [] });
   const lastQueueRefresh = useRef(0);
   const pollerRef = useRef<StatePoller | null>(null);
+  const connectionRef = useRef<Connection>("connecting");
   const stateFailureCount = useRef(0);
 
   const refreshQueue = useCallback((force = true) => {
@@ -5383,6 +5748,7 @@ export default function App() {
     storageSet("sonante.remote.language", locale);
   }, [locale]);
 
+
   useEffect(() => {
     const poller = new StatePoller(
       (signal) => client.getState(signal),
@@ -5392,6 +5758,8 @@ export default function App() {
           connectionDiagnostic("state-restored", { previousFailures: stateFailureCount.current });
         }
         stateFailureCount.current = 0;
+        watch.fresh();
+        outageEnded(tabStore);
         setSnapshot(next);
         setOffline(false);
         setConnection("connected");
@@ -5414,6 +5782,19 @@ export default function App() {
       },
     );
     pollerRef.current = poller;
+    const wanted = () => TOKEN.test(tokenRef.current) && !document.hidden;
+    const watch = stateWatch({
+      wanted,
+      stale: (silentFor) => {
+        connectionDiagnostic("state-watch");
+        client.abortStale(STATE_STALE_MS);
+        // A return the page was not told about.
+        if (poller.isPaused) poller.resume();
+        else poller.kick(new RemoteApiError("unavailable"));
+        void reloadStuckPage({ silentFor, online: navigator.onLine !== false,
+          view: viewRef.current, store: tabStore, reachable: pcAnswers, reload: () => window.location.reload() });
+      },
+    });
     const savedToken = storageGet("sonante.remote.token.v1") || "";
     if (TOKEN.test(savedToken)) {
       tokenRef.current = savedToken;
@@ -5457,6 +5838,7 @@ export default function App() {
       window.removeEventListener("offline", lost);
       window.removeEventListener("pagehide", visibility);
       window.removeEventListener("pageshow", online);
+      watch.stop();
       poller.stop();
       client.close();
       queueController.clear();
@@ -5508,7 +5890,10 @@ export default function App() {
     personalCollections: t.personalCollections, radio: t.radio,
     audio: t.signalPath, equalizer: t.equalizer, sources: t.sources, settings: t.settings, about: t.aboutSonante, screen: t.screen,
   };
+  connectionRef.current = connection;
+  const reconnectingLong = useLasting(connection === "reconnecting", RECONNECTING_NOTICE_MS);
   const connectionProblem = remoteConnectionProblem(connection, offline);
+  const connectionNotice = remoteConnectionNotice(connection, offline, reconnectingLong);
   const connectionLabel = connectionProblem === "network" ? t.connectionNoNetwork : connection === "connected" ? t.connectionActive
     : connection === "reconnecting" ? t.connectionReconnecting
       : connection === "disconnected" ? t.connectionDisconnected : t.connectionPending;
@@ -5521,6 +5906,7 @@ export default function App() {
     stateFailureCount.current = 0;
     setConnection("reconnecting");
     connectionDiagnostic("manual-retry");
+    client.abortStale(0);
     pollerRef.current?.restart();
   };
 
@@ -5633,17 +6019,18 @@ export default function App() {
             <p className="http-warning">{t.httpWarning}</p>
           </section>
         ) : (
-          <div key={listRevision} className={"controller" + (view === "now" ? " now-controller" : "")}>
-            {displayedError ? <ActionError locale={locale} message={displayedError} onClose={() => setRemoteError(null)}>
+          <div key={listRevision} className={"controller" + (view === "now" ? " now-controller" : "") + (connectionNotice ? " has-connection-notice" : "")}>
+            {connectionNotice ? <p className="collection-message connection-problem" role="status">
+              {connectionNotice === "network" ? t.connectionNoNetwork : connectionNotice === "closed" ? t.connectionClosed : t.connectionReconnecting}
+              {connectionNotice === "reconnecting" ? null : <button className="secondary-button" type="button" onClick={retryConnection}>{t.retry}</button>}</p> : null}
+            {displayedError && !connectionNotice ? <ActionError locale={locale} message={displayedError} onClose={() => setRemoteError(null)}>
               {remoteError === "changed" && listAction ? <button className="secondary-button" type="button" onClick={refreshLists}>{t.refreshList}</button> : null}</ActionError> : null}
-            {skippedTracks ? <p className="collection-message" role="status">
+            {skippedTracks && !connectionNotice ? <p className="collection-message" role="status">
               {skippedTracks === 1 ? t.skippedOne : t.skippedMany.replace("{count}", String(skippedTracks))}</p> : null}
-            {connectionProblem ? <p className="collection-message connection-problem" role="status">
-              {connectionProblem === "network" ? t.connectionNoNetwork : t.connectionClosed}
-              <button className="secondary-button" type="button" onClick={retryConnection}>{t.retry}</button></p> : null}
-            {notice ? <p className={notice === "outputBusy" ? "error-message action-error" : "collection-message"}
+            {notice && !connectionNotice ? <p className={notice === "outputBusy" ? "error-message action-error" : "collection-message"}
               role={notice === "outputBusy" ? "alert" : "status"}>{t[notice]}
               {audioRetryOffered(snapshot) ? <button className="secondary-button" type="button" disabled={audioRetrying} onClick={() => void retryAudio()}>{t.audioRetry}</button> : null}</p> : null}
+            {snapshot?.folder_problems ? <FolderProblems problems={snapshot.folder_problems} locale={locale} onDevice={sendDevice} /> : null}
             {view === "now" && sacdFeedback?.visible ? <SacdPreparationNotice feedback={sacdFeedback} locale={locale} /> : null}
 
             {menuNotice}
@@ -5664,6 +6051,7 @@ export default function App() {
                 artworkLoader={currentArtworkLoader}
                 locale={locale}
                 layout={layout}
+                loadLyrics={(signal) => client.getLyrics(signal)}
                 onDevice={sendDevice}
                 onControl={(command) => void issueControl(command)}
                 onSeek={commitSeek}

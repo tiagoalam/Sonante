@@ -16,7 +16,7 @@ import unittest
 
 SCRIPT = Path('install.sh').resolve()
 BASH = shutil.which('bash')
-VERSION, REVISION = '0.9.1', '1'
+VERSION, REVISION = '0.9.2', '1'
 PACKAGES = {
     'deb-amd64': f'sonante_{VERSION}-{REVISION}_amd64.deb',
     'deb-arm64': f'sonante_{VERSION}-{REVISION}_arm64.deb',
@@ -285,7 +285,7 @@ class InstallScriptTests(unittest.TestCase):
         same = self.main_run(arch, '--dry-run', installed=f'{VERSION}-{REVISION}')
         self.assertEqual(same.returncode, 0, same.stderr)
         self.assertIn('already current', same.stdout)
-        newer = self.main_run(arch, '--dry-run', installed='0.9.2-1')
+        newer = self.main_run(arch, '--dry-run', installed='0.9.3-1')
         self.assertEqual(newer.returncode, 2)
         self.assertIn('Downgrade refused', newer.stdout)
         older = self.main_run(arch, '--dry-run', installed='0.8.5-1')

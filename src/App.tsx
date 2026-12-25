@@ -3,7 +3,9 @@ import { configBootstrapCause, type ConfigBootstrapCause } from "./utils/configB
 import { SourceStatus } from './components/SourceStatus';
 import { useSourceReadiness } from './utils/useSourceReadiness';
 import {useNavidromeConfiguration} from "./utils/useNavidromeConfiguration";
+import { useHomeCachePrune } from "./utils/useHomeCachePrune";
 import { isWindowsPreview } from "./utils/platform";
+import { publishLyricsPreference } from "./utils/lyricsPreferencePublisher";
 import { availableMusicSources, sourceEnabled } from "./utils/musicSources";
 import { subscribeAlbumEditions, type EditionAnchor } from './utils/albumEditions';
 import { createExperimentalSessionObserver } from './utils/experimentalFeatures';
@@ -77,6 +79,9 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { PlayerBar } from "./components/PlayerBar";
+import { QueueNotice } from "./components/QueueNotice";
+import { LocalFolderProblems } from "./components/LocalFolderProblems";
+import { checkLibrarySources } from "./utils/libraryCheck";
 import { ApplianceShell, type AppliancePage } from "./components/appliance/ApplianceShell";
 import { ApplianceMiniPlayer, AppliancePlayer } from "./components/appliance/AppliancePlayer";
 import { ApplianceHome } from "./components/appliance/ApplianceHome";
@@ -376,7 +381,7 @@ const PlexAlbumCard = memo<{
   if (layout !== "grid") {
     const added = typeof album.added_at === "number" && album.added_at > 0 ? new Date(album.added_at * 1000) : null;
     return <div className="relative h-full min-w-0" onContextMenu={event => cardActions.open(event, albumRequest)}>
-      {cardActions.menu}<div className="absolute bottom-0 right-2 z-30">{cardActions.notice}</div>
+      {cardActions.menu}
       <AlbumCatalogRow title={album.title} artist={album.artist} year={album.year ? String(album.year) : undefined}
         genres={album.genres} library={album.library_title} addedAt={added && Number.isFinite(added.getTime()) ? added.toISOString() : null}
         detailed={layout === "details"} favorite={isFav} readable playable={isPlaybackAvailable}
@@ -391,7 +396,7 @@ const PlexAlbumCard = memo<{
       : <div className="w-full h-full flex items-center justify-center text-[color:var(--theme-fg-faint,#444444)]"><Disc3 size={40} /></div>}
     detail={album.year} favorite={isFav} playable={isPlaybackAvailable}
     collection={collectionSelection.enabled && collectionAlbum ? { selected: selectedForCollection, toggle: () => collectionSelection.toggle(collectionAlbum) } : null}
-    queueAction={cardActions.trigger(albumRequest)} overlays={<>{cardActions.menu}{cardActions.notice}</>}
+    queueAction={cardActions.trigger(albumRequest)} overlays={<>{cardActions.menu}</>}
     onContextMenu={event => cardActions.open(event, albumRequest)}
     onOpen={() => onSelect(album)} onPlay={event => onPlayQuick(event, album)} onFavorite={event => onToggleFav(event, album)} />;
 });
@@ -413,6 +418,8 @@ export function App() {
     void invoke("publish_remote_interface", { mode: interfaceMode })
       .catch(error => logError("remote.interface-publish", error));
   }, [configLoaded, interfaceMode]);
+  // The phone searches lyrics online only if this screen allows it.
+  useEffect(() => publishLyricsPreference(enabled => invoke("set_lyrics_online_preference", { enabled }), window), []);
   useEffect(() => {
     if (!resolvedInterface.migrate) return;
     const mode = resolvedInterface.mode;
@@ -491,6 +498,7 @@ export function App() {
   const sqliteArtworkContextRequest = useRef(0);
   const navidromeConfiguration=useNavidromeConfiguration(sourceEnabled(config,"navidrome"));
   const jellyfinConfiguration=useNavidromeConfiguration(sourceEnabled(config,"jellyfin"),"jellyfin");
+  useHomeCachePrune(config, navidromeConfiguration, jellyfinConfiguration);
   useLayoutEffect(() => {
     frontendStartup.mark("shell_committed");
     let nextFrame: number | undefined;
@@ -797,6 +805,10 @@ export function App() {
     options: null,
   });
   const [mpdHealth, setMpdHealth] = useState<MpdHealth>({ state: "starting" });
+  // A folder removed here or on the phone changes the folders the screens read from.
+  const reloadFolderConfig = useCallback(() => {
+    void configService.getConfig().then(setConfig).catch(error => logError("app.bootstrap", error));
+  }, []);
   const [startupPlayback, setStartupPlayback] = useState<"ready" | "restoring" | "recovery_required">("ready");
   const [startupQueue, setStartupQueue] = useState<"ready" | "restoring" | "partial" | "failed">("ready");
   const [queueCachePreserved, setQueueCachePreserved] = useState(false);
@@ -811,6 +823,7 @@ export function App() {
   useEffect(() => {
     if (isPlaybackAvailable) frontendStartup.mark("playback_control_available");
   }, [isPlaybackAvailable]);
+  const [remoteOutputRevision, setRemoteOutputRevision] = useState(0);
   const coordinatedAudio = playbackStatus.audio_route?.coordinatedMode;
   // An output Save is an audio transition: it blocks conflicting audio requests until it settles.
   const audioModeTransitioning = audioModeRequest !== null || configSavePhase === "other"
@@ -1923,6 +1936,24 @@ export function App() {
     return () => { disposed = true; unlisten?.(); };
   }, [refreshAudioModeConfig]);
 
+  // The phone changed the output: what this screen holds is the previous one.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen("output-changed-remotely", () => {
+      if (disposed) return;
+      invalidateStatusRequests();
+      setRemoteOutputRevision(revision => revision + 1);
+      configService.getConfig().then(setConfig).catch(error => logError("settings.reload", error));
+      void refreshAudioModeConfig();
+      void refreshAudioStatusRef.current?.();
+    }).then(cleanup => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    }).catch(error => logError("audio.health", error));
+    return () => { disposed = true; unlisten?.(); };
+  }, [refreshAudioModeConfig]);
+
   const beginRouteSave = (audioRestartExpected: boolean): boolean => {
     if (!beginConfigSave("other")) return false;
     if (audioRestartExpected) invalidateStatusRequests();
@@ -2847,9 +2878,17 @@ export function App() {
       setAppliancePage("library");
       resetAllNavigation();
       mainSectionPreference.navigate("local");
-      void (async () => {
-        for (const source of sqliteSources) await verifySqliteSource("sqlite-" + source.id);
-      })().catch(error => logError("sqlite-library.shortcut-refresh", error));
+      void checkLibrarySources(sqliteSources.map(source => ({ id: "sqlite-" + source.id, label: source.displayName })), verifySqliteSource)
+        .then(result => {
+          if (!result.failed.length) return;
+          for (const failure of result.failed) logError("sqlite-library.shortcut-refresh", failure.error);
+          // A later folder's success replaced the panel; leave the failed ones named in it.
+          const operationId = createSqliteOperationId();
+          sqliteActivityVisibilityRef.current?.begin(operationId);
+          setSqliteProgress({ operationId, operation: "verify", sourceName: result.failed.map(failure => failure.label).join(", "), phase: "failed",
+            entriesVisited: 0, filesExamined: 0, audioFilesFound: 0, metadataProcessed: 0, metadataTotal: 0, identifiedAlbums: 0, identifiedArtists: 0,
+            countsProvisional: false, errorMessage: safeSqliteError(result.failed[0].error) });
+        });
       return;
     }
     if (shortcut === "audio-output" || shortcut === "remote" || shortcut === "settings") {
@@ -3093,6 +3132,10 @@ export function App() {
             isPlaybackAvailable={isPlaybackAvailable}
             playback={playbackStatus}
             audioModeBusy={audioModeBusy}
+            remoteConfigured={{
+              navidrome: navidromeConfiguration.resolved ? navidromeConfiguration.configured : undefined,
+              jellyfin: jellyfinConfiguration.resolved ? jellyfinConfiguration.configured : undefined,
+            }}
             selectedOutputName={getRememberedAudioDeviceName(config.alsa_device)}
             availableShortcuts={availableApplianceShortcuts}
             onOpenShortcut={handleApplianceShortcut}
@@ -3111,6 +3154,7 @@ export function App() {
                 sourceInfo={sourceInfo}
                 onOpenLibrary={openApplianceLibrary}
                 onAnalyzerDemandChange={setApplianceAnalyzerDemand}
+                interactionDisabled={sqliteMode && !isPlaybackAvailable}
               />
             </div>
             <QueueDrawer
@@ -3453,7 +3497,7 @@ export function App() {
 
                     {searchResults.tracks.length > 0 && (
                       <div>
-                        {searchQueueActions.notice}{searchQueueActions.menu}
+                        {searchQueueActions.menu}
                         <h3 className="text-sm font-bold text-[color:var(--theme-fg-muted,#888888)] uppercase tracking-wider mb-3">
                           {t("plex.tracks")} <span className="tabular-nums">({searchResults.tracks.length})</span>
                         </h3>
@@ -3774,6 +3818,7 @@ export function App() {
             }}
             onNavigate={view => void navigateFromNowPlaying(view)} />
         </div>}
+        <QueueNotice />
         {interfaceMode === "appliance" && appliancePage !== "player" && <ApplianceMiniPlayer
           status={presentationPlayback}
           health={mpdHealth}
@@ -3815,6 +3860,7 @@ export function App() {
           )}
         </div>
       )}
+      {config && !config.first_run && <LocalFolderProblems health={`${mpdHealth.state}:${startupPlayback}`} onChanged={reloadFolderConfig} />}
       {!nowPlayingEmbedded && !showSettings && startupPlayback === "ready" && (audioModeRequest || audioModeError) &&
         <div className="flex items-center justify-between gap-3 border-t border-[color:var(--theme-border-soft,#383838)] px-4 py-2 text-xs">
           <span role={audioModeError ? "alert" : "status"}>{t(audioModeError ?? "audioExperience.status.changing")}</span>
@@ -3927,6 +3973,7 @@ export function App() {
 
       {showSettings && (
         <SettingsModal
+          remoteOutputRevision={remoteOutputRevision}
           sqliteExperimental={sqliteMode}
           artworkCatalogReady={sqliteMode && !!config && sourceEnabled(config, "local") && !!config.online_artwork_enabled
             && localCatalog.loaded && !localCatalog.loading && !localCatalog.error

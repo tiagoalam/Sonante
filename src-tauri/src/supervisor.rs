@@ -1282,6 +1282,11 @@ decoder {{
         Ok(())
     }
 
+    /// After a stop: the next start decides again which folders are confirmed.
+    pub(crate) fn discard_partial_library(&mut self) {
+        if self.process.is_none() { self.partial_library = None; }
+    }
+
     pub(crate) fn uses_partial_library(&self) -> bool {
         self.partial_library.is_some()
     }

@@ -30,6 +30,8 @@ Sonante is designed for substantial, imperfect real-world libraries: multiple st
 
 Sonante keeps the Desktop and Appliance interfaces and retires the separate Simple and Full usage modes. Remote and UPnP retain their own opt-ins.
 
+The Appliance Home, like the Remote Home, shows recently added albums in one tab per source. Each section loads on its own and opens with what it showed last; the Appliance keeps that between starts, without passwords or tokens. The Appliance player has volume, mute and the sleep timer.
+
 ## Installation
 
 The [universal Linux installer](https://tiagoalam.github.io/Sonante/install.sh) is the recommended method. Run it as your normal user; it discovers the latest stable release, selects the matching official package, verifies its SHA-256, and asks before using your distribution's package manager:
@@ -141,7 +143,7 @@ Listening sessions and version comparison are available without a separate exper
 - **Continuous A/B:** inside Compare versions, prepare 30, 60 or 90 second samples with an optional level balance and timing adjustment. The comparator uses PCM at 48 kHz through the system's shared audio output, with its own volume and without the normal player EQ. Direct output is outside this first phase. Format support can differ from normal playback.
 - **Backup:** Preferences → Backup keeps favorites, playlists, collections, history, equalizer presets, headphones and preferences in one file. Music, passwords, accounts and paired devices stay out, and the file is not encrypted. Restoring happens at the next start and can be undone.
 - **Open with the system:** Preferences → Interface → Open Sonante when the system starts (off by default). For a board that only plays music, see [Dedicated Sonante device](APPLIANCE_SETUP.md).
-- **Web remote:** separately enable Sonante Remote in Preferences → Network & Services, then open the displayed IP address and port (default **8787**) on the same trusted local network. Pair with the temporary desktop code or QR. Control playback, the queue, the Appliance display and supported Equalizer settings. Audio continues playing on the computer. Pairing survives normal restarts and ends after 30 days without use (in the Appliance interface, only when revoked); revoking access or disabling the listener clears it. This beta uses local HTTP and is not intended for Internet exposure. See the [remote API and pairing guide](remote-control-api.md).
+- **Web remote:** separately enable Sonante Remote in Preferences → Network & Services, then open the displayed IP address and port (default **8787**) on the same trusted local network. Pair with the temporary desktop code or QR. Control playback, the queue, the audio output, the Appliance display and supported Equalizer settings, and read the lyrics of the current track. Audio continues playing on the computer. Pairing survives normal restarts and ends after 30 days without use (in the Appliance interface, only when revoked); revoking access or disabling the listener clears it. This beta uses local HTTP and is not intended for Internet exposure. See the [remote API and pairing guide](remote-control-api.md).
 
 ## Navidrome
 

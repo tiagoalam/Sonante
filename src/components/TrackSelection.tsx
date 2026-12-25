@@ -43,7 +43,7 @@ export function useTrackSelection(context: unknown, tracks: TrackMetadata[], ava
       return <input type="checkbox" className="track-selection-check" checked={indices.has(index)} aria-label={t("selection.selectTrack", { title: tracks[index]?.title })}
         onClick={event => { event.stopPropagation(); toggle(index, event.shiftKey); }} onChange={() => {}} onKeyDown={event => event.stopPropagation()} />;
     },
-    toolbar: allowSelection ? <>{queue.notice}{queue.menu}<div className={`track-selection-toolbar${indices.size > 0 ? " is-active" : ""}`} role="group" aria-label={t("selection.title")}>
+    toolbar: allowSelection ? <>{queue.menu}<div className={`track-selection-toolbar${indices.size > 0 ? " is-active" : ""}`} role="group" aria-label={t("selection.title")}>
       <button type="button" className="track-selection-mode" aria-pressed={selecting} onClick={() => {
         setMode({ visit, active: !selecting });
         if (selecting) setState({ visit, indices: new Set(), anchor: null });

@@ -15,7 +15,7 @@ Use it at your computer, on a screen by the stereo or from your phone.
 
 </div>
 
-**Sonante 0.9.1 is available.** [What changed](CHANGELOG.md)
+**Sonante 0.9.2 is available.** [What changed](CHANGELOG.md)
 
 ## Install
 
@@ -60,7 +60,7 @@ Run it as your normal user. It recognizes your system, downloads the official pa
 
 <img align="right" src="https://raw.githubusercontent.com/tiagoalam/Sonante/gh-pages/img/ph-player.webp" alt="Sonante Remote on a phone" width="200" />
 
-Sonante Remote opens in the browser of any device on your network. The [Android app](https://play.google.com/store/apps/details?id=org.sonante.remote) finds Sonante by itself. Turn it on in **Preferences → Network & Services**. The connection is local and not encrypted, so use it on a network you trust.
+Sonante Remote opens in the browser of any device on your network. It controls playback, shows the lyrics and switches the audio output. The [Android app](https://play.google.com/store/apps/details?id=org.sonante.remote) finds Sonante by itself. Turn it on in **Preferences → Network & Services**. The connection is local and not encrypted, so use it on a network you trust.
 
 To build a dedicated player with an ARM64 board, read [Dedicated device](docs/APPLIANCE_SETUP.md).
 

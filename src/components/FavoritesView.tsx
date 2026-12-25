@@ -232,7 +232,7 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
 
   return (
     <main className="min-h-0 min-w-0 flex-1 flex flex-col overflow-hidden bg-[var(--theme-surface-base,#121212)] select-none">
-      <PlaybackRequestNotice failure={request.failure} />{queueActions.menu}{queueActions.notice}
+      <PlaybackRequestNotice failure={request.failure} />{queueActions.menu}
       <div className="flex shrink-0 items-center justify-between p-8 pb-4 border-b border-[color:var(--theme-border-soft,#222222)]">
         <div className="flex items-center space-x-3">
           {selectedAlbum && (

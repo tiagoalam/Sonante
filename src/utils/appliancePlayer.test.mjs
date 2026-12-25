@@ -1,3 +1,4 @@
+import { volumeHook } from "./volumeHookForTests.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -68,6 +69,9 @@ async function fixture(language = "en", storage, hooks = {}) {
     ...common,
     "../PlaybackOptionsControls": { repeatMode: playbackOptions.repeatMode },
     "../TrackArtwork": { TrackArtwork: artwork.TrackArtwork },
+    "../../utils/useVolumeControl": volumeHook({ react: common.react, i18n: common["react-i18next"], audioService,
+      diagnostics: common["../../utils/frontendDiagnostics"] }),
+    "../SleepTimerControl": { SleepTimerControl: ({ disabled }) => React.createElement("button", { type: "button", "data-sleep-timer": true, disabled }) },
     "../TrackLyrics": { TrackLyrics: ({ track, presentation }) => React.createElement("div", {
       "data-track-lyrics": track?.current_media?.uri ?? "none", "data-presentation": presentation,
     }) },
@@ -454,4 +458,23 @@ test("source facts are labelled by provenance and never called the original file
     assert.ok(!plex.includes(expected[language].local), "a Plex fact is never a local file header");
     for (const text of [plex, local]) assert.doesNotMatch(text, /Original file|Arquivo original/u);
   }
+});
+
+test("the Appliance player follows the volume rules of the Desktop player and offers the sleep timer", async () => {
+  const { render, props } = await fixture();
+  const shared = render({ route: { mode: "shared" }, status: { ...props.status, volume: { ...props.status.volume, value: 40, shared_token: "a" } } });
+  assert.match(shared, /data-appliance-volume-slider="true"[^>]*value="40"/);
+  assert.match(shared, /data-sleep-timer="true"/);
+  const direct = render({ status: { ...props.status, volume: { available: true, writable: false, value: 30, muted: false, backend: "direct_equipment", direct_token: "d" } } });
+  assert.doesNotMatch(direct, /data-appliance-volume-slider/);
+  assert.match(direct, /Volume on DAC|data-appliance-volume-status="true">[^<]*DAC/);
+  assert.match(direct, /class="appliance-volume"[^>]*>(?:(?!<\/div>).)*<button type="button" aria-label=/);
+  const locked = render({ interactionDisabled: true, route: { mode: "shared" } });
+  assert.match(locked, /data-appliance-volume-slider="true"[^>]*disabled=""/);
+});
+
+test("the Appliance player offers the sleep timer of the Desktop player, with or without a track", async () => {
+  const { render, props } = await fixture();
+  assert.match(render(), /data-sleep-timer="true"/);
+  assert.match(render({ status: { ...props.status, state: "stop", current_media: null } }), /data-sleep-timer="true"/);
 });

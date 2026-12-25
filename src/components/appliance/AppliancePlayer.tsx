@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Activity, BarChart3, ChevronLeft, ChevronRight, Disc3, Info, ListMusic, Pause, Play, Repeat, Shuffle, SkipBack, SkipForward } from "lucide-react";
+import { Activity, BarChart3, ChevronLeft, ChevronRight, Disc3, Info, ListMusic, Pause, Play, Repeat, Shuffle, SkipBack, SkipForward, Volume2, VolumeX } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { audioService } from "../../services/audio";
 import type { ConfiguredSignalRoute, MpdHealth, PlaybackOptionAction, PlaybackStatus } from "../../types/audio";
@@ -7,7 +7,9 @@ import type { PlayerSourceInfo } from "../../types/sourceAudio";
 import { audioModeForRoute, equalizerIsActive } from "../../utils/audioExperience";
 import { logError } from "../../utils/frontendDiagnostics";
 import { currentMediaKey } from "../../utils/playerNavigation";
-import { observedAlsaOutput, observedDsdTransport, bitPerfectEvidence, suggestsOtherUsbPort } from "../../utils/signalPath";
+import { observedAlsaOutput, observedDsdTransport, bitPerfectEvidence, suggestsOtherUsbPort, muteLabel } from "../../utils/signalPath";
+import { useVolumeControl } from "../../utils/useVolumeControl";
+import { SleepTimerControl } from "../SleepTimerControl";
 import { BitPerfectBadge } from "../SignalPath";
 import { APPLIANCE_INSTRUMENT_MODELS, readApplianceInstrument, saveApplianceInstrument, applianceAnalyzerDemand as getAnalyzerDemand, formatApplianceMpdAudio, formatApplianceObservedOutput, formatApplianceSourceAudio, type AppliancePlayerView } from "../../utils/appliancePlayerPresentation";
 import { repeatMode } from "../PlaybackOptionsControls";
@@ -25,6 +27,7 @@ export interface AppliancePlayerProps {
   sourceInfo?: PlayerSourceInfo | null;
   onOpenLibrary: () => void;
   onAnalyzerDemandChange?: (active: boolean) => void;
+  interactionDisabled?: boolean;
 }
 
 const formatTime = (seconds: number) => {
@@ -33,11 +36,12 @@ const formatTime = (seconds: number) => {
   return String(Math.floor(total / 60)) + ":" + String(total % 60).padStart(2, "0");
 };
 
-export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, health, route, selectedOutputName, sourceInfo, onOpenLibrary, onAnalyzerDemandChange = () => {} }: AppliancePlayerProps) {
+export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, health, route, selectedOutputName, sourceInfo, onOpenLibrary, onAnalyzerDemandChange = () => {}, interactionDisabled = false }: AppliancePlayerProps) {
   const { t, i18n } = useTranslation();
   const available = health.state === "available";
   const hasTrack = Boolean(status.current_media);
   const [seekPreview, setSeekPreview] = useState(status.elapsed);
+  const volume = useVolumeControl(status, route, available, interactionDisabled);
   const [optionBusy, setOptionBusy] = useState(false);
   const [optionFailed, setOptionFailed] = useState(false);
   const [vuModel, setVuModel] = useState(() => readApplianceInstrument("vu"));
@@ -173,6 +177,18 @@ export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, 
   return <main className={`appliance-player appliance-player-immersive${hasTrack ? "" : " appliance-player-idle"}`} data-appliance-immersive data-appliance-view={immersiveView} aria-label={t("appliance.nowPlaying")}>
     <div className="appliance-immersive-toolbar">
       {viewSelector}
+      <div className="appliance-volume" role="group" aria-label={t("player.volume")}>
+        <button type="button" onClick={volume.toggleMute} disabled={interactionDisabled || !volume.isVolumeAvailable}
+          aria-label={t(muteLabel(status))} title={t(muteLabel(status))}>
+          {volume.isVolumeAvailable && volume.isMuted ? <VolumeX aria-hidden="true" /> : <Volume2 aria-hidden="true" />}
+        </button>
+        {!volume.deviceVolume && volume.isVolumeAvailable ? <>
+          <input type="range" data-appliance-volume-slider min={0} max={100} value={volume.displayedVolume} disabled={interactionDisabled}
+            aria-label={t("player.volume")} onChange={event => void volume.setVolume(Number(event.currentTarget.value))} />
+          <output aria-live="off">{Math.round(volume.displayedVolume)}%</output>
+        </> : <span data-appliance-volume-status>{volume.deviceVolume ? t("player.volumeOnDeviceShort") : t("player.volumeBackendCompact.unavailable")}</span>}
+      </div>
+      <SleepTimerControl compact disabled={interactionDisabled} />
     </div>
     {instrumentNavigation ? <div className="appliance-instrument-model" aria-label={t(`appliance.views.${immersiveView}`)} role="group">
         <button type="button" onClick={() => moveInstrument(-1)}

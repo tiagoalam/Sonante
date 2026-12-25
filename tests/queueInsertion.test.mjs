@@ -11,6 +11,7 @@ import ts from 'typescript';
 import i18next from 'i18next';
 import { renderToStaticMarkup } from 'react-dom/server';
 import * as intents from '../src/utils/playbackIntent.ts';
+import * as notices from '../src/utils/queueNotice.ts';
 import * as metadata from '../src/utils/queueActions.ts';
 import { createLocalSourceReadQueue } from '../src/utils/localSourceReadQueue.ts';
 import { localAlbumForMedia } from '../src/utils/playerNavigation.ts';
@@ -55,9 +56,13 @@ async function fixture(language = 'en') {
   const { useQueueInsertion } = compile('components/QueueInsertionMenu.tsx', {
     react: { ...React,...hooks }, 'react/jsx-runtime': jsx, 'react-dom': { createPortal: tree => tree }, 'lucide-react': icons,
     'react-i18next': { useTranslation: () => ({ t:i18n.t.bind(i18n) }) }, '../utils/playbackIntent': intents,
-    '../services/audio': { audioService }, '../utils/frontendDiagnostics': { logError: (...args) => errors.push(args) },
+    '../services/audio': { audioService }, '../utils/frontendDiagnostics': { logError: (...args) => errors.push(args) }, '../utils/queueNotice': notices,
   }, { window: win, document: doc });
-  const f = { context:{},available:true,calls,errors,events,doc,audioService,Harness,react:{...React,...hooks},useQueueInsertion,t:i18n.t.bind(i18n) };
+  notices.queueNotice.reset();
+  const { QueueNotice } = compile('components/QueueNotice.tsx', { react: { ...React, useSyncExternalStore: (_s, snapshot) => snapshot() }, 'react/jsx-runtime': jsx, 'lucide-react': icons,
+    'react-i18next': { useTranslation: () => ({ t:i18n.t.bind(i18n) }) }, '../utils/queueNotice': notices });
+  const notice = () => renderToStaticMarkup(QueueNotice());
+  const f = { notice,context:{},available:true,calls,errors,events,doc,audioService,Harness,react:{...React,...hooks},useQueueInsertion,t:i18n.t.bind(i18n) };
   f.host = new Harness(()=>useQueueInsertion(f.context,f.available));f.paint=()=>f.host.paint();f.paint();
   f.origin={isConnected:true,focused:0,focus(){this.focused++;},querySelector(){return null;},getBoundingClientRect:()=>({left:20,bottom:40})};
   f.event = (x=0,y=0)=>({currentTarget:f.origin,clientX:x,clientY:y,preventDefault(){this.prevented=true;},stopPropagation(){this.stopped=true;}});
@@ -70,9 +75,9 @@ for (const language of ['en','pt-BR']) test(`queue menu opens without effects, s
   const f=await fixture(language);let albums=0;const track=local(),full=[track,local('Second disc','Source/Disc2/2.flac')];
   const request={track,album:async()=>{albums++;return full;}};
   const trigger=f.host.tree.trigger(request),event=f.event();trigger.props.onClick(event);f.paint();assert.equal(event.stopped,true);assert.deepEqual(f.calls,[]);assert.equal(albums,0);
-  let tree=await f.choose('next');assert.equal(f.calls.length,1);assert.deepEqual(f.calls[0].slice(0,2),[[track],'next']);assert.equal(tree.notice.props.role,'status');assert.ok(renderToStaticMarkup(tree.notice).includes(f.t('queueActions.added',{count:1})));
+  let tree=await f.choose('next');assert.equal(f.calls.length,1);assert.deepEqual(f.calls[0].slice(0,2),[[track],'next']);assert.equal(tree.notice,undefined);assert.match(f.notice(),/role="status"/);assert.ok(f.notice().includes(f.t('queueActions.added',{count:1})));
   f.open(request);await f.choose('end');assert.equal(f.calls[1][1],'end');assert.equal(albums,0);
-  f.open(request);tree=await f.choose('album');assert.equal(albums,1);assert.deepEqual(f.calls[2].slice(0,2),[full,'end']);assert.ok(renderToStaticMarkup(tree.notice).includes(f.t('queueActions.added',{count:2})));
+  f.open(request);tree=await f.choose('album');assert.equal(albums,1);assert.deepEqual(f.calls[2].slice(0,2),[full,'end']);assert.ok(f.notice().includes(f.t('queueActions.added',{count:2})));
   assert.deepEqual(f.errors,[]);f.host.close();
 });
 
@@ -88,7 +93,7 @@ test('queue action blocks double submission and drops preparation after navigati
     if(mode==='request')current=false;
     slow.resolve([local()]);await flush();
     assert.equal(f.calls.length,mode==='double'?1:0,mode);
-    if(mode!=='unmount'){const result=f.paint();assert.equal(Boolean(result.notice),mode==='double',mode);f.host.close();}
+    if(mode!=='unmount'){const result=f.paint();assert.equal(f.notice().includes('role="status"'),mode==='double',mode);assert.ok(result);f.host.close();}
   }
 });
 
@@ -103,9 +108,27 @@ test('late success and failure cannot write feedback after cancellation; unknown
 test('failures are translated, distinguish uncertain/persistence/receiver outcomes, never retry and hide private diagnostics',async()=>{
   for(const error of ['PLAYBACK_QUEUE_UNCERTAIN','PLAYBACK_PERSISTENCE_FAILED','QUEUE_INSERT_UPNP_ACTIVE','ACK [50@1] /private/source?token=SECRET']){
     const f=await fixture('pt-BR');f.audioService.enqueueTracks=async(...args)=>{f.calls.push(args);throw error;};f.open({track:local()});const result=await f.choose('end');
-    assert.equal(f.calls.length,1);assert.equal(result.notice.props.role,'alert');const html=renderToStaticMarkup(result.notice);assert.doesNotMatch(html,/SECRET|ACK|\/private|queueActions\./);
+    assert.equal(f.calls.length,1);assert.equal(result.notice,undefined);const html=f.notice();assert.match(html,/role="alert"/);assert.doesNotMatch(html,/SECRET|ACK|\/private|queueActions\./);
     const key=error==='PLAYBACK_QUEUE_UNCERTAIN'?'uncertain':error==='PLAYBACK_PERSISTENCE_FAILED'?'persistence':error==='QUEUE_INSERT_UPNP_ACTIVE'?'receiver':'failed';assert.ok(html.includes(f.t(`queueActions.${key}`)));assert.equal(f.errors.length,1);f.host.close();
   }
+});
+
+test('the floating notice takes no layout space, success expires by itself and a failure stays until closed', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await fixture();
+  assert.match(f.notice(), /^<div class="relative z-\[70\] h-0 shrink-0"/);
+  notices.queueNotice.failed('failed'); notices.queueNotice.added(2);
+  context.mock.timers.tick(notices.QUEUE_NOTICE_SUCCESS_MS - 1);
+  assert.match(f.notice(), /role="status"/);
+  context.mock.timers.tick(1);
+  assert.doesNotMatch(f.notice(), /role="status"/);
+  context.mock.timers.tick(600000);
+  assert.match(f.notice(), /role="alert"/);
+  assert.ok(f.notice().includes(f.t('queueActions.dismiss')));
+  notices.queueNotice.dismiss();
+  assert.doesNotMatch(f.notice(), /role=/);
+  assert.equal(read('App.tsx').split('<QueueNotice />').length, 2);
+  f.host.close();
 });
 
 test('unavailable/stale trigger performs no admission and the menu restores focus, clamps bounds, navigates keys and closes without playback',async()=>{

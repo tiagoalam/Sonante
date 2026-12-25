@@ -1,3 +1,4 @@
+import { volumeHookFrom } from "./volumeHookForTests.mjs";
 import { fullModeEnabled } from "./usageMode.ts";
 import * as layoutHelpers from "./nowPlayingLayout.ts";
 import * as directVolumeHelpers from "./signalPath.ts";
@@ -20,7 +21,7 @@ import {LocalAlbumCatalog} from './localAlbumCatalog.ts';
 const read=f=>readFileSync(new URL(f,import.meta.url),'utf8');
 const flush=async()=>{for(let i=0;i<60;i++)await Promise.resolve();};
 const deferred=()=>{let resolve;return {promise:new Promise(r=>resolve=r),resolve:v=>resolve(v)};};
-function compile(file,deps){const out={};new Function('require','exports',ts.transpileModule(read(file),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2020}}).outputText)(name=>{assert.ok(name in deps,name);return deps[name]},out);return out;}
+function compile(file,deps){const out={};new Function('require','exports',ts.transpileModule(read(file),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2020}}).outputText)(name=>{if(name==='../utils/useVolumeControl')return volumeHookFrom(deps);assert.ok(name in deps,name);return deps[name]},out);return out;}
 const app=read('../App.tsx'),ast=ts.createSourceFile('App.tsx',app,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX),declarations=new Map();let snapshotEffect;
 function visit(n){if(ts.isVariableDeclaration(n)&&['fullMode','playerSourceKind','sourceInfoContext','sourceInfo'].includes(n.name.getText(ast)))declarations.set(n.name.getText(ast),n.initializer.getText(ast));if(ts.isCallExpression(n)&&n.expression.getText(ast)==='useEffect'&&n.arguments[0]?.getText(ast).includes('nowPlayingSnapshotRef.current ='))snapshotEffect=n.arguments[0].getText(ast);ts.forEachChild(n,visit);}visit(ast);assert.ok(snapshotEffect&&declarations.has('sourceInfo'));
 const vars=['config','configSavePhase','isPlaybackAvailable','playbackStatus','localCatalog','plexConnectionIdentity','plexBrowserCatalog','localCatalogRevision'];

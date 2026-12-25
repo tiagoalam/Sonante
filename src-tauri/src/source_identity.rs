@@ -580,6 +580,54 @@ fn verify_registered_origins_using(
     Ok(())
 }
 
+/// Whether the folder at `root` is still the one registered for this ID. Reads only.
+pub(crate) fn matches_registered(library: &Path, id: &str, root: &Path) -> Result<bool, String> {
+    let Some(registry) = Parent::open(library)?.read()? else { return Ok(true) };
+    let Some(reservation) = registry.ids.get(id).filter(|r| r.root.as_deref() == Some(root)) else { return Ok(true) };
+    let observed = Origin::capture(root)?;
+    Ok(reservation.origin.as_ref().is_some_and(|origin| origin.matches_active(&observed)))
+}
+
+/// The person's explicit "use the current folder": records the folder now at `root` for an
+/// ID that already belongs to that path. Nothing else in the ledger, profile or folder
+/// changes. Never called by the program on its own.
+pub(crate) fn adopt_current_origin(library: &Path, id: &str, root: &Path) -> Result<(), String> {
+    adopt_with(library, id, root, |parent, registry| parent.write(registry))
+}
+
+fn adopt_with(
+    library: &Path,
+    id: &str,
+    root: &Path,
+    write: impl FnOnce(&Parent, &Registry) -> Result<(), String>,
+) -> Result<(), String> {
+    let parent = Parent::open(library)?;
+    let mut lock = parent.open_lock()?;
+    let mut anchor = String::new();
+    (&mut lock).take(34).read_to_string(&mut anchor).map_err(error)?;
+    let original = parent.read()?.ok_or_else(|| error("registro de identidades ausente"))?;
+    if !anchor.is_empty() && anchor != original.namespace {
+        return Err(error("histórico obrigatório ausente ou divergente; não será reiniciado"));
+    }
+    let mut registry = original.clone();
+    let reservation = registry.ids.get_mut(id).filter(|r| r.root.as_deref() == Some(root))
+        .ok_or_else(|| error("reserva ativa ausente"))?;
+    reservation.origin = Some(Origin::capture(root)?);
+    registry.checksum = registry.checksum()?;
+    registry.validate()?;
+    validate_file(&lock, &parent.entry(LOCK))?;
+    let sources = BTreeMap::from([(id.to_string(), root.to_path_buf())]);
+    let confirmed = write(&parent, &registry).and_then(|()| {
+        let written = parent.read()?.ok_or_else(|| error("registro de identidades ausente"))?;
+        verify_registered_origins(&written, &sources)
+    });
+    if let Err(failure) = confirmed {
+        parent.write(&original)?;
+        return Err(failure);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,6 +635,41 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn a_recreated_folder_is_adopted_only_on_request_and_only_its_record_changes() {
+        let f = Fixture::new();
+        let changed = f.root("Music");
+        let other = f.root("Other");
+        f.seed(&[changed.clone(), other.clone()]);
+        let manifest = mirror::read_manifest(&f.library()).unwrap();
+        let id = manifest.sources.iter().find(|(_, root)| **root == changed).unwrap().0.clone();
+        fs::rename(&changed, f.0.join("kept-so-the-inode-is-not-reused")).unwrap();
+        f.root("Music");
+        assert!(verify_if_initialized(&f.library(), &manifest.sources).is_err());
+        assert!(!matches_registered(&f.library(), &id, &changed).unwrap());
+        let before: Registry = serde_json::from_slice(&fs::read(f.0.join(NAME)).unwrap()).unwrap();
+        let ledger = fs::read(f.0.join(NAME)).unwrap();
+
+        // A write that does not produce a confirmed record puts the previous one back.
+        let failed = adopt_with(&f.library(), &id, &changed, |parent, registry| {
+            parent.write(registry)?;
+            Err("disk full".into())
+        });
+        assert_eq!(failed.unwrap_err(), "disk full");
+        assert_eq!(fs::read(f.0.join(NAME)).unwrap(), ledger);
+        assert!(adopt_current_origin(&f.library(), &id, &other).is_err(), "an ID never moves to another path");
+
+        adopt_current_origin(&f.library(), &id, &changed).unwrap();
+        verify_if_initialized(&f.library(), &manifest.sources).unwrap();
+        let after: Registry = serde_json::from_slice(&fs::read(f.0.join(NAME)).unwrap()).unwrap();
+        assert_eq!(after.namespace, before.namespace);
+        assert_eq!(after.ids.keys().collect::<Vec<_>>(), before.ids.keys().collect::<Vec<_>>());
+        for (key, reservation) in &after.ids {
+            assert_eq!(reservation == &before.ids[key], *key != id);
+        }
+        assert_eq!(mirror::read_manifest(&f.library()).unwrap(), manifest);
+    }
 
     #[test]
     fn proposed_active_policy_observation_table_and_retired_separation() {

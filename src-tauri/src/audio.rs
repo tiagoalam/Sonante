@@ -3713,6 +3713,52 @@ impl AudioEngine {
         }
     }
 
+    /// Takes the entries `belongs` names out of the saved queue, after keeping a copy of it
+    /// that is never overwritten. The rest keeps its order; the queue comes back stopped.
+    /// Called with the engine stopped, whether or not the queue was restored.
+    pub(crate) fn drop_saved_tracks(&mut self, belongs: impl Fn(&TrackMetadata) -> bool) -> Result<usize, String> {
+        self.ensure_queue_structure_available()?;
+        self.ensure_queue_persisted()?;
+        if self.cache_write_protected { return Err("PLAYBACK_QUEUE_CACHE_UNPROVEN".into()); }
+        let path = get_queue_cache_path().ok_or("PLAYBACK_QUEUE_CACHE_UNPROVEN")?;
+        let removed = Self::filter_queue_cache(&path, belongs)?;
+        // Whatever the engine held is gone with it: the next start restores what is saved.
+        self.unavailable_occurrences.clear();
+        self.adopt_queue_cache(Self::load_queue_cache_state());
+        self.invalidate_playback_intents();
+        Ok(removed)
+    }
+
+    fn filter_queue_cache(path: &Path, belongs: impl Fn(&TrackMetadata) -> bool) -> Result<usize, String> {
+        let unproven = || "PLAYBACK_QUEUE_CACHE_UNPROVEN".to_string();
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Ok(meta) if meta.is_file() && meta.len() <= QUEUE_CACHE_MAX_BYTES => {}
+            _ => return Err(unproven()),
+        }
+        let bytes = std::fs::read(path).map_err(|_| unproven())?;
+        let (queue, resume, _) = Self::decode_queue_cache_with_resume(bytes.as_slice()).map_err(|_| unproven())?;
+        let mut kept = Vec::new();
+        let mut cursor = None;
+        for (index, track) in queue.iter().enumerate() {
+            if belongs(track) { continue; }
+            if let Some(resume) = resume.filter(|resume| resume.queue_index == index) {
+                cursor = Some(PlaybackResumeSnapshot { queue_index: kept.len(), ..resume });
+            }
+            kept.push(track.clone());
+        }
+        let removed = queue.len() - kept.len();
+        if removed == 0 { return Ok(0); }
+        let copy = (1..1000)
+            .map(|slot| path.with_file_name(format!("queue_cache.before-folder-removal-{slot}.json")))
+            .find(|copy| matches!(std::fs::symlink_metadata(copy), Err(error) if error.kind() == std::io::ErrorKind::NotFound))
+            .ok_or_else(unproven)?;
+        crate::persistence::atomic_write_private(&copy, &bytes, "queue_cache.before-folder-removal")?;
+        let json = Self::encode_queue_cache_with_resume(&kept, cursor.as_ref())?;
+        crate::persistence::atomic_write_private(path, &json, "queue_cache.json")?;
+        Ok(removed)
+    }
+
     pub(crate) fn ensure_queue_coherent(&self) -> Result<(), String> {
         if self.queue_coherent { Ok(()) } else { Err("PLAYBACK_QUEUE_UNCERTAIN".into()) }
     }
@@ -6352,7 +6398,7 @@ impl AudioEngine {
         self.edit_queue_with_io(revision, action, |cmd| Self::send_with_gate(&socket, gate.as_deref(), cmd), |audio| audio.save_queue_cache())
     }
 
-    fn sqlite_source_id_from_track(track: &TrackMetadata) -> Result<Option<i64>, String> {
+    pub(crate) fn sqlite_source_id_from_track(track: &TrackMetadata) -> Result<Option<i64>, String> {
         let Some(MediaLocator::Local { uri }) = &track.media_locator else { return Ok(None) };
         if crate::sqlite_library::SqliteLibraryState::is_sqlite_sacd_locator(uri) {
             return Ok(sonante_sqlite_catalog::SacdTrackLocator::parse(uri).ok().map(|locator| locator.source_id));
@@ -8872,6 +8918,34 @@ mod tests {
 
     fn test_sacd_url() -> String {
         format!("http://127.0.0.1:43123/s/{}/r00.dsf", "a".repeat(64))
+    }
+
+    #[test]
+    fn removing_a_folder_copies_the_saved_queue_and_takes_out_only_its_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue_cache.json");
+        assert_eq!(AudioEngine::filter_queue_cache(&path, |_| true), Ok(0));
+        let track = |uri: &str| TrackMetadata {
+            title: uri.into(), artist: "a".into(), album: "b".into(), thumb: None, plex_image: None,
+            media_locator: Some(MediaLocator::Local { uri: uri.into() }), uri: uri.into(), duration: None,
+        };
+        let queue = [track("Gone/1.flac"), track("Kept/2.flac"), track("Gone/3.flac"), track("Kept/4.flac")];
+        let resume = PlaybackResumeSnapshot { queue_index: 3, elapsed: 7.0, state: PlaybackState::Paused };
+        let original = AudioEngine::encode_queue_cache_with_resume(&queue, Some(&resume)).unwrap();
+        crate::persistence::atomic_write_private(&path, &original, "queue_cache.json").unwrap();
+        let gone = |track: &TrackMetadata| track.title.starts_with("Gone/");
+        assert_eq!(AudioEngine::filter_queue_cache(&path, gone), Ok(2));
+        let (kept, cursor, _) = AudioEngine::decode_queue_cache_with_resume(std::fs::read(&path).unwrap().as_slice()).unwrap();
+        assert_eq!(kept.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["Kept/2.flac", "Kept/4.flac"]);
+        assert_eq!(cursor.map(|c| (c.queue_index, c.elapsed)), Some((1, 7.0)));
+        let copy = dir.path().join("queue_cache.before-folder-removal-1.json");
+        assert_eq!(std::fs::read(&copy).unwrap(), original);
+        assert_eq!(AudioEngine::filter_queue_cache(&path, |_| true), Ok(2));
+        assert_eq!(std::fs::read(&copy).unwrap(), original, "an earlier copy is never overwritten");
+        assert!(dir.path().join("queue_cache.before-folder-removal-2.json").exists());
+        std::fs::write(&path, b"damaged").unwrap();
+        assert!(AudioEngine::filter_queue_cache(&path, |_| true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"damaged");
     }
 
     #[test]

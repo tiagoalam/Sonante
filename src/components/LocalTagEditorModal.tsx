@@ -8,6 +8,7 @@ import {
   analyzeLocalTagForm,
   createLocalTagEditorDraft,
   localTagSaveOutcome,
+  localTagRefusalReason,
   markLocalTagRevisionConflict,
   type LocalTagEditorDraft,
   type LocalTagFormValues,
@@ -62,19 +63,12 @@ export const LocalTagEditorModal: React.FC<Props> = ({ path, displayName, onClos
       if (request !== requestRef.current) return;
       setDraft(createLocalTagEditorDraft(tags));
       if (!tags.writable || !tags.editable) {
-        setMessage({ kind: "warning", text: t("tagEditor.readOnly") });
+        setMessage({ kind: "warning", text: t(tags.format.toLowerCase() === "flac" ? "tagEditor.readOnly" : "tagEditor.unsupported") });
       }
     } catch (cause) {
       if (request !== requestRef.current) return;
       const code = backendErrorCode(cause);
-      const key = code === "cue_virtual"
-        ? "tagEditor.cueUnsupported"
-        : code === "unsupported_format"
-          ? "tagEditor.unsupported"
-          : code === "file_not_found"
-            ? "tagEditor.fileMissing"
-            : "tagEditor.loadError";
-      setMessage({ kind: code === "cue_virtual" || code === "unsupported_format" ? "warning" : "error", text: t(key) });
+      setMessage({ kind: code === "cue_virtual" || code === "unsupported_format" ? "warning" : "error", text: t(`tagEditor.${localTagRefusalReason(cause)}`) });
     } finally {
       if (request === requestRef.current) {
         setLoading(false);
@@ -176,10 +170,8 @@ export const LocalTagEditorModal: React.FC<Props> = ({ path, displayName, onClos
         setMessage({ kind: "warning", text: t("tagEditor.revisionConflict") });
       } else if (code === "invalid_tag_update") {
         setMessage({ kind: "error", text: t("tagEditor.validation.backend") });
-      } else if (code === "cue_virtual") {
-        setMessage({ kind: "warning", text: t("tagEditor.cueUnsupported") });
-      } else if (code === "unsupported_format") {
-        setMessage({ kind: "warning", text: t("tagEditor.unsupported") });
+      } else if (code === "cue_virtual" || code === "unsupported_format") {
+        setMessage({ kind: "warning", text: t(`tagEditor.${localTagRefusalReason(cause)}`) });
       } else {
         setMessage({ kind: "error", text: t("tagEditor.saveError") });
       }

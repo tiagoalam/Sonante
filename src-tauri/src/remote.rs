@@ -52,9 +52,9 @@ fn queue_revision(value: &str) -> bool {
     value.strip_prefix("q1:").is_some_and(opaque)
 }
 pub(crate) const DEFAULT_PORT: u16 = 8787;
-/// Keep the opt-in listener's initial port distinct from the installed profile.
+/// Suggested to a new installation. One that already chose a port keeps the saved one.
 /// The service is still off by default and a port collision fails closed.
-pub(crate) const ISOLATED_PROFILE_DEFAULT_PORT: u16 = 8788;
+pub(crate) const ISOLATED_PROFILE_DEFAULT_PORT: u16 = DEFAULT_PORT;
 pub(crate) use crate::remote_access::LIFETIME as CLIENT_LIFETIME;
 pub(crate) const DISCOVERY_PROTOCOL_VERSION: &str = "1";
 fn unix_now() -> u64 { crate::remote_access::now().seconds }
@@ -155,6 +155,10 @@ pub(crate) enum EquipmentPresetEdit {
     Prefer,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MusicFolderOperation { Use, Remove }
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Command {
@@ -198,6 +202,11 @@ pub(crate) enum Command {
     SleepTimer { minutes: Option<u32>, revision: u64 },
     /// Restarts the audio engine of Sonante, while the state says that the audio needs it.
     AudioRetry {},
+    /// Asked again on the phone first. `key` comes from the state; the phone never sends a path.
+    MusicFolder { key: String, operation: MusicFolderOperation },
+    /// Sent only after the warning was accepted on the phone. `device` is the
+    /// opaque key from the output state; `revision` is what the person saw.
+    Output { target: crate::remote_output::Target, device: Option<String>, revision: String },
     /// `ticket` comes from the state and is good for one command.
     Power { operation: crate::remote_power::Action, ticket: String },
 }
@@ -264,6 +273,8 @@ impl Command {
             Self::ToggleRandom { .. } | Self::CycleRepeat { .. } | Self::AudioRetry {} => true,
             Self::SleepTimer { minutes, .. } => minutes.is_none_or(|minutes| [15, 30, 60].contains(&minutes)),
             Self::Power { ticket, .. } => valid_id(ticket),
+            Self::MusicFolder { key, .. } => opaque(key),
+            Self::Output { revision, device, .. } => media(revision) && device.as_deref().is_none_or(media),
             Self::QueuePlay { index, revision } => {
                 *index < 100_000
                     && revision.len() == 67
@@ -409,6 +420,10 @@ pub(crate) trait Backend: Send + Sync + 'static {
     fn audio(&self) -> Option<serde_json::Value> { None }
     /// A network folder of music did not come after the opening.
     fn folders_missing(&self) -> bool { false }
+    /// Music folders that cannot be used, named without their path.
+    fn music_folders(&self) -> Option<serde_json::Value> { None }
+    fn output(&self) -> Result<serde_json::Value, String> { Err("REMOTE_UNAVAILABLE".into()) }
+    fn lyrics(&self) -> Result<serde_json::Value, String> { Err("REMOTE_UNAVAILABLE".into()) }
     /// Whether the interface in use is the appliance one.
     fn keeps_idle_devices(&self) -> bool { false }
     fn credential_path(&self) -> Option<PathBuf> {
@@ -1394,13 +1409,34 @@ mod tests {
     }
 
     #[test]
-    fn isolated_profile_has_its_own_disabled_remote_port_default() {
+    fn a_remote_saved_on_the_old_port_keeps_port_pairing_and_automatic_start() {
+        let dir = Scratch::new();
+        let file = dir.0.join("clients.json");
+        let clients = Shared::with_store(Some(file.clone())).unwrap();
+        let token = paired(&clients);
+        drop(clients);
+        let id = "0123456789abcdef0123456789abcdef";
+        // What a 0.9.1 that had the Remote on wrote: the port is always in the file, and the
+        // opening configures exactly what it reads, whatever a new installation would suggest.
+        let on: Preferences = serde_json::from_str(&format!(r#"{{"enabled":true,"port":8788,"instance_id":"{id}"}}"#)).unwrap();
+        assert!(on.enabled);
+        assert_eq!((on.port, on.instance_id.as_deref()), (8788, Some(id)));
+        assert!(Shared::with_store(Some(file)).unwrap().auth.lock().unwrap().allowed(&token));
+        // Turned off on that port, it also stays there.
+        let off: Preferences = serde_json::from_str(r#"{"enabled":false,"port":8788}"#).unwrap();
+        let state = State::isolated_profile();
+        state.load_inactive_preferences(off).unwrap();
+        assert_eq!(state.status().unwrap().port, 8788);
+    }
+
+    #[test]
+    fn a_new_installation_is_offered_the_usual_remote_port_and_stays_off() {
         let state = State::isolated_profile();
         let status = state.status().unwrap();
         assert!(!status.enabled);
         assert!(!status.requested_enabled);
         assert_eq!(status.port, ISOLATED_PROFILE_DEFAULT_PORT);
-        assert_ne!(status.port, DEFAULT_PORT);
+        assert_eq!(status.port, 8787);
         assert!(state.shared().is_none());
     }
     #[test]

@@ -19,7 +19,10 @@
       "previousFavorites": "Previous favorite albums",
       "nextFavorites": "Next favorite albums",
       "previousRecent": "Previous recently added albums",
-      "nextRecent": "Next recently added albums"
+      "nextRecent": "Next recently added albums",
+      "retry": "Try again",
+      "stale": "Could not update.",
+      "heard": { "loading": "Loading what you played…", "error": "Could not load recently played albums.", "ready": "What you play will appear here." }
     },
     "title": "Sonante Appliance",
     "brand": "SONANTE",
@@ -1147,6 +1150,7 @@
     "moreComposers_one": "and {{count}} more",
     "moreComposers_other": "and {{count}} more",
     "checkLibrary": {
+      "failedNamed": "Could not update: {{names}}. Check that the folder is available and try again.",
       "button": "Check for changes",
       "checking": "Checking for changes…",
       "help": "Check for changes in this library only",
@@ -1242,7 +1246,34 @@
     "back": "Back",
     "album": "Local album"
   },
+  "folderProblems": {
+    "title": "Music folders that cannot be used",
+    "cause": {
+      "not_mounted": "This network folder is not mounted. Connect it, or remove it from Sonante.",
+      "missing": "This folder is not there.",
+      "unreadable": "Sonante cannot read this folder.",
+      "changed": "What is at this path is not the folder Sonante registered: it was deleted and created again, or another disk is there."
+    },
+    "refusal": {
+      "empty": "It is empty, so it cannot be used.",
+      "no_known_files": "None of the music Sonante knows from this folder is in it, so it cannot be used."
+    },
+    "use": "Use the current folder",
+    "remove": "Remove the folder",
+    "cancel": "Cancel",
+    "working": "Applying…",
+    "confirm": {
+      "use": "Use what is in this folder now? The library, queue and favorites stay as they are. Playback stops while the audio engine restarts.",
+      "remove": "Remove this folder from Sonante? Its tracks leave the library and the queue, after a copy of the queue is kept. No music file is deleted. Playback stops while the audio engine restarts."
+    },
+    "failed": {
+      "busy": "Another operation is in progress. Try again in a moment.",
+      "other": "That could not be done. Check the folder and try again."
+    }
+  },
   "tagEditor": {
+    "sacdUnsupported": "This SACD track cannot be edited: the disc image holds all of its tracks in one file.",
+    "cueSheetUnsupported": "This folder has a CUE sheet, so its files are not edited: changing them could break the sheet.",
     "edit": "Edit tags",
     "editTrack": "Edit tags for {{title}}",
     "title": "Edit track tags",
@@ -1500,6 +1531,7 @@
     "plexConnectionError": "Could not connect to the Plex servers.",
     "configPersistenceError": "Failed to persist the configuration.",
     "configPersistenceUncertain": "Could not confirm whether the configuration was saved. Check the current settings before trying again.",
+    "outputChangedRemotely": "The phone changed the audio output. Check it and save again.",
     "outputStartError": "Could not start the new audio output.",
     "outputPositionNotRestored": "Output applied and playback paused. The previous position could not be restored; choose where to resume.",
     "outputConfigChangeError": "Failed to change the output/configuration.",
@@ -2639,6 +2671,7 @@
     "contextHint": "Playback keys apply outside text fields and navigation panels. Search, EQ, queue and dialogs own their keys. Tab moves between controls; in the queue filter, Esc clears the filter before closing the queue."
   },
   "queueActions": {
+    "dismiss": "Close",
     "receiver": "End the UPnP session before adding tracks to the queue.",
     "title": "Add to queue",
     "forTrack": "Queue options for {{title}}",
@@ -3571,8 +3604,7 @@
     "recover": "Recover queue"
   },
   "sqliteLibrary": {
-    "tagEditingUnavailable": "Individual tag editing is unavailable in the SQLite catalog. Enable Early Access to edit albums; only FLAC can be written in this version.",
-    "tagEditorRequiresEarlyAccess": "Enable Early Access in Settings to edit album tags.",
+    "tagEditorRequiresEarlyAccess": "Finish the initial setup to edit album tags.",
     "artistAlbums": "{{count}} albums by {{artist}}",
     "snapshotTracks": "{{count}} tracks · saved catalog",
     "eyebrow": "SONANTE · LOCAL LIBRARY",

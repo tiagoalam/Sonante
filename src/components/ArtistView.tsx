@@ -174,7 +174,7 @@ export const ArtistView: React.FC<Props> = ({
       data-appliance-detail={appliance ? "artist" : undefined}
       className="flex-1 flex min-h-0 flex-col overflow-y-auto bg-gradient-to-b from-[var(--theme-surface-panel,#1C1812)] via-[var(--theme-surface-base,#121212)] to-[var(--theme-surface-base,#121212)] select-none p-8">
       <PlaybackRequestNotice failure={request.failure} />
-      {queueActions.notice}{queueActions.menu}
+      {queueActions.menu}
       {/* Botão de Retorno */}
       <button
         data-appliance-detail-back

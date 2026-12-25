@@ -118,7 +118,7 @@ export function HistoryView({ config, plexIdentity, status, active, isPlaybackAv
         <button type="button" disabled={!data?.entries.length || busy} onClick={() => setConfirmClear(true)}><Trash2 className="inline mr-2" size={15} />{t("history.clear")}</button></div>
     </header>
     {confirmClear && <div role="alert" className="m-6 rounded-lg border border-[color:var(--theme-border-soft,#444)] p-4 text-sm"><p>{t("history.confirmClear")}</p><div className="mt-3 flex gap-5"><button type="button" disabled={busy} onClick={() => void configure(undefined, true)}>{t("history.clear")}</button><button type="button" disabled={busy} onClick={() => setConfirmClear(false)}>{t("settings.cancel")}</button></div></div>}
-    <PlaybackRequestNotice failure={request.failure} />{actions.notice}{actions.menu}
+    <PlaybackRequestNotice failure={request.failure} />{actions.menu}
     {error && <p role="alert" className="m-6 text-sm">{t("history.failed")}</p>}
     {data && <section aria-labelledby="music-activity-title" className="mx-4 my-4 rounded-xl border border-[color:var(--theme-border-soft,#333)] bg-[var(--theme-surface-panel,#181818)] p-4 md:mx-8 md:p-6" data-music-activity={appliance ? "appliance" : "desktop"}>
       <div className="flex flex-wrap items-start justify-between gap-3">

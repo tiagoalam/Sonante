@@ -39,3 +39,18 @@ export const makeSleepCommand = (sleep: RemoteSleep, minutes: SleepMinutes | nul
 /** The confirmation keeps the ticket it was opened with: it is good for one command, in this run of Sonante. */
 export const makePowerCommand = (power: RemotePower, operation: PowerAction): RemoteCommand | null =>
   power.actions.includes(operation) ? { action: "power", operation, ticket: power.ticket } : null;
+
+/** A music folder of the device that plays which cannot be used. Named, never by its path. */
+export type RemoteFolderProblem = {
+  key: string; name: string; cause: "not_mounted" | "missing" | "unreadable" | "changed";
+  refusal: "empty" | "no_known_files" | null; can_use_current: boolean;
+};
+
+export function validFolderProblems(value: unknown): RemoteFolderProblem[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const problems = (value as RemoteFolderProblem[]).filter((problem) => problem && typeof problem === "object"
+    && typeof problem.key === "string" && /^[a-f0-9]{64}$/u.test(problem.key) && typeof problem.name === "string"
+    && ["not_mounted", "missing", "unreadable", "changed"].includes(problem.cause)
+    && [null, "empty", "no_known_files"].includes(problem.refusal) && typeof problem.can_use_current === "boolean");
+  return problems.length ? problems : undefined;
+}

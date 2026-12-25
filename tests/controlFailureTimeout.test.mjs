@@ -1,3 +1,4 @@
+import { volumeHookFrom } from "../src/utils/volumeHookForTests.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -70,6 +71,7 @@ function fixture(initialStatus = {}) {
   }).outputText;
   const exports = {};
   new Function("require", "exports", compiled)(name => {
+    if (name === "../utils/useVolumeControl" && !(name in dependencies)) return volumeHookFrom(dependencies);
     assert.ok(name in dependencies, name);
     return dependencies[name];
   }, exports);

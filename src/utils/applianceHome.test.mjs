@@ -12,7 +12,6 @@ import * as applianceHome from "./applianceHome.ts";
 import * as musicSources from "./musicSources.ts";
 import * as audioExperience from "./audioExperience.ts";
 import * as appBootstrap from "./appBootstrap.ts";
-import * as favoriteArtwork from "./favoriteArtwork.ts";
 import * as albumCarousel from "./applianceAlbumCarousel.ts";
 
 const resource = language => JSON.parse(readFileSync(new URL("../locales/" + language + ".json", import.meta.url), "utf8"));
@@ -25,28 +24,28 @@ async function fixture(language = "pt-BR", hooks = React, options = {}) {
   const compiled = ts.transpileModule(source, { fileName: "ApplianceHome.tsx", compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
   const actions = { opened: null, played: null, loadedAlbum: null, menu: null, playback: null, shortcutPreference: null, shortcut: null };
   const componentHooks = { ...hooks, useRef: current => ({ current }) };
+  const empty = () => ({ items: [], status: "ready", retry() {}, tracks: new Map() });
+  const shelves = { tabs: ["local"], tab: "local", selectTab(source) { actions.tab = source; },
+    recent: empty(), heard: empty(), favorites: empty(), ...options.shelves };
   const dependencies = {
     react: { ...componentHooks, default: componentHooks, __esModule: true },
     "react/jsx-runtime": jsx,
     "lucide-react": icons,
     "react-i18next": { useTranslation: () => ({ t: i18n.t.bind(i18n) }) },
     "../../services/audio": { audioService: { playTracks: async tracks => { actions.played = tracks; } } },
-    "../../services/favorites": { favoritesService: options.favorites ?? { getFavorites: async () => [] } },
-    "../../services/history": { historyService: { list: async () => null, subscribe: async () => () => {} } },
     "../../services/plex": { plexService: { getAlbumTracks: async () => [{ rating_key: "track-1", title: "Plex song", media_locator: { kind: "plex", server_id: "server-1", part_key: "/part/1", rating_key: "track-1" } }] } },
-    "../source/RemoteSource": remoteSource(), "../../services/navidrome": { remoteLibraries: { jellyfin: options.jellyfin, navidrome: options.navidrome ?? { album: async () => ({ songs: [{ id: "song-1", title: "Nav song" }] }), play: async (...args) => { actions.navidromePlay = args; }, songNavigation: async () => ({ account_id: "a", album_id: "b" }), status: async () => ({ connection_id: "connection-1", account_id: "a" }), favorites: async () => [] } } },
+    "../source/RemoteSource": remoteSource(), "../../services/navidrome": { remoteLibraries: { navidrome: { album: async () => ({ songs: [{ id: "song-1", title: "Nav song" }] }), play: async (...args) => { actions.navidromePlay = args; } } } },
+    "./useApplianceShelves": { APPLIANCE_HEARD_LIMIT: 6, useApplianceShelves: () => shelves },
+    "../ExploreSourceTabs": { ExploreSourceTabs: ({ sources, source }) => React.createElement("div", { "data-tabs": sources.join(), "data-open": source }) },
+    "../../utils/plexDiscoverPresentation": { discoverLanguage: () => "en" },
     "../../types/config": {},
     "../../types/local": {},
     "../../types/audio": {},
-    "../../utils/frontendDiagnostics": { logError: () => {} },
     "../../utils/usePlaybackAttempt": { usePlaybackAttempt: () => ({ failure: null, run: work => { actions.playback = Promise.resolve(work({})); return actions.playback; } }) },
     "../../utils/applianceHome": applianceHome,
-    "../../utils/favoriteArtwork": favoriteArtwork,
     "../../utils/applianceAlbumCarousel.ts": albumCarousel,
     "../../utils/musicSources": musicSources,
-    "../../utils/playerNavigation": { localAlbumForMedia: (_media, albums) => albums.find(album => album.discs.some(disc => disc.folder_path === _media.uri.split("/").slice(0, -1).join("/"))) ?? null },
     "../../utils/queueAlbumLoader": {
-      resolveSqliteAlbumForTrack: async () => { throw new Error("unexpected SQLite lookup"); },
       loadLocalAlbumQueue: async album => { actions.loadedAlbum = album; return [{ title: "Track 1" }, { title: "Track 2" }]; },
     },
     "../../utils/navidromeTracks": { navidromeQueueTrack: (status, song) => ({ ...song, media_locator: { kind: "navidrome", connection_id: status.connection_id, account_id: status.account_id, song_id: song.id } }) },
@@ -93,35 +92,10 @@ async function fixture(language = "pt-BR", hooks = React, options = {}) {
   return { i18n, render, route, confirmedPlayback, props, Home, actions };
 }
 
-async function loadFavoriteAlbums({ favoriteList = [], navidromeFavorites = [], navidromeStatus,
-  favoriteLoad, includeStatus = false, sources = { local: true, plex: true, navidrome: true }, albums = [], sqliteBacked = true } = {}) {
-  const effects = [];
-  const state = [];
-  let cursor = 0;
-  const hooks = { ...React,
-    useState(initial) {
-      const index = cursor++;
-      if (!(index in state)) state[index] = index === 0 ? null : index === 1 || index === 2 ? []
-        : typeof initial === "function" ? initial() : initial;
-      return [state[index], next => { state[index] = typeof next === "function" ? next(state[index]) : next; }];
-    },
-    useEffect(effect) { effects.push(effect); }, useMemo: calculate => calculate(),
-  };
-  const navidrome = {
-    status: navidromeStatus ?? (async () => ({ connection_id: "connection-1", account_id: "account-1" })),
-    favorites: async () => navidromeFavorites,
-    album: async () => ({ songs: [] }), play: async () => {}, songNavigation: async () => null,
-  };
-  const { Home, props } = await fixture("en", hooks, {
-    favorites: { getFavorites: favoriteLoad ?? (async () => favoriteList) }, navidrome,
-  });
-  Home({ ...props, localAlbums: albums, sqliteBacked,
-    config: { ...props.config, sources } });
-  const stop = effects[2]();
-  for (let index = 0; index < 8; index++) await new Promise(resolve => setTimeout(resolve, 0));
-  stop?.();
-  return includeStatus ? { items: state[2], status: state[6] } : state[2];
-}
+const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : !React.isValidElement(node) ? [] : [node, ...nodes(node.props.children)];
+const quiet = { ...React, useState: value => [typeof value === "function" ? value() : value, () => {}], useEffect() {}, useMemo: calculate => calculate() };
+const shelf = (items, status = "ready") => ({ items: items.map((album, rank) => ({ album, rank })), status, retry() {}, tracks: new Map() });
+const sectionOrder = html => [...html.matchAll(/<section class="appliance-home-(?:section appliance-home-)?(shortcuts|recent|heard|favorites)"/g)].map(match => match[1]);
 
 test("Home prioritizes the collection and renders the six default appliance shortcuts without claiming an unconfirmed route", async () => {
   const { i18n, render } = await fixture();
@@ -133,8 +107,7 @@ test("Home prioritizes the collection and renders the six default appliance shor
   assert.doesNotMatch(html, /appliance-source-card|data-appliance-shortcut="visualizations"/);
   assert.ok(html.includes(i18n.t("appliance.audioModeUnavailable")));
   assert.ok(!html.includes("FIIO K17"), "a configured DAC name is not reported as active without confirmed route evidence");
-  assert.ok(source.indexOf('className="appliance-home-shortcuts"') < source.indexOf('className="appliance-home-section appliance-home-heard"'));
-  assert.ok(source.indexOf('className="appliance-home-section appliance-home-heard"') < source.indexOf('className="appliance-home-section appliance-home-recent"'));
+  assert.deepEqual(sectionOrder(html), ["shortcuts", "recent", "heard", "favorites"]);
 });
 
 test("shortcut highlighting and DAC name follow the confirmed runtime route, not the saved preference", async () => {
@@ -229,64 +202,7 @@ test("shortcut editor selects, reorders, persists, and dispatches only supported
   assert.equal(actions.shortcut, "favorites");
 });
 
-test("Home places favorite albums before heard history and opens all favorites through the existing destination", async () => {
-  const album = { id: "local-fav", source_id: "source-1", title: "Favorite Blue", artist: "Artist", folder_path: "Music/Favorite Blue",
-    track_count: 1, playback_available: true, discs: [{ number: 1, label: "Disc 1", folder_path: "Music/Favorite Blue", track_count: 1 }] };
-  const favorite = { kind: "local", album, identity: JSON.stringify(["local", album.source_id, album.id]) };
-  const entry = { id: "fav-history", played_at: 100, track: { title: "Song", album: album.title, artist: album.artist,
-    media_locator: { kind: "local", uri: "/Music/Favorite Blue/01.flac" } } };
-  let cursor = 0;
-  const hooks = { ...React,
-    useState(initial) {
-      const index = cursor++;
-      const value = index === 0 ? { enabled: true, entries: [entry] } : index === 1 ? [{ entry, album: favorite }]
-        : index === 2 ? [favorite] : typeof initial === "function" ? initial() : initial;
-      return [value, () => {}];
-    }, useEffect() {}, useMemo: calculate => calculate(),
-  };
-  const { Home, props, actions, i18n } = await fixture("en", hooks);
-  const tree = Home({ ...props, localAlbums: [album] });
-  const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : !React.isValidElement(node) ? [] : [node, ...nodes(node.props.children)];
-  const all = nodes(tree);
-  const sections = all.filter(node => node.type === "section" && node.props.className?.includes("appliance-home-section"));
-  assert.ok(sections[0].props.className.includes("favorites"));
-  assert.ok(sections[1].props.className.includes("heard"));
-  assert.ok(all.some(node => node.type === "strong" && node.props.children === album.title));
-  const viewAll = all.find(node => node.type === "button" && node.props.className === "appliance-home-view-all");
-  assert.equal(viewAll.props.children, i18n.t("appliance.viewAll"));
-  viewAll.props.onClick();
-  assert.equal(actions.shortcut, "favorites");
-});
-
-test("Appliance Home resolves exclusively Local SQLite album favorites", async () => {
-  const album = { id: "sqlite:local:42", folder_path: "sqlite-album://local/42", title: "Local Blue", artist: "Artist" };
-  const favorites = await loadFavoriteAlbums({
-    favoriteList: [{ id: album.id, source: "local", title: album.title, artist: album.artist, path_or_key: album.folder_path }],
-    albums: [album], sources: { local: true, plex: false, navidrome: false },
-  });
-  assert.equal(favorites.length, 1);
-  assert.equal(favorites[0].kind, "local");
-  assert.equal(favorites[0].album, album);
-  assert.equal(favorites[0].identity, JSON.stringify(["local", undefined, album.id]));
-});
-
-test("remote favorites load without selecting Local and retain Plex and Navidrome source identities", async () => {
-  const plexFavorite = { id: "plex-9", source: "plex", title: "Plex Blue", artist: "Plex Artist", path_or_key: "plex-9",
-    plex_image: { server_id: "server-1", path: "/thumb/9" } };
-  const navAlbum = { id: "nav-7", title: "Nav Blue", artist: "Nav Artist", cover_id: "cover-7" };
-  const favorites = await loadFavoriteAlbums({ favoriteList: [plexFavorite], navidromeFavorites: [navAlbum],
-    sources: { local: false, plex: true, navidrome: true } });
-  assert.deepEqual(favorites.map(item => item.kind), ["plex", "navidrome"]);
-  assert.equal(favorites[0].identity, JSON.stringify(["plex", "server-1", "plex-9"]));
-  assert.equal(favorites[1].identity, JSON.stringify(["navidrome", "account-1", "nav-7"]));
-});
-
-test("home favorite carousel keeps ten items while View all still opens the complete collection", async () => {
-  const favorites = Array.from({ length: 14 }, (_, index) => ({
-    id: `plex-${index}`, source: "plex", title: `Album ${index}`, artist: "Artist", path_or_key: `plex-${index}`,
-    plex_image: { server_id: "server-1", path: `/thumb/${index}` },
-  }));
-  assert.equal((await loadFavoriteAlbums({ favoriteList: favorites, sources: { local: false, plex: true, navidrome: false } })).length, 10);
+test("the carousel keeps ten albums and knows when there is more to either side", () => {
   assert.equal(albumCarousel.APPLIANCE_HOME_ALBUM_LIMIT, 10);
   assert.deepEqual(albumCarousel.carouselNavigation(0, 400, 400), { overflow: false, start: true, end: true });
   assert.deepEqual(albumCarousel.carouselNavigation(0, 400, 700), { overflow: true, start: true, end: false });
@@ -302,46 +218,23 @@ test("recently added home selection keeps the existing order and exposes at most
     .map(album => album.id), ["13", "12", "11", "10", "9", "8", "7", "6", "5", "4"]);
 });
 
-test("Home combines Local, Plex and Navidrome favorites instead of only the selected source", async () => {
-  const local = { id: "sqlite:local:1", folder_path: "sqlite-album://local/1", title: "Local", artist: "Artist" };
-  const plex = { id: "plex-1", source: "plex", title: "Plex", artist: "Artist", path_or_key: "plex-1",
-    plex_image: { server_id: "server-1", path: "/thumb/1" } };
-  const nav = { id: "nav-1", title: "Navidrome", artist: "Artist", cover_id: "cover-1" };
-  const favorites = await loadFavoriteAlbums({
-    favoriteList: [
-      { id: local.id, source: "local", title: local.title, artist: local.artist, path_or_key: local.folder_path }, plex,
-    ], navidromeFavorites: [nav], albums: [local],
-  });
-  assert.deepEqual(favorites.map(item => item.kind), ["local", "plex", "navidrome"]);
-});
-
-test("an unavailable Navidrome favorites source does not hide Local or Plex favorites", async () => {
-  const local = { id: "sqlite:local:2", folder_path: "sqlite-album://local/2", title: "Local", artist: "Artist" };
-  const plex = { id: "plex-2", source: "plex", title: "Plex", artist: "Artist", path_or_key: "plex-2",
-    plex_image: { server_id: "server-1", path: "/thumb/2" } };
-  const favorites = await loadFavoriteAlbums({
-    favoriteList: [
-      { id: local.id, source: "local", title: local.title, artist: local.artist, path_or_key: local.folder_path }, plex,
-    ], albums: [local], navidromeStatus: async () => { throw new Error("NAVIDROME_UNAVAILABLE"); },
-  });
-  assert.deepEqual(favorites.map(item => item.kind), ["local", "plex"]);
+test("View all opens the complete favorites collection", async () => {
+  const album = { id: "local-fav", source_id: "1", title: "Favorite Blue", artist: "Artist", folder_path: "Music/Blue", discs: [] };
+  const { Home, props, actions, i18n } = await fixture("en", quiet, { shelves: { favorites: shelf([{ kind: "local", album, identity: "f" }]) } });
+  const all = nodes(Home({ ...props, localAlbums: [album] }));
+  assert.ok(all.some(node => node.type === "strong" && node.props.children === album.title));
+  const viewAll = all.find(node => node.type === "button" && node.props.className === "appliance-home-view-all" && node.props.children === i18n.t("appliance.viewAll"));
+  viewAll.props.onClick();
+  assert.equal(actions.shortcut, "favorites");
 });
 
 test("compact recently heard row opens its catalog album and Play queues the full album without a context menu", async () => {
   const album = { id: "sqlite:release-7", source_id: "7", title: "Blue", artist: "Group", folder_path: "Music/Blue",
-    track_count: 2, playback_available: true, discs: [{ number: 1, label: "Disc 1", folder_path: "Music/Blue", track_count: 2 }] };
-  const entry = { id: "history-1", played_at: 100, track: { title: "Track 1", album: "Blue", artist: "Group", media_locator: { kind: "local", uri: "sqlite-track://7/opaque" } } };
-  let stateIndex = 0;
-  const hooks = { ...React,
-    useState(initial) { const index = stateIndex++; return [index === 0 ? { enabled: true, entries: [entry] } : index === 1 ? [{ entry, album: { kind: "local", album, identity: JSON.stringify(["local", album.source_id, album.id]) } }] : typeof initial === "function" ? initial() : initial, () => {}]; },
-    useEffect() {}, useMemo: calculate => calculate(),
-  };
-  const { Home, props, actions } = await fixture("en", hooks);
+    track_count: 2, playback_available: true, discs: [] };
+  const { Home, props, actions } = await fixture("en", quiet, { shelves: { heard: shelf([{ kind: "local", album, identity: "h" }]) } });
   const opened = [];
-  const tree = Home({ ...props, localAlbums: [album], onOpenAlbum: value => opened.push(value), onOpenHeardAlbum() {} });
-  const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : !React.isValidElement(node) ? [] : [node, ...nodes(node.props.children)];
-  const all = nodes(tree);
-  const card = all.find(node => node.type === "div" && node.props.className === "appliance-heard-item");
+  const all = nodes(Home({ ...props, localAlbums: [album], onOpenAlbum: value => opened.push(value) }));
+  const card = all.find(node => node.type === "div" && node.props.className === "appliance-heard-item" && node.props.role === "link");
   card.props.onClick();
   assert.deepEqual(opened, [album]);
   all.find(node => node.type === "button" && node.props.className === "appliance-heard-play").props.onClick({ stopPropagation() {} });
@@ -351,124 +244,66 @@ test("compact recently heard row opens its catalog album and Play queues the ful
   assert.equal(card.props.onContextMenu, undefined);
 });
 
-test("compact Plex recent row opens exact identity and plays the full album without a context menu", async () => {
-  const heard = { kind: "plex", identity: JSON.stringify(["plex", "server-1", "library-4", "album-9"]), album: {
-    server_id: "server-1", library_id: "library-4", rating_key: "album-9", title: "Remote Blue", artist: "Remote Group",
-  } };
-  const entry = { id: "plex-history", played_at: 100, track: { title: "Track", artist: "Remote Group", album: "Remote Blue",
-    media_locator: { kind: "plex", server_id: "server-1", part_key: "/part/1", rating_key: "track-1" } } };
-  let stateIndex = 0;
-  const hooks = { ...React,
-    useState(initial) { const index = stateIndex++; return [index === 0 ? { enabled: true, entries: [entry] } : index === 1 ? [{ entry, album: heard }] : typeof initial === "function" ? initial() : initial, () => {}]; },
-    useEffect() {}, useMemo: calculate => calculate(),
-  };
-  const { Home, props, actions } = await fixture("en", hooks);
+test("compact Plex recent row opens exact identity and plays the full album", async () => {
+  const heard = { kind: "plex", identity: "p", album: { server_id: "server-1", library_id: "library-4", rating_key: "album-9", title: "Remote Blue", artist: "Remote Group" } };
+  const { Home, props, actions } = await fixture("en", quiet, { shelves: { heard: shelf([heard]) } });
   const opened = [];
-  const tree = Home({ ...props, onOpenHeardAlbum: value => opened.push(value) });
-  const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : !React.isValidElement(node) ? [] : [node, ...nodes(node.props.children)];
-  const all = nodes(tree);
-  const card = all.find(node => node.type === "div" && node.props.className === "appliance-heard-item");
-  card.props.onClick();
+  const all = nodes(Home({ ...props, onOpenHeardAlbum: value => opened.push(value) }));
+  all.find(node => node.props.className === "appliance-heard-item" && node.props.role === "link").props.onClick();
   assert.deepEqual(opened, [heard]);
   all.find(node => node.type === "button" && node.props.className === "appliance-heard-play").props.onClick({ stopPropagation() {} });
   await actions.playback;
   assert.equal(actions.played[0].title, "Plex song");
-  assert.equal(card.props.onContextMenu, undefined);
 });
 
 test("Navidrome recent album uses its resolved account identity for open, play and queue", async () => {
-  const heard = { kind: "navidrome", identity: JSON.stringify(["navidrome", "connection-1", "account-2", "album-7"]),
-    connectionId: "connection-1", accountId: "account-2", album: { id: "album-7", title: "ND Blue", artist: "ND Group", cover_id: "cover-7" } };
-  const entry = { id: "nd-history", played_at: 80, track: { title: "Song", artist: "ND Group", album: "ND Blue",
-    media_locator: { kind: "navidrome", connection_id: "connection-1", song_id: "song-2", account_id: "account-2" } } };
-  let stateIndex = 0;
-  const hooks = { ...React,
-    useState(initial) { const index = stateIndex++; return [index === 0 ? { enabled: true, entries: [entry] } : index === 1 ? [{ entry, album: heard }] : typeof initial === "function" ? initial() : initial, () => {}]; },
-    useEffect() {}, useMemo: calculate => calculate(),
-  };
-  const { Home, props, actions } = await fixture("en", hooks);
+  const heard = { kind: "navidrome", identity: "n", connectionId: "connection-1", accountId: "account-2", album: { id: "album-7", title: "ND Blue", artist: "ND Group", cover_id: "cover-7" } };
+  const { Home, props, actions } = await fixture("en", quiet, { shelves: { heard: shelf([heard]) } });
   const opened = [];
-  const tree = Home({ ...props, onOpenHeardAlbum: value => opened.push(value) });
-  const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : !React.isValidElement(node) ? [] : [node, ...nodes(node.props.children)];
-  const all = nodes(tree);
-  const card = all.find(node => node.type === "div" && node.props.className === "appliance-heard-item");
-  card.props.onClick();
+  const all = nodes(Home({ ...props, onOpenHeardAlbum: value => opened.push(value) }));
+  all.find(node => node.props.className === "appliance-heard-item" && node.props.role === "link").props.onClick();
   assert.deepEqual(opened, [heard]);
   all.find(node => node.type === "button" && node.props.className === "appliance-heard-play").props.onClick({ stopPropagation() {} });
   await actions.playback;
   assert.deepEqual(actions.navidromePlay.slice(0, 3), ["connection-1", "album-7", 0]);
-  assert.equal(card.props.onContextMenu, undefined);
 });
 
-test("Navidrome history resolves its portable account/song locator through the active connection", async () => {
-  const history = { enabled: true, entries: [{ id: "nd-history", played_at: 80,
-    track: { title: "Song", artist: "ND Group", album: "ND Blue",
-      media_locator: { kind: "navidrome", connection_id: "", account_id: "account-2", song_id: "song-2" } } }] };
-  const calls = [];
-  const navidrome = {
-    status: async () => ({ connection_id: "connection-current", account_id: "account-2" }),
-    songNavigation: async locator => { calls.push(["navigation", locator]); return { account_id: "account-2", album_id: "album-7" }; },
-    album: async (connection, album) => { calls.push(["album", connection, album]); return { album: { id: album, title: "ND Blue", artist: "ND Group", cover_id: "cover" } }; },
-    favorites: async () => [],
-  };
-  let cursor = 0;
-  const effects = [];
-  let resolved = [];
-  const hooks = { ...React,
-    useState(initial) {
-      const index = cursor++;
-      if (index === 0) return [history, () => {}];
-      if (index === 1) return [[], value => { resolved = value; }];
-      return [typeof initial === "function" ? initial() : initial, () => {}];
-    },
-    useEffect(effect) { effects.push(effect); }, useMemo: calculate => calculate(),
-  };
-  const { Home, props } = await fixture("en", hooks, { navidrome });
-  Home(props);
-  const stop = effects[1]();
-  for (let index = 0; index < 8; index++) await new Promise(resolve => setTimeout(resolve, 0));
-  stop?.();
-  assert.deepEqual(calls.map(call => call[0]), ["navigation", "album"]);
-  assert.equal(calls[1][1], "connection-current", "the persisted locator has no session connection id");
-  assert.equal(calls[1][2], "album-7");
-  assert.equal(resolved.length, 1);
-  assert.equal(resolved[0].album.kind, "navidrome");
-  assert.equal(resolved[0].album.identity, JSON.stringify(["navidrome", "account-2", "album-7"]));
+test("a kept card waits for its catalog or server before it can be opened or played", async () => {
+  const local = { kind: "local", identity: "l", album: { id: "a", source_id: "1", title: "Kept", artist: "A", folder_path: "f", discs: [] } };
+  const remote = { kind: "jellyfin", identity: "j", connectionId: "", accountId: "acc", album: { id: "b", title: "Kept too", artist: "B", cover_id: "c" } };
+  const { Home, props, actions } = await fixture("en", quiet, { shelves: { heard: shelf([local, remote]) } });
+  const opened = [];
+  const all = nodes(Home({ ...props, localReady: false, onOpenAlbum: value => opened.push(value), onOpenHeardAlbum: value => opened.push(value) }));
+  for (const card of all.filter(node => node.props.className === "appliance-heard-item" && node.props.role === "link")) card.props.onClick();
+  const buttons = all.filter(node => node.type === "button" && node.props.className === "appliance-heard-play");
+  assert.deepEqual(buttons.map(node => node.props.disabled), [true, true]);
+  assert.deepEqual(opened, []);
+  assert.equal(actions.played, null);
 });
 
-test("Home compacts sparse shelves and distinguishes empty, loading and failure without reordering albums", async () => {
-  const album = index => ({ id: "fixture-" + index, title: "Album " + index, artist: "Synthetic artist",
-    added_at: `2026-01-${String(index + 1).padStart(2, "0")}`, discs: [] });
-  const shelf = (html, name) => html.match(new RegExp(`<section class="appliance-home-section appliance-home-${name}"[\\s\\S]*?</section>`))?.[0];
-  for (const [favorites, recent, status, localReady, localCatalogError] of [
-    [0, 0, "ready", true, false], [2, 0, "ready", true, false], [0, 2, "ready", true, false],
-    [2, 2, "ready", true, false], [6, 7, "ready", true, false],
-    [0, 0, "loading", false, false], [0, 0, "error", false, true],
-    [2, 2, "error", true, false],
-  ]) {
-    let state = 0;
-    const hooks = { ...React, useState(initial) {
-      const index = state++;
-      const value = index === 2 ? Array.from({length:favorites}, (_, i) => ({
-        kind:"local", album:album(i), identity:"favorite-" + i,
-      })) : index === 6 ? status : typeof initial === "function" ? initial() : initial;
-      return [value, () => {}];
-    }, useEffect() {} };
-    const { render, i18n } = await fixture("en", hooks);
-    const html = render({ localReady, localCatalogError, localAlbums:Array.from({length:recent}, (_, i)=>album(i)) });
-    const fav = shelf(html,"favorites"), latest = shelf(html,"recent");
-    assert.ok(fav && latest);
-    assert.equal(fav.includes('data-home-compact="true"'), favorites === 0);
-    assert.equal(latest.includes('data-home-compact="true"'), recent === 0);
-    assert.equal(fav.includes('data-home-sparse="true"'), favorites > 0 && favorites <= 2);
-    assert.equal(latest.includes('data-home-sparse="true"'), recent > 0 && recent <= 2);
-    if (status !== "ready" || !favorites) assert.ok(fav.includes(i18n.t(`appliance.homeShelves.favorites.${status}`)));
-    if (!recent) assert.ok(latest.includes(i18n.t(`appliance.homeShelves.recent.${status}`)));
-    if (recent) {
-      assert.equal((latest.match(/class="appliance-recent-album"/g) ?? []).length, Math.min(recent,10));
-      assert.ok(latest.indexOf(`Album ${recent - 1}`) < latest.indexOf(`Album ${recent - 2}`));
-    }
+test("source tabs appear only with more than one source, under the recently added heading", async () => {
+  const one = await fixture("en");
+  assert.doesNotMatch(one.render(), /data-tabs/);
+  const two = await fixture("en", React, { shelves: { tabs: ["local", "plex"], tab: "plex" } });
+  assert.match(two.render(), /data-tabs="local,plex" data-open="plex"/);
+});
+
+test("every shelf keeps its place while loading, empty or failed, and offers to try again on failure", async () => {
+  for (const state of ["loading", "ready", "error"]) {
+    const { render, i18n } = await fixture("en", React, { shelves: { recent: shelf([], state), heard: shelf([], state), favorites: shelf([], state) } });
+    const html = render();
+    assert.deepEqual(sectionOrder(html), ["shortcuts", "recent", "heard", "favorites"]);
+    for (const name of ["recent", "heard", "favorites"]) assert.ok(html.includes(i18n.t(`appliance.homeShelves.${name}.${state}`)), name + state);
+    assert.equal((html.match(/class="appliance-recent-album"/g) ?? []).length, 6, "placeholders hold the height");
+    assert.equal((html.match(/class="appliance-heard-item" data-placeholder/g) ?? []).length, 6);
+    assert.equal((html.match(/class="appliance-home-retry"/g) ?? []).length, state === "error" ? 3 : 0);
   }
-  const failed = await loadFavoriteAlbums({ includeStatus:true, favoriteLoad:async()=>{throw new Error("fixture");} });
-  assert.deepEqual(failed,{items:[],status:"error"});
+});
+
+test("a shelf that could not be updated keeps its albums and says so", async () => {
+  const album = { id: "a", title: "Still here", artist: "A", folder_path: "f", discs: [] };
+  const { render, i18n } = await fixture("pt-BR", React, { shelves: { recent: shelf([{ kind: "local", album, identity: "x" }], "error") } });
+  const html = render();
+  assert.ok(html.includes("Still here"));
+  assert.ok(html.includes(i18n.t("appliance.homeShelves.stale")));
 });

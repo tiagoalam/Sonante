@@ -129,7 +129,7 @@ export const NowPlayingQueue: React.FC<{ open: boolean; available: boolean; stat
   const navidromeArtwork = useNavidromeQueueArtwork(state.items, visibleEntries.map(entry => entry.index), open && queueAvailable, status);
   const artwork = useLocalQueueArtwork(state.items, start, end, open, queueAvailable, status, artworkContext, detached, visibleEntries.map(entry => entry.index));
   return <aside data-now-playing-queue-content id="now-playing-queue" hidden={!open} className="np-queue" aria-label={t("queue.title")}>
-    {queueActions.notice}{queueActions.menu}
+    {queueActions.menu}
     <div className="np-queue-heading"><div><h2>{t("queue.title")}</h2><span aria-live="polite" aria-atomic="true" aria-label={!queueKnown ? t("queue.countUnknown") : undefined}>{!queueKnown ? "—" : filter.trim()
       ? t("queue.filteredCount", { count: entries.length, total: state.items.length }) : t("common.trackCount", { count: state.items.length })}</span></div>
       {queueKnown && state.items.length > 0 && <button type="button" onClick={() => void act()} disabled={!queueAvailable || actionBusy}

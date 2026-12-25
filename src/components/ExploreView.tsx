@@ -105,7 +105,7 @@ export const ExploreAlbumCard: React.FC<{ entry: ExploreEntry; current: () => bo
     <button type="button" onClick={() => { if (active && live.current()) onOpen(); }} disabled={!active}
       aria-label={`${entry.album.title || t("explore.untitled")} · ${entry.album.artist || t("explore.artistNotProvided")}`}
       className="absolute inset-0 rounded-xl focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:opacity-60" />
-    {artwork}{queueActions.menu}{queueActions.notice}<span className="album-queue-trigger">{queueActions.trigger(albumRequest)}</span>
+    {artwork}{queueActions.menu}<span className="album-queue-trigger">{queueActions.trigger(albumRequest)}</span>
     {onPlay && <div data-theme-surface="contrast" data-appliance-explore-play={appliance ? "true" : undefined} className={`pointer-events-none absolute top-2 left-2 right-2 aspect-square rounded-lg ${appliance ? "bg-transparent opacity-100" : "bg-[var(--theme-surface-subtle,rgb(0_0_0_/_0.4))] opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"} transition-opacity flex items-center justify-center`}>
       <button type="button" onClick={handlePlay} disabled={!active || !sourcePlaybackAvailable || artworkBlocked || playing}
         aria-label={`${t("common.playAlbum")}: ${entry.album.title}`} title={t("common.playAlbum")}

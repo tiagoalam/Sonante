@@ -694,9 +694,7 @@
   letter-spacing: -.015em;
 }
 .appliance-home-shortcuts { min-width: 0; }
-.appliance-home-shortcuts-heading { display: flex; min-height: 25px; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 8px; }
-.appliance-home-shortcuts-heading h2 { margin: 0; color: color-mix(in srgb, var(--theme-fg-primary, #f3f0e9) 88%, transparent); font-size: 13px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
-.appliance-shortcut-customize { display: inline-flex; min-height: 32px; align-items: center; gap: 7px; padding: 3px 8px; border: 1px solid transparent; border-radius: 7px; color: color-mix(in srgb, var(--theme-fg-primary, #f3f0e9) 72%, transparent); background: transparent; font: inherit; font-size: 11px; cursor: pointer; }
+.appliance-shortcut-customize { display: inline-flex; flex: 0 0 auto; min-width: 48px; min-height: 48px; justify-content: center; align-items: center; gap: 7px; padding: 3px 8px; border: 1px solid transparent; border-radius: 7px; color: color-mix(in srgb, var(--theme-fg-primary, #f3f0e9) 72%, transparent); background: transparent; font: inherit; font-size: 11px; cursor: pointer; }
 .appliance-shortcut-customize:hover, .appliance-shortcut-customize[aria-expanded="true"] { border-color: rgb(229 160 13 / 28%); color: var(--theme-fg-accent, #e5a00d); background: var(--appliance-accent-soft); }
 .appliance-shortcut-customize svg { width: 15px; height: 15px; }
 .appliance-home-shortcut-status { display: flex; min-width: 0; flex-wrap: wrap; justify-content: flex-end; gap: 6px 10px; margin: 0; color: color-mix(in srgb, var(--theme-fg-primary, #f3f0e9) 54%, transparent); font-size: 12px; line-height: 1.2; }
@@ -721,19 +719,28 @@
 .appliance-shortcut-editor-actions button { display: inline-flex; min-height: 34px; align-items: center; gap: 5px; padding: 4px 9px; border: 1px solid var(--appliance-border); border-radius: 7px; color: color-mix(in srgb, var(--theme-fg-primary, #f3f0e9) 78%, transparent); background: transparent; font: inherit; font-size: 11px; cursor: pointer; }
 .appliance-shortcut-editor-actions button svg { width: 14px; height: 14px; }
 .appliance-shortcut-editor-actions .appliance-shortcut-save { border-color: rgb(229 160 13 / 45%); color: var(--theme-play-fg, #ffffff); background: var(--theme-play-bg, var(--theme-fg-accent, #e5a00d)); font-weight: 650; }
-.appliance-home-shortcuts nav { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+.appliance-home-shortcuts-row { display: flex; min-width: 0; align-items: stretch; gap: 8px; }
+.appliance-home-shortcuts nav { display: grid; min-width: 0; flex: 1 1 auto; grid-auto-flow: column; grid-auto-columns: minmax(104px, 1fr); gap: 8px; overflow-x: auto; scrollbar-width: none; }
 .appliance-home-shortcuts nav button {
-  display: flex; min-width: 0; min-height: 72px; flex-direction: column; align-items: center; justify-content: center; gap: 5px;
-  padding: 7px 5px; border: 1px solid var(--appliance-border); border-radius: 9px; color: color-mix(in srgb, var(--theme-fg-primary, #f3f0e9) 78%, transparent);
+  display: flex; min-width: 0; min-height: 48px; align-items: center; justify-content: center; gap: 8px;
+  padding: 4px 8px; border: 1px solid var(--appliance-border); border-radius: 9px; color: color-mix(in srgb, var(--theme-fg-primary, #f3f0e9) 78%, transparent);
   background: var(--theme-surface-panel, #181818); font: inherit; cursor: pointer; transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
 }
 .appliance-home-shortcuts nav button:hover { border-color: var(--theme-border-accent, #e5a00d); color: var(--theme-fg-primary, #f5f1e9); background: var(--theme-surface-hover, #2b2b2b); }
 .appliance-home-shortcuts nav button[data-active="true"] { border-color: rgb(229 160 13 / 65%); color: var(--theme-fg-accent, #e5a00d); background: var(--appliance-accent-soft); }
-.appliance-home-shortcuts nav button:focus-visible { outline: 2px solid var(--theme-fg-accent, #e5a00d); outline-offset: 2px; }
-.appliance-home-shortcuts nav button svg { width: 22px; height: 22px; flex: 0 0 auto; stroke-width: 1.8; }
-.appliance-home-shortcuts nav button span { max-width: 100%; overflow: hidden; color: inherit; font-size: 12px; font-weight: 600; line-height: 1.15; text-overflow: ellipsis; white-space: nowrap; }
+.appliance-home-shortcuts nav button:focus-visible { outline: 2px solid var(--theme-fg-accent, #e5a00d); outline-offset: -2px; }
+.appliance-home-shortcuts nav button svg { width: 20px; height: 20px; flex: 0 0 auto; stroke-width: 1.8; }
+.appliance-home-shortcuts nav button span { min-width: 0; overflow: hidden; color: inherit; font-size: 12px; font-weight: 600; line-height: 1.15; text-overflow: ellipsis; white-space: nowrap; }
 .appliance-home-section { min-width: 0; }
-.appliance-home-section-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 15px; }
+.appliance-home-section-heading { display: flex; min-height: 50px; min-width: 0; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.appliance-home-section-heading h2 { flex: 1 1 auto; min-width: 0; }
+.appliance-home-section-note { display: flex; min-width: 0; align-items: center; gap: 8px; margin: 0; color: var(--theme-fg-muted, #888); font-size: 12px; }
+.appliance-home-retry { min-height: 44px; padding: 4px 14px; border: 1px solid var(--appliance-border); border-radius: 8px; color: var(--theme-fg-accent, #e5a00d); background: var(--theme-surface-panel, #181818); font: inherit; font-size: 13px; font-weight: 650; cursor: pointer; }
+.appliance-home-view-all { min-height: 44px; }
+.appliance-home-shelf { position: relative; min-width: 0; container-type: inline-size; }
+.appliance-home-shelf > .appliance-home-section-status { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; margin: 0; padding: 12px; text-align: center; }
+.appliance-home-section-status p { margin: 0; }
+.appliance-home [data-carousel-placeholder] > div, .appliance-home [data-carousel-placeholder] > button, .appliance-heard-item[data-placeholder] { visibility: hidden; }
 .appliance-home-view-all { border: 0; color: var(--theme-fg-accent, #e5a00d); background: transparent; font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; }
 .appliance-home-view-all:hover { color: var(--theme-fg-accent, #f5bf4b); }
 .appliance-favorite-grid { --home-card-gap: clamp(18px, 1.7vw, 24px); }
@@ -754,9 +761,11 @@
 .appliance-favorite-copy small,.appliance-heard-copy small { color: var(--theme-fg-muted, #888); font-size: 11px; }
 .appliance-heard-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px 20px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px 16px;
 }
+@container (min-width: 600px) { .appliance-heard-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@container (min-width: 900px) { .appliance-heard-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 .appliance-heard-item {
   position: relative;
   display: grid;
@@ -827,14 +836,10 @@
   gap: 4px;
   container-type: inline-size;
 }
-.appliance-album-carousel:not([data-carousel-overflow]) {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0;
-}
-.appliance-album-carousel[data-carousel-overflow="true"] > .appliance-favorite-grid,
-.appliance-album-carousel[data-carousel-overflow="true"] > .appliance-recent-grid { grid-column: 2; }
-.appliance-album-carousel:not([data-carousel-overflow]) > .appliance-favorite-grid,
-.appliance-album-carousel:not([data-carousel-overflow]) > .appliance-recent-grid { grid-column: 1; }
+.appliance-album-carousel > .appliance-favorite-grid,
+.appliance-album-carousel > .appliance-recent-grid { grid-column: 2; grid-row: 1; }
+.appliance-album-carousel > .appliance-album-carousel-previous { grid-column: 1; grid-row: 1; }
+.appliance-album-carousel > .appliance-album-carousel-next { grid-column: 3; grid-row: 1; }
 .appliance-favorite-grid, .appliance-recent-grid {
   display: grid;
   grid-auto-flow: column;
@@ -880,11 +885,6 @@
 .appliance-favorite-grid:focus-visible, .appliance-recent-grid:focus-visible {
   outline: 2px solid var(--theme-border-accent, #e5a00d);
   outline-offset: -2px;
-}
-.appliance-album-carousel[data-home-sparse="true"] { --carousel-visible: 5.4; }
-.appliance-home :is(.appliance-favorite-grid, .appliance-recent-grid)[data-home-sparse="true"] {
-  grid-auto-columns: min(clamp(110px, 16vh, 148px), 100%);
-  --carousel-gap: clamp(10px, 1.2vw, 18px);
 }
 .appliance-recent-album {
   display: flex;
@@ -987,7 +987,6 @@
 .appliance-explore-icon-button svg { width: 20px; height: 20px; }
 @media (max-width: 800px) {
   .appliance-home { gap: 24px; padding: 24px 22px 30px; }
-  .appliance-home-shortcuts nav { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .appliance-album-carousel { --carousel-visible: 3; }
   .appliance-mini-player { grid-template-columns: minmax(0, 1fr) auto; min-height: 104px; gap: 4px 10px; padding-right: 14px; padding-left: 14px; }
   .appliance-mini-track { grid-column: 1; grid-row: 1; }
@@ -1009,10 +1008,9 @@
 }
 @media (max-width: 560px) {
   .appliance-home { padding-right: 16px; padding-left: 16px; }
+  .appliance-home-section-heading { flex-wrap: wrap; }
   .appliance-home-heading { align-items: flex-start; flex-direction: column; gap: 5px; }
   .appliance-home-device { justify-content: flex-start; font-size: 10px; }
-  .appliance-home-shortcuts-heading { gap: 8px; }
-  .appliance-home-shortcuts-heading h2 { font-size: 11px; }
   .appliance-shortcut-customize span { display: none; }
   .appliance-shortcut-editor { padding: 10px; }
   .appliance-shortcut-editor-list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
@@ -1023,14 +1021,9 @@
   .appliance-shortcut-order button { width: 21px; height: 25px; }
   .appliance-shortcut-editor-actions { flex-wrap: wrap; }
   .appliance-shortcut-editor-actions > span { display: none; }
-  .appliance-home-shortcuts nav { gap: 6px; }
-  .appliance-home-shortcuts nav button { min-height: 66px; }
-  .appliance-home-shortcuts nav button svg { width: 20px; height: 20px; }
-  .appliance-home-shortcuts nav button span { font-size: 11px; }
   .appliance-album-carousel { grid-template-columns: 40px minmax(0, 1fr) 40px; --carousel-visible: 1.9; }
   .appliance-album-carousel-arrow { width: 40px; height: 40px; }
   .appliance-album-carousel-arrow { margin-top: calc(var(--carousel-arrow-top, 70px) + 2px); }
-  .appliance-heard-grid { grid-template-columns: 1fr; gap: 8px; }
   .appliance-heard-item { grid-template-columns: 48px minmax(0, 1fr) 40px; min-height: 64px; gap: 8px; }
   .appliance-heard-art { width: 48px; height: 48px; }
   .appliance-heard-play { width: 40px; height: 40px; }
@@ -1498,3 +1491,22 @@
 }
 /* Same badge as the desktop player, sized for touch. */
 .appliance-player [data-bitperfect] > button { height: auto; min-height: 44px; padding: 0 14px; font-size: 14px; }
+
+/* Volume and sleep timer share the view toolbar, so no view loses height to them. */
+.appliance-immersive-toolbar > .appliance-volume { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; }
+.appliance-volume > button { display: inline-flex; width: 44px; height: 44px; flex: 0 0 44px; align-items: center; justify-content: center; border: 1px solid var(--theme-border-soft, #2d2d2d); border-radius: 10px; color: var(--theme-fg-muted, #999); cursor: pointer; }
+.appliance-volume > button > svg { width: 20px; height: 20px; }
+.appliance-volume > button:disabled, .appliance-volume > input:disabled { opacity: .35; cursor: default; }
+.appliance-volume > input { width: clamp(90px, 10vw, 180px); height: 36px; accent-color: var(--theme-control-accent, #e5a00d); cursor: pointer; }
+.appliance-volume > output { min-width: 4ch; font-size: 13px; font-variant-numeric: tabular-nums; }
+.appliance-volume > span { font-size: 13px; white-space: nowrap; color: var(--theme-fg-muted, #999); }
+.appliance-immersive-toolbar .sleep-timer summary { width: 44px; height: 44px; }
+.appliance-immersive-toolbar .sleep-timer-compact .sleep-timer-summary-active { width: 44px; min-width: 44px; }
+.appliance-immersive-toolbar .sleep-timer-menu { top: calc(100% + 12px); bottom: auto; }
+@media (max-width: 1100px) {
+  .appliance-immersive-toolbar { flex-wrap: wrap; row-gap: 4px; left: 12px; }
+}
+/* In Lyrics the track title is under the toolbar's left end: on narrow screens the views keep only their icons. */
+@media (max-width: 1100px) {
+  .appliance-player-immersive[data-appliance-view="lyrics"] .appliance-view-selector button > span { display: none; }
+}

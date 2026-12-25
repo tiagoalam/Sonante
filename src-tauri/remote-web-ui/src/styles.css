@@ -277,6 +277,18 @@ small, .muted { color: var(--muted); }
   overflow-x: auto;
   overscroll-behavior-inline: contain;
 }
+/* Home shelves are strips that scroll sideways, with a hint of the next cover. */
+.home-view .recent-grid-scroll { --columns: 2.6; scroll-snap-type: x proximity; }
+.home-view .recent-grid-scroll > * { scroll-snap-align: start; }
+.home-view .recent-grid-scroll .library-card-title { min-height: 58px; }
+.home-shelf { position: relative; display: grid; gap: 6px; min-width: 0; }
+.home-placeholder { visibility: hidden; }
+.home-placeholder .card-art { aspect-ratio: 1; }
+.home-shelf-message { position: absolute; inset: 0; display: grid; align-content: center; justify-items: center; gap: 8px; text-align: center; color: var(--muted); }
+.home-shelf-message p, .home-shelf-note { margin: 0; }
+.home-shelf-note { color: var(--muted); font-size: 12px; }
+.home-listening-pending { min-height: 342px; }
+.home-card-grid .home-placeholder { min-height: 78px; }
 .recent-grid .cover-play { display: none; }
 .recent-grid .library-card-title { padding-top: 4px; }
 
@@ -523,6 +535,9 @@ small, .muted { color: var(--muted); }
   line-height: 1.4;
 }
 .error-message { color: var(--danger); }
+/* One notice at a time: while the page speaks about the connection, nothing else warns. */
+.has-connection-notice :is([role="alert"], .home-shelf-note) { display: none; }
+.now-controller > .connection-problem { margin-inline: var(--gutter); }
 .action-error { padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
 div.action-error { display: flex; align-items: center; gap: 4px; padding-block: 0; padding-inline-end: 0; }
 div.action-error p { flex: 1; min-width: 0; margin: 0; padding-block: 10px; }
@@ -611,6 +626,7 @@ div.action-error .icon-button { flex: none; }
 @media (min-width: 550px) {
   .library-grid { --columns: 3; }
   .recent-grid { --columns: 6; }
+  .home-view .recent-grid-scroll { --columns: 4.6; }
   .info-grid, .settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .home-card-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
@@ -1043,3 +1059,17 @@ div.action-error .icon-button { flex: none; }
   .catalog-sort { gap: 6px; }
   .catalog-sort select { max-width: none; flex: 0 1 auto; padding-inline: 6px 2px; font-size: 13px; }
 }
+
+/* Lyrics of the current track: the text scrolls, the title and the buttons stay. */
+.remote-dialog:has(.lyrics-text, .lyrics-state) { width: min(640px, calc(100vw - 24px)); }
+.lyrics-state { display: grid; justify-items: start; gap: 10px; min-height: 120px; align-content: center; margin: 0; }
+.lyrics-state p { margin: 0; }
+.lyrics-credit { margin: 0; color: var(--muted); font-size: 0.8rem; }
+.lyrics-text { max-height: 58dvh; overflow-y: auto; overscroll-behavior: contain; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+.lyrics-text p { margin: 0 0 8px; color: var(--muted); }
+.lyrics-text p.is-active { color: var(--text); font-weight: 700; font-size: 1.1rem; }
+
+.output-panel { display: grid; gap: 8px; margin-bottom: 12px; }
+.output-panel h3, .output-panel p { margin: 0; }
+.output-choices { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
+.output-choices button { min-height: 48px; overflow-wrap: anywhere; }

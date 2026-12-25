@@ -261,8 +261,34 @@ export class StatePoller {
   restart(): void {
     if (!this.active || this.paused || !this.canPoll()) return;
     this.consecutiveFailures = 0;
-    this.activeController?.abort();
+    this.abandon();
     this.refresh();
+  }
+
+  /**
+   * For the watch: no state has arrived for too long. The request under way, if any, is given up
+   * and counted as a failure, and another is made now.
+   */
+  kick(stuck: unknown): void {
+    if (!this.active || this.paused || !this.canPoll()) return;
+    if (this.abandon()) {
+      this.consecutiveFailures += 1;
+      this.onError(stuck);
+    }
+    this.refresh();
+  }
+
+  get isPaused(): boolean { return this.paused; }
+
+  /** Leaves the request under way behind, even if its promise never settles. */
+  private abandon(): boolean {
+    if (this.inFlightEpoch !== this.epoch) return false;
+    this.epoch += 1;
+    this.inFlightEpoch = null;
+    this.runAfterFlight = false;
+    this.activeController?.abort();
+    this.activeController = null;
+    return true;
   }
 
   private scheduleNext(delay: number): void {
@@ -819,4 +845,159 @@ export async function searchSources(
   if (signal.aborted) throw new RemoteApiError("cancelled");
   groups.results.sort((first, second) => boundedSources.indexOf(first.source) - boundedSources.indexOf(second.source));
   return groups;
+}
+
+/**
+ * A panel's own refresh loop, one request at a time. `restart` drops a request still waiting, which
+ * may have left on a network that is gone, and asks again at once. Both callbacks answer with the
+ * time until the next read.
+ */
+export function panelPoll<T>(options: {
+  read: (signal: AbortSignal) => Promise<T>;
+  onValue: (value: T) => number;
+  onFailure: (error: unknown) => number;
+}): { restart: () => void; stop: () => void } {
+  let controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
+  const run = async (signal: AbortSignal) => {
+    let next: number;
+    try {
+      const value = await options.read(signal);
+      if (signal.aborted) return;
+      next = options.onValue(value);
+    } catch (error) {
+      if (signal.aborted) return;
+      next = options.onFailure(error);
+    }
+    if (!signal.aborted) timer = setTimeout(() => void run(signal), next);
+  };
+  const stop = () => { stopped = true; controller.abort(); clearTimeout(timer); };
+  void run(controller.signal);
+  return {
+    stop,
+    restart() {
+      if (stopped) return;
+      controller.abort();
+      clearTimeout(timer);
+      controller = new AbortController();
+      void run(controller.signal);
+    },
+  };
+}
+
+/** Tells when the network leaves, and when it or the app is back. Returns the removal. */
+export function watchReturn(page: EventTarget, screen: EventTarget & { visibilityState: string }, on: { lost?: () => void; back: () => void }): () => void {
+  const shown = () => { if (screen.visibilityState === "visible") on.back(); };
+  const lost = () => on.lost?.();
+  page.addEventListener("offline", lost);
+  page.addEventListener("online", on.back);
+  page.addEventListener("pageshow", on.back);
+  screen.addEventListener("visibilitychange", shown);
+  return () => {
+    page.removeEventListener("offline", lost);
+    page.removeEventListener("online", on.back);
+    page.removeEventListener("pageshow", on.back);
+    screen.removeEventListener("visibilitychange", shown);
+  };
+}
+
+/** How long without a new state before the watch steps in. */
+export const STATE_STALE_MS = 8_000;
+
+/**
+ * The network may come back without the page being told, or the page may be told before it works.
+ * Looks every second; after too long without a state, and again at the same pace, calls `stale`.
+ */
+export function stateWatch(options: {
+  wanted: () => boolean;
+  stale: (silentFor: number) => void;
+  now?: () => number;
+  every?: (callback: () => void, delay: number) => () => void;
+}): { fresh: () => void; stop: () => void } {
+  const now = options.now ?? (() => Date.now());
+  const every = options.every ?? ((callback, delay) => {
+    const timer = globalThis.setInterval(callback, delay);
+    return () => globalThis.clearInterval(timer);
+  });
+  let lastState = now();
+  let lastStep = lastState;
+  const stop = every(() => {
+    // Nothing is expected while the page is hidden or not paired: the count starts again after.
+    if (!options.wanted()) { lastState = lastStep = now(); return; }
+    const at = now();
+    if (at - lastState < STATE_STALE_MS || at - lastStep < STATE_STALE_MS) return;
+    lastStep = at;
+    options.stale(at - lastState);
+  }, 1_000);
+  return { fresh: () => { lastState = lastStep = now(); }, stop };
+}
+
+/**
+ * Asks a source until the PC has finished reading it. Albums already on screen are not replaced by
+ * a partial answer.
+ */
+export async function followPending<T>(options: {
+  read: (signal: AbortSignal) => Promise<{ items: T[]; pending: boolean }>;
+  show: (items: T[]) => void;
+  shown: () => boolean;
+  signal: AbortSignal;
+  wait?: (signal: AbortSignal) => Promise<void>;
+  attempts?: number;
+}): Promise<void> {
+  const wait = options.wait ?? ((signal) => new Promise<void>((resolve) => {
+    const timer = globalThis.setTimeout(resolve, 2_000);
+    signal.addEventListener("abort", () => { globalThis.clearTimeout(timer); resolve(); }, { once: true });
+  }));
+  let partial = false;
+  for (let attempt = 0; attempt < (options.attempts ?? 20); attempt += 1) {
+    const { items, pending } = await options.read(options.signal);
+    if (options.signal.aborted) return;
+    if (!pending) { options.show(items); return; }
+    if (items.length && (partial || !options.shown())) { partial = true; options.show(items); }
+    await wait(options.signal);
+    if (options.signal.aborted) return;
+  }
+  if (!options.shown() && !partial) throw new RemoteApiError("unavailable");
+}
+
+/** How long without a state before the page is loaded again, when asking again never worked. */
+export const STATE_RELOAD_MS = 30_000;
+const RELOADED = "sonante.remote.reloaded";
+const ANSWERED = "sonante.remote.answered";
+const RETURN_TO = "sonante.remote.return";
+type TabStore = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+/**
+ * A connection held by the web view is only undone by loading the page again, as closing the app
+ * does. Never while the PC does not answer a plain request: the page stays, with the last state and
+ * its notice, in the app too. The first answer only gives the state one more step to arrive by
+ * itself, as it does when the PC has just come back. Once per outage.
+ */
+export async function reloadStuckPage(options: {
+  silentFor: number; online: boolean; view: string; store: TabStore;
+  reachable: () => Promise<boolean>; reload: () => void;
+}): Promise<boolean> {
+  const { store } = options;
+  if (options.silentFor < STATE_RELOAD_MS || !options.online || store.getItem(RELOADED)) return false;
+  if (!await options.reachable()) { store.removeItem(ANSWERED); return false; }
+  if (store.getItem(RELOADED)) return false;
+  if (!store.getItem(ANSWERED)) { store.setItem(ANSWERED, "1"); return false; }
+  store.setItem(RELOADED, "1");
+  store.setItem(RETURN_TO, options.view);
+  options.reload();
+  return true;
+}
+
+/** The screen the reload left, read once. */
+export function reloadedView(store: TabStore): string | null {
+  const view = store.getItem(RETURN_TO);
+  store.removeItem(RETURN_TO);
+  return view;
+}
+
+/** A state arrived: the next outage may reload again. */
+export function outageEnded(store: TabStore): void {
+  store.removeItem(RELOADED);
+  store.removeItem(ANSWERED);
 }

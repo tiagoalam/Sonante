@@ -118,7 +118,7 @@ test("the commands exist, and an album that was not recognized does not open", (
   for (const command of ["restored_preferences", "keep_interface_preferences", "restored_preferences_done"]) assert.match(lib, new RegExp(`backup_restore::${command}\\b`));
   assert.ok(preferences.unresolvedBackupReference("sonante-unresolved-plex://-/NDI")); assert.ok(!preferences.unresolvedBackupReference("sqlite-album://x"));
   assert.match(read("src/components/FavoritesView.tsx"), /if \(fav\.exists === false \|\| moved\(fav\)\)/);
-  assert.match(read("src/components/appliance/ApplianceHome.tsx"), /favorite\.exists === false\) continue/);
+  assert.match(read("src/utils/homeShelves.ts"), /favorite\.exists === false\) continue/);
 });
 
 test("a restore left by an older version still recovers before startup opens the profile, and never runs by itself", () => {

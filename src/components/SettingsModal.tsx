@@ -65,6 +65,8 @@ interface Props {
   initialPage?: SettingsPage;
   initialDraft?: AppConfig | null;
   initialFolderOverlap?: boolean;
+  /** Grows each time the phone changes the output while the app runs. */
+  remoteOutputRevision?: number;
   equalizerAvailable?: boolean | null;
   equalizerShared?: boolean;
   onRequestEqualizerRecovery?: () => void;
@@ -128,6 +130,7 @@ export const SettingsModal: React.FC<Props> = ({
   initialPage,
   initialDraft,
   initialFolderOverlap,
+  remoteOutputRevision = 0,
   equalizerAvailable = null,
   equalizerShared = false,
   coordinatedAudio,
@@ -200,6 +203,9 @@ export const SettingsModal: React.FC<Props> = ({
   const authActiveRef = useRef(false);
   const originalConfigRef = useRef<AppConfig | null>(null);
   const saveInProgressRef = useRef(false);
+  // The draft still holds the output from before a change made on the phone.
+  const remoteRouteStaleRef = useRef(false);
+  const seenRemoteRevisionRef = useRef(remoteOutputRevision);
   const scanInProgressRef = useRef(false);
   const pickingFolderRef = useRef(false);
   const [availability, setAvailability] = useState<AvailabilityQueryState>({ checking: false, results: [], failed: false });
@@ -238,6 +244,15 @@ export const SettingsModal: React.FC<Props> = ({
       && draft.alsa_device === original.alsa_device ? { ...draft, ...confirmed } : draft);
   }, [coordinatedConfig]);
 
+  // The phone changed the output: the draft takes the confirmed route and keeps the other edits.
+  // While a Save is running it waits, and takes it when the Save ends.
+  useEffect(() => {
+    if (seenRemoteRevisionRef.current === remoteOutputRevision) return;
+    seenRemoteRevisionRef.current = remoteOutputRevision;
+    remoteRouteStaleRef.current = true;
+    if (!saveInProgressRef.current && originalConfigRef.current) void adoptRemoteRoute();
+  }, [remoteOutputRevision]);
+
   useEffect(() => {
     let active = true;
     Promise.all([
@@ -248,9 +263,11 @@ export const SettingsModal: React.FC<Props> = ({
       .then(([cfg, devs, nullOutputTest]) => {
         if (!active) return;
         originalConfigRef.current = { ...cfg, local_folders: [...cfg.local_folders] };
-        setConfig(initialDraft ? { ...initialDraft, local_folders: [...initialDraft.local_folders] } : cfg);
+        // A draft kept from a folder change takes today's output, not the one it was opened with.
+        setConfig(initialDraft ? { ...initialDraft, ...audioModeConfig(cfg), local_folders: [...initialDraft.local_folders] } : cfg);
         setDevices(devs);
         setNullOutputTestMode(nullOutputTest);
+        if (remoteRouteStaleRef.current) void adoptRemoteRoute();
         if (!readOnly && !sqliteExperimental && sourceEnabled(cfg, "plex") && cfg.plex_token && cfg.plex_token.trim().length > 0) {
           const generation = authGenerationRef.current;
           const current = () => active && mountedRef.current && generation === authGenerationRef.current;
@@ -451,7 +468,7 @@ export const SettingsModal: React.FC<Props> = ({
       setSaving(true);
       const result = await availabilityQueryRef.current?.check(config.alsa_device);
       if (!result || result.state === "busy") {
-        saveInProgressRef.current = false;
+        endSave();
         setSaving(false);
         return;
       }
@@ -462,8 +479,10 @@ export const SettingsModal: React.FC<Props> = ({
       ? audioRestartExpected(originalConfigRef.current, config)
       : true;
     if (originalConfigRef.current && localFoldersOnlyChanged(originalConfigRef.current, config)) {
-      if (onStartLocalFoldersSave(config)) onClose();
-      saveInProgressRef.current = false;
+      // This path carries the whole draft too.
+      if (remoteRouteStaleRef.current) alert(t("settings.outputChangedRemotely"));
+      else if (onStartLocalFoldersSave(config)) onClose();
+      endSave();
       return;
     }
     await submitConfig(config, restartExpected, false);
@@ -480,6 +499,20 @@ export const SettingsModal: React.FC<Props> = ({
     setConfig(draft => draft ? { ...draft, ...route } : draft);
   };
 
+  const adoptRemoteRoute = async () => {
+    try {
+      await adoptConfirmedRoute();
+      remoteRouteStaleRef.current = false;
+    } catch (error) {
+      logError("settings.reload-confirmed", error); // Stays stale: the next Save is held.
+    }
+  };
+
+  const endSave = () => {
+    saveInProgressRef.current = false;
+    if (remoteRouteStaleRef.current) void adoptRemoteRoute();
+  };
+
   // Shared by the Save button (preferences) and the operational mode cards.
   // `operational` applies one confirmed route change without closing the modal
   // or touching unrelated draft edits. Consent is asked while this modal and the
@@ -491,12 +524,18 @@ export const SettingsModal: React.FC<Props> = ({
     try {
       toSave = await confirmDirectVolumeConfig(candidate, requestDirectVolumeChoice);
     } catch (err) {
-      saveInProgressRef.current = false;
+      endSave();
       if (formatConfigError(err) !== "DIRECT_CHOICE_CANCELLED") logError("settings.save", err);
       return; // Preserve this complete draft; nothing was changed.
     }
+    // Not sent yet, and built over an output that is no longer the real one.
+    if (remoteRouteStaleRef.current) {
+      endSave();
+      alert(t("settings.outputChangedRemotely"));
+      return;
+    }
     if (!onSaveStarted(restartExpected)) {
-      saveInProgressRef.current = false;
+      endSave();
       return;
     }
     setSaving(true);
@@ -548,7 +587,7 @@ export const SettingsModal: React.FC<Props> = ({
             : t("settings.outputConfigChangeError");
       alert(`${summary}\n\n${t("settings.backendReportedStep")}\n${diagnostic}`);
     } finally {
-      saveInProgressRef.current = false;
+      endSave();
       setSaving(false);
       if (!transferred) onSaveFinished();
     }
@@ -626,7 +665,7 @@ export const SettingsModal: React.FC<Props> = ({
     try {
       confirmed = await configService.getConfig();
     } catch (error) {
-      saveInProgressRef.current = false;
+      endSave();
       logError("settings.reload-confirmed", error);
       return;
     }
@@ -634,7 +673,7 @@ export const SettingsModal: React.FC<Props> = ({
       // A previously configured endpoint that is not enumerated now must not be
       // re-proposed: the user chooses a present device (Save flow) instead.
       if (!directEndpointIsPresent(confirmed, devices)) {
-        saveInProgressRef.current = false;
+        endSave();
         setPendingDirect(true);
         return;
       }

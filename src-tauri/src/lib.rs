@@ -67,6 +67,7 @@ mod local_media;
 mod local_own_writes;
 mod local_watcher;
 mod engine_source_retry;
+mod folder_recovery;
 mod network_folders;
 mod audio_restart;
 #[allow(dead_code)]
@@ -101,6 +102,8 @@ mod recovery_sandbox;
 mod recovery_set;
 #[cfg(target_os = "linux")]
 mod autostart;
+mod remote_lyrics;
+mod remote_output;
 mod remote;
 mod remote_access;
 mod remote_bridge;
@@ -863,6 +866,78 @@ where
         partial_commit: write_result.partial_commit,
         catalog_reconciled: None,
     }
+}
+
+/// The engine's URI for a file in its virtual library, or `None` when the library does not
+/// hold it. The catalog gives absolute paths; the engine's `update` only accepts URIs relative
+/// to that library. A managed generation has one directory per source ID, named by its
+/// manifest, with one link per file; a legacy library has one link per folder. Only the library
+/// is read: a folder on an absent network drive is not touched. A library that cannot be read
+/// is a failed refresh, never "nothing to refresh".
+fn engine_library_uri(library_dir: &Path, track: &Path) -> Result<Option<String>, TargetedLibraryUpdateErrorCode> {
+    let unreadable = |_| TargetedLibraryUpdateErrorCode::RefreshTaskFailed;
+    match std::fs::symlink_metadata(library_dir.join(local_media::mirror::MANIFEST_NAME)) {
+        Ok(_) => {
+            let manifest = local_media::mirror::read_manifest(library_dir)
+                .map_err(|_| TargetedLibraryUpdateErrorCode::RefreshTaskFailed)?;
+            let Some((id, relative)) = manifest.sources.iter()
+                .filter_map(|(id, root)| Some((id, root, track.strip_prefix(root).ok()?)))
+                .max_by_key(|(_, root, _)| root.components().count())
+                .map(|(id, _, relative)| (id, relative)) else { return Ok(None) };
+            let published = Path::new(id).join(relative);
+            match std::fs::symlink_metadata(library_dir.join(&published)) {
+                Ok(entry) if entry.file_type().is_symlink() => Ok(published.to_str().map(str::to_owned)),
+                Ok(_) => Ok(None),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(unreadable(error)),
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(std::fs::read_dir(library_dir)
+            .map_err(unreadable)?
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let target = std::fs::read_link(entry.path()).ok()?;
+                let relative = track.strip_prefix(&target).ok()?;
+                let uri = Path::new(&entry.file_name()).join(relative).to_str()?.to_owned();
+                Some((target.components().count(), uri))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, uri)| uri)),
+        Err(error) => Err(unreadable(error)),
+    }
+}
+
+/// A file in a folder the engine does not hold has nothing to refresh there.
+fn complete_catalog_tag_batch<F>(
+    write_result: tags::LocalAlbumTagBatchApplyResult,
+    paths: &std::collections::HashMap<String, String>,
+    library_dir: &Path,
+    mut update: F,
+) -> LocalAlbumTagBatchResult
+where
+    F: FnMut(&str) -> Result<u64, TargetedLibraryUpdateErrorCode>,
+{
+    let mut outside = std::collections::HashSet::new();
+    let mut result = complete_local_album_tag_batch(write_result, |uri| {
+        let path = paths.get(uri).ok_or(TargetedLibraryUpdateErrorCode::InvalidUri)?;
+        match engine_library_uri(library_dir, Path::new(path))? {
+            Some(engine_uri) => update(&engine_uri),
+            None => {
+                outside.insert(uri.to_owned());
+                Err(TargetedLibraryUpdateErrorCode::InvalidUri)
+            }
+        }
+    });
+    for track in &mut result.tracks {
+        if outside.contains(&track.write.uri) {
+            track.mpd_refresh = LocalAlbumTagMpdRefresh {
+                state: LocalAlbumTagMpdRefreshState::NotNeeded,
+                job_id: None,
+                error_code: None,
+            };
+        }
+    }
+    result
 }
 
 fn library_refresh(
@@ -7342,9 +7417,20 @@ async fn resolve_local_library_path(
 async fn get_local_file_info(
     path: String,
     config_state: State<'_, ConfigState>,
+    library_state: State<'_, SqliteLibraryState>,
 ) -> Result<local_file_info::LocalFileInfo, local_file_info::InfoError> {
     use local_file_info::InfoError;
     let permit = local_file_info::InspectionPermit::acquire()?;
+    // The catalog names its tracks by source; there is no path under the engine's library to open.
+    if path.starts_with("sqlite-") {
+        let library = library_state.inner().clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            library.sqlite_file_info(&path)
+        })
+        .await
+        .map_err(|_| InfoError::Unavailable)?;
+    }
     let folders = config_state
         .0
         .lock()
@@ -7444,6 +7530,71 @@ async fn sqlite_library_tag_album_inspection(
 }
 
 #[tauri::command]
+async fn sqlite_library_track_tags(
+    uri: String,
+    app: AppHandle,
+    state: State<'_, SqliteLibraryState>,
+) -> Result<tags::LocalTrackTags, tags::LocalTrackTagsError> {
+    require_completed_setup(&app)
+        .map_err(|_| tags::LocalTrackTagsError::experimental_features_disabled())?;
+    let library = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || library.sqlite_track_tags(&uri))
+        .await
+        .map_err(|_| tags::LocalTrackTagsError::task_failed())?
+}
+
+/// The write is done: a folder outside the engine's library has nothing to refresh there,
+/// and a catalog left behind the file is reported as a refresh that did not happen.
+fn complete_catalog_track_update<F>(
+    write_result: tags::LocalTrackTagWriteResult,
+    path: &str,
+    catalog_reconciled: bool,
+    library_dir: &Path,
+    update: F,
+) -> Result<LocalTrackTagUpdateResult, tags::LocalTrackTagsError>
+where
+    F: FnOnce(&str) -> Result<u64, TargetedLibraryUpdateErrorCode>,
+{
+    let engine_uri = engine_library_uri(library_dir, Path::new(path));
+    let committed = write_result.committed;
+    let outside = matches!(engine_uri, Ok(None));
+    let mut result = complete_local_tag_update(path, Ok(write_result), |_| match engine_uri? {
+        Some(uri) => update(&uri),
+        None => Err(TargetedLibraryUpdateErrorCode::InvalidUri),
+    })?;
+    if committed && outside {
+        result.mpd_refresh = LocalTagMpdRefresh { requested: false, success: true, job_id: None, error_code: None };
+    }
+    if committed && !catalog_reconciled {
+        result.mpd_refresh.success = false;
+        result.mpd_refresh.error_code = Some(TargetedLibraryUpdateErrorCode::RefreshTaskFailed);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+async fn sqlite_library_track_tags_update(
+    uri: String,
+    expected_revision: String,
+    patch: tags::LocalTrackTagUpdate,
+    app: AppHandle,
+    state: State<'_, SqliteLibraryState>,
+) -> Result<LocalTrackTagUpdateResult, tags::LocalTrackTagsError> {
+    require_completed_setup(&app)
+        .map_err(|_| tags::LocalTrackTagsError::experimental_features_disabled())?;
+    let library = state.inner().clone();
+    let socket_path = MpdSupervisor::socket_path().to_string_lossy().into_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (written, path, reconciled) = library.update_sqlite_track(&uri, &expected_revision, &patch)?;
+        complete_catalog_track_update(written, &path, reconciled, &MpdSupervisor::library_dir(), |engine_uri| {
+            AudioEngine::update_library_path(&socket_path, engine_uri)
+        })
+    })
+    .await
+    .map_err(|_| tags::LocalTrackTagsError::task_failed())?
+}
+
+#[tauri::command]
 async fn sqlite_library_tag_album_preflight(
     request: tags::LocalAlbumTagBatchPreflightRequest,
     app: AppHandle,
@@ -7475,9 +7626,8 @@ async fn sqlite_library_tag_album_apply(
     let fallback = write_result.clone();
     let refresh_paths_fallback = refresh_paths.clone();
     let mut result = match tauri::async_runtime::spawn_blocking(move || {
-        complete_local_album_tag_batch(write_result, |uri| {
-            let path = refresh_paths.get(uri).ok_or(TargetedLibraryUpdateErrorCode::InvalidUri)?;
-            AudioEngine::update_library_path(&socket_path, path)
+        complete_catalog_tag_batch(write_result, &refresh_paths, &MpdSupervisor::library_dir(), |uri| {
+            AudioEngine::update_library_path(&socket_path, uri)
         })
     })
     .await
@@ -9095,6 +9245,10 @@ async fn save_config_inner(
             if confirmed_local_folders.is_some() {
                 sqlite_initial_index::spawn(app.clone());
             }
+            // The assistant opened the engine after Ready had already passed over these
+            // services. Off the command: they may wait on a lock or on the network.
+            let services_app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || start_services_after_setup(&services_app));
             return Ok(config_save_operation::SaveResponse::Completed {
                 warning: None,
                 confirmed_local_folders,
@@ -11492,6 +11646,7 @@ pub fn run() {
             online_lyrics::get_lyrics_choice,
             online_lyrics::set_lyrics_choice,
             online_lyrics::migrate_legacy_lyrics_cache,
+            remote_lyrics::set_lyrics_online_preference,
             get_online_album_metadata_details,
             resolve_local_library_path,
             get_local_track_tags,
@@ -11590,6 +11745,9 @@ pub fn run() {
             open_external_url,
             sqlite_library::sqlite_library_choose_folder,
             sqlite_library::sqlite_library_cancel_folder_selection,
+            local_folder_problems,
+            local_folder_use_current,
+            local_folder_remove,
             sqlite_library::sqlite_library_sources,
             sqlite_library::sqlite_library_migration_backups,
             sqlite_initial_index::sqlite_library_initial_index_status,
@@ -11640,6 +11798,8 @@ pub fn run() {
             sqlite_library_tag_album_inspection,
             sqlite_library_tag_album_preflight,
             sqlite_library_tag_album_apply,
+            sqlite_library_track_tags,
+            sqlite_library_track_tags_update,
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -11796,6 +11956,31 @@ fn start_engine_services(app: &AppHandle) {
     if services.scrobbling { scrobbling::start(app); }
 }
 
+/// What the first-run assistant still owes once it has an engine: the services that the
+/// opening held back because setup was not complete. Null output starts none of them.
+fn services_after_setup(engine_ready: bool, config_admitted: bool, null_output_test: bool) -> PostRetryServices {
+    if !engine_ready {
+        return PostRetryServices { mpris: false, upnp_restore: false, scrobbling: false };
+    }
+    post_retry_services(true, config_admitted, config_admitted, false, null_output_test)
+}
+
+/// MPRIS and scrobbling keep their own guard against a second start.
+fn start_services_after_setup(app: &AppHandle) {
+    let transactions = app.state::<ConfigTransactionState>();
+    let closing = || transactions.shutdown_requested() || transactions.shutdown_started();
+    if closing() { return; }
+    let config_admitted = profile_configuration_is_admitted(app);
+    let null_output_test = null_output_test_mode();
+    let services = services_after_setup(supervised_mpd_is_ready(app), config_admitted, null_output_test);
+    if services.mpris { mpris::start(app.clone()); }
+    if services.scrobbling { scrobbling::start(app); }
+    app.state::<ProfileServiceRestoreState>().run_once_if(
+        services.upnp_restore, closing(), || upnp_bridge::restore(app));
+    // Ready refused Remote while setup was incomplete; a kept profile may have it on.
+    if config_admitted && !null_output_test && !closing() { remote_bridge::restore(app); }
+}
+
 /// Every folder that the opening may read: the ones of the engine and the ones of the library.
 fn music_folders(config: &AppConfig, library: &SqliteLibraryState) -> Vec<PathBuf> {
     let mut folders = config.local_folders.iter().map(PathBuf::from).collect::<Vec<_>>();
@@ -11894,14 +12079,146 @@ fn start_engine_after_wait(app: &AppHandle, rescan: bool) {
     }
 }
 
+/// Counts the folder actions taken, so that a background retry from before one gives up.
+static FOLDER_ACTIONS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FolderAction { UseCurrent, Remove }
+
+fn folder_refusal(reason: &str) -> String { format!("{}:{reason}", folder_recovery::REFUSED) }
+
+/// Folders that keep the engine, or part of the library, from starting. Reads only.
+pub(crate) fn local_folder_problems_now(app: &AppHandle) -> Result<Vec<folder_recovery::FolderProblem>, String> {
+    let config = app.state::<ConfigState>().0.lock().map_err(|_| "Config unavailable")?.clone();
+    if config.first_run || !config.sources.unwrap_or_default().local { return Ok(Vec::new()); }
+    let working = app.state::<SupervisorState>().0.lock()
+        .is_ok_and(|supervisor| supervisor.observed_process_pid().is_some() && !supervisor.uses_partial_library());
+    if working { return Ok(Vec::new()); }
+    let library = app.state::<SqliteLibraryState>();
+    Ok(folder_recovery::diagnose(&MpdSupervisor::library_dir(), &config.local_folders,
+        &|root| library.known_files(root), &folder_recovery::mounted))
+}
+
+/// One of the two answers the person confirmed, on the computer or on the phone. The engine
+/// starts again afterwards, with the saved queue back and stopped.
+pub(crate) fn run_local_folder_action(app: &AppHandle, folder: &str, action: FolderAction) -> Result<(), String> {
+    let config = app.state::<ConfigState>().0.lock().map_err(|_| "Config unavailable")?.clone();
+    if config.first_run { return Err(folder_refusal("setup")); }
+    if !local_folder_problems_now(app)?.iter().any(|problem| problem.folder == folder
+        && (action == FolderAction::Remove || problem.can_use_current)) {
+        return Err(folder_refusal("no_problem"));
+    }
+    let transactions = app.state::<ConfigTransactionState>();
+    if transactions.shutdown_requested() || transactions.shutdown_started() { return Err(folder_refusal("closing")); }
+    transactions.operations.reject_active()?;
+    let owner = app.state::<profile_lease::State>().lease()?;
+    owner.validate()?;
+    managed_save_intent::check_startup(&MpdSupervisor::sonante_config_dir())?;
+    if owner.root().exists(source_retirement::PENDING)? { return Err(folder_refusal("recovery_pending")); }
+    let gate = app.state::<Arc<direct_playback::Gate>>();
+    // Held so that no retry starts the engine over a half-made change.
+    let previous = gate.begin_audio_restart().ok_or_else(|| folder_refusal("busy"))?;
+    let mut stopped = false;
+    let result = (|| -> Result<(), String> {
+        let _transaction = transactions.begin()?;
+        {
+            let state = app.state::<SupervisorState>();
+            let mut supervisor = state.0.lock().map_err(|_| "supervisor unavailable")?;
+            supervisor.stop()?;
+            supervisor.discard_partial_library();
+            supervisor.mark_unavailable(MpdUnavailableReason::StartupFailed);
+            stopped = true;
+        }
+        FOLDER_ACTIONS.fetch_add(1, Ordering::SeqCst);
+        let library = app.state::<SqliteLibraryState>();
+        match action {
+            FolderAction::UseCurrent => {
+                folder_recovery::use_current(&MpdSupervisor::library_dir(), folder,
+                    &|root| library.known_files(root), &folder_recovery::mounted)?;
+                // An unreadable saved queue stays as it is; it does not hold the folder back.
+                if let Err(error) = app.state::<AudioState>().0.lock().map_err(|_| "Playback unavailable")?.drop_saved_tracks(|_| false) {
+                    eprintln!("[Folders] saved_queue_kept cause={}", crate::diagnostics::error_summary(&error));
+                }
+            }
+            FolderAction::Remove => remove_local_folder(app, &owner, &config, folder)?,
+        }
+        library.forget_views();
+        Ok(())
+    })();
+    gate.set_startup(previous);
+    if stopped { start_engine_after_wait(app, true); }
+    // Asked on the computer or on the phone, done or not: what the phone was told is old.
+    folder_recovery::WATCH.acted();
+    let _ = app.emit("local-folders-changed", ());
+    result
+}
+
+fn remove_local_folder(app: &AppHandle, owner: &profile_lease::Lease, config: &AppConfig, folder: &str) -> Result<(), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let library_dir = MpdSupervisor::library_dir();
+    let library = app.state::<SqliteLibraryState>();
+    let mut next = config.clone();
+    next.local_folders.retain(|configured| configured != folder);
+    let root = folder_recovery::recorded_root(&library_dir, folder, &next.local_folders, &folder_recovery::mounted)?;
+    let source = library.folder_source(&root)?;
+    let removed = folder_recovery::RemovedFolder {
+        root: root.clone(), catalog_source: source,
+        engine_id: folder_recovery::registered_id(&library_dir, &root)?,
+        remaining: next.local_folders.iter().map(PathBuf::from).collect(),
+    };
+    // A saved queue that cannot be rewritten refuses the removal before anything changes.
+    app.state::<AudioState>().0.lock().map_err(|_| "Playback unavailable")?.drop_saved_tracks(|_| false)?;
+    let generation = format!("folder-removal-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst));
+    let staging = library_dir.with_file_name(format!("library.{generation}"));
+    let publication = local_media::mirror::remove_source_offline(&library_dir, &staging, &root, &generation)?;
+    if let Err(error) = persist_experimental_local_folders_config(app, config, &next) {
+        if let Some(publication) = &publication { publication.rollback()?; }
+        return Err(config_save_error_message(&error));
+    }
+    if let Some(Err(error)) = publication.map(|publication| publication.cleanup_previous()) {
+        eprintln!("[Folders] previous_generation_kept cause={}", crate::diagnostics::error_summary(&error));
+    }
+    // Only once the folder is gone from the settings: a failed save keeps the whole queue.
+    app.state::<AudioState>().0.lock().map_err(|_| "Playback unavailable")?.drop_saved_tracks(|track| removed.owns(track))?;
+    music_sources::install(&next);
+    if let Some(source_id) = source {
+        library.retire_folder_source(source_id, |path| {
+            owner.validate()?;
+            sqlite_initial_index::PendingRoots::retire(owner.root(), path)
+        })?;
+        let _ = app.state::<sqlite_artwork::SqliteArtworkState>().remove_source(source_id);
+    }
+    install_saved_folders_watcher(app, None, true);
+    Ok(())
+}
+
+#[tauri::command]
+async fn local_folder_problems(app: AppHandle) -> Result<Vec<folder_recovery::FolderProblem>, String> {
+    tauri::async_runtime::spawn_blocking(move || local_folder_problems_now(&app)).await.map_err(|_| "Folder check unavailable".to_string())?
+}
+
+#[tauri::command]
+async fn local_folder_use_current(app: AppHandle, folder: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || run_local_folder_action(&app, &folder, FolderAction::UseCurrent))
+        .await.map_err(|_| "Folder action unavailable".to_string())?
+}
+
+#[tauri::command]
+async fn local_folder_remove(app: AppHandle, folder: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || run_local_folder_action(&app, &folder, FolderAction::Remove))
+        .await.map_err(|_| "Folder action unavailable".to_string())?
+}
+
 fn spawn_engine_source_retry(app: AppHandle) {
     let spawned = std::thread::Builder::new().name("sonante-engine-source-retry".into()).spawn(move || {
         let transactions = app.state::<ConfigTransactionState>();
         let current_config = || app.state::<ConfigState>().0.lock().map(|config| config.clone()).map_err(|_| "config unavailable".to_string());
         let restored_elsewhere = std::cell::Cell::new(false);
+        let folder_actions = FOLDER_ACTIONS.load(Ordering::SeqCst);
         let outcome = engine_source_retry::run(
             engine_source_retry::schedule(),
-            || transactions.shutdown_requested() || transactions.shutdown_started(),
+            || transactions.shutdown_requested() || transactions.shutdown_started()
+                || FOLDER_ACTIONS.load(Ordering::SeqCst) != folder_actions,
             std::thread::sleep,
             || {
                 let roots = current_config()?.local_folders.iter().map(PathBuf::from).collect::<Vec<_>>();
@@ -12084,6 +12401,10 @@ fn restore_profile_services_after_resume(app: &AppHandle) {
         if !shutting_down() {
             upnp_bridge::restore(app);
         }
+        if !shutting_down() && should_start_mpris_for_profile(
+            true, config_admitted, false, mpd_ready, null_output_test) {
+            mpris::start(app.clone());
+        }
         if !shutting_down()
             && should_start_scrobbling_for_profile(
                 true,
@@ -12100,6 +12421,35 @@ fn restore_profile_services_after_resume(app: &AppHandle) {
             remote_bridge::restore(app);
         }
     });
+}
+
+#[cfg(test)]
+mod setup_completion_service_tests {
+    use super::{services_after_setup, PostRetryServices};
+
+    #[test]
+    fn a_completed_setup_owes_the_media_services_once_its_engine_is_ready() {
+        let all = PostRetryServices { mpris: true, upnp_restore: true, scrobbling: true };
+        let none = PostRetryServices { mpris: false, upnp_restore: false, scrobbling: false };
+        assert_eq!(services_after_setup(true, true, false), all);
+        assert_eq!(services_after_setup(false, true, false), none);
+        assert_eq!(services_after_setup(true, false, false), none);
+        assert_eq!(services_after_setup(true, true, true), none, "null output starts no service");
+    }
+
+    #[test]
+    fn both_ways_of_finishing_setup_start_the_media_services() {
+        let source = include_str!("lib.rs");
+        // The Linux assistant, with a local folder or without one.
+        let assistant = source.split("let confirmed_local_folders = result?;").nth(1).unwrap();
+        let assistant = &assistant[..assistant.find("return Ok(config_save_operation::SaveResponse::Completed").unwrap()];
+        assert!(assistant.contains("start_services_after_setup(&services_app)"));
+        // Reopening with the first indexing unfinished.
+        let resume = source.split("fn restore_profile_services_after_resume(").nth(1).unwrap();
+        let resume = &resume[..resume.find("state.run_remote_once_if(").unwrap()];
+        assert!(resume.contains("mpris::start(app.clone())"));
+        assert!(resume.contains("scrobbling::start(app)"));
+    }
 }
 
 #[cfg(test)]
@@ -12457,5 +12807,18 @@ mod post_retry_services_tests {
             PostRetryServices { mpris: false, upnp_restore: false, scrobbling: false });
         assert_eq!(post_retry_services(true, true, true, false, true),
             PostRetryServices { mpris: false, upnp_restore: false, scrobbling: false });
+    }
+}
+
+#[cfg(test)]
+mod folder_removal_order_tests {
+    #[test]
+    fn the_saved_queue_is_trimmed_only_after_the_settings_are_saved() {
+        let source = include_str!("lib.rs");
+        let body = source.split("fn remove_local_folder(").nth(1).unwrap();
+        let body = &body[..body.find("async fn local_folder_problems(").unwrap()];
+        let saved = body.find("persist_experimental_local_folders_config").unwrap();
+        assert!(body.find("drop_saved_tracks(|_| false)").unwrap() < saved);
+        assert!(body.find("removed.owns(track)").unwrap() > saved);
     }
 }

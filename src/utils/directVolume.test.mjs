@@ -21,7 +21,7 @@ test('all Direct mute actions are explicit; no separate preparation gesture',()=
 test('central gradual IPC and MPRIS cannot bypass Direct policy; all frontends use dedicated mute',()=>{
  const root=new URL('../../',import.meta.url),read=n=>readFileSync(new URL(n,root),'utf8');
  const mpris=read('src-tauri/src/mpris.rs');assert.match(mpris,/async fn set_volume\([\s\S]*?Err\(zbus::Error::Unsupported\)/);
- for(const file of ['src/App.tsx','src/components/PlayerBar.tsx','src/components/NowPlayingHost.tsx']){const code=read(file);assert.match(code,/directMuteRequest/);assert.match(code,/audioService.setDirectMute/);}
+ for(const file of ['src/App.tsx','src/utils/useVolumeControl.ts','src/components/NowPlayingHost.tsx']){const code=read(file);assert.match(code,/directMuteRequest/);assert.match(code,/audioService.setDirectMute/);}
  const lib=read('src-tauri/src/lib.rs');assert.match(lib,/require_gradual_volume\(supervisor.volume_backend\(\)\)\?/);
  const sup=read('src-tauri/src/supervisor.rs');assert.doesNotMatch(sup,/detect_for_pcm\(/);
 });

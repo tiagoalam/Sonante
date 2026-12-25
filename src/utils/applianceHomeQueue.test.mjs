@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import ts from "typescript";
 import * as jsx from "react/jsx-runtime";
 import * as icons from "lucide-react";
+import * as notices from "./queueNotice.ts";
 
 const source = readFileSync(new URL("../components/QueueInsertionMenu.tsx", import.meta.url), "utf8");
 const compiled = ts.transpileModule(source, { fileName: "QueueInsertionMenu.tsx", compilerOptions: {
@@ -37,6 +38,7 @@ function fixture() {
       playbackIntentToken: async () => "playback-token",
     },
     "../utils/frontendDiagnostics": { logError: (_where, error) => errors.push(error) },
+    "../utils/queueNotice": notices,
   };
   const exports = {};
   new Function("require", "exports", compiled)(id => {

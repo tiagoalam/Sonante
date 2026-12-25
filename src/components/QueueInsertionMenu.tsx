@@ -6,6 +6,7 @@ import { audioService } from "../services/audio";
 import { beginPlaybackIntent, isPlaybackSuperseded, playbackIntentToken, type PlaybackIntent } from "../utils/playbackIntent";
 import { logError } from "../utils/frontendDiagnostics";
 import type { QueueMenuRequest } from "../utils/queueActions";
+import { queueNotice } from "../utils/queueNotice";
 
 type Action = string;
 interface Target { request: QueueMenuRequest; x: number; y: number; origin: HTMLElement; visit: object }
@@ -54,7 +55,6 @@ export function useQueueInsertion(context: unknown, available: boolean) {
   const live = useRef<object | null>(visit); live.current = visit;
   const owner = useRef<{ visit: object; intent: PlaybackIntent } | null>(null);
   const [target, setTarget] = useState<Target | null>(null);
-  const [result, setResult] = useState<{ visit: object; count?: number; error?: "failed" | "uncertain" | "persistence" | "receiver" } | null>(null);
   const [busy, setBusy] = useState<object | null>(null);
   useEffect(() => {
     live.current = visit;
@@ -75,7 +75,7 @@ export function useQueueInsertion(context: unknown, available: boolean) {
     const request = currentTarget.request;
     if (request.editOnly && !request.actions?.some(item => item.id === action)) return;
     if (action === "album" && !request.album) return;
-    close(); setResult(null); setBusy(visit);
+    close(); setBusy(visit);
     const intent = beginPlaybackIntent(); owner.current = { visit, intent };
     const current = () => live.current === visit && intent.current() && request.current?.() !== false;
     try {
@@ -86,15 +86,14 @@ export function useQueueInsertion(context: unknown, available: boolean) {
       const tracks = action === "album" ? await request.album!() : request.load ? await request.load() : [request.track];
       if (!current()) return;
       const count = await audioService.enqueueTracks(tracks, action === "next" ? "next" : "end", intent);
-      if (await intent.confirmCurrent() && current()) setResult({ visit, count });
+      if (await intent.confirmCurrent() && current()) queueNotice.added(count);
     } catch (error) {
       if (!isPlaybackSuperseded(error) && await intent.confirmCurrent() && current()) {
         logError("player.request", error);
-        setResult({ visit, error: error === "QUEUE_INSERT_UPNP_ACTIVE" ? "receiver" : error === "PLAYBACK_QUEUE_UNCERTAIN" ? "uncertain" : error === "PLAYBACK_PERSISTENCE_FAILED" ? "persistence" : "failed" });
+        queueNotice.failed(error === "QUEUE_INSERT_UPNP_ACTIVE" ? "receiver" : error === "PLAYBACK_QUEUE_UNCERTAIN" ? "uncertain" : error === "PLAYBACK_PERSISTENCE_FAILED" ? "persistence" : "failed");
       }
     } finally { if (owner.current?.intent === intent) owner.current = null; if (live.current === visit) setBusy(null); }
   };
-  const shown = result?.visit === visit ? result : null;
   return {
     open,
     trigger(request: QueueMenuRequest) {
@@ -104,6 +103,5 @@ export function useQueueInsertion(context: unknown, available: boolean) {
         className="shrink-0 rounded-md p-1.5 text-[color:var(--theme-fg-muted,#999999)] hover:bg-[var(--theme-surface-hover,#333333)] hover:text-[color:var(--theme-fg-accent,#e5a00d)] focus-visible:outline focus-visible:outline-[color:var(--theme-border-accent,#e5a00d)] disabled:opacity-40"><MoreHorizontal size={16} /></button>;
     },
     menu: currentTarget ? <QueueMenu key="queue-menu" target={currentTarget} close={close} choose={action => void perform(action)} /> : null,
-    notice: shown ? <p role={shown.error ? "alert" : "status"} className="mx-4 my-2 rounded-lg bg-[var(--theme-surface-subtle,#222222)] px-3 py-2 text-xs text-[color:var(--theme-fg-secondary,#bbbbbb)]">{shown.error === "receiver" ? t("queueActions.receiver") : shown.error === "uncertain" ? t("queueActions.uncertain") : shown.error === "persistence" ? t("queueActions.persistence") : shown.error ? t("queueActions.failed") : t("queueActions.added", { count: shown.count })}</p> : null,
   };
 }

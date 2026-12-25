@@ -1941,6 +1941,36 @@ pub(crate) fn remote_audio_controls(app: &AppHandle) -> Result<serde_json::Value
     }))
 }
 
+pub(crate) struct RemoteOutputState {
+    pub mode: Option<crate::remote_output::Mode>,
+    pub material: String,
+    pub bypass_db: Option<f64>,
+}
+
+/// The confirmed mode, for the phone. Without a confirmation there is none, and
+/// the phone is offered no change.
+pub(crate) fn remote_output_state(app: &AppHandle) -> Result<RemoteOutputState, String> {
+    use crate::remote_output::Mode;
+    let (eq, preset_revision) = load()?;
+    let Ok((route, pid, observation)) = confirmed_mode_source(app) else {
+        return Ok(RemoteOutputState { mode: None, material: preset_revision, bypass_db: None });
+    };
+    let mode = match current_mode(&route) {
+        Some(CoordinatedAudioMode::Direct) => Some(Mode::Direct),
+        Some(CoordinatedAudioMode::Equalizer) => Some(Mode::Equalizer),
+        None => (route.access == crate::audio_route::AudioAccess::Shared).then_some(Mode::Shared),
+    };
+    let dsp = app.state::<shared_dsp::State>().snapshot();
+    let bypass_db = (mode == Some(Mode::Equalizer))
+        .then(|| dsp.protection.as_ref().map(|protection| f64::from(protection.effective_preamp_db).abs()))
+        .flatten();
+    Ok(RemoteOutputState {
+        mode,
+        material: format!("{}:{preset_revision}:{pid}:{}", revision(&eq)?, observation.generation),
+        bypass_db,
+    })
+}
+
 pub(crate) async fn remote_enable_equalizer(app: AppHandle, revision: String, current: crate::remote::Guard) -> Result<(), String> {
     if !crate::mpd_engine::COORDINATED_MODE_AVAILABLE || crate::null_output_test_mode() {
         return Err("REMOTE_UNAVAILABLE".into());

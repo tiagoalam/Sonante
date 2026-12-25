@@ -22,7 +22,7 @@ const DiscoverCard: React.FC<{ item: PlexDiscoverItem; active: boolean; identity
   const albumRequest = album ? { track: { title: album.title, artist: album.artist, album: album.title }, scope: "album" as const,
     load: async () => (await plexService.getAlbumTracks(album.rating_key)).map(track => plexQueueTrack(track, album)) } : null;
   return <div onContextMenu={albumRequest ? event => queueActions.open(event, albumRequest) : undefined} className="group relative w-40 shrink-0 sm:w-44">
-    {queueActions.menu}{queueActions.notice}{albumRequest && <span className="album-queue-trigger">{queueActions.trigger(albumRequest)}</span>}
+    {queueActions.menu}{albumRequest && <span className="album-queue-trigger">{queueActions.trigger(albumRequest)}</span>}
     <button type="button" data-discover-item={item.presentation_key ?? discoverItemKey(item)} disabled={!active} onClick={event => onOpen(event.currentTarget)}
     aria-label={item.kind === "track" ? t("discover.openTrackAlbum", { title: item.title, album: item.album?.title }) : t("discover.openItem", { title: item.title })}
     className="group w-40 shrink-0 rounded-xl p-2 text-left hover:bg-[var(--theme-surface-raised,#242424)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] sm:w-44">

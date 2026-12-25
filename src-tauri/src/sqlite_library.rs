@@ -787,6 +787,21 @@ impl SqliteLibraryState {
         Ok(self.catalog()?.sources()?.into_iter().map(|source| source.canonical_path).collect())
     }
 
+    pub(crate) fn folder_source(&self, root: &Path) -> Result<Option<i64>, String> {
+        Ok(self.catalog()?.sources()?.into_iter().find(|source| source.canonical_path == root).map(|source| source.id))
+    }
+
+    /// The files the library holds below this folder, relative to it.
+    pub(crate) fn known_files(&self, root: &Path) -> Vec<PathBuf> {
+        let Ok(Some(source_id)) = self.folder_source(root) else { return Vec::new() };
+        self.catalog().and_then(|catalog| catalog.tracks(source_id))
+            .map(|tracks| tracks.into_iter().map(|track| track.relative_path).collect()).unwrap_or_default()
+    }
+
+    pub(crate) fn retire_folder_source(&self, source_id: i64, before: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+        self.remove_source_with(source_id, before).map(|_| ())
+    }
+
     pub(crate) fn database_path(&self) -> &Path { &self.inner.database_path }
 
     /// The next reading builds the lists again. Track details change without a
@@ -1559,6 +1574,87 @@ impl SqliteLibraryState {
         Ok((result, catalog_reconciled, refresh_paths))
     }
 
+    /// Header facts of one catalog track, read through the source's verified file.
+    pub(crate) fn sqlite_file_info(&self, uri: &str) -> Result<crate::local_file_info::LocalFileInfo, crate::local_file_info::InfoError> {
+        use crate::local_file_info::InfoError;
+        use std::os::unix::fs::MetadataExt;
+        if uri.starts_with("sqlite-cue://") { return Err(InfoError::CueVirtual); }
+        let (source_id, relative) = parse_sqlite_track_locator(uri).map_err(|_| InfoError::InvalidLocalPath)?;
+        let view = self.current_view(source_id).map_err(|_| InfoError::Stale)?;
+        let catalog = self.catalog().map_err(|_| InfoError::Unavailable)?;
+        catalog.with_verified_source_track_file(source_id, view.generation(), &relative, |mut reader, length| {
+            let metadata = reader.get_ref().metadata().map_err(|_| InfoError::Unavailable)?;
+            let mut info = crate::local_file_info::read_file_info(&mut reader, length)?;
+            info.revision = format!("{}:{}:{}", metadata.len(), metadata.mtime(), metadata.mtime_nsec());
+            Ok(info)
+        }).map_err(|_| InfoError::Unavailable)?
+    }
+
+    /// The source and relative path of a catalog track that has its own file.
+    fn editable_track(uri: &str) -> Result<(i64, PathBuf), tags::LocalTrackTagsError> {
+        if uri.starts_with("sqlite-cue://") { return Err(tags::LocalTrackTagsError::virtual_track(false)); }
+        if Self::is_sqlite_sacd_locator(uri) { return Err(tags::LocalTrackTagsError::virtual_track(true)); }
+        parse_sqlite_track_locator(uri).map_err(|_| tags::LocalTrackTagsError::album_catalog_failed())
+    }
+
+    pub(crate) fn sqlite_track_tags(&self, uri: &str) -> Result<tags::LocalTrackTags, tags::LocalTrackTagsError> {
+        let (source_id, relative) = Self::editable_track(uri)?;
+        let view = self.current_view(source_id).map_err(|_| tags::LocalTrackTagsError::catalog_busy_or_changed())?;
+        let catalog = self.catalog().map_err(|_| tags::LocalTrackTagsError::album_catalog_failed())?;
+        if catalog.source_track_directory_has_cue(source_id, view.generation(), &relative)
+            .map_err(|_| tags::LocalTrackTagsError::album_catalog_failed())? {
+            return Err(tags::LocalTrackTagsError::cue_sheet_folder());
+        }
+        tags::inspect_sqlite_track_tags(&catalog, source_id, view.generation(), &relative)
+    }
+
+    /// Writes one physical FLAC and brings its source up to date. Returns the absolute path
+    /// for the engine and whether the catalog now matches the file.
+    pub(crate) fn update_sqlite_track(
+        &self,
+        uri: &str,
+        expected_revision: &str,
+        patch: &tags::LocalTrackTagUpdate,
+    ) -> Result<(tags::LocalTrackTagWriteResult, String, bool), tags::LocalTrackTagsError> {
+        let (source_id, relative) = Self::editable_track(uri)?;
+        let view = self.current_view(source_id).map_err(|_| tags::LocalTrackTagsError::catalog_busy_or_changed())?;
+        let generation = view.generation();
+        let mut catalog = self.catalog().map_err(|_| tags::LocalTrackTagsError::album_catalog_failed())?;
+        if catalog.source_track_directory_has_cue(source_id, generation, &relative)
+            .map_err(|_| tags::LocalTrackTagsError::album_catalog_failed())? {
+            return Err(tags::LocalTrackTagsError::cue_sheet_folder());
+        }
+        let path = view.verified_track_path(&relative).ok().flatten()
+            .and_then(|path| path.to_str().map(str::to_owned))
+            .ok_or_else(tags::LocalTrackTagsError::catalog_busy_or_changed)?;
+        catalog.begin_source_tag_edit(source_id, generation)
+            .map_err(|_| tags::LocalTrackTagsError::catalog_busy_or_changed())?;
+        let result = tags::update_sqlite_track_tags(&mut catalog, source_id, generation, &relative, expected_revision, patch);
+        let wrote = match &result {
+            Ok(written) => written.committed,
+            Err(error) => error.committed,
+        };
+        let reconciled = if wrote {
+            let refreshed = catalog.reconcile_tag_edit_with_progress(source_id, |_| {})
+                .and_then(|_| catalog.source_library_view(source_id));
+            match refreshed {
+                Ok(refreshed) => {
+                    drop(catalog);
+                    self.install_view(Arc::new(refreshed)).is_ok()
+                }
+                Err(error) => {
+                    eprintln!("[SQLiteTags] file_write_committed=true catalog_reconciled=false error={}", crate::diagnostics::error_summary(&error));
+                    false
+                }
+            }
+        } else {
+            catalog.cancel_source_tag_edit(source_id, generation)
+                .map_err(|_| tags::LocalTrackTagsError::album_catalog_failed())?;
+            true
+        };
+        result.map(|written| (written, path, reconciled))
+    }
+
     pub(crate) fn search_local_tracks(&self, query: &str) -> Result<SearchLocalTracksDto, String> {
         let query = query.trim();
         if query.chars().count() < 2
@@ -2106,7 +2202,7 @@ impl SqliteLibraryState {
     }
 
     #[cfg(test)]
-    fn add_and_index(&self, folder: &Path) -> Result<IndexResultDto, String> {
+    pub(crate) fn add_and_index(&self, folder: &Path) -> Result<IndexResultDto, String> {
         self.add_and_index_with_progress(folder, |_| {})
     }
 
@@ -5115,6 +5211,28 @@ mod tests {
             }).collect(),
             update,
         }
+    }
+
+    #[test]
+    fn sqlite_track_file_info_reads_the_verified_source_file() {
+        use crate::local_file_info::InfoError;
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("info-synthetic");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("01-track.flac");
+        fs::write(&file, synthetic_flac(&["TITLE=Fixture", "ALBUM=Info", "ARTIST=Fixture"])).unwrap();
+        let state = SqliteLibraryState::open(&temp.path().join("catalog/catalog.sqlite3")).unwrap();
+        state.add_and_index(&root).unwrap();
+        let album = state.local_browser_albums().unwrap().remove(0);
+        let uri = state.sqlite_tag_album_inspection(&album.id).unwrap().tracks[0].uri.clone();
+        let info = state.sqlite_file_info(&uri).unwrap();
+        assert_eq!((info.codec, info.sample_rate, info.bit_depth, info.channels), ("FLAC", Some(44_100), Some(16), 2));
+        assert_eq!(info.duration_seconds, Some(1.0));
+        assert!(!info.revision.is_empty());
+        assert_eq!(state.sqlite_file_info("sqlite-cue://1/x/1").unwrap_err(), InfoError::CueVirtual);
+        assert_eq!(state.sqlite_file_info("Music/track.flac").unwrap_err(), InfoError::InvalidLocalPath);
+        fs::remove_file(&file).unwrap();
+        assert_eq!(state.sqlite_file_info(&uri).unwrap_err(), InfoError::Unavailable);
     }
 
     #[test]
