@@ -44,7 +44,7 @@ Não é preciso atualizar o app: o Sonante Remote 0.2.0 e o 0.1.0 mostram as tel
 
 - **Pacote Arch final, testado pelo mantenedor** em um PC.
 - **Pacote ARM64 final, testado pelo mantenedor** em uma Orange Pi.
-- **`.deb` amd64 e `.rpm` finais:** não foram testados em nenhuma máquina, nem virtual. Só passaram pela instalação automática em sistema limpo, como os outros dois.
+- **`.deb` amd64 e `.rpm` finais, testados pelo mantenedor em máquinas virtuais:** o `.deb` em Debian e Ubuntu 22.04, o `.rpm` em Fedora. A instalação e o início automático funcionaram normalmente. Não foram testados em equipamento físico.
 - **Conferido automaticamente:** as suítes de testes do projeto e a instalação dos quatro pacotes em sistemas limpos.
 - **Não testado:** voltar para a 0.9.1.
 

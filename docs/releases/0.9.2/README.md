@@ -44,7 +44,7 @@ No app update is needed: Sonante Remote 0.2.0 and 0.1.0 show the new screens, wh
 
 - **Final Arch package, tested by the maintainer** on a PC.
 - **Final ARM64 package, tested by the maintainer** on an Orange Pi.
-- **Final amd64 `.deb` and `.rpm`:** not tested on any machine, not even a virtual one. They only went through the automatic installation on a clean system, like the other two.
+- **Final amd64 `.deb` and `.rpm`, tested by the maintainer in virtual machines:** the `.deb` on Debian and Ubuntu 22.04, the `.rpm` on Fedora. Installation and automatic opening worked normally. They were not tested on physical hardware.
 - **Checked automatically:** the project's test suites and the installation of the four packages on clean systems.
 - **Not tested:** going back to 0.9.1.
 
