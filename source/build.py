@@ -16,6 +16,7 @@ LOCAL = "--preview" in sys.argv
 IMG = ROOT / "img" if LOCAL else ROOT.parent / "img"
 OUT = ROOT / "dist" if LOCAL else ROOT.parent
 GH = "https://github.com/tiagoalam/Sonante"
+MAIL = "sonanteplayer@gmail.com"
 PLAY = "https://play.google.com/store/apps/details?id=org.sonante.remote"
 CMD = "curl -fsSLO https://tiagoalam.github.io/Sonante/install.sh && bash install.sh"
 PAGES = ["home", "features", "device", "sound", "phone", "install", "help"]
@@ -94,7 +95,7 @@ def home():
 <p>{t("Sonante brings your files, Plex, Jellyfin and Navidrome into one player for Linux, with direct output to your DAC. Use it at your computer, on a screen by the stereo or from your phone.",
       "O Sonante reúne seus arquivos, Plex, Jellyfin e Navidrome em um player para Linux, com saída direta para o DAC. Use no computador, na tela do aparelho de som ou pelo celular.")}</p>
 <div class="row"><a class="btn" href="{href("install")}">{t("Install on Linux", "Instalar no Linux")}</a><a class="btn o" href="{href("features")}">{t("See every feature", "Ver todos os recursos")}</a></div>
-<p class="s">{t("Free and open source, for x86_64 and ARM64.", "Gratuito e de código aberto, para x86_64 e ARM64.")}</p></div>
+<p class="s">{t("Free and open source, for x86_64 and ARM64. In beta until version 1.0.", "Gratuito e de código aberto, para x86_64 e ARM64. Em beta até a versão 1.0.")}</p></div>
 <div class="stage">{screen("app-player", t("Sonante on a stereo screen, playing an album", "Sonante na tela de um aparelho de som, tocando um álbum"), True)}{phone("ph-player", t("The same album on the phone", "O mesmo álbum no celular"), eager=True)}</div></div></section>'''
 
     music = band(
@@ -156,8 +157,7 @@ def home():
              t("Five Now Playing layouts, ten meters, synced lyrics and six themes. Scroll to see the layouts.",
                "Cinco apresentações para a música em reprodução, dez medidores, letras sincronizadas e seis temas. Role para ver as apresentações."))
         + '<div class="gal" tabindex="0" role="region" aria-label="' + t("Now Playing layouts", "Apresentações") + '">'
-        + shot("np-poster", t("Poster", "Pôster"), t("Poster", "Pôster")) + shot("np-psycho", t("Psycho", "Psico"), t("Psycho, ", "Psico, ") + t("with the Aurora scene", "com a cena Aurora"))
-        + shot("np-lyrics", "Lyrics", t("Lyrics", "Letras")) + shot("np-sleeve", "Sleeve", t("Sleeve", "Encarte")) + shot("np-audiophile", "Audiophile", t("Audiophile", "Audiófilo")) + "</div>"
+        + shot("np-poster", t("Poster", "Pôster"), t("Poster", "Pôster")) + shot("np-lyrics", "Lyrics", t("Lyrics", "Letras")) + shot("np-sleeve", "Sleeve", t("Sleeve", "Encarte")) + shot("np-audiophile", "Audiophile", t("Audiophile", "Audiófilo")) + "</div>"
         + '<div class="met mt">' + "".join(img(f"m{i}", t("Meter", "Medidor") + f" {i + 1}") for i in range(10)) + "</div>")
 
     trust = band(
@@ -218,7 +218,7 @@ def features():
         ]),
         ("play", t("While it plays", "Enquanto toca"), "coral", [
             (t("Five layouts", "Cinco apresentações"), t("Audiophile, Psycho, Sleeve, Poster and Lyrics, on keys 1 to 5.", "Audiófilo, Psico, Encarte, Pôster e Letras, nas teclas 1 a 5."), "Desktop."),
-            (t("Ten meters and three scenes", "Dez medidores e três cenas"), t("Spectrum, VU and orbit views driven by the real signal.", "Espectro, VU e órbita movidos pelo sinal real."), t("Off for DSD in Direct.", "Desligados para DSD em Direct.")),
+            (t("Meters and visualizers", "Medidores e visualizadores"), t("Ten meters, spectrum and orbit views driven by the real signal. On the computer, Psycho has four scenes drawn with the colors of the cover: Kaleidoscope, Tunnel, Oil and Mandala.", "Dez medidores, espectro e órbita movidos pelo sinal real. No computador, o Psico tem quatro cenas desenhadas com as cores da capa: Caleidoscópio, Túnel, Óleo e Mandala."), t("Off for DSD in Direct.", "Desligados para DSD em Direct.")),
             (t("Lyrics", "Letras"), t("Synced or plain, from an .lrc file beside the music or from LRCLIB. They show on the computer and on the phone.", "Sincronizadas ou não, de um arquivo .lrc junto da música ou do LRCLIB. Aparecem no computador e no celular."), t("Online search can be turned off.", "A busca online pode ser desligada.")),
             (t("A queue that remembers", "Uma fila que lembra"), t("Reorder, filter and insert next. It comes back when you reopen, without playing.", "Reordene, filtre e insira a seguir. Ela volta ao reabrir, sem tocar."), ""),
             (t("Sleep timer", "Temporizador"), t("Stops the music in 15, 30 or 60 minutes and keeps the queue.", "Para a música em 15, 30 ou 60 minutos e mantém a fila."), t("Desktop, Appliance and phone.", "Desktop, Appliance e celular.")),
@@ -263,7 +263,7 @@ def device():
                f'<li><div><h3>{t("Choose Appliance and your music", "Escolha o Appliance e a sua música")}</h3><p>{t("The welcome wizard asks for the interface, the output and the sources. For this step you need a screen and a mouse or keyboard.", "O assistente pergunta a interface, a saída e as fontes. Para esta etapa você precisa de tela e de mouse ou teclado.")}</p></div></li>'
                f'<li><div><h3>{t("Pair the phone", "Pareie o celular")}</h3><p>{t("Turn on Sonante Remote in Preferences, Network &amp; Services, and generate a code. On the Appliance, a paired phone stays paired until you revoke it.", "Ligue o Sonante Remote em Preferências, Rede e serviços, e gere um código. No Appliance, o celular pareado continua assim até você revogar.")}</p></div></li>'
                f'<li><div><h3>{t("Let it start on its own", "Deixe ligar sozinho")}</h3><p>{t("A script from the source code signs one user in without a password and opens the Appliance when the board starts. Anyone who turns it on can see that account’s files. You can undo it.", "Um script do código-fonte entra com um usuário sem pedir senha e abre o Appliance quando a placa liga. Quem ligar o aparelho vê os arquivos dessa conta. Dá para desfazer.")} <a href="{GH}/blob/main/docs/APPLIANCE_SETUP.md">{t("Read the guide", "Leia o guia")}</a></p></div></li></ol>', "blue") \
-        + band(f'<div class="two"><div><h2>{t("Turn it off from the sofa.", "Desligue do sofá.")}</h2><p>{t("If you allow it, the phone can shut down or restart the device, with confirmation. Any paired phone can do it.", "Se você permitir, o celular desliga ou reinicia o aparelho, com confirmação. Qualquer celular pareado pode fazer isso.")}</p></div><div><h2>{t("Waits for the network.", "Espera a rede.")}</h2><p>{t("When it starts with the system, Sonante waits up to two minutes for network folders configured in the system. If they take longer, open it again.", "Quando abre com o sistema, o Sonante espera até dois minutos pelas pastas de rede configuradas nele. Se demorarem mais, abra de novo.")}</p></div></div>', "gold")
+        + band(f'<div class="two"><div><h2>{t("Turn it off from the sofa.", "Desligue do sofá.")}</h2><p>{t("If you allow it, the phone can shut down or restart the device, with confirmation. Any paired phone can do it.", "Se você permitir, o celular desliga ou reinicia o aparelho, com confirmação. Qualquer celular pareado pode fazer isso.")}</p></div><div><h2>{t("Comes back by itself.", "Volta sozinho.")}</h2><p>{t("If Sonante crashes on the Appliance, installed from a package, it opens again, up to three times. The queue returns stopped.", "Se o Sonante cair no Appliance instalado por pacote, ele reabre, até três vezes. A fila volta parada.")}</p></div><div><h2>{t("Waits for the network.", "Espera a rede.")}</h2><p>{t("When it starts with the system, Sonante waits up to two minutes for network folders. If none answered, the audio engine starts when one comes back. If only some answered, open it again to include the others.", "Quando abre com o sistema, o Sonante espera até dois minutos pelas pastas de rede. Se nenhuma respondeu, o motor de áudio liga quando uma voltar. Se só algumas responderam, abra de novo para incluir as outras.")}</p></div></div>', "gold")
 
 
 def sound():
@@ -318,7 +318,7 @@ def phone_page():
                f'<li><div><h3>{t("Turn it on", "Ligue")}</h3><p>{t("On the computer: Preferences, Network &amp; Services, Enable Sonante Remote.", "No computador: Preferências, Rede e serviços, Habilitar Sonante Remote.")}</p></div></li>'
                f'<li><div><h3>{t("Generate a code", "Gere um código")}</h3><p>{t("Scan the QR code, or open the address shown and type the six digits. The code lasts two minutes.", "Leia o QR code, ou abra o endereço mostrado e digite os seis números. O código vale por dois minutos.")}</p></div></li>'
                f'<li><div><h3>{t("Play", "Toque")}</h3><p>{t("Access ends after 30 days without use on Desktop. On the Appliance it lasts until you revoke it.", "O acesso acaba após 30 dias sem uso no Desktop. No Appliance, vale até você revogar.")}</p></div></li></ol>', "blue") \
-        + band(f'<div class="two"><h2>{t("Use it on a network you trust.", "Use em uma rede de confiança.")}</h2><div><p>{t("The phone talks straight to Sonante over your local network, with no cloud in between. The connection is HTTP and is not encrypted, so keep it on your home network.", "O celular fala direto com o Sonante pela rede local, sem nuvem no meio. A conexão é HTTP e não é criptografada, então mantenha o uso na rede de casa.")}</p><p>{t("The phone is only the remote. The sound comes from the machine running Sonante.", "O celular é só o controle. O som sai da máquina em que o Sonante está rodando.")}</p><p>{t("If the Wi-Fi drops, the Remote reconnects by itself. The exception: if it drops with the signal path open, close the app and open it again.", "Se o Wi-Fi cair, o Remote reconecta sozinho. A exceção: se cair com o caminho do sinal aberto, feche o app e abra de novo.")}</p></div></div>', "coral")
+        + band(f'<div class="two"><h2>{t("Use it on a network you trust.", "Use em uma rede de confiança.")}</h2><div><p>{t("The phone talks straight to Sonante over your local network, with no cloud in between. The connection is HTTP and is not encrypted, so keep it on your home network.", "O celular fala direto com o Sonante pela rede local, sem nuvem no meio. A conexão é HTTP e não é criptografada, então mantenha o uso na rede de casa.")}</p><p>{t("The phone is only the remote. The sound comes from the machine running Sonante.", "O celular é só o controle. O som sai da máquina em que o Sonante está rodando.")}</p><p>{t("If the Wi-Fi drops, the Remote reconnects by itself.", "Se o Wi-Fi cair, o Remote reconecta sozinho.")}</p></div></div>', "coral")
 
 
 def install():
@@ -363,19 +363,20 @@ def help_page():
         ["Scrobbling", "Last.fm, ListenBrainz", t("Artist, track, album, duration and time", "Artista, faixa, álbum, duração e horário"), off],
     ]
     return top(t("Help, limits and privacy.", "Ajuda, limites e privacidade."),
-               t("Short answers first. If yours is not here, tell us what happened.", "Primeiro, as respostas curtas. Se a sua não estiver aqui, conte o que aconteceu."),
-               f'<div class="row"><a class="btn" href="{GH}/issues/new/choose">{t("Report a problem", "Relatar um problema")}</a><a class="btn o" href="{GH}/blob/main/docs/GETTING_STARTED.md">{t("Getting started guide", "Guia de primeiros passos")}</a></div>') \
+               t("Short answers first. Bugs, suggestions and ideas are welcome on GitHub or by e-mail.", "Primeiro, as respostas curtas. Defeitos, sugestões e ideias são bem-vindos pelo GitHub ou por e-mail."),
+               f'<div class="row"><a class="btn" href="{GH}/issues/new/choose">{t("Report a problem", "Relatar um problema")}</a><a class="btn o" href="mailto:{MAIL}">{MAIL}</a><a class="btn o" href="{GH}/blob/main/docs/GETTING_STARTED.md">{t("Getting started guide", "Guia de primeiros passos")}</a></div>') \
         + band('<dl class="dl">' + "".join(f"<div><dt>{a}</dt><dd>{b}</dd></div>" for a, b in q) + "</dl>") \
         + band(head(t("What uses the internet.", "O que usa a internet."), t("Any service you contact also sees your IP address. Sonante does not send this data to us.", "Todo serviço consultado também vê o seu endereço IP. O Sonante não envia esses dados para nós."))
                + table([t("Feature", "Recurso"), t("Talks to", "Fala com"), t("Sends", "Envia"), t("By default", "Padrão")], net)
                + f'<p class="mt"><a href="https://tiagoalam.github.io/Sonante/privacy.html">{t("Privacy policy for the Android app", "Política de privacidade do app Android")}</a></p>', "cream") \
-        + band(head(t("Good to know before you install.", "Bom saber antes de instalar."), t("Sonante is young and actively developed. These are today’s limits, in version 0.9.2.", "O Sonante é novo e está em desenvolvimento. Estes são os limites de hoje, na versão 0.9.2."))
+        + band(head(t("Good to know before you install.", "Bom saber antes de instalar."), t("Sonante is in beta until version 1.0. These are today’s limits, in version 0.9.3.", "O Sonante está em beta até a versão 1.0. Estes são os limites de hoje, na versão 0.9.3."))
                + cards([
                    ("Jellyfin", t("Not included in smart playlists, listening sessions or version comparison.", "Fica fora de playlists inteligentes, sessões de escuta e comparação de versões.")),
                    (t("One player at a time", "Um player por vez"), t("There is no multi-room playback, and the phone does not play the music.", "Não toca em várias salas, e o celular não reproduz a música.")),
                    (t("Closing the window", "Fechar a janela"), t("Closes Sonante and stops the music. It does not stay in the tray.", "Fecha o Sonante e para a música. Ele não fica na bandeja.")),
                    (t("Tag editing", "Edição de tags"), t("Local FLAC only, with no undo after saving. CUE and SACD tracks cannot be edited.", "Só FLAC local, sem desfazer depois de gravar. Faixas de CUE e SACD não são editadas.")),
                    (t("Equalizer and Direct", "Equalizador e Direct"), t("Do not work together. The equalizer needs PipeWire.", "Não funcionam juntos. O equalizador precisa do PipeWire.")),
+                   (t("Network folders", "Pastas de rede"), t("If only some folders answered when Sonante opened, the others enter when you open it again.", "Se só algumas pastas responderam quando o Sonante abriu, as outras entram quando você abrir de novo.")),
                    (t("Folders", "Pastas"), t("Browsing by folder is available on the phone, for local music. On the computer you browse by album, artist, year and genre.", "Navegar por pastas é possível no celular, para música local. No computador, a navegação é por álbum, artista, ano e gênero.")),
                ]), "blue")
 
@@ -396,7 +397,7 @@ def chrome(page):
     f = "index.html" if page == "home" else page + ".html"
     lang = f"#{other}-{page}" if PREVIEW else (f"pt/{f}" if L == "en" else f"../{f}")
     h = f'<header><div class="in"><a class="brand" href="{href("home")}"><img src="{icon}" width="34" height="34" alt="">Sonante</a><nav aria-label="{t("Main", "Principal")}">{links}</nav><a class="lang" href="{lang}" lang="{t("pt-BR", "en")}">{t("Português", "English")}</a></div></header>'
-    foot = f'<footer><div class="in"><span>© 2026 Tiago Alam · GPL-3.0</span><a href="{GH}">GitHub</a><a href="{GH}/releases">{t("Releases", "Versões")}</a><a href="{GH}/issues/new/choose">{t("Report a problem", "Relatar um problema")}</a><a href="https://github.com/sponsors/tiagoalam">{t("Sponsor", "Apoiar")}</a><a href="https://tiagoalam.github.io/Sonante/privacy.html">{t("App privacy", "Privacidade do app")}</a><p class="s" style="width:100%">{t("Screens from Sonante 0.9.1 with a demonstration library. Artists, albums and covers are fictional.", "Telas do Sonante 0.9.1, em inglês, com uma biblioteca de demonstração. Artistas, álbuns e capas são fictícios.")}</p></div></footer>'
+    foot = f'<footer><div class="in"><span>© 2026 Tiago Alam · GPL-3.0</span><a href="{GH}">GitHub</a><a href="{GH}/releases">{t("Releases", "Versões")}</a><a href="{GH}/issues/new/choose">{t("Report a problem", "Relatar um problema")}</a><a href="mailto:{MAIL}">{t("Contact", "Contato")}</a><a href="https://github.com/sponsors/tiagoalam">{t("Sponsor", "Apoiar")}</a><a href="https://tiagoalam.github.io/Sonante/privacy.html">{t("App privacy", "Privacidade do app")}</a><p class="s" style="width:100%">{t("Screens from Sonante 0.9.1 with a demonstration library. Artists, albums and covers are fictional.", "Telas do Sonante 0.9.1, em inglês, com uma biblioteca de demonstração. Artistas, álbuns e capas são fictícios.")}</p></div></footer>'
     return h, foot
 
 
