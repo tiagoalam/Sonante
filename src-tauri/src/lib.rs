@@ -36,6 +36,7 @@ mod album_file_sizes;
 mod bounded_artwork_io;
 mod config_save_operation;
 mod diagnostics;
+mod draw_delay;
 mod engine_start_diagnostics;
 #[cfg(target_os = "linux")]
 mod energy_inhibition;
@@ -102,6 +103,10 @@ mod recovery_sandbox;
 mod recovery_set;
 #[cfg(target_os = "linux")]
 mod autostart;
+#[cfg(target_os = "linux")]
+mod keep_open;
+#[cfg(target_os = "linux")]
+pub use keep_open::keep_open;
 mod remote_lyrics;
 mod remote_output;
 mod remote;
@@ -10421,7 +10426,7 @@ async fn get_plex_image(
     let client = state
         .0
         .lock()
-        .map_err(|_| "O estado da conexão Plex está indisponível.".to_string())?
+        .map_err(|_| "PLEX_ARTWORK_UNAVAILABLE".to_string())?
         .clone();
     let bytes = client.get_image(&image).await?;
     Ok(tauri::ipc::Response::new(bytes))
@@ -10488,6 +10493,8 @@ fn shutdown_controlled_resources(app_handle: &AppHandle) -> shutdown_attempt::Ev
 }
 
 fn start_coordinated_shutdown(app_handle: &AppHandle, exit_code: i32) {
+    #[cfg(target_os = "linux")]
+    keep_open::closing();
     if let Some(watcher_state) = app_handle.try_state::<LocalWatcherState>() {
         watcher_state.begin_shutdown();
     }
@@ -10549,6 +10556,8 @@ Audio resource shutdown could not be confirmed. Shutdown remains pending; new op
                 .set_level(rfd::MessageLevel::Error)
                 .set_buttons(rfd::MessageButtons::OkCancelCustom("Tentar novamente / Retry".into(),"Manter aberto / Keep open".into())).show();
             if choice==rfd::MessageDialogResult::Custom("Tentar novamente / Retry".into()){attempt.retry_explicit();continue;}
+            #[cfg(target_os = "linux")]
+            keep_open::still_open();
             return;
         }
     });
@@ -10782,12 +10791,15 @@ fn start_initial_mpd<S:std::ops::DerefMut<Target=MpdSupervisor>>(
     admission.validate(config)?;
     match select_managed_startup_sources(&admission.origins) {
         Ok(Some(confirmed)) => supervisor.stage_partial_library(&admission, &confirmed)?,
-        Ok(None) if admission.database.is_none() => return supervisor.start(config),
-        Ok(None) => {}
+        Ok(None) => {
+            supervisor.forget_refusal();
+            if admission.database.is_none() { return supervisor.start(config); }
+        }
         Err(error) => {
             // Remember this verdict even when there will be no initial child.
             // A later output change must not start the unfiltered engine.
-            supervisor.stage_partial_library(&admission, &std::collections::BTreeSet::new())?;
+            // One that is already remembered stays as it is.
+            if !supervisor.refused_every_folder() { supervisor.stage_partial_library(&admission, &std::collections::BTreeSet::new())?; }
             return Err(error);
         }
     }
@@ -11114,6 +11126,26 @@ pub fn initialize_process_diagnostics() {
     local_diagnostics::initialize_process_clock();
 }
 
+/// Says in the journal when the window system, the window, the web view and the page became
+/// ready. The first plugin starts right after the window system does.
+fn startup_moments<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    use tauri::webview::PageLoadEvent;
+    let seen = Mutex::new(std::collections::HashSet::new());
+    let once = Arc::new(move |step: &'static str| {
+        if seen.lock().is_ok_and(|mut seen| seen.insert(step)) { local_diagnostics::startup_moment(step); }
+    });
+    let (window, view, page) = (once.clone(), once.clone(), once.clone());
+    tauri::plugin::Builder::new("startup-moments")
+        .setup(move |_, _| { once("window_system_ready"); Ok(()) })
+        .on_window_ready(move |_| window("window_created"))
+        .on_webview_ready(move |_| view("web_view_created"))
+        .on_page_load(move |_, load| page(match load.event() {
+            PageLoadEvent::Started => "page_started",
+            PageLoadEvent::Finished => "page_loaded",
+        }))
+        .build()
+}
+
 /// Shows the failure in a native window (skipped in the automated null-output
 /// mode) and exits with its code. The full text is already on stderr.
 fn exit_startup_failure(
@@ -11158,9 +11190,9 @@ pub fn run() {
         || prepare_application_profile(null_output_test),
     ) {
         Ok(profile) => profile,
-        // Opened by the session while Sonante is already open: nothing to say.
+        // Opened by the session, or again after a crash, while Sonante is already open: nothing to say.
         #[cfg(target_os = "linux")]
-        Err(error) if error == profile_lease::BUSY && autostart::requested() => std::process::exit(0),
+        Err(error) if error == profile_lease::BUSY && (autostart::requested() || keep_open::reopened()) => std::process::exit(0),
         Err(error) if error == profile_lease::BUSY => exit_startup_failure(
             startup_failure::describe_busy_failure(startup_failure::Language::from_environment()),
             null_output_test,
@@ -11334,6 +11366,7 @@ pub fn run() {
     let mut supervisor = MpdSupervisor::new(&socket_path);
     supervisor.attach_playback_gate(playback_gate.clone());
     let mut engine_source_wait = false;
+    let mut refused_folders = false;
     // Opened by the session, before the network: the engine, the queue and the readers wait for
     // the network folders in the background. Opened by hand, everything goes on as always.
     let network_folders = (should_start_mpd && !null_output_test && autostart::requested() && music_sources::local())
@@ -11359,6 +11392,7 @@ pub fn run() {
                     "[Supervisor] Audio supervisor error: {}",
                     crate::diagnostics::error_summary(&error)
                 );
+                refused_folders = !null_output_test && supervisor.refused_every_folder();
                 if !null_output_test && engine_source_retry::waits_for_source(&error) {
                     engine_source_wait = true;
                     supervisor.mark_unavailable(MpdUnavailableReason::WaitingForSource);
@@ -11420,8 +11454,10 @@ pub fn run() {
     let update_checker = update_checker::UpdateChecker::new(
         MpdSupervisor::sonante_config_dir().join("update-check.json"),
     );
+    local_diagnostics::startup_moment("window_system_begin");
     let tauri_build_span = local_diagnostics::begin_span(local_diagnostics::Stage::StartupTauriBuild);
     let app_result = tauri::Builder::default()
+        .plugin(startup_moments())
         .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build(),
         )
         .setup(move |app| {
@@ -11458,9 +11494,11 @@ pub fn run() {
             if start_scrobbling {
                 scrobbling::start(app.handle());
             }
+            local_diagnostics::startup_moment("workers_started");
             if let Err(reason) = system_tray::install(app.handle()) {
                 eprintln!("[Tray] Optional system tray disabled: {reason}.");
             }
+            local_diagnostics::startup_moment("tray_done");
             if config_valid {
                 if !network_wait {
                     sqlite_initial_index::spawn(app.handle().clone());
@@ -11896,6 +11934,7 @@ pub fn run() {
                 app_handle.manage(post_retry_services(
                     sqlite_mode, config_valid, managed_startup_allowed, resume_initial, null_output_test));
                 if std::mem::take(&mut engine_source_wait) { spawn_engine_source_retry(app_handle.clone()); }
+                if std::mem::take(&mut refused_folders) { spawn_refused_folders_retry(app_handle.clone()); }
                 if let Some(folders) = network_folders.take() { spawn_network_folder_wait(app_handle.clone(), folders, startup_rescan); }
                 if mpd_started && !restore_started.swap(true, Ordering::SeqCst) {
                     let app = app_handle.clone();
@@ -12023,6 +12062,52 @@ fn spawn_network_folder_wait(app: AppHandle, folders: Vec<PathBuf>, rescan: bool
 
 /// The same start as at the opening, with the same admission of the folders.
 fn start_engine_after_wait(app: &AppHandle, rescan: bool) {
+    start_engine_again(app, rescan);
+    if app.state::<SupervisorState>().0.lock().is_ok_and(|supervisor| supervisor.refused_every_folder()) {
+        spawn_refused_folders_retry(app.clone());
+    }
+}
+
+/// A managed profile opened with no folder there. Nothing plays and no queue is at stake, so when a
+/// folder comes back the whole opening admission runs again. An engine that opened with part of
+/// the folders is left alone: that takes a new opening of Sonante.
+fn spawn_refused_folders_retry(app: AppHandle) {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::AcqRel) { return; }
+    let waiting = |app: &AppHandle| if let Ok(mut supervisor) = app.state::<SupervisorState>().0.lock() {
+        if supervisor.refused_every_folder() { supervisor.mark_unavailable(MpdUnavailableReason::WaitingForSource); }
+    };
+    waiting(&app);
+    let spawned = std::thread::Builder::new().name("sonante-refused-folders".into()).spawn(move || {
+        let transactions = app.state::<ConfigTransactionState>();
+        let folder_actions = FOLDER_ACTIONS.load(Ordering::SeqCst);
+        let refused = || app.state::<SupervisorState>().0.lock().is_ok_and(|supervisor| supervisor.refused_every_folder());
+        let outcome = engine_source_retry::run_refused(engine_source_retry::schedule(),
+            || transactions.shutdown_requested() || transactions.shutdown_started()
+                || FOLDER_ACTIONS.load(Ordering::SeqCst) != folder_actions || !refused(),
+            std::thread::sleep,
+            || {
+                use std::os::unix::fs::MetadataExt;
+                let folders = app.state::<ConfigState>().0.lock().map(|config| config.local_folders.clone()).unwrap_or_default();
+                folders.into_iter().map(PathBuf::from).map(|folder| {
+                    let one = std::slice::from_ref(&folder);
+                    if network_folders::away(one) || local_media::mirror::probe_configured_roots_again(one).is_err() { return None; }
+                    std::fs::metadata(&folder).ok().map(|now| (now.dev(), now.ino(), now.mtime()))
+                }).collect::<Vec<_>>()
+            },
+            || {
+                start_engine_again(&app, true);
+                let refused = refused();
+                if refused { waiting(&app); }
+                !refused
+            });
+        RUNNING.store(false, Ordering::Release);
+        eprintln!("[Startup] refused_folders={outcome:?}");
+    });
+    if spawned.is_err() { RUNNING.store(false, Ordering::Release); }
+}
+
+fn start_engine_again(app: &AppHandle, rescan: bool) {
     let transactions = app.state::<ConfigTransactionState>();
     let gate = app.state::<Arc<direct_playback::Gate>>();
     let running = || app.state::<SupervisorState>().0.lock().is_ok_and(|supervisor| supervisor.observed_process_pid().is_some());
@@ -12820,5 +12905,78 @@ mod folder_removal_order_tests {
         let saved = body.find("persist_experimental_local_folders_config").unwrap();
         assert!(body.find("drop_saved_tracks(|_| false)").unwrap() < saved);
         assert!(body.find("removed.owns(track)").unwrap() > saved);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod refused_folders_tests {
+    use super::*;
+
+    /// Runs alone in a process with its own XDG folders; nothing when run with the other tests.
+    #[test]
+    fn scene() {
+        let Some(root) = std::env::var_os("SONANTE_REFUSED_FOLDERS_SCENE").map(PathBuf::from) else { return };
+        use std::os::unix::fs::PermissionsExt;
+        let profile = MpdSupervisor::sonante_config_dir();
+        assert_eq!(profile, root.join("config/sonante"));
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (a, b) = (root.join("A"), root.join("B"));
+        for folder in [&a, &b] { std::fs::create_dir(folder).unwrap(); std::fs::write(folder.join("one.flac"), b"fixture").unwrap(); }
+        let owner = profile_lease::State::new(&profile);
+        owner.lease().unwrap();
+        let library = MpdSupervisor::library_dir();
+        let staging = profile.join("staging");
+        local_media::mirror::build_filtered_staging(&staging, &library, &[a.clone(), b.clone()], "refused-folders").unwrap();
+        std::fs::rename(&staging, &library).unwrap();
+        let config = AppConfig { local_folders: vec![a.to_string_lossy().into(), b.to_string_lossy().into()], first_run: false, ..AppConfig::default() };
+        config.save_to_path(&profile.join("config.json")).unwrap();
+        let transactions = ConfigTransactionState::new();
+        let mut supervisor = MpdSupervisor::new(&root.join("never-started.socket").to_string_lossy());
+        let open = |supervisor: &mut MpdSupervisor| start_initial_mpd(|| Ok(supervisor), &config, &owner, &transactions).err().expect("no engine can start here");
+        let away = |folder: &PathBuf| folder.with_extension("away");
+        let leave = |folder: &PathBuf| std::fs::rename(folder, away(folder)).unwrap();
+        let come_back = |folder: &PathBuf| std::fs::rename(away(folder), folder).unwrap();
+
+        leave(&a); leave(&b);
+        for _ in 0..2 {
+            assert_eq!(open(&mut supervisor), InitialManagedGeneration::ERROR);
+            assert!(supervisor.refused_every_folder(), "asking again does not lift the refusal");
+        }
+        assert_eq!(supervisor.start(&config).err().unwrap(), InitialManagedGeneration::ERROR, "no other start goes around it");
+
+        // Another folder in the same place is not the registered one.
+        std::fs::create_dir(&a).unwrap(); std::fs::write(a.join("other.flac"), b"other").unwrap();
+        assert_eq!(open(&mut supervisor), InitialManagedGeneration::ERROR);
+        assert!(supervisor.refused_every_folder());
+        std::fs::remove_dir_all(&a).unwrap();
+
+        // One is back: only that one is admitted, and the other stays in quarantine.
+        come_back(&a);
+        assert_ne!(open(&mut supervisor), InitialManagedGeneration::ERROR, "it gets as far as the engine, which this test does not have");
+        assert!(supervisor.uses_partial_library() && !supervisor.refused_every_folder());
+
+        // From the start again, with both back: the ordinary library, with nothing left out.
+        supervisor.discard_partial_library();
+        leave(&a);
+        assert_eq!(open(&mut supervisor), InitialManagedGeneration::ERROR);
+        come_back(&a); come_back(&b);
+        assert_ne!(open(&mut supervisor), InitialManagedGeneration::ERROR);
+        assert!(!supervisor.uses_partial_library());
+        std::fs::write(root.join("done"), b"").unwrap();
+    }
+
+    #[test]
+    fn a_managed_profile_opened_without_its_folders_is_admitted_again_only_with_the_registered_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "refused_folders_tests::scene", "--test-threads=1", "--nocapture"])
+            .env("SONANTE_REFUSED_FOLDERS_SCENE", root.path())
+            .env("HOME", root.path()).env("XDG_CONFIG_HOME", root.path().join("config")).env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CACHE_HOME", root.path().join("cache")).env("XDG_STATE_HOME", root.path().join("state"))
+            // No engine can start here.
+            .env("SONANTE_DEV_MPD_PATH", "/nonexistent/sonante-mpd").env_remove(installed_runtimes::QUALIFIED_DEV_RUNTIME_ROOT_ENV)
+            .output().unwrap();
+        assert!(output.status.success() && root.path().join("done").exists(), "{}", String::from_utf8_lossy(&output.stdout));
     }
 }

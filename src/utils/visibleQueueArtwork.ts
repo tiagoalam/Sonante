@@ -1,6 +1,7 @@
 import type { LocalAlbum } from "../types/local";
+import { ConnectionRetry } from "./connectionRetry.ts";
 
-type Entry = { started: boolean; thumb: string | null };
+type Entry = { started: boolean; thumb: string | null; retry: ConnectionRetry | null };
 
 // One queue consumer, two outstanding reads including cache-only fallback. Old
 // IPC cannot be aborted, so it keeps its slot until settled even after invalidation.
@@ -30,6 +31,7 @@ export class VisibleQueueArtwork {
     this.subscriptions.clear();
     this.session = session;
     this.visible.clear();
+    this.entries.forEach(entry => entry.retry?.stop());
     this.entries.clear();
   }
 
@@ -45,17 +47,19 @@ export class VisibleQueueArtwork {
         unsubscribe();
         this.subscriptions.delete(album);
         // Discard pending work which left the viewport. A return visit can retry.
-        if (!this.entries.get(album)?.started || this.entries.get(album)?.thumb === null) this.entries.delete(album);
+        const entry = this.entries.get(album);
+        entry?.retry?.stop();
+        if (!entry?.started || entry.thumb === null) this.entries.delete(album);
       }
     }
     const session = this.session;
     for (const album of this.visible) {
-      if (!this.entries.has(album)) this.entries.set(album, { started: false, thumb: null });
+      if (!this.entries.has(album)) this.entries.set(album, { started: false, thumb: null, retry: null });
       if (!this.subscriptions.has(album)) {
         this.subscriptions.set(album, this.subscribe(album, thumb => {
           if (session !== this.session || !this.visible.has(album)) return;
           const entry = this.entries.get(album);
-          if (entry) { entry.thumb = thumb; this.changed(); }
+          if (entry) { entry.retry?.stop(); entry.thumb = thumb; this.changed(); }
         }));
       }
     }
@@ -79,6 +83,8 @@ export class VisibleQueueArtwork {
       this.running++;
       void this.load(album, active).then(thumb => {
         if (active() && thumb) { entry.thumb = thumb; this.changed(); }
+      }).catch(error => {
+        if (active() && !entry.thumb) (entry.retry ??= new ConnectionRetry(() => { entry.started = false; this.pump(); })).failed(error);
       }).finally(() => { this.running--; this.pump(); });
     }
   }

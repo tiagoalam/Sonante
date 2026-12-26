@@ -921,7 +921,7 @@
         "vu-broadcast-green": "Broadcast Green",
         "vu-radial": "Medidores circulares"
       },
-      "levelScale": "Os ponteiros mostram RMS em dBFS; a marca separada indica o pico do sinal. A descida é mais lenta, sem atrasar novos ataques."
+      "levelScale": "Os ponteiros usam a escala VU: 0 VU equivale a −14 dBFS de nível RMS, e gravações de volume alto passam para o vermelho sem distorcer. As barras continuam em dBFS. Nos ponteiros, a luz vermelha acende quando o pico chega ao máximo. Os ponteiros levam cerca de 300 ms para chegar ao nível, como em um VU clássico."
     },
     "vuUnavailable": "Inativo",
     "analyzerReason": {
@@ -945,8 +945,9 @@
     "look": {
       "label": "Layout",
       "placement": "Efeitos",
-      "frame": "Quadro",
+      "frame": "Moldura",
       "background": "Fundo",
+      "fullscreen": "Tela cheia",
       "psychoCaption": "O som em cores",
       "pauseEffects": "Pausar efeitos",
       "resumeEffects": "Retomar efeitos",
@@ -968,10 +969,12 @@
       "quality": "Detalhe dos efeitos",
       "auto": "Automático",
       "economy": "Econômico",
+      "intensity": "Intensidade",
       "scenes": {
-        "aurora": "Aurora",
-        "mandala": "Mandala",
-        "cosmos": "Cosmos"
+        "kaleidoscope": "Caleidoscópio",
+        "tunnel": "Túnel",
+        "oil": "Óleo",
+        "mandala": "Mandala"
       }
     },
     "lyrics": {
@@ -1799,6 +1802,14 @@
     "tabAbout": "Sobre",
     "tabShortcuts": "Atalhos de teclado",
     "version": "v{{version}}",
+    "beta": "Beta",
+    "betaNote": "O Sonante é beta até a versão 1.0.",
+    "thanksTitle": "Agradecimentos",
+    "thanksTesters": "Testadores",
+    "feedbackInvite": "Encontrou um bug, ou tem uma sugestão ou ideia? Escreva por e-mail ou no GitHub.",
+    "feedbackEmail": "Enviar e-mail para {{email}}",
+    "feedbackGithub": "Abrir a página de issues do Sonante no GitHub",
+    "feedbackOpenError": "Não foi possível abrir por aqui. Escreva para {{email}} ou acesse {{url}}.",
     "tagline": "Player de Áudio para Linux",
     "techTitle": "Especificações Técnicas",
     "audioEngineTitle": "Motor de áudio",

@@ -6,6 +6,7 @@ import { Artwork as NavidromeArtwork } from "./NavidromeArtwork";
 import { RemoteSource } from "./source/RemoteSource";
 import { localArtworkResolver, localAlbumThumbnails } from "../utils/localArtworkSession";
 import { logError } from "../utils/frontendDiagnostics";
+import { useConnectionRetry } from "../utils/useConnectionRetry";
 
 type AlbumRow = Extract<SearchRow, { kind: "album" }>;
 
@@ -34,6 +35,7 @@ export function LocalSearchAlbumArtwork({ album, active, localReady, sqliteBacke
   activeRef.current = active; readyRef.current = localReady; visibleRef.current = visible; updatingRef.current = isLibraryUpdating;
   const cover = state.album === album ? state.cover : initialCover;
   const failed = state.album === album && state.failed;
+  const retry = useConnectionRetry(container, album, "150px");
 
   useEffect(() => {
     setVisible(false);
@@ -59,15 +61,15 @@ export function LocalSearchAlbumArtwork({ album, active, localReady, sqliteBacke
   }, [album]);
 
   useEffect(() => {
-    if (!active || !localReady || !visible || cover || failed) return;
+    if (!active || !localReady || !visible || cover || failed) { retry.settled(); return; }
     let live = true;
     const current = () => live && activeRef.current && readyRef.current && visibleRef.current;
     void localArtworkResolver.resolve(album, sqliteBacked ? false : onlineArtworkEnabled,
       () => updatingRef.current, undefined, current)
       .then(found => { if (live && found) setState({ album, cover: found, failed: false }); })
-      .catch(error => { if (live) logError("artwork.search-album", error); });
+      .catch(error => { if (live) { retry.failed(error); logError("artwork.search-album", error); } });
     return () => { live = false; };
-  }, [album, active, localReady, visible, cover, failed, sqliteBacked, onlineArtworkEnabled, isLibraryUpdating]);
+  }, [album, active, localReady, visible, cover, failed, sqliteBacked, onlineArtworkEnabled, isLibraryUpdating, retry.attempt]);
 
   return <span ref={container} className={className}>
     {visible && cover && !failed

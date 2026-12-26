@@ -194,7 +194,8 @@ struct PartialMpdLibrary {
     root: tempfile::TempDir,
     music_dir: PathBuf,
     has_confirmed_sources: bool,
-    _quarantine: crate::source_quarantine::Registration,
+    /// None only when a new scope could not be registered: then nothing starts.
+    _quarantine: Option<crate::source_quarantine::Registration>,
 }
 
 #[derive(Clone, Debug)]
@@ -1253,7 +1254,9 @@ decoder {{
         confirmed: &std::collections::BTreeSet<String>,
     ) -> Result<(), String> {
         let error = crate::InitialManagedGeneration::ERROR;
-        if self.null_output_test_mode || self.process.is_some() || self.partial_library.is_some()
+        if self.null_output_test_mode || self.process.is_some()
+            // A refusal of every folder gives way only to folders that were confirmed again now.
+            || self.partial_library.as_ref().is_some_and(|scope| scope.has_confirmed_sources || confirmed.is_empty())
             || admission.origins.iter().any(|(id, observation)|
                 confirmed.contains(id) != (*observation == crate::source_identity::ReadonlyOriginObservation::Available))
         {
@@ -1269,13 +1272,15 @@ decoder {{
         let ledger = admission.pins.iter().find(|(name, _, _)| *name == "local-source-identities.json")
             .map(|(_, _, bytes)| bytes.clone()).ok_or(error)?;
         let manifest = &admission.mirror.manifest;
+        // One scope per engine address. The refusal itself stays until the new scope takes its place.
+        if let Some(refused) = &mut self.partial_library { refused._quarantine = None; }
         let quarantine = crate::source_quarantine::Policy::register(
             &self.socket_path, admission.library_dir.clone(), manifest.sources.clone(),
             manifest.registry_id.clone().ok_or(error)?, ledger,
             admission.origins.iter().cloned().collect(),
         )?;
         self.partial_library = Some(PartialMpdLibrary {
-            root, music_dir, has_confirmed_sources: !confirmed.is_empty(), _quarantine: quarantine,
+            root, music_dir, has_confirmed_sources: !confirmed.is_empty(), _quarantine: Some(quarantine),
         });
         eprintln!("[Supervisor] source_admission=partial confirmed={} quarantined={}",
             confirmed.len(), manifest.sources.len() - confirmed.len());
@@ -1285,6 +1290,16 @@ decoder {{
     /// After a stop: the next start decides again which folders are confirmed.
     pub(crate) fn discard_partial_library(&mut self) {
         if self.process.is_none() { self.partial_library = None; }
+    }
+
+    /// No folder could be confirmed at the opening, and this is remembered.
+    pub(crate) fn refused_every_folder(&self) -> bool {
+        self.partial_library.as_ref().is_some_and(|scope| !scope.has_confirmed_sources)
+    }
+
+    /// Only after an admission that confirmed every folder.
+    pub(crate) fn forget_refusal(&mut self) {
+        if self.process.is_none() && self.refused_every_folder() { self.partial_library = None; }
     }
 
     pub(crate) fn uses_partial_library(&self) -> bool {

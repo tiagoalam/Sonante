@@ -298,6 +298,8 @@ pub(crate) fn resolve_local_path(
 // Canonicalization locates aliases; actual reads use retained, checked FDs.
 const COVER_CHANGED: &str = "LOCAL_COVER_CONTEXT_CHANGED";
 const COVER_UNAVAILABLE: &str = "LOCAL_COVER_SOURCE_UNAVAILABLE";
+/// The folder of music itself is not there: the disk or the network, not this cover.
+const COVER_OFFLINE: &str = "LOCAL_COVER_SOURCE_OFFLINE";
 const COVER_ESCAPE: &str = "LOCAL_COVER_OUTSIDE_SOURCE";
 const COVER_PATH_BYTES: usize = 4096;
 const COVER_PATH_DEPTH: usize = 128;
@@ -571,8 +573,12 @@ pub(crate) fn with_source_cover_target_in_snapshot<'a,T>(
     let Some(Component::Normal(id))=parts.next() else {return Err(COVER_ESCAPE.into())};
     let source_id=id.to_str().ok_or(COVER_ESCAPE)?.to_string();
     let root=mirror.manifest.sources.get(&source_id).ok_or(COVER_UNAVAILABLE)?.clone();
-    if identity.observe(&source_id).map_err(|_|COVER_UNAVAILABLE)?
-        !=crate::source_identity::ReadonlyOriginObservation::Available {return Err(COVER_UNAVAILABLE.into());}
+    match identity.observe(&source_id).map_err(|_|COVER_UNAVAILABLE)? {
+        crate::source_identity::ReadonlyOriginObservation::Available=>{}
+        crate::source_identity::ReadonlyOriginObservation::NotFound
+        | crate::source_identity::ReadonlyOriginObservation::IoError=>return Err(COVER_OFFLINE.into()),
+        _=>return Err(COVER_UNAVAILABLE.into()),
+    }
     cover_path_bound(&root)?;
     if fs::canonicalize(&root).map_err(|_|COVER_UNAVAILABLE)?!=root {return Err(COVER_CHANGED.into());}
     let root_fd=fs::OpenOptions::new().read(true)

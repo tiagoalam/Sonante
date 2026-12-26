@@ -275,7 +275,27 @@ fn entry(stage: Stage, elapsed: Duration, error: Option<&str>) -> Entry {
     entry_at(stage, started, ended, error, None, None)
 }
 
+/// Startup stages after this are engine restarts, not the opening of Sonante.
+const OPENING_LIMIT_US: u64 = 180_000_000;
+
+/// One journal line per startup stage: when it ended and how long it took.
+/// Only fixed words and numbers, never a path, a name, an address or an error text.
+fn startup_line(entry: &Entry) -> Option<String> {
+    let stage = serde_json::to_value(entry.stage).ok()?;
+    let step = stage.as_str()?.strip_prefix("startup_")?;
+    (entry.end_since_process_entry_us <= OPENING_LIMIT_US).then(|| format!(
+        "[Startup] step={step} at_ms={} took_ms={} outcome={}",
+        entry.end_since_process_entry_us / 1000, entry.elapsed_ms, entry.outcome))
+}
+
+/// A moment of the opening that has no duration of its own.
+pub(crate) fn startup_moment(step: &'static str) {
+    eprintln!("[Startup] step={step} at_ms={}", offset_us(Instant::now()) / 1000);
+}
+
 fn push_entry(mut entry: Entry) {
+    #[cfg(not(test))]
+    if let Some(line) = startup_line(&entry) { eprintln!("{line}"); }
     if let Ok(mut entries) = ENTRIES.get_or_init(|| Mutex::new(VecDeque::new())).lock() {
         entry.sequence = NEXT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         if entries.len() == 32 {
@@ -754,6 +774,21 @@ pub(crate) fn get_local_diagnostics() -> Report {
 mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
+    #[test]
+    fn a_startup_stage_becomes_a_journal_line_without_private_text() {
+        let ended = Instant::now();
+        let started = ended.checked_sub(Duration::from_millis(5500)).unwrap();
+        let line = |stage, error| startup_line(&entry_at(stage, started, ended, error, None, None));
+        let text = line(Stage::StartupTauriBuild, Some("PRIVATE /home/person/Music http://192.0.2.1")).unwrap();
+        assert!(text.starts_with("[Startup] step=tauri_build at_ms="), "{text}");
+        assert!(text.ends_with(" took_ms=5500 outcome=error"), "{text}");
+        assert!(!text.contains("PRIVATE") && !text.contains('/'));
+        assert!(line(Stage::QueueApply, None).is_none(), "only the opening");
+        let mut late = entry_at(Stage::StartupEngine, started, ended, None, None, None);
+        late.end_since_process_entry_us = OPENING_LIMIT_US + 1;
+        assert!(startup_line(&late).is_none(), "an engine restart is not the opening");
+    }
+
     #[test]
     fn on_demand_linux_resources_report_only_aggregate_process_counters() {
         let resources = process_resources();

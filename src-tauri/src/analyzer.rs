@@ -1,4 +1,5 @@
 use rustfft::{num_complex::Complex32, Fft, FftPlanner};
+use crate::draw_delay::{DrawDelay, Timeline, WaitingFrames};
 use serde::Serialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -19,8 +20,19 @@ const SAMPLE_RATE: usize = 48_000;
 const CHANNELS: usize = 2;
 const BYTES_PER_SAMPLE: usize = 2;
 const FRAMES_PER_EVENT: usize = SAMPLE_RATE / 30;
+const BYTES_PER_SECOND: u64 = (SAMPLE_RATE * CHANNELS * BYTES_PER_SAMPLE) as u64;
 const FFT_SIZE: usize = 2048;
+/// Long window for the bass only: one bin every 5.9 Hz instead of 23.4 Hz.
+const BASS_FFT_SIZE: usize = 8192;
+/// Below the first the long window decides alone, above the second the short one.
+const BASS_ONLY_HZ: f32 = 170.0;
+const BASS_END_HZ: f32 = 340.0;
+/// The middle of the long window is this many drawn frames before the short one's.
+pub(crate) const BASS_LATE_FRAMES: usize = (BASS_FFT_SIZE - FFT_SIZE) / 2 / FRAMES_PER_EVENT + 1;
 const SPECTRUM_BANDS: usize = 48;
+const REALIGN_POLL: Duration = Duration::from_millis(50);
+/// A slow source may take long to fill the output; the drawing then returns anyway.
+const REALIGN_LIMIT: Duration = Duration::from_secs(3);
 const SPECTRUM_MIN_HZ: f32 = 40.0;
 const SPECTRUM_MAX_HZ: f32 = 20_000.0;
 const SPECTRUM_FLOOR_DB: f32 = -90.0;
@@ -37,40 +49,67 @@ pub struct AudioLevelFrame {
     pub pcm_read_at_ms: Option<u64>,
 }
 
-struct SpectrumAnalyzer {
+/// One Hann-windowed FFT and the bins that belong to each drawn band.
+struct SpectrumWindow {
     fft: Arc<dyn Fft<f32>>,
     hann: Vec<f32>,
     hann_sum: f32,
-    fft_buffer: Vec<Complex32>,
+    buffer: Vec<Complex32>,
+    band_bin_ranges: Vec<(usize, usize)>,
+}
+
+impl SpectrumWindow {
+    fn new(size: usize) -> Self {
+        let hann: Vec<f32> = (0..size)
+            .map(|index| {
+                let phase = 2.0 * std::f32::consts::PI * index as f32 / (size - 1) as f32;
+                0.5 * (1.0 - phase.cos())
+            })
+            .collect();
+        Self {
+            fft: FftPlanner::<f32>::new().plan_fft_forward(size),
+            hann_sum: hann.iter().sum(),
+            hann,
+            buffer: vec![Complex32::new(0.0, 0.0); size],
+            band_bin_ranges: (0..SPECTRUM_BANDS).map(|band| band_bin_range(band, size)).collect(),
+        }
+    }
+
+    /// Transforms the newest samples of the circular history.
+    fn transform(&mut self, history: &[f32], write_index: usize) {
+        let size = self.buffer.len();
+        let first = write_index + history.len() - size;
+        for index in 0..size {
+            let sample = history[(first + index) % history.len()];
+            self.buffer[index] = Complex32::new(sample * self.hann[index], 0.0);
+        }
+        self.fft.process(&mut self.buffer);
+    }
+
+    fn band(&self, band: usize) -> f32 {
+        let (start, end) = self.band_bin_ranges[band];
+        let loudest = self.buffer[start..end].iter().map(|bin| bin.norm()).fold(0.0, f32::max);
+        let dbfs = 20.0 * (2.0 * loudest / self.hann_sum).max(f32::MIN_POSITIVE).log10();
+        ((dbfs - SPECTRUM_FLOOR_DB) / -SPECTRUM_FLOOR_DB).clamp(0.0, 1.0)
+    }
+}
+
+struct SpectrumAnalyzer {
+    short: SpectrumWindow,
+    long: SpectrumWindow,
     history: Vec<f32>,
     write_index: usize,
     samples_seen: usize,
-    band_bin_ranges: Vec<(usize, usize)>,
-    bands: Vec<f32>,
 }
 
 impl SpectrumAnalyzer {
     fn new() -> Self {
-        let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(FFT_SIZE);
-        let hann: Vec<f32> = (0..FFT_SIZE)
-            .map(|index| {
-                let phase = 2.0 * std::f32::consts::PI * index as f32 / (FFT_SIZE - 1) as f32;
-                0.5 * (1.0 - phase.cos())
-            })
-            .collect();
-        let hann_sum = hann.iter().sum();
-        let band_bin_ranges = (0..SPECTRUM_BANDS).map(band_bin_range).collect();
         Self {
-            fft,
-            hann,
-            hann_sum,
-            fft_buffer: vec![Complex32::new(0.0, 0.0); FFT_SIZE],
-            history: vec![0.0; FFT_SIZE],
+            short: SpectrumWindow::new(FFT_SIZE),
+            long: SpectrumWindow::new(BASS_FFT_SIZE),
+            history: vec![0.0; BASS_FFT_SIZE],
             write_index: 0,
             samples_seen: 0,
-            band_bin_ranges,
-            bands: vec![0.0; SPECTRUM_BANDS],
         }
     }
 
@@ -79,34 +118,38 @@ impl SpectrumAnalyzer {
             let left = i16::from_le_bytes([frame[0], frame[1]]) as f32 / 32768.0;
             let right = i16::from_le_bytes([frame[2], frame[3]]) as f32 / 32768.0;
             self.history[self.write_index] = (left + right) * 0.5;
-            self.write_index = (self.write_index + 1) % FFT_SIZE;
+            self.write_index = (self.write_index + 1) % self.history.len();
             self.samples_seen = self.samples_seen.saturating_add(1);
         }
         self.analyze_history()
     }
 
     fn analyze_history(&mut self) -> Vec<f32> {
-        self.bands.fill(0.0);
         if self.samples_seen < FFT_SIZE {
-            return self.bands.clone();
+            return vec![0.0; SPECTRUM_BANDS];
         }
-
-        for index in 0..FFT_SIZE {
-            let sample = self.history[(self.write_index + index) % FFT_SIZE];
-            self.fft_buffer[index] = Complex32::new(sample * self.hann[index], 0.0);
-        }
-        self.fft.process(&mut self.fft_buffer);
-
-        for (band, (start, end)) in self.band_bin_ranges.iter().copied().enumerate() {
-            for bin in start..end {
-                let amplitude = 2.0 * self.fft_buffer[bin].norm() / self.hann_sum;
-                let dbfs = 20.0 * amplitude.max(f32::MIN_POSITIVE).log10();
-                let normalized = ((dbfs - SPECTRUM_FLOOR_DB) / -SPECTRUM_FLOOR_DB).clamp(0.0, 1.0);
-                self.bands[band] = self.bands[band].max(normalized);
-            }
-        }
-        self.bands.clone()
+        self.short.transform(&self.history, self.write_index);
+        // Until the long window fills, the bass keeps the short one.
+        let bass = self.samples_seen >= BASS_FFT_SIZE;
+        if bass { self.long.transform(&self.history, self.write_index); }
+        (0..SPECTRUM_BANDS).map(|band| {
+            let share = if bass { bass_share(band) } else { 0.0 };
+            let short = if share < 1.0 { self.short.band(band) } else { 0.0 };
+            let long = if share > 0.0 { self.long.band(band) } else { 0.0 };
+            short + (long - short) * share
+        }).collect()
     }
+}
+
+/// How much of a band comes from the long window.
+fn bass_share(band: usize) -> f32 {
+    let centre = SPECTRUM_MIN_HZ * (SPECTRUM_MAX_HZ / SPECTRUM_MIN_HZ).powf((band as f32 + 0.5) / SPECTRUM_BANDS as f32);
+    (1.0 - (centre / BASS_ONLY_HZ).ln() / (BASS_END_HZ / BASS_ONLY_HZ).ln()).clamp(0.0, 1.0)
+}
+
+/// Bands drawn only from the long window, which are the ones that can be recentred.
+pub(crate) fn bass_only_bands() -> usize {
+    (0..SPECTRUM_BANDS).take_while(|band| bass_share(*band) >= 1.0).count()
 }
 
 #[cfg(test)]
@@ -118,15 +161,15 @@ fn frequency_to_band(frequency: f32) -> Option<usize> {
     Some(((position * SPECTRUM_BANDS as f32).floor() as usize).min(SPECTRUM_BANDS - 1))
 }
 
-fn band_bin_range(band: usize) -> (usize, usize) {
+fn band_bin_range(band: usize, fft_size: usize) -> (usize, usize) {
     let ratio = SPECTRUM_MAX_HZ / SPECTRUM_MIN_HZ;
     let lower = SPECTRUM_MIN_HZ * ratio.powf(band as f32 / SPECTRUM_BANDS as f32);
     let upper = SPECTRUM_MIN_HZ * ratio.powf((band + 1) as f32 / SPECTRUM_BANDS as f32);
-    let bin_hz = SAMPLE_RATE as f32 / FFT_SIZE as f32;
-    let start = ((lower / bin_hz).ceil() as usize).clamp(1, FFT_SIZE / 2);
+    let bin_hz = SAMPLE_RATE as f32 / fft_size as f32;
+    let start = ((lower / bin_hz).ceil() as usize).clamp(1, fft_size / 2);
     let end = ((upper / bin_hz).ceil() as usize)
         .max(start + 1)
-        .min(FFT_SIZE / 2 + 1);
+        .min(fft_size / 2 + 1);
     (start, end)
 }
 
@@ -445,6 +488,9 @@ impl AudioAnalyzer {
         let reader_socket_path = self.socket_path.clone();
         let reader_owner = owner.clone();
         let reader_instance = instance.clone();
+        let delay = DrawDelay::default();
+        let reader_delay = delay.clone();
+        let mut timeline = Timeline::new(delay, instance.pid);
         self.reader = Some(thread::spawn(move || {
             read_pcm(
                 fifo,
@@ -454,13 +500,14 @@ impl AudioAnalyzer {
                 reader_socket_path,
                 reader_owner,
                 reader_instance,
+                reader_delay,
             );
         }));
         println!("[Analyzer] FIFO reader thread started.");
 
         let socket_path = self.socket_path.clone();
         self.observe_phase("initial_reconcile");
-        if let Err(error) = reconcile_output(&socket_path, &app, &controller_stop, &owner, &instance) {
+        if let Err(error) = reconcile_output(&socket_path, &app, &controller_stop, &owner, &instance, &mut timeline) {
             analyzer_failed(&app, &owner, "initial_reconcile_failed", &error);
             controller_stop.store(true, Ordering::Release);
             reader_stop.store(true, Ordering::Release);
@@ -474,7 +521,7 @@ impl AudioAnalyzer {
         let controller_app = app.clone();
         self.instance = Some(instance.clone());
         self.controller = Some(thread::spawn(move || {
-            monitor_player(socket_path, controller_thread_stop, controller_app, owner, instance);
+            monitor_player(socket_path, controller_thread_stop, controller_app, owner, instance, timeline);
         }));
         println!("[Analyzer] Player controller thread started.");
         self.controller_stop = Some(controller_stop);
@@ -654,7 +701,9 @@ fn read_pcm(
     socket_path: String,
     owner: AnalyzerOwner,
     instance: Arc<MpdIdentity>,
+    delay: DrawDelay,
 ) {
+    let mut waiting = WaitingFrames::default();
     let mut pending = Vec::with_capacity(FRAMES_PER_EVENT * CHANNELS * BYTES_PER_SAMPLE * 2);
     let mut chunk = [0_u8; 8192];
     let window_bytes = FRAMES_PER_EVENT * CHANNELS * BYTES_PER_SAMPLE;
@@ -664,6 +713,36 @@ fn read_pcm(
     let mut spectrum_analyzer = SpectrumAnalyzer::new();
 
     while !reader_stop.load(Ordering::Acquire) && instance.permits(false) {
+        while let Some(frame) = waiting.due(Instant::now(), &delay) {
+            if let Some(window) = app.get_webview_window(&owner.host) {
+                match window.emit(
+                    LEVEL_EVENT,
+                    AnalyzerEnvelope {
+                        owner: owner.clone(),
+                        data: frame,
+                    },
+                ) {
+                    Ok(()) if !logged_first_frame => {
+                        println!(
+                            "[Analyzer] First RMS/peak/spectrum frame emitted to window '{}'.",
+                            owner.host
+                        );
+                        logged_first_frame = true;
+                    }
+                    Ok(()) => {}
+                    Err(error) => eprintln!(
+                        "[Analyzer] Failed to emit level frame to window '{}': {}",
+                        owner.host,
+                        crate::diagnostics::error_summary(&error)
+                    ),
+                }
+            } else if !logged_first_frame {
+                eprintln!(
+                    "[Analyzer] Window '{}' is absent; level frame was not emitted.",
+                    owner.host
+                );
+            }
+        }
         match fifo.read(&mut chunk) {
             Ok(0) => {
                 // Um FIFO O_NONBLOCK retorna 0 enquanto ainda não há writer. Isso
@@ -679,6 +758,7 @@ fn read_pcm(
                     println!("[Analyzer] First PCM bytes received ({} bytes).", count);
                     logged_first_bytes = true;
                 }
+                let read_at = Instant::now();
                 let pcm_read_at_ms = SystemTime::now().duration_since(UNIX_EPOCH).ok()
                     .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok());
                 pending.extend_from_slice(&chunk[..count]);
@@ -687,35 +767,8 @@ fn read_pcm(
                     frame.spectrum = spectrum_analyzer.analyze_pcm(&pending[..window_bytes]);
                     frame.pcm_read_at_ms = pcm_read_at_ms;
                     pending.drain(..window_bytes);
-                    if !instance.permits(false) { continue; }
-                    if let Some(window) = app.get_webview_window(&owner.host) {
-                        match window.emit(
-                            LEVEL_EVENT,
-                            AnalyzerEnvelope {
-                                owner: owner.clone(),
-                                data: frame,
-                            },
-                        ) {
-                            Ok(()) if !logged_first_frame => {
-                                println!(
-                                    "[Analyzer] First RMS/peak/spectrum frame emitted to window '{}'.",
-                                    owner.host
-                                );
-                                logged_first_frame = true;
-                            }
-                            Ok(()) => {}
-                            Err(error) => eprintln!(
-                                "[Analyzer] Failed to emit level frame to window '{}': {}",
-                                owner.host,
-                                crate::diagnostics::error_summary(&error)
-                            ),
-                        }
-                    } else if !logged_first_frame {
-                        eprintln!(
-                            "[Analyzer] Window '{}' is absent; level frame was not emitted.",
-                            owner.host
-                        );
-                    }
+                    let behind = Duration::from_micros(pending.len() as u64 * 1_000_000 / BYTES_PER_SECOND);
+                    waiting.push(frame, read_at, behind, &delay);
                 }
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
@@ -778,11 +831,19 @@ fn monitor_player(
     app: AppHandle,
     owner: AnalyzerOwner,
     instance: Arc<MpdIdentity>,
+    mut timeline: Timeline,
 ) {
     let mut needs_reconcile = false;
     while !stop.load(Ordering::Acquire) && instance.permits(false) {
+        if timeline.realign_due() {
+            match realign_drawing(&socket_path, &stop, &instance, &mut timeline) {
+                Ok(()) => crate::diagnostics::now_playing_auxiliary("realigned"),
+                Err(error) => eprintln!("[Analyzer] Drawing could not be realigned: {}", crate::diagnostics::error_summary(&error)),
+            }
+            needs_reconcile = true;
+        }
         if needs_reconcile {
-            match reconcile_output(&socket_path, &app, &stop, &owner, &instance) {
+            match reconcile_output(&socket_path, &app, &stop, &owner, &instance, &mut timeline) {
                 Ok(()) => needs_reconcile = false,
                 Err(_) => {
                     emit_status(&app, &owner, false, Some("mpd_unavailable"));
@@ -791,13 +852,13 @@ fn monitor_player(
                 }
             }
         }
-        match wait_for_analyzer_change(&socket_path, &instance) {
+        match wait_for_analyzer_change(&socket_path, &instance, &mut timeline) {
             Ok(Some(change)) => {
                 if change == AnalyzerChange::Player {
                     crate::diagnostics::now_playing_seek_controller(&owner.host, owner.generation);
                 }
                 if !stop.load(Ordering::Acquire) {
-                    if let Err(error) = reconcile_output(&socket_path, &app, &stop, &owner, &instance) {
+                    if let Err(error) = reconcile_output(&socket_path, &app, &stop, &owner, &instance, &mut timeline) {
                         eprintln!(
                             "[Analyzer] Failed to reevaluate current track: {}",
                             crate::diagnostics::error_summary(&error)
@@ -825,14 +886,52 @@ fn reconcile_output(
     stop: &AtomicBool,
     owner: &AnalyzerOwner,
     instance: &MpdIdentity,
+    timeline: &mut Timeline,
 ) -> Result<(), String> {
+    let reason = reconcile_drawing(socket_path, stop, instance, timeline)?;
+    emit_status(app, owner, reason.is_none(), reason);
+    Ok(())
+}
+
+/// Switches only the drawing output off and waits until the real output is full
+/// again; the reconciliation that follows switches it back on. The real output
+/// is never commanded. See `draw_delay` for why.
+fn realign_drawing(
+    socket_path: &str,
+    stop: &AtomicBool,
+    instance: &MpdIdentity,
+    timeline: &mut Timeline,
+) -> Result<(), String> {
+    let mut connection = AnalyzerConnection::open(socket_path, instance, false)?;
+    let deadline = Instant::now() + REALIGN_LIMIT;
+    // Even if this fails, the same start must not ask for another round.
+    timeline.align();
+    ensure_auxiliary_output(false, stop, &mut |command| connection.send(command))?;
+    loop {
+        timeline.follow("status", &connection.send("status")?);
+        if stop.load(Ordering::Acquire) || !timeline.playing() || timeline.filled() || Instant::now() >= deadline {
+            timeline.align();
+            return Ok(());
+        }
+        thread::sleep(REALIGN_POLL);
+    }
+}
+
+fn reconcile_drawing(
+    socket_path: &str,
+    stop: &AtomicBool,
+    instance: &MpdIdentity,
+    timeline: &mut Timeline,
+) -> Result<Option<&'static str>, String> {
     let mut connection = AnalyzerConnection::open(socket_path, instance, false)?;
     let mut disable_attempted = false;
     let reason = match reconcile_output_with_io(stop, &mut |command| {
         if !connection.poisoned && command.starts_with("disableoutput ") {
             disable_attempted = true;
         }
-        connection.send(command)
+        let answer = connection.send(command);
+        if let Ok(lines) = &answer { timeline.follow(command, lines); }
+        answer
     }) {
         Ok(reason) => reason,
         Err(error) if connection.poisoned && !disable_attempted => {
@@ -847,8 +946,7 @@ fn reconcile_output(
         Err(error) => return Err(error),
     };
     instance.validate(false)?;
-    emit_status(app, owner, reason.is_none(), reason);
-    Ok(())
+    Ok(reason)
 }
 
 // A player event includes seek, pause and tags. Re-read compatibility on every
@@ -1202,8 +1300,12 @@ fn analyzer_change(lines: &[String]) -> Option<AnalyzerChange> {
     }
 }
 
-fn wait_for_analyzer_change(socket_path: &str, instance: &MpdIdentity) -> Result<Option<AnalyzerChange>, String> {
-    let response = AnalyzerConnection::open(socket_path, instance, false)?.send("idle player output");
+fn wait_for_analyzer_change(socket_path: &str, instance: &MpdIdentity, timeline: &mut Timeline) -> Result<Option<AnalyzerChange>, String> {
+    let mut connection = AnalyzerConnection::open(socket_path, instance, false)?;
+    // A seek between two waits is not announced to this new connection.
+    timeline.follow("status", &connection.send("status")?);
+    if timeline.realign_due() { return Ok(None); }
+    let response = connection.send("idle player output");
     match response {
         Ok(lines) => Ok(analyzer_change(&lines)),
         Err(error) if error.contains("temporariamente indisponível") => Ok(None),
@@ -1635,6 +1737,34 @@ mod tests {
         assert!(io.enabled);
         assert_eq!(io.status[4], "elapsed: 210.982");
         assert_eq!(io.transitions(), ["enableoutput 12"]);
+    }
+
+    /// The production loop without the window; the closing test of docs/VU-ESPECTRO-0.9.3.md.
+    #[test]
+    #[ignore = "needs an MPD on a silent sink in SONANTE_TEST_MPD_SOCKET, _PID and SONANTE_TEST_FIFO"]
+    fn keeps_a_real_engine_drawing() {
+        let value = |name: &str| std::env::var(name).unwrap();
+        let (socket, stop) = (value("SONANTE_TEST_MPD_SOCKET"), AtomicBool::new(false));
+        let instance = MpdIdentity::new(value("SONANTE_TEST_MPD_PID").parse().unwrap(),
+            Some(Path::new(&value("SONANTE_TEST_FIFO")))).unwrap();
+        let mut timeline = Timeline::new(DrawDelay::default(), 0);
+        // The test controls playback; it says each command here, as Sonante does by itself.
+        thread::spawn(|| for command in std::io::stdin().lines().map_while(Result::ok) { crate::draw_delay::command_accepted(&command) });
+        println!("[Test] START {:?}", reconcile_drawing(&socket, &stop, &instance, &mut timeline));
+        loop {
+            if timeline.realign_due() {
+                let started = Instant::now();
+                println!("[Test] REALIGN {:?} {} ms", realign_drawing(&socket, &stop, &instance, &mut timeline), started.elapsed().as_millis());
+                if reconcile_drawing(&socket, &stop, &instance, &mut timeline).is_err() { break }
+            }
+            match wait_for_analyzer_change(&socket, &instance, &mut timeline) {
+                Ok(Some(_)) => {
+                    if reconcile_drawing(&socket, &stop, &instance, &mut timeline).is_err() { break }
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
     }
 
     #[test]
@@ -2456,6 +2586,44 @@ mod tests {
             .iter()
             .all(|value| value.is_finite() && (0.0..=1.0).contains(value)));
         assert!(spectrum.iter().any(|value| *value > 0.9));
+    }
+
+    #[test]
+    fn each_bass_bar_answers_to_its_own_frequency() {
+        let ranges: Vec<_> = (0..bass_only_bands()).map(|band| band_bin_range(band, BASS_FFT_SIZE)).collect();
+        assert!(ranges.len() >= 10);
+        for (band, (start, end)) in ranges.iter().enumerate() {
+            assert!(end > start && (band == 0 || *start == ranges[band - 1].1), "band {band} repeats or skips a bin");
+            assert_eq!(frequency_to_band(*start as f32 * SAMPLE_RATE as f32 / BASS_FFT_SIZE as f32), Some(band));
+        }
+        let ratio = SPECTRUM_MAX_HZ / SPECTRUM_MIN_HZ;
+        for band in 0..20 {
+            let centre = SPECTRUM_MIN_HZ * ratio.powf((band as f32 + 0.5) / SPECTRUM_BANDS as f32);
+            let spectrum = SpectrumAnalyzer::new().analyze_pcm(&sine_pcm(centre, 0.5, BASS_FFT_SIZE));
+            let loudest = (0..SPECTRUM_BANDS).max_by(|a, b| spectrum[*a].total_cmp(&spectrum[*b])).unwrap();
+            assert_eq!(loudest, band, "{centre} Hz");
+        }
+        // A kick at 50 Hz and a bass note at 98 Hz were one block of equal bars.
+        let mut both = Vec::new();
+        for (a, b) in sine_pcm(50.0, 0.4, BASS_FFT_SIZE).chunks_exact(2).zip(sine_pcm(98.0, 0.4, BASS_FFT_SIZE).chunks_exact(2)) {
+            both.extend((i16::from_le_bytes([a[0], a[1]]) + i16::from_le_bytes([b[0], b[1]])).to_le_bytes());
+        }
+        let spectrum = SpectrumAnalyzer::new().analyze_pcm(&both);
+        let (kick, note) = (frequency_to_band(50.0).unwrap(), frequency_to_band(98.0).unwrap());
+        let valley = spectrum[kick + 1..note].iter().copied().fold(1.0, f32::min);
+        assert!(spectrum[kick] - valley > 0.2 && spectrum[note] - valley > 0.2, "{spectrum:?}");
+    }
+
+    #[test]
+    fn middle_and_treble_keep_the_short_window() {
+        // 2048 samples of a tone after silence: enough above, still partial in the bass.
+        for (frequency, expected) in [(1_000.0, true), (8_000.0, true), (60.0, false)] {
+            let mut analyzer = SpectrumAnalyzer::new();
+            analyzer.analyze_pcm(&pcm(&vec![(0, 0); BASS_FFT_SIZE]));
+            let level = analyzer.analyze_pcm(&sine_pcm(frequency, 1.0, FFT_SIZE))[frequency_to_band(frequency).unwrap()];
+            assert_eq!(level > 0.97, expected, "{frequency} Hz: {level}");
+        }
+        assert_eq!(BASS_LATE_FRAMES, 2);
     }
 
     #[test]

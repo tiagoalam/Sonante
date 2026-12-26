@@ -70,7 +70,7 @@ export function useLocalQueueArtwork(items: TrackMetadata[], start: number, end:
       return active() ? cached : null;
     } catch (error) {
       if (active()) logError("artwork.album-load", error);
-      return null;
+      throw error;
     }
   }, (album, publish) => album.id.startsWith("sqlite-sacd-album:")
     ? () => {}

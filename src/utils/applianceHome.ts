@@ -5,6 +5,7 @@ import type { PlexAlbum } from "../types/plex";
 import type { NavidromeAlbum } from "../types/navidrome";
 import { sourceLocatorEnabled } from "./musicSources.ts";
 import { localAlbumForMedia } from "./playerNavigation.ts";
+import { isConnectionFailure } from "./connectionRetry.ts";
 
 export function recentlyAddedLocalAlbums(albums: readonly LocalAlbum[], limit = 5): LocalAlbum[] {
   if (!Number.isSafeInteger(limit) || limit <= 0) return [];
@@ -40,6 +41,8 @@ export interface HeardProgress {
   settled: ReadonlySet<string>;
   /** Of those, the ones that did not answer: what was kept for them still stands. */
   failed: ReadonlySet<string>;
+  /** Of those, the ones that the connection kept away. */
+  offline: ReadonlySet<string>;
 }
 export interface HeardOptions {
   /** How many entries of one source are resolved at once. */
@@ -74,6 +77,7 @@ export async function recentlyHeardAlbums(history: HistoryFile | null, config: A
   const resolved = new Array<HeardAlbum | undefined>(eligible.length);
   const settled = new Set<string>();
   const failed = new Set<string>();
+  const offline = new Set<string>();
   const distinctBefore = (end: number) => {
     const seen = new Set<string>();
     for (let index = 0; index < end; index++) if (resolved[index]) seen.add(resolved[index]!.identity);
@@ -90,9 +94,9 @@ export async function recentlyHeardAlbums(history: HistoryFile | null, config: A
     }
     return entries;
   };
-  const report = () => onProgress?.({ entries: assemble(), settled: new Set(settled), failed: new Set(failed) });
+  const report = () => onProgress?.({ entries: assemble(), settled: new Set(settled), failed: new Set(failed), offline: new Set(offline) });
   await Promise.all([...lanes].map(async ([kind, queue]) => {
-    let next = 0, answered = 0, errors = 0, dead = false;
+    let next = 0, answered = 0, errors = 0, dead = false, unreached = false;
     const worker = async () => {
       while (!dead && next < queue.length && distinctBefore(queue[next]) < limit) {
         const index = queue[next++];
@@ -102,13 +106,17 @@ export async function recentlyHeardAlbums(history: HistoryFile | null, config: A
           if (found) { resolved[index] = found.album; report(); }
         } catch (error) {
           errors++;
+          if (isConnectionFailure(error)) unreached = true;
           if (isDeadline(error)) dead = true;
         }
       }
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, worker));
     settled.add(kind);
-    if (dead || (errors > 0 && answered === 0)) failed.add(kind);
+    if (dead || (errors > 0 && answered === 0)) {
+      failed.add(kind);
+      if (unreached) offline.add(kind);
+    }
     report();
   }));
   return assemble();

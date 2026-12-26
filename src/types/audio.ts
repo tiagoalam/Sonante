@@ -225,7 +225,7 @@ export interface NowPlayingSnapshot {
 }
 
 export interface AudioLevelFrame {
-  /** Time of the FIFO read completing this frame, before FFT and IPC. */
+  /** When this frame is due on the screen: the FIFO read plus the wait for the sound. */
   pcmReadAtMs?: number;
   leftRms: number;
   rightRms: number;

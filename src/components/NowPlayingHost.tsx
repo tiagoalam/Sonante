@@ -1,7 +1,7 @@
 import { canToggleMute, directMuteRequest, sharedMuteRequest } from "../utils/signalPath";
 import { PlaybackOptionsControls } from "./PlaybackOptionsControls";
 import { NowPlayingPresentation } from "./NowPlayingPresentation";
-import { NOW_PLAYING_LAYOUTS, NOW_PLAYING_LOOK_KEY, nowPlayingLayout, nowPlayingVisualizersEnabled, readNowPlayingLook, saveNowPlayingLook, parseNowPlayingLook, NOW_PLAYING_QUEUE_PANELS_KEY, readQueuePanels, saveQueuePanels, normalizeQueuePanels, parseQueuePanels, type NowPlayingLook } from "../utils/nowPlayingLayout";
+import { NOW_PLAYING_LAYOUTS, NOW_PLAYING_LOOK_KEY, nowPlayingLayout, nowPlayingVisualizersEnabled, placePsycho, leavePsychoFullscreen, readNowPlayingLook, saveNowPlayingLook, parseNowPlayingLook, NOW_PLAYING_QUEUE_PANELS_KEY, readQueuePanels, saveQueuePanels, normalizeQueuePanels, parseQueuePanels, type NowPlayingLook, type PsychoPlacement } from "../utils/nowPlayingLayout";
 import { NowPlayingFullscreen } from "../utils/nowPlayingFullscreen";
 import { NowPlayingQueue } from "./NowPlayingQueue";
 import { logError } from "../utils/frontendDiagnostics";
@@ -177,11 +177,12 @@ export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, bus
       event.preventDefault(); event.stopPropagation();
       if (queueOpen) { changeQueuePanel(false); document.getElementById("now-playing-queue-toggle")?.focus(); }
       else if (isFullscreen) void fullscreenController.current?.exit();
+      else if (layout === "psycho" && look.psychoPlacement === "fullscreen") setLook(leavePsychoFullscreen(look));
       else if (embedded) onCollapse?.();
     };
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
-  }, [queueOpen, queuePanels, layout, embedded, isFullscreen, busy, analyzerOnly, onCollapse]);
+  }, [queueOpen, queuePanels, layout, look, embedded, isFullscreen, busy, analyzerOnly, onCollapse]);
 
   useEffect(() => {
     if (status?.state !== "play" || !isAvailable || !analyzerAvailable) {
@@ -199,10 +200,21 @@ export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, bus
     window.addEventListener("storage", syncLook);
     return () => window.removeEventListener("storage", syncLook);
   }, []);
-  const changeLook = (patch: Partial<NowPlayingLook>) => {
-    const next = { ...look, ...patch };
-    setLook(next); saveNowPlayingLook(next);
+  const keepLook = (next: NowPlayingLook) => { setLook(next); saveNowPlayingLook(next); };
+  const changeLook = (patch: Pick<NowPlayingLook, "layout">) => keepLook({ ...leavePsychoFullscreen(look), ...patch });
+  const changePsychoPlacement = (placement: PsychoPlacement) => {
+    const wasFull = look.psychoPlacement === "fullscreen";
+    keepLook(placePsycho(look, placement));
+    // The effects fill the window at once; the window fills the screen when the system allows.
+    if (placement === "fullscreen" && !isFullscreen) void fullscreenController.current?.toggle();
+    else if (placement !== "fullscreen" && wasFull && isFullscreen) void fullscreenController.current?.exit();
   };
+  const wasFullscreenRef = useRef(false);
+  useEffect(() => {
+    // Leaving full screen by any way also brings the effects back to their place.
+    if (wasFullscreenRef.current && !isFullscreen && look.psychoPlacement === "fullscreen") setLook(leavePsychoFullscreen(look));
+    wasFullscreenRef.current = isFullscreen;
+  }, [isFullscreen, look]);
 
   useEffect(() => {
     if (busy || hostingError || isSeeking || !owner || owner.host !== (embedded ? "main" : "now-playing")) return;
@@ -271,7 +283,7 @@ export const NowPlayingHost: React.FC<Props> = ({ snapshot, owner, embedded, bus
         : analyzerReason ? t("nowPlaying.visualizer.helpRetry") : t("nowPlaying.visualizer.helpPreparing");
 
   return <NowPlayingPresentation layout={look.layout} psychoPlacement={look.psychoPlacement}
-    onLayoutChange={layout => changeLook({ layout })} onPsychoPlacementChange={psychoPlacement => changeLook({ psychoPlacement })}
+    onLayoutChange={layout => changeLook({ layout })} onPsychoPlacementChange={changePsychoPlacement}
     snapshot={snapshot} controlsDisabled={busy || !owner} embedded={embedded} busy={busy} hostingError={hostingError}
     onDetach={onDetach} onReincorporate={onReincorporate} onNavigate={onNavigate} onOpenAudioSettings={onOpenAudioSettings} levels={levels} fullscreen={isFullscreen}
     optionsControls={<PlaybackOptionsControls options={status?.options ?? null} disabled={!isAvailable || status?.current_media?.kind === "radio"} />}

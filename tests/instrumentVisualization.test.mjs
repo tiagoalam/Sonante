@@ -4,10 +4,11 @@ import {readFileSync} from 'node:fs';
 import ts from 'typescript';
 import React from 'react';
 import * as jsx from 'react/jsx-runtime';
-import {InstrumentMotion,isFreshAnalyzerFrame,levelDbfs,meterPosition,unitLevel} from '../src/utils/instrumentMotion.ts';
+import * as instrumentMotion from '../src/utils/instrumentMotion.ts';
+import {InstrumentMotion,isFreshAnalyzerFrame,levelDbfs,meterPosition,vuPosition,vuMarkPosition} from '../src/utils/instrumentMotion.ts';
 const read=file=>readFileSync(new URL('../src/'+file,import.meta.url),'utf8');
 function compile(file,deps){const out={};new Function('require','exports',ts.transpileModule(read(file),{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText)(key=>{assert.ok(key in deps,key);return deps[key]},out);return out;}
-const drawing=compile('utils/instrumentDrawing.ts',{'./instrumentMotion':{INSTRUMENT_BANDS:48,levelDbfs,meterPosition,unitLevel}});
+const drawing=compile('utils/instrumentDrawing.ts',{'./instrumentMotion':instrumentMotion});
 const frame=(value,extra={})=>({leftRms:value,rightRms:value,leftPeak:value,rightPeak:value,spectrum:Array(48).fill(value),...extra});
 
 test('instrument attacks reach current RMS and spectrum together within two 60Hz frames without frame-rate-dependent lag',()=>{
@@ -24,7 +25,7 @@ test('latest analyzer packet replaces older targets and display never mutates te
  m.setTarget(frame(NaN,{leftPeak:Infinity,rightPeak:-1,spectrum:[NaN,Infinity,-1]}),false);for(let i=0;i<150;i++)m.step(16.67);
  assert.ok([...m.frame.rms,...m.frame.peak,...m.frame.spectrum,...m.frame.spectrumPeaks].every(v=>v===0));
 });
-test('PCM frame freshness is measured from the FIFO read, including time spent in IPC',()=>{
+test('frame freshness is measured from the moment it is due, including time spent in IPC',()=>{
  assert.equal(isFreshAnalyzerFrame(frame(1,{pcmReadAtMs:850}),1000),false);
  assert.equal(isFreshAnalyzerFrame(frame(1,{pcmReadAtMs:851}),1000),true);
  assert.equal(isFreshAnalyzerFrame(frame(1,{pcmReadAtMs:1001}),1000),false);
@@ -51,14 +52,14 @@ test('RMS and peak stay distinct per channel, digital zero is bounded and silenc
  const m=new InstrumentMotion();m.setTarget(frame(.2,{rightRms:.4,leftPeak:.5,rightPeak:.8}),true);m.step(16.67,true);
  assert.deepEqual(m.frame.rms,[.2,.4]);assert.deepEqual(m.frame.peak,[.5,.8]);
 });
-test('cached instrument faces and all dynamic modes draw finite bounded geometry with honest dBFS scales',()=>{
+test('cached instrument faces and all dynamic modes draw finite bounded geometry with honest scales',()=>{
  const calls=[],gradient={addColorStop(){}};
  const ctx=new Proxy({createLinearGradient:()=>gradient,createRadialGradient:()=>gradient},{get:(obj,key)=>obj[key]??((...args)=>calls.push([key,...args])),set:(obj,key,value)=>{obj[key]=value;return true}});
  const m=new InstrumentMotion();m.setTarget(frame(.4),true);m.step(16.67);
  for(const mode of ['vu-amber','vu-blue','vu-radial','combo','spectrum-neon','spectrum-segmented','levels'])for(const [w,h] of [[600,180],[240,100]]){
   calls.length=0;drawing.drawInstrumentBackground(ctx,w,h,mode,{left:'LEFT',right:'RIGHT',relative:'Relative'});drawing.drawInstrumentForeground(ctx,w,h,mode,m.frame);
   assert.ok(calls.length<800);for(const[, ...args]of calls)for(const n of args)if(typeof n==='number')assert.ok(Number.isFinite(n));
-  if(mode==='vu-amber'||mode==='vu-blue')assert.ok(calls.some(([name,text])=>name==='fillText'&&text==='RMS')&&calls.some(([name,text])=>name==='fillText'&&text==='dBFS'));
+  if(mode==='vu-amber'||mode==='vu-blue')assert.ok(calls.some(([name,text])=>name==='fillText'&&text==='VU')&&calls.some(([name,text])=>name==='fillText'&&text==='0 VU = -14 dBFS'));
  }
  assert.deepEqual(drawing.instrumentCanvasSize(7680,4320,3),{width:1422,height:800,ratio:800/4320,logicalWidth:7680,logicalHeight:4320});
 });
@@ -120,7 +121,7 @@ test('real combo has one animation loop, uses the latest frame, caches its face 
 });
 
 for (const [mode, start, sweep] of [['vu-studio-silver', -152, 124], ['vu-broadcast-green', -158, 136]]) {
-test(`${mode} uses the same dBFS mapping for ticks, stereo needles and peak marks`, () => {
+test(`${mode} uses the same VU mapping for ticks and stereo needles`, () => {
  const labels = [], rotations = [];
  let gradients = 0;
  const gradient = {addColorStop() {}};
@@ -133,13 +134,13 @@ test(`${mode} uses the same dBFS mapping for ticks, stereo needles and peak mark
  for (const [w,h] of [[240,100],[600,180],[1200,300]]) {
   labels.length = 0;
   drawing.drawInstrumentBackground(ctx,w,h,mode,{left:'LEFT',right:'RIGHT',relative:'Relative'});
-  assert.ok(labels.includes('-48') && labels.includes('0') && labels.includes('RMS · dBFS'));
-  assert.ok(!labels.some(label=>/^\+\d/.test(label)));
+  assert.ok(labels.includes('20') && labels.includes('0') && labels.includes('0 VU = -14 dBFS'));
+  assert.ok(labels.includes('+3'));
   const count = gradients;
   for (const [left,right] of [[0,0],[.01,.1],[.25,.5],[.8,1]]) {
    rotations.length = 0;
-   drawing.drawInstrumentForeground(ctx,w,h,mode,{rms:[left,right],peak:[left,right]});
-   assert.deepEqual(rotations,[left,right].map(value=>(start + sweep*meterPosition(value))*Math.PI/180));
+   drawing.drawInstrumentForeground(ctx,w,h,mode,{rms:[0,0],needle:[left,right],peak:[left,right]});
+   assert.deepEqual(rotations,[left,right].map(value=>(start + sweep*vuPosition(value))*Math.PI/180));
   }
   assert.equal(gradients,count,'dynamic frames reuse the cached face');
  }
@@ -208,4 +209,54 @@ test('Orbit draws one ordered spoke per active band and keeps radius proportiona
   render(Array(48).fill(.6));
   assert.equal(segments.length, 48);
  }
+});
+
+test('needles have no running peak mark: one light per channel says that the peak reached full scale', () => {
+ const lights = peak => {
+  const lit = []; let style; let marks = 0;
+  const ctx = new Proxy({ createLinearGradient: () => ({addColorStop() {}}), arc() { if (style === '#f2452a') lit.push(1); }, stroke() { marks++; } },
+   { get: (object, key) => object[key] ?? (() => {}), set: (object, key, value) => { if (key === 'fillStyle') style = value; else object[key] = value; return true; } });
+  return mode => { lit.length = 0; marks = 0; drawing.drawInstrumentForeground(ctx, 600, 180, mode, {rms: [.2, .2], needle: [.2, .2], peak}); return {lit: lit.length, marks}; };
+ };
+ for (const mode of ['vu-amber', 'vu-blue', 'vu-radial', 'vu-studio-silver', 'vu-broadcast-green']) {
+  assert.equal(lights([.9, .9])(mode).lit, 0, mode);
+  assert.equal(lights([.95, .9])(mode).lit, 1, mode);
+  assert.equal(lights([1, 1])(mode).lit, 2, mode);
+  assert.equal(lights([.3, .3])(mode).marks, lights([0, 0])(mode).marks, `${mode}: a peak adds no mark on the scale`);
+ }
+});
+
+test('a VU face puts 0 VU at -14 dBFS RMS and keeps ordinary music in the middle of the scale', () => {
+ const at = dbfs => vuPosition(10 ** (dbfs / 20));
+ assert.ok(Math.abs(at(-14) - vuMarkPosition(0)) < 1e-9);
+ assert.ok(Math.abs(vuMarkPosition(0) - .708) < .001, 'classic face: 0 VU at 71% of the way');
+ assert.ok(at(-20) > .3 && at(-20) < .4 && at(-16) > .5 && at(-16) < .6);
+ assert.equal(at(-11), 1); assert.equal(at(0), 1, 'the needle rests on its stop'); assert.equal(vuPosition(0), 0); assert.equal(vuPosition(NaN), 0);
+});
+
+test('needles move like a classic VU: 99% in about 300 ms up and down, about 1% over, at any frame rate', () => {
+ for (const hz of [24, 60, 144]) {
+  const motion = new InstrumentMotion(), level = .2;
+  const run = target => {
+   motion.setTarget(frame(target), true);
+   let time = 0, reached = null, most = -1;
+   while (time < 1000) {
+    motion.step(1000 / hz); time += 1000 / hz;
+    const done = 1 - Math.abs(target - motion.frame.needle[0]) / level;
+    if (reached === null && done >= .99) reached = time;
+    most = Math.max(most, motion.frame.needle[0] / level);
+   }
+   return {reached, most};
+  };
+  const up = run(level);
+  assert.ok(up.reached > 265 && up.reached < 345, `${hz} Hz: ${up.reached}`);
+  assert.ok(up.most > 1.004 && up.most < 1.02, `${hz} Hz: ${up.most}`);
+  assert.ok(Math.abs(run(0).reached - up.reached) < 45);
+  assert.equal(motion.frame.needle[0], 0);
+  motion.setTarget(frame(1), true); for (let i = 0; i < hz; i++) motion.step(1000 / hz);
+  motion.setTarget(frame(0), true); for (let i = 0; i < hz * .35; i++) motion.step(1000 / hz);
+  assert.ok(vuPosition(motion.frame.needle[0]) < .03, 'the stop never delays the way back');
+ }
+ const reduced = new InstrumentMotion(); reduced.setTarget(frame(.2), true); reduced.step(16, true);
+ assert.equal(reduced.frame.needle[0], .2);
 });

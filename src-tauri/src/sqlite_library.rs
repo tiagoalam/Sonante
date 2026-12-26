@@ -1746,7 +1746,22 @@ impl SqliteLibraryState {
         })
     }
 
+    /// `LOCAL_ARTWORK_OFFLINE` when the disk or the network folder is away: then no other error
+    /// says anything about the cover, and it is worth asking again.
     pub(crate) fn album_cover(&self, encoded_album_id: &str) -> Result<Option<String>, String> {
+        self.read_album_cover(encoded_album_id).map_err(|error| {
+            if self.album_source_away(encoded_album_id) { "LOCAL_ARTWORK_OFFLINE".into() } else { error }
+        })
+    }
+
+    fn album_source_away(&self, encoded_album_id: &str) -> bool {
+        let source = encoded_album_id.split(':').nth(1).and_then(|value| value.parse::<i64>().ok());
+        let Some(source) = source else { return false };
+        let view = self.inner.source_views.lock().ok().and_then(|views| views.get(&source).cloned());
+        view.is_some_and(|view| view.source_root_unavailable())
+    }
+
+    fn read_album_cover(&self, encoded_album_id: &str) -> Result<Option<String>, String> {
         let _permit = crate::bounded_artwork_io::COVER_READS.acquire()?;
         if encoded_album_id.starts_with("sqlite-sacd-album:") {
             let (source_id, relative_path, area_slot, toc_fingerprint) =
@@ -6469,6 +6484,30 @@ mod tests {
         fs::remove_file(root.join("01-first.wav")).unwrap();
         assert!(state.album_for_track(&locator).is_err(), "removed or changed media cannot authorize a cover lookup");
         assert!(state.player_source_facts(&locator).is_err(), "removed media cannot supply current Now Playing facts");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cover_of_a_folder_that_is_away_says_so_and_comes_back_with_it() {
+        let temp = tempdir().unwrap();
+        let root = fixture_root(temp.path());
+        fs::write(root.join("cover.jpg"), b"\xff\xd8\xffcover").unwrap();
+        let state = SqliteLibraryState::open(temp.path().join("db/catalog.sqlite3")).unwrap();
+        state.add_and_index(&root).unwrap();
+        let album = state.local_browser_albums().unwrap().remove(0);
+        assert!(state.album_cover(&album.id).unwrap().is_some());
+
+        let away = temp.path().join("away");
+        fs::rename(&root, &away).unwrap();
+        assert_eq!(state.album_cover(&album.id).unwrap_err(), "LOCAL_ARTWORK_OFFLINE");
+        fs::create_dir(&root).unwrap();
+        assert_eq!(state.album_cover(&album.id).unwrap_err(), "LOCAL_ARTWORK_OFFLINE", "an empty mount point is no folder of music");
+        fs::remove_dir(&root).unwrap();
+        fs::rename(&away, &root).unwrap();
+        assert!(state.album_cover(&album.id).unwrap().is_some());
+
+        let gone = album.id.replace("sqlite:1:", "sqlite:99:");
+        assert_ne!(state.album_cover(&gone).unwrap_err(), "LOCAL_ARTWORK_OFFLINE");
     }
 
     #[cfg(target_os = "linux")]

@@ -9,21 +9,50 @@ export function isFreshAnalyzerFrame(frame: AudioLevelFrame, now = Date.now()): 
 export const unitLevel = (v: number) => Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0;
 export const levelDbfs = (v: number) => v > 0 && Number.isFinite(v) ? Math.max(-90, Math.min(0, 20 * Math.log10(v))) : -90;
 export const meterPosition = (v: number, floor = -48) => Math.max(0, Math.min(1, (levelDbfs(v) - floor) / -floor));
+/** 0 VU on the needle meters, as the RMS this app measures (a full-scale sine reads -3 dBFS). */
+export const VU_REFERENCE_DBFS = -14;
+export const VU_TOP = 3;
+/** Marks of a classic VU face; the deflection is proportional to the voltage. */
+export const VU_MARKS = [-20, -10, -7, -5, -3, -2, -1, 0, 1, 2, 3];
+export const vuMarkPosition = (vu: number) => 10 ** ((vu - VU_TOP) / 20);
+const VU_FULL_SCALE = 10 ** ((VU_REFERENCE_DBFS + VU_TOP) / 20);
+export const vuPosition = (rms: number) => rms > 0 && Number.isFinite(rms) ? Math.min(1, rms / VU_FULL_SCALE) : 0;
 export interface InstrumentFrame {
   rms: number[];
+  /** RMS followed with the inertia of a VU needle. */
+  needle: number[];
   peak: number[];
   spectrum: number[];
   spectrumPeaks: number[];
 }
-const empty = (): InstrumentFrame => ({ rms: [0, 0], peak: [0, 0], spectrum: Array(INSTRUMENT_BANDS).fill(0), spectrumPeaks: Array(INSTRUMENT_BANDS).fill(0) });
+const empty = (): InstrumentFrame => ({ rms: [0, 0], needle: [0, 0], peak: [0, 0], spectrum: Array(INSTRUMENT_BANDS).fill(0), spectrumPeaks: Array(INSTRUMENT_BANDS).fill(0) });
+
+// Classic VU movement: 99% of a steady tone in 300 ms, the same up and down, with
+// about 1% of overshoot. The stop keeps a loud passage from winding the needle up.
+const NEEDLE_RATE = 13.5 / 1000, NEEDLE_DAMPING = .813, NEEDLE_STEP_MS = 4;
+const NEEDLE_STOP = VU_FULL_SCALE * 1.03;
 
 // One latest target and one time-based motion model for the complete instrument.
-// This affects drawing only; never creates an audio clock, sample delay or queue.
+// This affects drawing only. The wait for the sound happens before, in the backend.
 export class InstrumentMotion {
   readonly frame = empty();
   private target = empty();
   private holds = Array(INSTRUMENT_BANDS).fill(0);
   private meterHolds = [0, 0];
+  private needleSpeed = [0, 0];
+  private moveNeedle(channel: number, dt: number, snap: boolean): boolean {
+    const target = Math.min(NEEDLE_STOP, this.target.rms[channel]);
+    let position = this.frame.needle[channel], speed = this.needleSpeed[channel];
+    for (let left = snap ? 0 : dt; left > 0; left -= NEEDLE_STEP_MS) {
+      const step = Math.min(left, NEEDLE_STEP_MS);
+      speed += (NEEDLE_RATE * NEEDLE_RATE * (target - position) - 2 * NEEDLE_DAMPING * NEEDLE_RATE * speed) * step;
+      position += speed * step;
+      if (position <= 0 || position >= NEEDLE_STOP) { position = Math.max(0, Math.min(NEEDLE_STOP, position)); speed = 0; }
+    }
+    if (snap || (Math.abs(target - position) < .0005 && Math.abs(speed) < .00001)) { position = target; speed = 0; }
+    this.frame.needle[channel] = position; this.needleSpeed[channel] = speed;
+    return position !== target;
+  }
   setTarget(levels: AudioLevelFrame, active: boolean) {
     if (!active) { this.meterHolds.fill(0); this.holds.fill(0); }
     this.target.rms[0] = active ? unitLevel(levels.leftRms) : 0;
@@ -42,6 +71,7 @@ export class InstrumentMotion {
     let moving = false;
     for (let i = 0; i < 2; i++) {
       this.frame.rms[i] = smooth(this.frame.rms[i], this.target.rms[i]);
+      moving = this.moveNeedle(i, dt, snap) || moving;
       if (snap) {
         this.frame.peak[i] = this.target.peak[i]; this.meterHolds[i] = 0;
       } else if (this.target.peak[i] >= this.frame.peak[i]) {

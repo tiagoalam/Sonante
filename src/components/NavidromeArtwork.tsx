@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Disc3 } from 'lucide-react';
 import { remoteAlbumCover } from '../utils/navidromeArtwork';
 import { useRemoteSource } from './source/RemoteSource';
+import { useConnectionRetry } from '../utils/useConnectionRetry';
 
 export function Artwork({ connection, id, className, onLoaded, onLoadError, mosaic = false }: {
     connection: string; id: string | null; className?: string; onLoaded?: () => void; onLoadError?: () => void; mosaic?: boolean;
@@ -12,6 +13,7 @@ export function Artwork({ connection, id, className, onLoaded, onLoadError, mosa
     const [src, setSrc] = useState<string | null>(null);
     const loaded = useRef(onLoaded), failed = useRef(onLoadError);
     loaded.current = onLoaded; failed.current = onLoadError;
+    const retry = useConnectionRetry(ref, JSON.stringify([connection, id]), '200px');
     useEffect(() => {
         const element = ref.current;
         if (!element) return;
@@ -28,11 +30,12 @@ export function Artwork({ connection, id, className, onLoaded, onLoadError, mosa
         if (!near) return () => { live = false; };
         if (!id) { failed.current?.(); return () => { live = false; }; }
         void cover(connection, id, () => live).then(value => {
-            if (live && value) setSrc(value);
-            else if (live) failed.current?.();
-        }).catch(() => { if (live) failed.current?.(); });
+            if (!live) return;
+            retry.settled();
+            if (value) setSrc(value); else failed.current?.();
+        }).catch(error => { if (live) { retry.failed(error); failed.current?.(); } });
         return () => { live = false; };
-    }, [near, connection, id]);
+    }, [near, connection, id, retry.attempt]);
     return <div ref={ref} className={className ?? "flex aspect-square w-full items-center justify-center overflow-hidden rounded-lg bg-[var(--theme-surface-raised,#202020)] shadow-md"}>
         {src ? <img alt="" src={src} data-mosaic-art={mosaic ? "true" : undefined} onLoad={() => loaded.current?.()} onError={() => { setSrc(null); failed.current?.(); }} className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105" /> : <Disc3 size={40} className="text-[color:var(--theme-fg-faint,#444)]" />}
     </div>;

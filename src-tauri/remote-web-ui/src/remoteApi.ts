@@ -1,3 +1,4 @@
+import { ConnectionBudget, type ConnectionKind, type RequestRole } from "./remoteConnections.ts";
 import type { RemoteFolderProblem } from "./remoteDevice.ts";
 import { validAudio, validFolderProblems, validPower, validSleep, type PowerAction, type RemoteAudio, type RemotePower, type RemoteSleep, type SleepMinutes } from "./remoteDevice.ts";
 import type { EqPreset, EquipmentProfile, Protection } from "../../../src/types/equalizer";
@@ -318,9 +319,10 @@ type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Respons
 type RequestLane = "essential" | "background" | "source";
 type PendingRemoteFetch = {
   lane: RequestLane;
+  command: boolean;
   path: string;
   controller: AbortController;
-  execute: () => Promise<Response>;
+  execute: (kind: ConnectionKind) => Promise<Response>;
   resolve: (response: Response) => void;
   reject: (error: unknown) => void;
   onAbort: () => void;
@@ -397,6 +399,7 @@ export class RemoteApiClient {
   /** When each read began, to give up the ones a lost network left behind. */
   private readonly reading = new Map<AbortController, { since: number; giveUp: () => void }>();
   private readonly pendingFetches: PendingRemoteFetch[] = [];
+  private readonly connections: ConnectionBudget;
   private activeFetches = 0;
   private activeBackgroundFetches = 0;
   private activeSourceFetches = 0;
@@ -405,14 +408,33 @@ export class RemoteApiClient {
   constructor(
     fetcher: Fetcher = globalThis.fetch.bind(globalThis),
     timeoutMs = 15_000,
+    connections = new ConnectionBudget(),
   ) {
     this.fetcher = fetcher;
+    this.connections = connections;
     this.timeoutMs = timeoutMs;
   }
 
   setToken(value: string): void {
     this.token = TOKEN.test(value) ? value : "";
     this.abortRequests();
+  }
+
+  networkLost(): void { this.connections.networkLost(); }
+  networkBack(): void { this.connections.networkBack(); this.pumpFetches(); }
+
+  /** Whether the PC answers a plain request, of the kind that loads the page. */
+  async answers(): Promise<boolean> {
+    if (!this.connections.mayProbe) return false;
+    const ended = this.connections.begin("command", "same-origin");
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => { ended(null); controller.abort(); }, 5_000);
+    try {
+      const response = await this.fetcher("/", { signal: controller.signal, cache: "no-store", credentials: "same-origin" });
+      ended(true);
+      return response.status === 200;
+    } catch { ended(false); return false; }
+    finally { globalThis.clearTimeout(timer); }
   }
 
   /** Gives up the reads older than this. Commands are left alone: giving one up does not undo it. */
@@ -899,13 +921,13 @@ export class RemoteApiClient {
     if (body !== undefined) headers["Content-Type"] = "application/json";
 
     try {
-      const response = await this.scheduleFetch(path, requestLane(path, body !== undefined, apart), controller, () => this.fetcher(path, {
+      const response = await this.scheduleFetch(path, requestLane(path, body !== undefined, apart), body !== undefined, controller, (credentials) => this.fetcher(path, {
           method: body === undefined ? "GET" : "POST",
           headers,
           body: body === undefined ? undefined : JSON.stringify(body),
           signal: controller.signal,
           cache: "no-store",
-          credentials: "omit",
+          credentials,
           redirect: "error",
           referrerPolicy: "no-referrer",
         }));
@@ -984,9 +1006,9 @@ export class RemoteApiClient {
     }
   }
 
-  private scheduleFetch(path: string, lane: RequestLane, controller: AbortController, execute: () => Promise<Response>): Promise<Response> {
+  private scheduleFetch(path: string, lane: RequestLane, command: boolean, controller: AbortController, execute: (kind: ConnectionKind) => Promise<Response>): Promise<Response> {
     return new Promise((resolve, reject) => {
-      const pending: PendingRemoteFetch = { lane, path, controller, execute, resolve, reject, onAbort: () => undefined };
+      const pending: PendingRemoteFetch = { lane, command, path, controller, execute, resolve, reject, onAbort: () => undefined };
       pending.onAbort = () => {
         const index = this.pendingFetches.indexOf(pending);
         if (index < 0) return;
@@ -1003,8 +1025,9 @@ export class RemoteApiClient {
 
   private pumpFetches(): void {
     for (;;) {
-      const fits = (item: PendingRemoteFetch) => item.lane === "source" ? this.activeSourceFetches < 3
-        : this.activeFetches < 4 && (item.lane === "essential" || this.activeBackgroundFetches < 2);
+      const role = (item: PendingRemoteFetch): RequestRole => item.path === "/api/v1/state" ? "state" : item.command ? "command" : "read";
+      const fits = (item: PendingRemoteFetch) => this.connections.admit(role(item)) !== null && (item.lane === "source" ? this.activeSourceFetches < 3
+        : this.activeFetches < 4 && (item.lane === "essential" || this.activeBackgroundFetches < 2));
       // The open tab goes ahead of the favorites still waiting.
       let index = this.pendingFetches.findIndex((item) => item.lane === "source" && item.path.startsWith("/api/v1/library/explore") && fits(item));
       if (index < 0) index = this.pendingFetches.findIndex(fits);
@@ -1013,10 +1036,13 @@ export class RemoteApiClient {
       if (!item) return;
       item.controller.signal.removeEventListener("abort", item.onAbort);
       if (item.controller.signal.aborted) { item.reject(new RemoteApiError("cancelled")); continue; }
+      const kind = this.connections.admit(role(item)) ?? "omit";
+      const ended = this.connections.begin(role(item), kind);
       if (item.lane === "source") this.activeSourceFetches += 1;
       else this.activeFetches += 1;
       if (item.lane === "background") this.activeBackgroundFetches += 1;
       let held = true;
+      let left = false;
       const release = () => {
         if (!held) return;
         held = false;
@@ -1027,9 +1053,14 @@ export class RemoteApiClient {
         this.pumpFetches();
       };
       // A fetch may not settle after being given up; it must not keep its place for ever.
-      const given = () => { item.reject(new RemoteApiError("cancelled")); release(); };
+      const given = () => { ended(left ? null : "unsent"); item.reject(new RemoteApiError("cancelled")); release(); };
       item.controller.signal.addEventListener("abort", given, { once: true });
-      void Promise.resolve().then(item.execute).then(item.resolve, item.reject).finally(release);
+      void Promise.resolve().then(() => {
+        if (!held) throw new RemoteApiError("cancelled");
+        left = true;
+        return item.execute(kind);
+      })
+        .then((response) => { ended(true); item.resolve(response); }, (error) => { ended(false); item.reject(error); }).finally(release);
     }
   }
 

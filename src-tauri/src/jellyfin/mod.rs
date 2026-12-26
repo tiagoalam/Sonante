@@ -420,8 +420,11 @@ async fn cover(c: &Connection, id: &str) -> Result<String, String> {
     let _slot = c.covers.acquire().await.map_err(|_| UNAVAILABLE)?;
     let params = [("maxWidth", "512".into()), ("maxHeight", "512".into()), ("quality", "90".into()), ("format", "Jpg".into()), ("tag", tag.to_owned())];
     let response = c.credentials.request(&c.client, &format!("Items/{item}/Images/Primary"), &params)?
-        .timeout(std::time::Duration::from_secs(12)).send().await.map_err(|_| UNAVAILABLE)?;
-    let bytes = api::bytes(response, 512 * 1024).await?;
+        .timeout(std::time::Duration::from_secs(12)).send().await.map_err(api::transport)?;
+    // `OFFLINE` only when the answer did not arrive whole; a missing or refused cover keeps its code.
+    if crate::navidrome::api::not_ready(response.status()) { return Err(OFFLINE.into()); }
+    api::http(response.status())?;
+    let bytes = api::bytes(response, 512 * 1024).await.map_err(|error| if error == UNAVAILABLE { OFFLINE.into() } else { error })?;
     let mime = crate::navidrome::api::cover_type(&bytes).ok_or(PROTOCOL)?;
     Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }

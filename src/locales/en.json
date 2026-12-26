@@ -921,7 +921,7 @@
         "vu-broadcast-green": "Broadcast Green",
         "vu-radial": "Circular level meters"
       },
-      "levelScale": "Needles show RMS in dBFS; the separate mark shows the signal peak. A slower fall is intentional and does not delay new attacks."
+      "levelScale": "Needles use the VU scale: 0 VU is −14 dBFS of RMS level, and loud recordings go into the red without distorting. The bars stay in dBFS. On the needles, the red light turns on when the peak reaches the maximum. Needles take about 300 ms to reach the level, as on a classic VU meter."
     },
     "vuUnavailable": "Inactive",
     "analyzerReason": {
@@ -947,6 +947,7 @@
       "placement": "Effects",
       "frame": "Framed",
       "background": "Background",
+      "fullscreen": "Full screen",
       "psychoCaption": "Sound in colour",
       "pauseEffects": "Pause effects",
       "resumeEffects": "Resume effects",
@@ -968,10 +969,12 @@
       "quality": "Effect detail",
       "auto": "Automatic",
       "economy": "Economy",
+      "intensity": "Intensity",
       "scenes": {
-        "aurora": "Aurora",
-        "mandala": "Mandala",
-        "cosmos": "Cosmos"
+        "kaleidoscope": "Kaleidoscope",
+        "tunnel": "Tunnel",
+        "oil": "Oil",
+        "mandala": "Mandala"
       }
     },
     "lyrics": {
@@ -1799,6 +1802,14 @@
     "tabAbout": "About",
     "tabShortcuts": "Keyboard Shortcuts",
     "version": "v{{version}}",
+    "beta": "Beta",
+    "betaNote": "Sonante is in beta until version 1.0.",
+    "thanksTitle": "Acknowledgements",
+    "thanksTesters": "Testers",
+    "feedbackInvite": "Found a bug, or have a suggestion or an idea? Write by e-mail or on GitHub.",
+    "feedbackEmail": "Send an e-mail to {{email}}",
+    "feedbackGithub": "Open Sonante issues on GitHub",
+    "feedbackOpenError": "Could not open it from here. Write to {{email}} or go to {{url}}.",
     "tagline": "Desktop Audio Player for Linux",
     "techTitle": "Technical Specifications",
     "audioEngineTitle": "Audio Engine",

@@ -1,11 +1,16 @@
 import { LocalDiagnostics } from './LocalDiagnostics';
 import React, { useEffect, useId, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { X, Sparkles, Cpu, HardDrive, Server, ShieldCheck, Headphones, Heart, Database, ExternalLink } from "lucide-react";
+import { X, Sparkles, Cpu, HardDrive, Server, ShieldCheck, Headphones, Heart, Database, ExternalLink, Mail } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { KeyboardShortcutsHelp } from "./KeyboardShortcutsHelp";
 import { MEASUREMENT_AUTHORS } from "../utils/headphones";
 import { updateCheckerService, type UpdateCheckResult, type UpdateStatus, officialReleaseUrl } from "../services/updateChecker";
+
+const CONTACT_EMAIL = "sonanteplayer@gmail.com";
+const ISSUES_URL = "https://github.com/tiagoalam/Sonante/issues";
+/** Only people who agreed to be here, by the name or nickname they chose. Never an e-mail. */
+export const TESTERS: readonly string[] = ["Eduardo Monks", "Digão Reviews"];
 
 type AboutTab = "about" | "shortcuts";
 interface Props {
@@ -17,6 +22,7 @@ interface Props {
 export const AboutModal: React.FC<Props> = ({ onClose, initialTab = "about", appliance = false }) => {
   const { t } = useTranslation();
   const [sponsorError, setSponsorError] = useState(false);
+  const [contactError, setContactError] = useState(false);
   const [activeTab, setActiveTab] = useState<AboutTab>(initialTab);
   const [installedVersion, setInstalledVersion] = useState("—");
   const [updateStatus, setUpdateStatus] = useState<"idle" | "checking" | UpdateStatus>("idle");
@@ -97,6 +103,10 @@ export const AboutModal: React.FC<Props> = ({ onClose, initialTab = "about", app
     setSponsorError(false);
     try { await openUrl("https://github.com/sponsors/tiagoalam"); } catch { setSponsorError(true); }
   };
+  const openContact = async (url: string) => {
+    setContactError(false);
+    try { await openUrl(url); } catch { setContactError(true); }
+  };
   const checkForUpdates = async () => {
     setUpdateStatus("checking");
     setUpdateOpenError(false);
@@ -131,6 +141,9 @@ export const AboutModal: React.FC<Props> = ({ onClose, initialTab = "about", app
                 <h2 className="text-lg font-black tracking-wider text-[color:var(--theme-fg-accent,#E5A00D)]">SONANTE</h2>
                 <span className="text-[10px] font-mono font-bold bg-[#E5A00D] text-black px-1.5 py-0.5 rounded-sm">
                   {t("about.version", { version: installedVersion })}
+                </span>
+                <span className="text-[10px] font-mono font-bold uppercase border border-[color:var(--theme-border-accent,#E5A00D)] text-[color:var(--theme-fg-accent,#E5A00D)] px-1.5 py-0.5 rounded-sm">
+                  {t("about.beta")}
                 </span>
               </div>
               <p className="text-[11px] text-[color:var(--theme-fg-muted,#888888)]">{t("about.tagline")}</p>
@@ -263,6 +276,31 @@ export const AboutModal: React.FC<Props> = ({ onClose, initialTab = "about", app
                     : t("updates.unavailable")}
             </p>}
             {updateOpenError && <p role="alert" className="mt-2 text-xs text-[color:var(--theme-fg-error,#f87171)]">{t("updates.releaseOpenError")}</p>}
+          </section>
+          <section aria-labelledby={id + "-thanks-title"} className="rounded-xl border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-base,#131313)] p-4">
+            <h3 id={id + "-thanks-title"} className="text-[11px] font-bold uppercase tracking-wider text-[color:var(--theme-fg-secondary,#CCCCCC)]">
+              {t("about.thanksTitle")}
+            </h3>
+            {TESTERS.length > 0 && <>
+              <p className="mt-2 text-[11px] text-[color:var(--theme-fg-muted,#888888)]">{t("about.thanksTesters")}</p>
+              <ul className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs font-semibold text-[color:var(--theme-fg-primary,#ffffff)]">
+                {TESTERS.map(name => <li key={name}>{name}</li>)}
+              </ul>
+            </>}
+            <p className="mt-3 text-[11px] leading-relaxed text-[color:var(--theme-fg-muted,#888888)]">{t("about.betaNote")} {t("about.feedbackInvite")}</p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <button type="button" onClick={() => void openContact("mailto:" + CONTACT_EMAIL)} aria-label={t("about.feedbackEmail", { email: CONTACT_EMAIL })}
+                className={`inline-flex items-center gap-1.5 rounded-lg border border-[color:var(--theme-border-soft,#333333)] px-3 py-2 text-xs font-semibold text-[color:var(--theme-fg-primary,#ffffff)] hover:bg-[var(--theme-surface-raised,#252525)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--theme-fg-accent,#E5A00D)] cursor-pointer ${appliance ? "min-h-12" : "min-h-9"}`}>
+                <Mail size={13} aria-hidden="true" />
+                <span>{CONTACT_EMAIL}</span>
+              </button>
+              <button type="button" onClick={() => void openContact(ISSUES_URL)} aria-label={t("about.feedbackGithub")}
+                className={`inline-flex items-center gap-1.5 rounded-lg border border-[color:var(--theme-border-soft,#333333)] px-3 py-2 text-xs font-semibold text-[color:var(--theme-fg-primary,#ffffff)] hover:bg-[var(--theme-surface-raised,#252525)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--theme-fg-accent,#E5A00D)] cursor-pointer ${appliance ? "min-h-12" : "min-h-9"}`}>
+                <span>GitHub</span>
+                <ExternalLink size={11} aria-hidden="true" />
+              </button>
+            </div>
+            {contactError && <p role="alert" className="mt-2 text-xs text-[color:var(--theme-fg-error,#f87171)]">{t("about.feedbackOpenError", { email: CONTACT_EMAIL, url: ISSUES_URL.replace("https://", "") })}</p>}
           </section>
           <LocalDiagnostics />
           <p className="text-[11px] text-[color:var(--theme-fg-muted,#888888)] leading-relaxed">

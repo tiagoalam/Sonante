@@ -189,6 +189,11 @@ pub fn http(status: reqwest::StatusCode) -> Result<(), String> {
         _ => Err(UNAVAILABLE.into()),
     }
 }
+/// The server is there but not ready yet, as while it starts. For a cover this is the same as
+/// no answer: worth asking again.
+pub fn not_ready(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 502..=504)
+}
 pub async fn bytes(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
     http(response.status())?;
     if response.content_length().is_some_and(|n| n > limit as u64) {

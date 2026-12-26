@@ -19,7 +19,7 @@ const raw=(connection='one',song='song',queue_index=0)=>({current_media:{kind:'n
 function mount(readCover=async()=>image) {
     const slots=[],effects=[],calls=[],errors=[];let cursor=0,disposed=false;
     const react={useState(initial){const n=cursor++;if(!(n in slots))slots[n]=initial;return[slots[n],value=>{assert.equal(disposed,false,'no state writes after unmount');slots[n]=value}]},useLayoutEffect(fn,deps){const n=cursor++,prior=slots[n];if(!prior||deps.some((item,index)=>!Object.is(item,prior.deps[index])))effects.push(()=>{prior?.cleanup?.();slots[n]={deps,cleanup:fn()}})}};
-    const {useNavidromePlaybackArtwork}=compile('utils/useNavidromePlaybackArtwork.ts',{
+    const {useNavidromePlaybackArtwork}=compile('utils/useNavidromePlaybackArtwork.ts',{'./useConnectionRetry':{useConnectionRetry:()=>({attempt:0,failed:()=>false,settled(){}})},
         react,'./playerNavigation':{currentMediaKey},'./navidromeArtwork':{remoteSongCover:{navidrome:async(...args)=>{calls.push(args.slice(0,2));return readCover(...args)}}},'./frontendDiagnostics':{logError:(...args)=>errors.push(args)},
     });
     const f={status:raw(),available:true,active:true,calls,errors,render(){cursor=0;const result=useNavidromePlaybackArtwork(f.status,f.available,f.active);effects.splice(0).forEach(run=>run());return result},dispose(){slots.forEach(slot=>slot?.cleanup?.());disposed=true}};

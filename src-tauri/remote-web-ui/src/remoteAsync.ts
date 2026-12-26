@@ -1,6 +1,7 @@
 import type { LibrarySearch, LibrarySource, QueuePage, RemoteSnapshot } from "./remoteApi.ts";
 import { RemoteApiError } from "./remoteApi.ts";
 import { appendQueuePage } from "./remoteModel.ts";
+import { CONNECTION_RETRY_DELAYS } from "../../../src/utils/connectionRetry.ts";
 
 export type StateReader = (signal: AbortSignal) => Promise<RemoteSnapshot>;
 export type QueueReader = (offset: number, signal: AbortSignal) => Promise<QueuePage>;
@@ -51,6 +52,12 @@ export async function retryUntilRead<T>(read: (signal: AbortSignal) => Promise<T
     }
   }
 }
+
+/** The phone did not reach the PC, or the PC did not reach the source: worth asking again. */
+export const connectionLost = (error: unknown): boolean =>
+  error instanceof RemoteApiError && ["unavailable", "source_offline", "busy"].includes(error.code);
+const refusedCover = (error: unknown): boolean =>
+  error instanceof RemoteApiError && ["unauthorized", "source_session", "invalid", "cancelled"].includes(error.code);
 
 type ArtworkJob = {
   controller: AbortController;
@@ -151,7 +158,7 @@ export class LibraryArtworkPool {
         if (job.controller.signal.aborted) throw new RemoteApiError("cancelled");
         try { blob = await this.read(key, job.controller.signal); break; }
         catch (error) {
-          const terminal = error instanceof RemoteApiError && ["artwork_missing", "changed", "invalid", "unauthorized", "cancelled"].includes(error.code);
+          const terminal = error instanceof RemoteApiError && ["artwork_missing", "changed", "invalid", "unauthorized", "cancelled", "source_session", "source_offline"].includes(error.code);
           if (job.controller.signal.aborted || terminal || attempt === this.retries.length) throw error;
           await new Promise<void>((resolve, reject) => {
             const timer = globalThis.setTimeout(resolve, this.retries[attempt]);
@@ -577,19 +584,18 @@ export class CurrentArtworkLoader {
       this.url = this.createURL(blob);
       this.ready = true;
       this.onChange(this.url, key);
-    } catch {
-      if (this.isCurrent(own, key) && !controller.signal.aborted) this.retry(own, key);
+    } catch (error) {
+      if (this.isCurrent(own, key) && !controller.signal.aborted) this.retry(own, key, error);
     } finally {
       if (this.controller === controller) this.controller = null;
       if (this.isCurrent(own, key)) this.loading = false;
     }
   }
 
-  private retry(own: number, key: string): void {
-    if (this.retryDelays.length < this.attempts || this.timer !== null || !this.isCurrent(own, key)) {
-      return;
-    }
-    const delay = this.retryDelays[this.attempts - 1];
+  /** A missing cover keeps its short delays: the PC may still be looking for the one of this track. */
+  private retry(own: number, key: string, error?: unknown): void {
+    if (this.timer !== null || !this.isCurrent(own, key) || refusedCover(error)) return;
+    const delay = (connectionLost(error) ? CONNECTION_RETRY_DELAYS : this.retryDelays)[this.attempts - 1];
     if (delay === undefined) return;
     this.timer = this.schedule(() => {
       this.timer = null;
@@ -624,6 +630,9 @@ type QueueArtworkEntry = {
   loading: boolean;
   controller: AbortController | null;
   timer: Timer | null;
+  visible: boolean;
+  /** Its time came while the row was off the screen. */
+  due: boolean;
 };
 
 export type QueueArtworkOptions = {
@@ -677,13 +686,30 @@ export class QueueArtworkLoader {
         loading: false,
         controller: null,
         timer: null,
+        visible: true,
+        due: true,
       };
       this.entries.set(key, entry);
     }
-    if (entry.url || entry.queued || entry.loading || entry.timer !== null) return;
+    entry.visible = true;
+    if (!entry.due || entry.url || entry.queued || entry.loading || entry.timer !== null) return;
+    entry.due = false;
     entry.queued = true;
     this.pending.push(key);
     this.pump();
+  }
+
+  /** The row left the screen: nothing more is asked for it until it returns. */
+  leave(key: string): void {
+    const entry = this.entries.get(key);
+    if (entry) entry.visible = false;
+  }
+
+  /** The row is gone. A cover that was given up on starts again when the row is opened again. */
+  forget(key: string): void {
+    this.leave(key);
+    const entry = this.entries.get(key);
+    if (entry && !entry.url && !entry.loading && !entry.queued && !entry.due && entry.timer === null) this.entries.delete(key);
   }
 
   failed(key: string): void {
@@ -753,9 +779,9 @@ export class QueueArtworkLoader {
       if (!validImage(blob)) throw new RemoteApiError("artwork_missing");
       entry.url = this.createURL(blob);
       this.onChange(key, entry.url);
-    } catch {
+    } catch (error) {
       if (!this.disposed && this.entries.get(key) === entry && !controller.signal.aborted) {
-        this.retry(key, entry);
+        this.retry(key, entry, error);
       }
     } finally {
       if (this.entries.get(key) === entry) {
@@ -767,20 +793,14 @@ export class QueueArtworkLoader {
     }
   }
 
-  private retry(key: string, entry: QueueArtworkEntry): void {
-    if (
-      this.disposed ||
-      this.entries.get(key) !== entry ||
-      entry.timer !== null ||
-      entry.attempts > this.retryDelays.length
-    ) {
-      return;
-    }
-    const delay = this.retryDelays[entry.attempts - 1] ?? this.retryDelays.at(-1);
+  private retry(key: string, entry: QueueArtworkEntry, error?: unknown): void {
+    if (this.disposed || this.entries.get(key) !== entry || entry.timer !== null || refusedCover(error)) return;
+    const delay = (connectionLost(error) ? CONNECTION_RETRY_DELAYS : this.retryDelays)[entry.attempts - 1];
     if (delay === undefined) return;
     entry.timer = this.schedule(() => {
       entry.timer = null;
-      if (this.entries.get(key) === entry) this.request(key);
+      entry.due = true;
+      if (entry.visible && this.entries.get(key) === entry) this.request(key);
     }, delay);
   }
 }

@@ -302,7 +302,7 @@ const PlexCollectionArtwork = memo<{ collection: PlexCollection }>(({ collection
           alt={collection.title}
           className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
           loading="lazy"
-          onLoadError={() => setPrimaryFailed(true)}
+          onLoadError={(_error, again) => { if (!again) setPrimaryFailed(true); }}
         />
       </div>
     );
@@ -323,8 +323,8 @@ const PlexCollectionArtwork = memo<{ collection: PlexCollection }>(({ collection
               alt=""
               className="w-full h-full object-cover"
               loading="lazy"
-              onLoadError={() => {
-                setFailedMosaicSlots((current) => new Set(current).add(slot));
+              onLoadError={(_error, again) => {
+                if (!again) setFailedMosaicSlots((current) => new Set(current).add(slot));
               }}
             />
           ) : (

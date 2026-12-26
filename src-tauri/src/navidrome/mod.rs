@@ -655,11 +655,16 @@ pub(crate) async fn navidrome_song_cover_id(connection_id: String, song_id: Stri
 }
 #[tauri::command]
 pub(crate) async fn navidrome_cover(connection_id: String, id: String) -> Result<String, String> {
-    use base64::Engine;
     if !api::id(&id) {
         return Err(INVALID.into());
     }
     let c = current(&connection_id)?;
+    let image = cover(&c, id).await?;
+    current(&connection_id)?;
+    Ok(image)
+}
+async fn cover(c: &Connection, id: String) -> Result<String, String> {
+    use base64::Engine;
     let _slot = c.covers.acquire().await.map_err(|_| UNAVAILABLE)?;
     let response = c
         .client
@@ -670,10 +675,12 @@ pub(crate) async fn navidrome_cover(connection_id: String, id: String) -> Result
         .timeout(std::time::Duration::from_secs(12))
         .send()
         .await
-        .map_err(|_| UNAVAILABLE)?;
-    let bytes = api::bytes(response, 512 * 1024).await?;
+        .map_err(|_| OFFLINE)?;
+    // `OFFLINE` only when the answer did not arrive whole; a missing or refused cover keeps its code.
+    if api::not_ready(response.status()) { return Err(OFFLINE.into()); }
+    api::http(response.status())?;
+    let bytes = api::bytes(response, 512 * 1024).await.map_err(|error| if error == UNAVAILABLE { OFFLINE.into() } else { error })?;
     let mime = api::cover_type(&bytes).ok_or(PROTOCOL)?;
-    current(&connection_id)?;
     Ok(format!(
         "data:{mime};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -1127,6 +1134,28 @@ mod lifetime_tests {
         for wrong in [1995, 1890, 2030] { assert_eq!(discovery::years_until(&c, Some(wrong), 2027).await.unwrap_err(), INVALID); }
         assert_eq!(peer.join().unwrap(), 23);
         assert_eq!(discovery::years_until(&c, None, 2027).await.unwrap_err(), OFFLINE);
+    }
+    #[tokio::test]
+    async fn a_cover_without_connection_has_its_own_code_apart_from_missing_and_refused() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            // The last answer stops in the middle.
+            for (status, length) in [("404 Not Found", 0), ("403 Forbidden", 0), ("401 Unauthorized", 0), ("503 Service Unavailable", 0), ("200 OK", 9)] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (mut request, mut byte) = (Vec::new(), [0]);
+                while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 { request.push(byte[0]); }
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let c = Connection::open(credentials("cover-codes", format!("http://{address}/"))).unwrap();
+        for code in [UNAVAILABLE, PERMISSION, AUTH, OFFLINE, OFFLINE] {
+            assert_eq!(cover(&c, "art".into()).await.unwrap_err(), code);
+        }
+        peer.join().unwrap();
+        assert_eq!(cover(&c, "art".into()).await.unwrap_err(), OFFLINE, "nobody listens any more");
+        c.retire();
     }
     #[tokio::test]
     async fn playback_cover_resolves_exact_evicted_song_and_preserves_missing_or_malformed_results() {

@@ -53,10 +53,62 @@ pub(crate) fn run(
     Outcome::Cancelled
 }
 
+/// How many turns the first folder that is back waits for the others, and how many times the same
+/// folders are tried when they are refused: they are then not the ones that were registered.
+const COMPANY: usize = 2;
+const REFUSALS: usize = 3;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refused { Admitted, Cancelled }
+
+/// For an opening that no folder could be admitted to. `there` tells, for each folder, which
+/// directory answers now, or None; `admit` runs the admission of the opening from the start. A
+/// refused set is asked again only when it changes: the empty folder of a mount gives way to the mount.
+pub(crate) fn run_refused<T: PartialEq>(delays: impl Iterator<Item = Duration>, mut cancelled: impl FnMut() -> bool,
+    mut sleep: impl FnMut(Duration), mut there: impl FnMut() -> Vec<Option<T>>, mut admit: impl FnMut() -> bool) -> Refused {
+    let (mut alone, mut refusals, mut tried) = (0, 0, Vec::new());
+    for delay in delays {
+        sleep(delay);
+        if cancelled() { return Refused::Cancelled; }
+        let now = there();
+        if now.iter().all(Option::is_none) { alone = 0; continue; }
+        if now.iter().any(Option::is_none) && alone < COMPANY { alone += 1; continue; }
+        if now != tried { refusals = 0; }
+        if refusals >= REFUSALS { continue; }
+        if cancelled() { return Refused::Cancelled; }
+        if admit() { return Refused::Admitted; }
+        refusals += 1;
+        tried = now;
+    }
+    Refused::Cancelled
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn an_opening_without_any_folder_is_admitted_when_they_are_back() {
+        // Each step is one turn: the directory that answers for each of the two folders. 1 and 2 are the registered ones.
+        let case = |steps: &[[Option<u64>; 2]], closes: usize| {
+            let (turn, admissions) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+            let now = || steps.get(turn.get() - 1).unwrap_or(steps.last().unwrap()).to_vec();
+            let outcome = run_refused(schedule().take(40), || turn.get() > closes, |_| turn.set(turn.get() + 1), now,
+                || { admissions.set(admissions.get() + 1); now().iter().flatten().any(|id| *id < 9) });
+            (outcome, turn.get(), admissions.get())
+        };
+        let (no, a, b, other) = (None, Some(1), Some(2), Some(9));
+        assert_eq!(case(&[[no, no], [no, no], [a, b]], 99), (Refused::Admitted, 3, 1));
+        assert_eq!(case(&[[no, no], [a, no], [a, b]], 99), (Refused::Admitted, 3, 1), "both, when the second one follows");
+        assert_eq!(case(&[[no, no], [a, no]], 99), (Refused::Admitted, 4, 1), "the first one does not wait for ever");
+        assert_eq!(case(&[[other, other]], 99), (Refused::Cancelled, 40, 3), "the same wrong folders are not asked for ever");
+        let mut late = vec![[other, other]; 20];
+        late.push([a, b]);
+        assert_eq!(case(&late, 99), (Refused::Admitted, 21, 4), "an empty mount folder gives way to the mount, however late");
+        assert_eq!(case(&[[no, no]], 99), (Refused::Cancelled, 40, 0), "nothing is asked of the engine meanwhile");
+        assert_eq!(case(&[[no, no], [no, no], [a, b]], 1), (Refused::Cancelled, 2, 0));
+    }
 
     // Simulated layer: fake probe/start/clock closures; no filesystem, NFS, MPD or Tauri.
     #[test]

@@ -92,3 +92,32 @@ test("sponsor labels and opener failure are translated in English and Brazilian 
     assert.equal(messages.about.internalVersion, undefined);
   }
 });
+
+test("About thanks the testers by name and opens the e-mail and GitHub, with the addresses on screen if that fails", async () => {
+  slots = [];
+  const urls = [];
+  opened = url => { urls.push(url); };
+  let all = nodes(render());
+  const text = tree => [tree].flat(Infinity).map(node => node?.props ? text(node.props.children) : typeof node === "string" ? node : "").join("");
+  assert.deepEqual(all.filter(node => node.type === "li").map(text), ["Eduardo Monks", "Digão Reviews"]);
+  assert.ok(exports.TESTERS.every(name => !name.includes("@")));
+  assert.ok(all.some(node => node.type === "span" && node.props.children === "about.beta"));
+  const button = label => all.find(node => node.type === "button" && node.props["aria-label"] === label);
+  assert.equal(text(button("about.feedbackEmail")), "sonanteplayer@gmail.com");
+  await button("about.feedbackEmail").props.onClick();
+  await button("about.feedbackGithub").props.onClick();
+  assert.deepEqual(urls, ["mailto:sonanteplayer@gmail.com", "https://github.com/tiagoalam/Sonante/issues"]);
+  opened = () => { throw new Error("no program"); };
+  await button("about.feedbackEmail").props.onClick();
+  await new Promise(resolve => setTimeout(resolve));
+  all = nodes(render());
+  assert.ok(all.some(node => node.props.role === "alert" && text(node) === "about.feedbackOpenError"));
+});
+
+test("both languages say that Sonante is beta until 1.0", () => {
+  for (const [language, beta] of [["en", /beta until version 1\.0/], ["pt-BR", /beta até a versão 1\.0/]]) {
+    const { about } = JSON.parse(readFileSync(new URL("../src/locales/" + language + ".json", import.meta.url), "utf8"));
+    assert.match(about.betaNote, beta);
+    for (const key of ["beta", "thanksTitle", "thanksTesters", "feedbackInvite", "feedbackEmail", "feedbackGithub", "feedbackOpenError"]) assert.ok(about[key], key);
+  }
+});

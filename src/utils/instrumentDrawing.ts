@@ -1,4 +1,4 @@
-import { INSTRUMENT_BANDS, meterPosition, unitLevel, type InstrumentFrame } from "./instrumentMotion";
+import { INSTRUMENT_BANDS, VU_MARKS, VU_REFERENCE_DBFS, meterPosition, unitLevel, vuMarkPosition, vuPosition, type InstrumentFrame } from "./instrumentMotion";
 import type { SpectrumModel, VuModel } from "./instrumentModels";
 export type InstrumentMode = "combo" | SpectrumModel | VuModel | "levels";
 export interface InstrumentLabels { left: string; right: string; relative: string; }
@@ -17,6 +17,21 @@ const line = (ctx: CanvasRenderingContext2D, a: readonly number[], b: readonly n
   ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
 };
 
+const VU_ZERO = vuMarkPosition(0);
+const VU_LABEL = `0 VU = ${VU_REFERENCE_DBFS} dBFS`;
+const vuText = (vu: number) => vu > 0 ? `+${vu}` : String(Math.abs(vu));
+// Few numbers on a small face; every mark keeps its tick.
+const vuNumerals = (small: boolean) => small ? [-20, -10, -5, 0, 3] : [-20, -10, -7, -5, -3, 0, 1, 2, 3];
+
+// Lit from -0.5 dBFS; the motion model holds each peak long enough to be seen.
+const PEAK_LIGHT_LEVEL = .944;
+function peakLight(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, peak: number) {
+  const lit = peak >= PEAK_LIGHT_LEVEL;
+  if (lit) { ctx.fillStyle = "#ff3b1f4d"; ctx.beginPath(); ctx.arc(x, y, r * 2, 0, Math.PI * 2); ctx.fill(); }
+  ctx.fillStyle = lit ? "#f2452a" : "#49281e";
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+}
+
 function meterFace(ctx: CanvasRenderingContext2D, width: number, height: number, channel: number, blue: boolean, labels: InstrumentLabels) {
   const { x, w, cx, cy, r } = meterGeometry(width, height, channel), inset = 4;
   const bezel = ctx.createLinearGradient(0, 0, 0, height);
@@ -30,22 +45,22 @@ function meterFace(ctx: CanvasRenderingContext2D, width: number, height: number,
   ctx.strokeStyle = ink; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.arc(cx, cy, r, START, END); ctx.stroke();
   ctx.strokeStyle = "#b53729"; ctx.lineWidth = 2.4;
-  ctx.beginPath(); ctx.arc(cx, cy, r, angleFor(42 / 48), END); ctx.stroke();
-  for (let db = -48; db <= 0; db += 2) {
-    const major = db % 10 === 0 || db === -6 || db === -48;
-    const angle = angleFor((db + 48) / 48);
-    ctx.strokeStyle = db >= -6 ? "#a92d24" : ink; ctx.lineWidth = major ? 1.2 : .65;
+  ctx.beginPath(); ctx.arc(cx, cy, r, angleFor(VU_ZERO), END); ctx.stroke();
+  const numerals = vuNumerals(w < 190);
+  for (const vu of VU_MARKS) {
+    const major = numerals.includes(vu), angle = angleFor(vuMarkPosition(vu));
+    ctx.strokeStyle = vu >= 0 ? "#a92d24" : ink; ctx.lineWidth = major ? 1.2 : .65;
     line(ctx, point(cx, cy, r - (major ? 9 : 5), angle), point(cx, cy, r + 1, angle));
   }
   ctx.font = `${Math.max(7, Math.min(11, w * .041))}px ui-sans-serif,sans-serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-  for (const db of [-40, -30, -20, -10, -6, 0]) {
-    const at = point(cx, cy, r + Math.max(10, w * .046), angleFor((db + 48) / 48));
-    ctx.fillStyle = db >= -6 ? "#a92d24" : ink; ctx.fillText(String(db), at[0], at[1]);
+  for (const vu of numerals) {
+    const at = point(cx, cy, r + Math.max(10, w * .046), angleFor(vuMarkPosition(vu)));
+    ctx.fillStyle = vu >= 0 ? "#a92d24" : ink; ctx.fillText(vuText(vu), at[0], at[1]);
   }
   ctx.fillStyle = ink; ctx.font = `700 ${Math.max(11, Math.min(22, w * .075))}px ui-sans-serif,sans-serif`;
-  ctx.fillText("RMS", cx, height * .52);
+  ctx.fillText("VU", cx, height * .52);
   ctx.font = `700 ${Math.max(7, Math.min(9, w * .035))}px ui-monospace,monospace`;
-  ctx.fillText("dBFS", cx, height * .62);
+  ctx.fillText(VU_LABEL, cx, height * .62);
   ctx.font = `600 ${Math.max(7, Math.min(10, w * .035))}px ui-sans-serif,sans-serif`;
   ctx.textAlign = "left"; ctx.fillText(channel ? labels.right : labels.left, x + 12, Math.max(14, height * .095));
   ctx.textAlign = "center";
@@ -57,7 +72,7 @@ function meterFace(ctx: CanvasRenderingContext2D, width: number, height: number,
 }
 
 function meterNeedle(ctx: CanvasRenderingContext2D, width: number, height: number, channel: number, frame: InstrumentFrame, blue: boolean) {
-  const { x, w, cx, cy, r } = meterGeometry(width, height, channel), angle = angleFor(meterPosition(frame.rms[channel]));
+  const { x, w, cx, cy, r } = meterGeometry(width, height, channel), angle = angleFor(vuPosition(frame.needle[channel]));
   const tip = point(cx, cy, r - 5, angle), tail = point(cx, cy, -9, angle), side = [-Math.sin(angle) * 1.1, Math.cos(angle) * 1.1];
   ctx.fillStyle = "#00000035"; ctx.beginPath(); ctx.moveTo(tail[0] + 2, tail[1] + 2); ctx.lineTo(tip[0] + 2, tip[1] + 2); ctx.lineTo(cx + side[0] + 2, cy + side[1] + 2); ctx.closePath(); ctx.fill();
   ctx.save();
@@ -66,14 +81,9 @@ function meterNeedle(ctx: CanvasRenderingContext2D, width: number, height: numbe
   ctx.fillStyle = blue ? "#183944" : "#261c15";
   ctx.beginPath(); ctx.moveTo(tail[0] - side[0], tail[1] - side[1]); ctx.lineTo(tip[0], tip[1]); ctx.lineTo(tail[0] + side[0], tail[1] + side[1]); ctx.closePath(); ctx.fill();
   ctx.restore();
-  if (frame.peak[channel] > 0) {
-    const peak = angleFor(meterPosition(frame.peak[channel])); ctx.strokeStyle = blue ? "#137d98" : "#ba3e24"; ctx.lineWidth = 2;
-    line(ctx, point(cx, cy, r + 2, peak), point(cx, cy, r - 3, peak));
-  }
   ctx.fillStyle = "#24262a"; ctx.beginPath(); ctx.arc(cx, cy, 6.5, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = blue ? "#abcad0" : "#c9a866"; ctx.beginPath(); ctx.arc(cx - 1, cy - 1, 3.2, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = frame.peak[channel] > .944 ? "#e44228" : "#49281e";
-  ctx.beginPath(); ctx.arc(x + w - 14, 14, 2.3, 0, Math.PI * 2); ctx.fill();
+  peakLight(ctx, x + w - 16, 16, Math.max(2.6, Math.min(5, w * .014)), frame.peak[channel]);
 }
 
 const radialAngle = (value: number) => Math.PI * (.75 + value * 1.5);
@@ -93,33 +103,31 @@ function radialFace(ctx: CanvasRenderingContext2D, width: number, height: number
   ctx.beginPath(); ctx.arc(cx, cy, r * .91, 0, Math.PI * 2); ctx.stroke();
   ctx.strokeStyle = "#b8c8d046"; ctx.beginPath(); ctx.arc(cx, cy, r * .83, radialAngle(0), radialAngle(1)); ctx.stroke();
   ctx.strokeStyle = "#e38e4b"; ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.arc(cx, cy, r * .83, radialAngle(42 / 48), radialAngle(1)); ctx.stroke();
-  for (let db = -48; db <= 0; db += 2) {
-    const major = db % 12 === 0 || db === -6, angle = radialAngle((db + 48) / 48);
-    ctx.strokeStyle = db >= -6 ? "#f2a666" : major ? "#d7e4e8" : "#778c99"; ctx.lineWidth = major ? 1.6 : .8;
+  ctx.beginPath(); ctx.arc(cx, cy, r * .83, radialAngle(VU_ZERO), radialAngle(1)); ctx.stroke();
+  const numerals = vuNumerals(r < 62);
+  for (const vu of VU_MARKS) {
+    const major = numerals.includes(vu), angle = radialAngle(vuMarkPosition(vu));
+    ctx.strokeStyle = vu >= 0 ? "#f2a666" : major ? "#d7e4e8" : "#778c99"; ctx.lineWidth = major ? 1.6 : .8;
     line(ctx, point(cx, cy, r * (major ? .72 : .77), angle), point(cx, cy, r * .85, angle));
   }
   ctx.font = `${Math.max(7, Math.min(11, r * .12))}px ui-monospace,monospace`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-  for (const db of [-48, -36, -24, -12, -6, 0]) {
-    const at = point(cx, cy, r * .59, radialAngle((db + 48) / 48));
-    ctx.fillStyle = db >= -6 ? "#eda466" : "#b6c6ce"; ctx.fillText(String(db), at[0], at[1]);
+  for (const vu of numerals) {
+    const at = point(cx, cy, r * .59, radialAngle(vuMarkPosition(vu)));
+    ctx.fillStyle = vu >= 0 ? "#eda466" : "#b6c6ce"; ctx.fillText(vuText(vu), at[0], at[1]);
   }
   ctx.fillStyle = "#dee5e4"; ctx.font = `700 ${Math.max(10, Math.min(20, r * .20))}px ui-sans-serif,sans-serif`;
-  ctx.fillText("dBFS", cx, cy + r * .39);
+  ctx.fillText("VU", cx, cy + r * .39);
   ctx.fillStyle = "#81939f"; ctx.font = `${Math.max(7, Math.min(9, r * .09))}px ui-monospace,monospace`;
-  ctx.fillText("RMS", cx, cy + r * .57);
+  ctx.fillText(VU_LABEL, cx, cy + r * .57);
   ctx.fillStyle = "#d8b17a"; ctx.font = `600 ${Math.max(7, Math.min(10, r * .10))}px ui-sans-serif,sans-serif`;
   ctx.fillText(channel ? labels.right : labels.left, cx, cy + r * .78);
 }
 function radialNeedle(ctx: CanvasRenderingContext2D, width: number, height: number, channel: number, frame: InstrumentFrame) {
-  const { cx, cy, r } = radialGeometry(width, height, channel), angle = radialAngle(meterPosition(frame.rms[channel]));
+  const { cx, cy, r } = radialGeometry(width, height, channel), angle = radialAngle(vuPosition(frame.needle[channel]));
   const tip = point(cx, cy, r * .74, angle), tail = point(cx, cy, -r * .17, angle), side = [-Math.sin(angle) * 1.5, Math.cos(angle) * 1.5];
   ctx.fillStyle = "#e9e4cd"; ctx.beginPath();
   ctx.moveTo(tail[0] - side[0], tail[1] - side[1]); ctx.lineTo(tip[0], tip[1]); ctx.lineTo(tail[0] + side[0], tail[1] + side[1]); ctx.closePath(); ctx.fill();
-  if (frame.peak[channel] > 0) {
-    const a = radialAngle(meterPosition(frame.peak[channel])); ctx.strokeStyle = "#e1a364"; ctx.lineWidth = 2.2;
-    line(ctx, point(cx, cy, r * .89, a), point(cx, cy, r * .83, a));
-  }
+  peakLight(ctx, cx - r * .34, cy + r * .39, Math.max(2.4, r * .04), frame.peak[channel]);
   ctx.fillStyle = "#06090d"; ctx.beginPath(); ctx.arc(cx, cy, Math.max(3, r * .075), 0, Math.PI * 2); ctx.fill();
   ctx.strokeStyle = "#98a8b4"; ctx.lineWidth = 1.2; ctx.stroke();
   ctx.fillStyle = "#b9c8d0"; ctx.beginPath(); ctx.arc(cx - .7, cy - .7, Math.max(1.5, r * .025), 0, Math.PI * 2); ctx.fill();
@@ -224,23 +232,23 @@ function studioFace(ctx: CanvasRenderingContext2D, width: number, height: number
   ctx.strokeStyle = "#373632"; ctx.lineWidth = .95;
   ctx.beginPath(); ctx.arc(cx, cy, r, studioAngle(0), studioAngle(1)); ctx.stroke();
   ctx.strokeStyle = "#983b32"; ctx.lineWidth = 2.4;
-  ctx.beginPath(); ctx.arc(cx, cy, r + 3, studioAngle(42 / 48), studioAngle(1)); ctx.stroke();
-  const numerals = scale < .55 ? [-48, -32, -16, 0] : [-48, -36, -24, -12, -6, 0];
+  ctx.beginPath(); ctx.arc(cx, cy, r + 3, studioAngle(VU_ZERO), studioAngle(1)); ctx.stroke();
+  const numerals = vuNumerals(scale < .55);
   ctx.font = `600 ${scale < .55 ? 16 : 12}px ui-monospace,monospace`;
   ctx.textAlign = "center"; ctx.textBaseline = "middle";
-  for (let db = -48; db <= 0; db += 2) {
-    const major = numerals.includes(db), angle = studioAngle((db + 48) / 48);
-    ctx.strokeStyle = db >= -6 ? "#8c3029" : major ? "#35342e" : "#666258";
+  for (const vu of VU_MARKS) {
+    const major = numerals.includes(vu), angle = studioAngle(vuMarkPosition(vu));
+    ctx.strokeStyle = vu >= 0 ? "#8c3029" : major ? "#35342e" : "#666258";
     ctx.lineWidth = major ? 1.4 : .8;
     line(ctx, point(cx, cy, r - (major ? 9 : 5), angle), point(cx, cy, r + 1, angle));
     if (major) {
       ctx.fillStyle = ctx.strokeStyle;
-      const at = point(cx, cy, r + 15, angle); ctx.fillText(String(db), at[0], at[1]);
+      const at = point(cx, cy, r + 15, angle); ctx.fillText(vuText(vu), at[0], at[1]);
     }
   }
   ctx.fillStyle = "#35342e";
   ctx.font = `600 ${scale < .55 ? 16 : 12}px ui-monospace,monospace`;
-  ctx.fillText("RMS · dBFS", 61, 119, 95);
+  ctx.fillText(VU_LABEL, 61, 119, 95);
   ctx.font = `600 ${scale < .55 ? 16 : 11}px ui-sans-serif,sans-serif`;
   ctx.fillText(channel ? labels.right : labels.left, 248, 119, 70);
   ctx.restore();
@@ -248,18 +256,14 @@ function studioFace(ctx: CanvasRenderingContext2D, width: number, height: number
 
 function studioNeedle(ctx: CanvasRenderingContext2D, width: number, height: number, channel: number, frame: InstrumentFrame) {
   fitStereoDial(ctx, width, height, channel);
-  const angle = studioAngle(meterPosition(frame.rms[channel]));
+  const angle = studioAngle(vuPosition(frame.needle[channel]));
   ctx.save(); ctx.translate(150, 124); ctx.rotate(angle);
   ctx.strokeStyle = "#29241c39"; ctx.lineWidth = 2.3;
   ctx.beginPath(); ctx.moveTo(-7, 2); ctx.lineTo(81, 2); ctx.stroke();
   ctx.strokeStyle = "#312d29"; ctx.lineWidth = 1.4;
   ctx.beginPath(); ctx.moveTo(-9, 0); ctx.lineTo(82, 0); ctx.stroke();
   ctx.restore();
-  if (frame.peak[channel] > 0) {
-    const peak = studioAngle(meterPosition(frame.peak[channel]));
-    ctx.strokeStyle = "#a3352b"; ctx.lineWidth = 1.8;
-    line(ctx, point(150, 124, 93, peak), point(150, 124, 98, peak));
-  }
+  peakLight(ctx, 278, 23, 4.2, frame.peak[channel]);
   ctx.fillStyle = "#333637"; ctx.beginPath(); ctx.arc(150, 124, 6.5, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = "#b9b7ab"; ctx.beginPath(); ctx.arc(149, 123, 3.4, 0, Math.PI * 2); ctx.fill();
   ctx.restore();
@@ -279,42 +283,38 @@ function broadcastFace(ctx: CanvasRenderingContext2D, width: number, height: num
   ctx.strokeStyle = "#465e50"; ctx.lineWidth = 1; ctx.stroke();
 
   const cx = 150, cy = 132, r = 102;
-  const numerals = scale < .55 ? [-48, -32, -16, 0] : [-48, -36, -24, -12, -6, 0];
+  const numerals = vuNumerals(scale < .55);
   ctx.font = `600 ${scale < .55 ? 16 : 12}px ui-monospace,monospace`;
   ctx.textAlign = "center"; ctx.textBaseline = "middle";
   ctx.strokeStyle = "#658975"; ctx.lineWidth = 1.2;
   ctx.beginPath(); ctx.arc(cx, cy, r - 11, broadcastAngle(0), broadcastAngle(1)); ctx.stroke();
-  for (let db = -48; db <= 0; db += 2) {
-    const angle = broadcastAngle((db + 48) / 48), major = numerals.includes(db);
-    ctx.strokeStyle = db >= -6 ? "#d8a56b" : major ? "#b8e0c2" : "#628c74";
+  for (const vu of VU_MARKS) {
+    const angle = broadcastAngle(vuMarkPosition(vu)), major = numerals.includes(vu);
+    ctx.strokeStyle = vu >= 0 ? "#d8a56b" : major ? "#b8e0c2" : "#628c74";
     ctx.lineWidth = major ? 1.8 : .9;
     line(ctx, point(cx, cy, r - 10, angle), point(cx, cy, r + (major ? 3 : -3), angle));
     if (major) {
       ctx.fillStyle = ctx.strokeStyle;
-      const at = point(cx, cy, r + 12, angle); ctx.fillText(String(db), at[0], at[1]);
+      const at = point(cx, cy, r + 12, angle); ctx.fillText(vuText(vu), at[0], at[1]);
     }
   }
   ctx.fillStyle = "#a6c7b4";
   ctx.font = `600 ${scale < .55 ? 16 : 11}px ui-monospace,monospace`;
-  ctx.fillText("RMS · dBFS", 62, 128, 97);
+  ctx.fillText(VU_LABEL, 62, 128, 97);
   ctx.fillText(channel ? labels.right : labels.left, 249, 128, 66);
   ctx.restore();
 }
 
 function broadcastNeedle(ctx: CanvasRenderingContext2D, width: number, height: number, channel: number, frame: InstrumentFrame) {
   fitStereoDial(ctx, width, height, channel);
-  const angle = broadcastAngle(meterPosition(frame.rms[channel]));
+  const angle = broadcastAngle(vuPosition(frame.needle[channel]));
   ctx.save(); ctx.translate(150, 132); ctx.rotate(angle);
   // Fine pale tip has a thicker counterweighted base near the pivot.
   ctx.fillStyle = "#e5eada"; ctx.beginPath();
   ctx.moveTo(-5, -1.75); ctx.lineTo(96, -.65);
   ctx.lineTo(96, .65); ctx.lineTo(-5, 1.75); ctx.closePath(); ctx.fill();
   ctx.restore();
-  if (frame.peak[channel] > 0) {
-    const peak = broadcastAngle(meterPosition(frame.peak[channel]));
-    ctx.strokeStyle = "#e6b071"; ctx.lineWidth = 2;
-    line(ctx, point(150, 132, 106, peak), point(150, 132, 111, peak));
-  }
+  peakLight(ctx, 278, 23, 4.2, frame.peak[channel]);
   ctx.fillStyle = "#111a15"; ctx.beginPath(); ctx.arc(150, 132, 5, 0, Math.PI * 2); ctx.fill();
   ctx.lineWidth = 1.15; ctx.strokeStyle = "#91a79a"; ctx.stroke();
   ctx.restore();

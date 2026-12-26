@@ -1,7 +1,8 @@
 import type { TrackMetadata } from '../types/audio';
+import { ConnectionRetry } from './connectionRetry.ts';
 
 type Source = { kind: 'navidrome' | 'jellyfin'; connection_id: string; song_id: string };
-type Entry = { source: Source; started: boolean; thumb: string | null };
+type Entry = { source: Source; started: boolean; thumb: string | null; retry: ConnectionRetry | null };
 export function navidromeQueueArtworkKey(item: TrackMetadata): string | null {
     const media = item.media_locator;
     return (media?.kind === 'navidrome' || media?.kind === 'jellyfin') && media.connection_id && media.song_id
@@ -22,6 +23,7 @@ export class VisibleNavidromeQueueArtwork {
     }
     begin(session: object | null) {
         this.session = session;
+        for (const entry of this.entries.values()) entry.retry?.stop();
         this.entries.clear();
     }
     show(items: readonly TrackMetadata[]) {
@@ -32,9 +34,9 @@ export class VisibleNavidromeQueueArtwork {
             if (key && (media?.kind === 'navidrome' || media?.kind === 'jellyfin') && !item.thumb && !item.plex_image)
                 visible.set(key, media);
         }
-        for (const key of this.entries.keys()) if (!visible.has(key)) this.entries.delete(key);
+        for (const [key, entry] of this.entries) if (!visible.has(key)) { entry.retry?.stop(); this.entries.delete(key); }
         for (const [key, source] of visible) if (!this.entries.has(key))
-            this.entries.set(key, { source, started: false, thumb: null });
+            this.entries.set(key, { source, started: false, thumb: null, retry: null });
         this.pump();
     }
     get(session: object | null, item: TrackMetadata): string | null {
@@ -53,8 +55,11 @@ export class VisibleNavidromeQueueArtwork {
             void Promise.resolve().then(() => current()
                 ? this.load(entry.source.connection_id, entry.source.song_id, current, entry.source.kind) : null)
                 .then(thumb => { if (current() && thumb) { entry.thumb = thumb; this.changed(); } })
-                // Artwork is optional; the caller logs only live, sanitized failures.
-                .catch(() => {})
+                // Artwork is optional; the caller logs only live, sanitized failures. Rows leave
+                // `entries` with the screen, so only what is seen is asked for again.
+                .catch(error => {
+                    if (current()) (entry.retry ??= new ConnectionRetry(() => { entry.started = false; this.pump(); })).failed(error);
+                })
                 .finally(() => { this.running--; this.pump(); });
         }
     }

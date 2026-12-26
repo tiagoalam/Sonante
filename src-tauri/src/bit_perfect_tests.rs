@@ -233,7 +233,7 @@ fn a_rate_without_capture_has_no_badge_and_each_row_is_per_architecture() {
 #[test]
 fn only_the_published_engines_are_proven() {
     let binary = |text: &str, name: &str| serde_json::from_str::<serde_json::Value>(text).unwrap()["binaries"][name].as_str().unwrap().to_owned();
-    let published = include_str!("../../packaging/distribution-0.9.2/aarch64.runtime.json");
+    let published = include_str!("../../packaging/distribution-0.9.3/aarch64.runtime.json");
     assert!(ENGINES.contains(&("aarch64", binary(published, "mpd-direct").as_str())));
     let digest = <sha2::Sha256 as sha2::Digest>::digest(published.as_bytes());
     assert_eq!(format!("{digest:x}"), "e3d8b23445256df6e46706987b62a25627f77f71faeb1b354bb4b729ecc2f3e0");

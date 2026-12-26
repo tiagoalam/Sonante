@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 import type { PlaybackStatus } from "../types/audio";
 import type { LocalAlbumCatalogState } from "./localAlbumCatalog";
 import type { LocalAlbum } from "../types/local";
@@ -8,6 +8,7 @@ import { localPlaybackThumbnail } from "./localPlaybackThumbnail";
 import { audioService } from "../services/audio";
 import { sqliteLibrary } from "../services/sqliteLibrary";
 import { logError } from "./frontendDiagnostics";
+import { useConnectionRetry } from "./useConnectionRetry";
 
 function coverDirectory(status: PlaybackStatus): string | null {
   const media = status.current_media;
@@ -35,11 +36,12 @@ export function useLocalPlaybackArtwork(status: PlaybackStatus, catalog: LocalAl
     || catalog.mpdBusy || !!catalog.error || (catalog.loaded && catalog.loading);
   const [resolved, setResolved] = useState<{ key: string; version: readonly LocalAlbum[]; thumb: string } | null>(null);
   const [resolvedAlbum, setResolvedAlbum] = useState<{ key: string; version: readonly LocalAlbum[]; album: LocalAlbum } | null>(null);
+  const retry = useConnectionRetry(null, useMemo(() => ({}), [key, version, blocked]));
   useLayoutEffect(() => {
     if (blocked || (!directory && !sqliteLocator) || (sqliteLocator && !catalog.loaded) || (status.thumb && !sqlitePlayback) || status.plex_image) return;
     let current = true;
     let unsubscribe = () => {};
-    const publish = (thumb: string) => { if (current) setResolved({ key, version, thumb }); };
+    const publish = (thumb: string) => { if (current) { retry.settled(); setResolved({ key, version, thumb }); } };
     let targetAlbum = album;
     void (async () => {
       if (!targetAlbum && sqliteLocator) {
@@ -87,9 +89,9 @@ export function useLocalPlaybackArtwork(status: PlaybackStatus, catalog: LocalAl
         if (cover) publish(cover);
         else if (onlineEnabled && !catalog.loaded) ensureCatalog();
       }
-    })().catch(error => { if (current) logError("artwork.album-load", error); });
+    })().catch(error => { if (current) { retry.failed(error); logError("artwork.album-load", error); } });
     return () => { current = false; unsubscribe(); };
-  }, [key, directory, album, sqliteLocator, sqlitePlayback, version, blocked, onlineEnabled, status.thumb, status.plex_image, catalog.loaded, ensureCatalog]);
+  }, [key, directory, album, sqliteLocator, sqlitePlayback, version, blocked, onlineEnabled, status.thumb, status.plex_image, catalog.loaded, ensureCatalog, retry.attempt]);
   // Blocking suspends new reads, not an image already resolved for this media/catalog.
   if (status.plex_image || (status.thumb && !sqlitePlayback)) return status;
   // Existing saved browser rows may supply a preview on the first run after

@@ -278,7 +278,7 @@ cargo check --manifest-path src-tauri/Cargo.toml --locked
 python3 -m unittest discover -s tests -p '*packaging_test.py'
 ```
 
-The 0.9.1 package set contains DEB ARM64, DEB amd64, Arch x86_64 and Fedora/RPM x86_64 installers. Each target has an admitted source receipt, package record and independent installation check. These automated checks do not replace physical testing across devices and distributions. See [0.9.1 release provenance](releases/0.9.1/BUILD-PROVENANCE.md) and [complete-package assembly](../packaging/COMPLETE_PACKAGES.md). AppImage is not provided.
+The 0.9.3 package set contains DEB ARM64, DEB amd64, Arch x86_64 and Fedora/RPM x86_64 installers. Each target has an admitted source receipt, package record and independent installation check. These automated checks do not replace physical testing across devices and distributions. See [0.9.3 release provenance](releases/0.9.3/BUILD-PROVENANCE.md) and [complete-package assembly](../packaging/COMPLETE_PACKAGES.md). AppImage is not provided.
 
 ## Project status and scope
 

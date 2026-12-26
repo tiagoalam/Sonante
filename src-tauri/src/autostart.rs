@@ -77,7 +77,7 @@ fn change(folder: &Path, installed: bool, enabled: bool) -> Result<Entry, String
 fn place() -> Result<PathBuf, String> {
     folder(std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from), std::env::var_os("HOME").map(PathBuf::from))
 }
-fn installed() -> bool { std::env::current_exe().is_ok_and(|path| is_installed(&path)) }
+pub(crate) fn installed() -> bool { std::env::current_exe().is_ok_and(|path| is_installed(&path)) }
 
 #[tauri::command]
 pub(crate) async fn get_autostart() -> Result<Status, String> {

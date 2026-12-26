@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.3 — stable release
+
+Sonante 0.9.3 removes the short silence at the first track change after a seek with the meters or the spectrum on screen; asks again for covers and Home lists after a network failure; starts the audio engine when the music folders come back; reconnects the phone after the Wi-Fi drops with the Signal Path open; moves the meters and the spectrum with the sound, with needles calibrated as VU meters and separate bass bars; replaces the Psycho scenes with four drawn from the cover; opens again after a crash in the Appliance interface; and writes the time of each startup stage to the journal. The bit-perfect badge for Plex and Jellyfin is left for 0.9.4. Sonante is beta until version 1.0. See the [release notes](docs/releases/0.9.3/README.md).
+
 ## 0.9.2 — stable release
 
 Sonante 0.9.2 brings a new Home to the Appliance and to the phone, with recently added albums in one tab per source and the last result on screen at once; lets the phone change the audio output and show the lyrics; reconnects the phone by itself (except after the Wi-Fi drops with the Signal Path open: then close the app and open it again); explains a music folder that was recreated; adds track tag editing and file information to the local collection; and adds volume, mute and sleep timer to the Appliance player. See the [release notes](docs/releases/0.9.2/README.md).

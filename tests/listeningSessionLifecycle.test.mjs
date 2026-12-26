@@ -45,6 +45,7 @@ function fixture() {
     '../services/listeningSessions': { sessionSources: async () => ({ local: true }), sessionCatalog: async () => ['a', 'b', 'c'].map(candidate), sessionAlbumTracks: async (_source, album) => tracks(album.id) },
     '../services/plex': {}, '../services/navidrome': {}, '../services/history': {}, '../utils/navidromeArtwork': {}, '../utils/localAlbumCatalogSession': {}, '../utils/localArtworkSession': {},
     '../utils/listeningSessionGenres': { sessionUsesGenreFamilies: () => false, sessionGenreValues: () => [], sessionMatchesGenre: () => true },
+    '../utils/useConnectionRetry': { useConnectionRetry: () => ({ attempt: 0, failed: () => false, settled() {} }) },
     '../utils/musicSources': { sourceEnabled: (config, kind) => config.sources[kind] }, './TrackArtwork': { TrackArtwork: () => null }, './SessionAlbumChoices': { SessionAlbumChoices: () => null },
     '../utils/playbackIntent': { beginPlaybackIntent: () => ({ current: () => true, cancel() {} }), isPlaybackSuperseded: error => error === 'PLAYBACK_SUPERSEDED' },
   };

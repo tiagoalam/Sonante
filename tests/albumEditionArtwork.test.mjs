@@ -1,10 +1,11 @@
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import React from 'react';
 import * as jsx from 'react/jsx-runtime';
 import * as icons from 'lucide-react';
 import ts from 'typescript';
+import * as connectionRetry from '../src/utils/connectionRetry.ts';
 function compile(file, deps = {}, env = {}) {
   const exports = {}; new Function('require', 'exports', ...Object.keys(env), ts.transpileModule(readFileSync(new URL('../src/' + file, import.meta.url), 'utf8'), { fileName: file, compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText)(name => { assert.ok(name in deps, name); return deps[name]; }, exports, ...Object.values(env)); return exports;
 }
@@ -39,6 +40,7 @@ function fixture(options = {}) {
     useRef(value) { return host.slots[host.cursor++] ??= { current: value }; },
     useSyncExternalStore() { return snapshot; },
     useEffect(fn, deps) { const index = host.cursor++, old = host.slots[index]; if (!same(old?.deps, deps)) host.effects.push(() => { old?.cleanup?.(); host.slots[index] = { deps, cleanup: fn() }; }); },
+    useLayoutEffect(fn, deps) { hooks.useEffect(fn, deps); },
   };
   const Plex = () => null;
   const { EditionArtwork: View } = compile('components/EditionArtwork.tsx', {
@@ -48,6 +50,8 @@ function fixture(options = {}) {
     '../utils/localArtwork': compile('utils/localArtwork.ts'),
     '../utils/localArtworkSession': { localAlbumThumbnails: { get: () => options.thumbnail ?? null }, localArtworkResolver: { get: id => cache.get(id) ?? null, resolve: async (album, online, blocked, _phase, current) => { assert.equal(online, false); assert.equal(current(), true); calls.push(['local', album.id]); assert.equal(albums.includes(album), true); assert.equal(blocked(), false); return options.local ? options.local(album, blocked) : null; } } },
     '../utils/navidromeArtwork': { navidromeAlbumCover: async (...args) => { calls.push(['navidrome', args[0], args[1]]); return options.nav ? options.nav(...args) : 'blob:nav-cover'; } },
+    '../utils/connectionRetry': connectionRetry,
+    '../utils/useConnectionRetry': compile('utils/useConnectionRetry.ts', { react: hooks, './connectionRetry': connectionRetry }),
   }, { IntersectionObserver: undefined });
   host = { cursor: 0, slots: [], effects: [], closed: false, props: { entry: copies[0], copies, active: true, updating: false, ...options.props },
     paint() { let result; for (let i = 0; i < 3; i++) { host.cursor = 0; host.effects = []; result = View(host.props); for (const node of nodes(result, node => node.props?.ref)) node.props.ref.current = {}; host.effects.splice(0).forEach(fn => fn()); } host.tree = result; return result; },
@@ -68,6 +72,16 @@ test('a failed Plex image falls back to the already cached Local cover of the sa
 test('missing or blocked Local covers can fall back to the same edition Navidrome cover without fetching tracks', async () => {
   const f = fixture({ catalog: { loading: true } }); await f.host.settle(); f.host.plex().props.onLoadError(); f.host.paint(); await f.host.settle();
   assert.equal(f.host.image().props.src, 'blob:nav-cover'); assert.deepEqual(f.calls, [['navidrome', 'connection', 'al-cover']]); f.host.close();
+});
+test('when the network kept every copy away the round starts again, and a copy that answers ends it', async t => {
+  mock.timers.enable({ apis: ['setTimeout'] }); t.after(() => mock.timers.reset());
+  let network = false;
+  const f = fixture({ nav: async () => { if (!network) throw 'NAVIDROME_OFFLINE'; return 'blob:back'; } }); await f.host.settle();
+  f.host.plex().props.onLoadError('PLEX_ARTWORK_OFFLINE', true); f.host.paint(); await f.host.settle();
+  assert.equal(f.host.image() ?? f.host.plex(), undefined);
+  network = true; mock.timers.tick(2_000); f.host.paint(); await f.host.settle();
+  f.host.plex().props.onLoadError('PLEX_ARTWORK_MISSING', false); f.host.paint(); await f.host.settle();
+  assert.equal(f.host.image().props.src, 'blob:back'); f.host.close();
 });
 test('inactive views do no image work and obsolete Plex failures cannot replace another edition image', async () => {
   const f = fixture(); const oldFailure = f.host.plex().props.onLoadError;

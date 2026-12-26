@@ -23,6 +23,7 @@ import { bindSessionProgress, suspendSessionProgress, getSessionPlayback, subscr
 import { orderedCandidates, prepareSessionAlbums, sessionAlbum, sessionTrackKey, SESSION_EVENT } from '../utils/listeningSessions';
 import { resolveSessionSelection, sameSessionSelection, sessionDisplayName } from '../utils/listeningSessionState';
 import { TrackArtwork } from './TrackArtwork';
+import { useConnectionRetry } from '../utils/useConnectionRetry';
 import { SessionAlbumChoices } from './SessionAlbumChoices';
 import { sessionPosition, sessionReplacementCandidates, prepareSessionReplacement } from '../utils/listeningSessionPolish';
 const button = 'inline-flex items-center justify-center gap-2 rounded-lg border border-[color:var(--theme-border-soft,#333)] px-3 py-2 text-xs font-semibold hover:bg-[var(--theme-surface-hover,#292929)] disabled:opacity-40 disabled:cursor-not-allowed focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]';
@@ -31,6 +32,8 @@ const input = 'w-full rounded-lg border border-[color:var(--theme-border-soft,#3
 const minutes = (seconds: number) => Math.round(seconds / 60);
 function SessionCover({ album, candidate, source, localEnabled }: { album: Pick<SessionAlbum, 'id' | 'title'>; candidate?: SessionCandidate; source: SmartSource; localEnabled: boolean }) {
   const [thumb, setThumb] = useState<string | null>(null);
+  const frame = useRef<HTMLDivElement>(null);
+  const retry = useConnectionRetry(frame, JSON.stringify([album.id, source, localEnabled]));
   useEffect(() => {
     let live = true; setThumb(null);
     void (async () => {
@@ -44,10 +47,11 @@ function SessionCover({ album, candidate, source, localEnabled }: { album: Pick<
         const value = await navidromeService.album(status.connection_id, album.id);
         if (live && value.album.cover_id) { const cover = await navidromeAlbumCover(status.connection_id, value.album.cover_id, () => live); if (live) setThumb(cover); }
       }
-    })().catch(() => {});
+      if (live) retry.settled();
+    })().catch(error => { if (live) retry.failed(error); });
     return () => { live = false; };
-  }, [album.id, JSON.stringify(source), localEnabled]);
-  return <TrackArtwork track={{ thumb, plex_image: candidate?.image }} alt={album.title} />;
+  }, [album.id, JSON.stringify(source), localEnabled, retry.attempt]);
+  return <div ref={frame} className="h-full w-full"><TrackArtwork track={{ thumb, plex_image: candidate?.image }} alt={album.title} /></div>;
 }
 export function ListeningSessionsView({ config, available, active, status }: { config: AppConfig; available: boolean; active: boolean; status: PlaybackStatus }) {
   const { t } = useTranslation();

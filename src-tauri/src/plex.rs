@@ -48,6 +48,12 @@ enum PlexErrorKind {
     ImageTooLarge,
 }
 
+/// Recognizes the two public messages of a request that had no answer. The screens do the same
+/// in `src/utils/connectionRetry.ts`.
+pub(crate) fn did_not_answer(message: &str) -> bool {
+    message.starts_with("Tempo limite ao ") || message.ends_with("por erro de conexão.")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PlexError {
     operation: &'static str,
@@ -129,6 +135,20 @@ impl PlexError {
             PlexErrorKind::ImageTooLarge => {
                 "A imagem Plex excede o limite permitido.".to_string()
             }
+        }
+    }
+
+    /// What the screens and the phone hear about a cover. Only `PLEX_ARTWORK_OFFLINE` is worth
+    /// another try: the server did not answer, is still starting, or its route changed meanwhile.
+    fn artwork_code(&self) -> &'static str {
+        match self.kind {
+            PlexErrorKind::Timeout | PlexErrorKind::Transport | PlexErrorKind::ConfigurationChanged
+            | PlexErrorKind::ServerError(502..=504) => "PLEX_ARTWORK_OFFLINE",
+            PlexErrorKind::Unauthorized | PlexErrorKind::HttpError(403) => "PLEX_ARTWORK_DENIED",
+            PlexErrorKind::NotFound | PlexErrorKind::UnsupportedImageType | PlexErrorKind::ImageTooLarge => "PLEX_ARTWORK_MISSING",
+            PlexErrorKind::InvalidImageReference => "PLEX_ARTWORK_INVALID",
+            PlexErrorKind::SourceDisabled => "SOURCE_DISABLED",
+            _ => "PLEX_ARTWORK_UNAVAILABLE",
         }
     }
 
@@ -3467,7 +3487,7 @@ mod tests {
         )
         .unwrap_err();
 
-        assert_eq!(error, "A imagem Plex excede o limite permitido.");
+        assert_eq!(error, "PLEX_ARTWORK_MISSING");
     }
 
     #[test]
@@ -3498,7 +3518,7 @@ mod tests {
         )
         .unwrap_err();
 
-        assert_eq!(error, "O Plex retornou um formato de imagem não suportado.");
+        assert_eq!(error, "PLEX_ARTWORK_MISSING");
         assert!(!error.contains("SECRET"));
     }
 
@@ -3517,7 +3537,7 @@ mod tests {
             image_ref("/photo/:/transcode?width=600&height=600&url=%2Flibrary%2Fmetadata%2F42"),
         ] {
             let error = tauri::async_runtime::block_on(client.get_image(&image)).unwrap_err();
-            assert_eq!(error, "A referência da imagem Plex é inválida.");
+            assert_eq!(error, "PLEX_ARTWORK_INVALID");
             assert!(!error.contains("SECRET"));
             assert!(!error.contains("outside.invalid"));
         }
@@ -3525,7 +3545,9 @@ mod tests {
 
     #[test]
     fn image_http_errors_are_sanitized() {
-        for status in ["401 Unauthorized", "404 Not Found", "500 Internal Server Error"] {
+        for (status, code) in [("401 Unauthorized", "PLEX_ARTWORK_DENIED"), ("403 Forbidden", "PLEX_ARTWORK_DENIED"),
+            ("404 Not Found", "PLEX_ARTWORK_MISSING"), ("500 Internal Server Error", "PLEX_ARTWORK_UNAVAILABLE"),
+            ("503 Service Unavailable", "PLEX_ARTWORK_OFFLINE")] {
             let transcode_requests = Arc::new(AtomicUsize::new(0));
             let observed = transcode_requests.clone();
             let (client, _server) = image_client_with_handler(move |path| {
@@ -3544,11 +3566,27 @@ mod tests {
                 client.get_image(&image_ref("/library/metadata/42/thumb/1")),
             )
             .unwrap_err();
-            assert!(!error.contains("SECRET"));
-            assert!(!error.contains("X-Plex-Token"));
-            assert!(!error.contains("127.0.0.1"));
+            assert_eq!(error, code);
             assert_eq!(transcode_requests.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[test]
+    fn a_cover_that_the_network_kept_away_says_so_and_nothing_else_does() {
+        for (kind, again) in [
+            (PlexErrorKind::Timeout, true), (PlexErrorKind::Transport, true), (PlexErrorKind::ConfigurationChanged, true),
+            (PlexErrorKind::Unauthorized, false), (PlexErrorKind::NotFound, false), (PlexErrorKind::IdentityMismatch, false),
+            (PlexErrorKind::SourceDisabled, false), (PlexErrorKind::ServerNotFound, false), (PlexErrorKind::ServerError(500), false),
+        ] {
+            let error = PlexError { operation: "carregar a imagem", kind };
+            assert_eq!(error.artwork_code() == "PLEX_ARTWORK_OFFLINE", again, "{error:?}");
+        }
+        // The lists still answer in words; the screens know a connection failure by these texts.
+        for kind in [PlexErrorKind::Timeout, PlexErrorKind::Transport] {
+            let text = PlexError { operation: "listar as bibliotecas", kind }.public_message();
+            assert!(did_not_answer(&text), "{text}");
+        }
+        assert!(!did_not_answer(&PlexError { operation: "listar as bibliotecas", kind: PlexErrorKind::Unauthorized }.public_message()));
     }
 
     #[test]
@@ -3558,7 +3596,7 @@ mod tests {
             client.get_image(&image_ref("/library/metadata/42/thumb/1")),
         )
         .unwrap_err();
-        assert_eq!(error, "O Plex retornou um formato de imagem não suportado.");
+        assert_eq!(error, "PLEX_ARTWORK_MISSING");
     }
 }
 
@@ -4754,14 +4792,14 @@ impl PlexClient {
         self.connection_manager
             .request_image(image)
             .await
-            .map_err(|error| error.public_message())
+            .map_err(|error| error.artwork_code().into())
     }
 
     pub(crate) async fn get_remote_thumbnail(&self, image: &PlexImageRef) -> Result<Vec<u8>, String> {
         self.connection_manager
             .request_remote_thumbnail(image)
             .await
-            .map_err(|error| error.public_message())
+            .map_err(|error| error.artwork_code().into())
     }
 
     /// Helper reutilizável para converter itens brutos do JSON do Plex em PlexTrack

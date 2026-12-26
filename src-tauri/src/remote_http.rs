@@ -48,6 +48,16 @@ fn error(status: u16, code: &str) -> Response {
     response(status, serde_json::json!({"error":code}))
 }
 
+/// Why a cover did not go to the phone. It asks again when the source did not answer and gives up
+/// when the cover does not exist or was refused.
+fn artwork_failure(problem: &str) -> Response {
+    let has = |parts: &[&str]| parts.iter().any(|part| problem.contains(part));
+    if problem.ends_with("_OFFLINE") { return error(409, "source_offline"); }
+    if has(&["ARTWORK_MISSING", "ARTWORK_DENIED", "ARTWORK_INVALID", "DATA_NOT_FOUND", "_PERMISSION", "_PROTOCOL", "NAVIDROME_AUTH", "SOURCE_DISABLED"]) {
+        return error(404, "artwork_missing");
+    }
+    error(409, &crate::remote::public_error(problem))
+}
 fn artwork_http_diag(outcome: &str, status: u16, mime: Option<&str>, bytes: Option<usize>) {
     if std::env::var_os("SONANTE_REMOTE_ARTWORK_DIAGNOSTICS").as_deref() != Some(std::ffi::OsStr::new("1")) { return; }
     eprintln!("[RemoteArtwork] source=remote stage=http outcome={outcome} status={status} mime={} bytes={}", mime.unwrap_or("-"),
@@ -434,9 +444,12 @@ fn dispatch(
             let key = path.trim_start_matches("/api/v1/artwork/");
             if key.len() != 64
                 || !key.bytes().all(|b| b.is_ascii_hexdigit())
-                || key != shared.snapshot().media
             {
                 return error(404, "artwork_missing");
+            }
+            // The music changed on the way: this says nothing about the cover.
+            if key != shared.snapshot().media {
+                return error(409, "changed");
             }
             match backend.artwork(key, current.clone()) {
                 Ok(Some((mime, bytes))) if current() && bytes.len() <= 2 * 1024 * 1024 => {
@@ -452,7 +465,8 @@ fn dispatch(
                         body: bytes,
                     }
                 }
-                _ => error(404, "artwork_missing"),
+                Ok(_) => error(404, "artwork_missing"),
+                Err(problem) => artwork_failure(&problem),
             }
         }
         ("GET", path) if path.starts_with("/api/v1/queue-artwork/") => {
@@ -474,7 +488,8 @@ fn dispatch(
                         body: bytes,
                     }
                 }
-                _ => error(404, "artwork_missing"),
+                Ok(_) => error(404, "artwork_missing"),
+                Err(problem) => artwork_failure(&problem),
             }
         }
         ("GET", path) if path.starts_with("/api/v1/library/album-artwork/") => {
@@ -502,9 +517,9 @@ fn dispatch(
                 Ok(Some(_)) => { artwork_http_diag("request-obsolete", 409, None, None); error(409, "changed") }
                 Ok(None) => { artwork_http_diag("not-found", 404, None, None); error(404, "artwork_missing") }
                 Err(problem) => {
-                    let code = crate::remote::public_error(&problem);
-                    artwork_http_diag("resolution-error", 409, None, None);
-                    error(409, &code)
+                    let answer = artwork_failure(&problem);
+                    artwork_http_diag("resolution-error", answer.status, None, None);
+                    answer
                 }
             }
         }
@@ -1631,6 +1646,20 @@ mod tests {
         assert_eq!(run(request("GET", "/api/v1/lyrics?q=song", &token, None), shared.clone(), backend.clone()).status, 404);
         let reply = run(request("GET", "/api/v1/lyrics", &token, None), shared, backend);
         assert_eq!(reply.status, 409);
+    }
+
+    #[test]
+    fn a_cover_the_source_kept_away_is_told_apart_from_a_missing_or_refused_one() {
+        for (problem, code) in [
+            ("PLEX_ARTWORK_OFFLINE", "source_offline"), (crate::jellyfin::OFFLINE, "source_offline"), (crate::navidrome::OFFLINE, "source_offline"),
+            ("LOCAL_ARTWORK_OFFLINE", "source_offline"), ("LOCAL_COVER_SOURCE_OFFLINE", "source_offline"),
+            ("PLEX_ARTWORK_MISSING", "artwork_missing"), ("PLEX_ARTWORK_DENIED", "artwork_missing"), (crate::jellyfin::DATA_NOT_FOUND, "artwork_missing"),
+            (crate::navidrome::AUTH, "artwork_missing"), (crate::jellyfin::SESSION, "source_session"),
+            ("REMOTE_CHANGED", "changed"), ("REMOTE_BUSY", "busy"), ("VIEW_STALE: again", "unavailable"),
+        ] {
+            let body = super::artwork_failure(problem).body;
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"], code, "{problem}");
+        }
     }
 
     #[test]

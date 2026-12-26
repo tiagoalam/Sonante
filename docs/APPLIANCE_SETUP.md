@@ -29,6 +29,18 @@ allows them without a password.
 
 On any other Linux computer, only the option in Preferences is needed.
 
+## If Sonante closes by itself
+
+In the Appliance interface Sonante opens again after a crash: after 3, 10 and 30 seconds,
+three times at most. After 10 minutes open the count starts over. The queue comes back
+stopped; nothing plays by itself. Closed by you, by the system or by `kill`, it stays closed,
+and so does an opening that was refused with a message.
+
+This is part of Sonante. The script and the start file do not change, and it also works when
+Sonante is opened by the icon. To turn it off, choose the Desktop interface in Preferences →
+Interface. It is decided when Sonante opens, so a change of interface counts from the next
+opening on; going back to Desktop counts at once.
+
 ---
 
 # Aparelho dedicado (Debian ou Ubuntu, ARM64)
@@ -42,3 +54,15 @@ o primeiro só mostra, o segundo pergunta antes de mudar, o terceiro desfaz.
 Se o sistema, a arquitetura ou o gerenciador de login não for reconhecido, ou se outro
 usuário já entrar sozinho, o script para sem mudar nada. As cópias ficam em
 `/var/lib/sonante-setup-appliance`.
+
+## Se o Sonante fechar sozinho
+
+Na interface Appliance o Sonante reabre depois de uma queda: após 3, 10 e 30 segundos, no
+máximo três vezes. Depois de 10 minutos aberto a contagem recomeça. A fila volta parada; nada
+toca sozinho. Fechado por você, pelo sistema ou por `kill`, continua fechado. Uma abertura
+recusada com mensagem também.
+
+Isso faz parte do Sonante. O script e o arquivo de início não mudam, e vale também quando ele
+é aberto pelo ícone. Para desligar, escolha a interface Desktop em Preferências → Interface.
+A decisão é tomada quando o Sonante abre: passar para Appliance vale da próxima abertura em
+diante; voltar para Desktop vale na hora.

@@ -1789,7 +1789,11 @@ impl Backend for Adapter {
                 let locator = playing_plex_locator(&queue, *queue_index, server_id, part_key)
                     .ok_or("REMOTE_CHANGED")?;
                 let (availability, artwork) = tauri::async_runtime::block_on(client.media_availability_with_artwork(locator));
-                if !matches!(availability, crate::plex::PlexMediaAvailability::Available) { return Ok(None); }
+                match availability {
+                    crate::plex::PlexMediaAvailability::Available => {}
+                    crate::plex::PlexMediaAvailability::Unavailable(reason) if crate::plex::did_not_answer(&reason) => return Err("PLEX_ARTWORK_OFFLINE".into()),
+                    _ => return Ok(None),
+                }
                 let Some(reference) = artwork else { return Ok(None); };
                 reference
             };

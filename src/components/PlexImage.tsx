@@ -8,6 +8,7 @@ import {
   type PlexArtworkLease,
 } from "../services/plexArtworkCache";
 import type { PlexImageRef } from "../types/plex";
+import { useConnectionRetry } from "../utils/useConnectionRetry";
 
 export const PLEX_IMAGE_ROOT_MARGIN = "400px 0px";
 
@@ -22,7 +23,8 @@ interface PlexImageProps
   image: PlexImageRef;
   cacheScope?: object;
   fallback?: React.ReactNode;
-  onLoadError?: () => void;
+  /** `again` says that the server did not answer and the image will be asked for once more. */
+  onLoadError?: (error?: unknown, again?: boolean) => void;
   onLoad?: React.ReactEventHandler<HTMLImageElement>;
 }
 
@@ -43,6 +45,7 @@ export const PlexImage: React.FC<PlexImageProps> = ({
   const onLoadErrorRef = useRef(onLoadError);
   onLoadErrorRef.current = onLoadError;
   const imageKey = plexImageCacheKey(image, cacheScope);
+  const retry = useConnectionRetry(containerRef, imageKey, PLEX_IMAGE_ROOT_MARGIN);
 
   useLayoutEffect(() => {
     visibilityGateRef.current.reset(image, cacheScope);
@@ -97,12 +100,17 @@ export const PlexImage: React.FC<PlexImageProps> = ({
     leaseRef.current = lease;
     void lease.promise.then(
       (url) => {
-        if (active && visibilityGateRef.current.canAcquire(image, cacheScope)) setObjectUrl(url);
+        if (active && visibilityGateRef.current.canAcquire(image, cacheScope)) {
+          retry.settled();
+          setFailed(false);
+          setObjectUrl(url);
+        }
       },
-      () => {
+      (error) => {
         if (active && visibilityGateRef.current.canAcquire(image, cacheScope)) {
           setFailed(true);
-          onLoadErrorRef.current?.();
+          const again = retry.failed(error);
+          onLoadErrorRef.current?.(error, again);
         }
       },
     );
@@ -111,7 +119,7 @@ export const PlexImage: React.FC<PlexImageProps> = ({
       lease.release();
       if (leaseRef.current === lease) leaseRef.current = null;
     };
-  }, [imageKey, visibleImageKey]);
+  }, [imageKey, visibleImageKey, retry.attempt]);
 
   return (
     <span ref={containerRef} className="flex h-full w-full items-center justify-center">

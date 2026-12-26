@@ -4337,11 +4337,13 @@ impl AudioEngine {
             .flush()
             .map_err(|e| format!("Falha ao concluir envio do comando ao MPD: {}", e))?;
 
-        match deadline {
+        let response = match deadline {
             Some(_) if retry_read_would_block => Self::read_mpd_response_retrying_before(&mut reader, deadline),
             Some(_) => Self::read_mpd_response_before(&mut reader, deadline),
             None => Self::read_mpd_response(&mut reader),
-        }
+        };
+        if response.is_ok() { crate::draw_delay::command_accepted(command); }
+        response
     }
 
     #[cfg(test)]

@@ -4,4 +4,5 @@ export type CollectionCover = { kind: "local"; src: string } | { kind: "plex"; i
 export function resolvePersonalCollectionArtwork(target: PersonalCollectionTarget | null, services: {
   local: (path: string, current: () => boolean) => Promise<string | null>;
   artwork: PersonalCollectionArtwork | null;
+  failed?: (error: unknown) => void;
 }, current?: () => boolean): Promise<CollectionCover | null>;

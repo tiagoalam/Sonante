@@ -1,7 +1,8 @@
-import test from "node:test";
+import test, { mock } from "node:test";
 import assert from "node:assert/strict";
 import {
   CurrentArtworkLoader,
+  connectionLost,
   LibraryArtworkPool,
   QueueArtworkLoader,
   resolveRemoteBackAction,
@@ -598,4 +599,52 @@ test("obsolete global search starts no additional provider requests after cancel
   pending.resolve({ artists: [], albums: [], tracks: [], limited: false });
   await assert.rejects(outcome, (error) => error.code === "cancelled");
   assert.deepEqual(started, ["first", "second"]);
+});
+
+test("covers of the queue and of the player come back after an outage, with the limit and only on screen", async (t) => {
+  mock.timers.enable({ apis: ["setTimeout"] }); t.after(() => mock.timers.reset());
+  const pass = async (ms) => { mock.timers.tick(ms); await flush(); };
+  let network = false;
+  let asked = 0;
+  const read = async () => { asked += 1; if (!network) throw new RemoteApiError("source_offline"); return new Blob(["cover"], { type: "image/png" }); };
+  const urls = { createURL: () => "blob:back", revokeURL: () => {} };
+  const shown = new Map();
+  const current = new CurrentArtworkLoader(read, (url) => shown.set("current", url), urls);
+  current.setKey(artworkKey("a")); await flush();
+  await pass(2_000); assert.equal(asked, 2);
+  network = true; await pass(5_000);
+  assert.deepEqual([asked, shown.get("current")], [3, "blob:back"]);
+  current.dispose();
+
+  network = false; asked = 0;
+  const queue = new QueueArtworkLoader(read, (key, url) => shown.set(key, url), urls);
+  const key = artworkKey("b");
+  queue.request(key); await flush();
+  queue.leave(key); await pass(300_000);
+  assert.equal(asked, 1, "nothing is asked for a row that left the screen");
+  queue.request(key); await flush(); assert.equal(asked, 2);
+  await pass(5_000); assert.equal(asked, 3);
+  await pass(10_000); await pass(30_000); await pass(300_000);
+  assert.equal(asked, 5);
+  queue.request(key); await flush(); assert.equal(asked, 5, "scrolling past it does not start again");
+  queue.forget(key); network = true; queue.request(key); await flush();
+  assert.equal(shown.get(key), "blob:back", "opening the queue again does");
+  queue.dispose();
+
+  asked = 0;
+  for (const code of ["source_session", "unauthorized"]) {
+    const refused = new QueueArtworkLoader(async () => { asked += 1; throw new RemoteApiError(code); }, () => {}, urls);
+    refused.request(key); await flush(); await pass(300_000); refused.dispose();
+  }
+  assert.equal(asked, 2, "a refused cover is asked for once");
+});
+
+test("the cover pool leaves an offline source to the card, which knows whether it is on screen", async () => {
+  let reads = 0;
+  const pool = new LibraryArtworkPool(async () => { reads += 1; throw new RemoteApiError("source_offline"); });
+  await assert.rejects(pool.load("plex\0away", new AbortController().signal), (error) => error.code === "source_offline");
+  assert.equal(reads, 1);
+  assert.deepEqual(["unavailable", "source_offline", "busy", "artwork_missing", "source_session", "unauthorized"].map((code) => connectionLost(new RemoteApiError(code))),
+    [true, true, true, false, false, false]);
+  pool.clear();
 });

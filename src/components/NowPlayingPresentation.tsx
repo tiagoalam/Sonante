@@ -65,7 +65,7 @@ const formatTime = (seconds: number) => {
 export const NowPlayingPresentation: React.FC<NowPlayingPresentationProps> = props => {
   const { t } = useTranslation();
   const layout = nowPlayingLayout(props.layout);
-  const psychoPlacement = props.psychoPlacement === "background" ? "background" : "frame";
+  const psychoPlacement = props.psychoPlacement === "background" || props.psychoPlacement === "fullscreen" ? props.psychoPlacement : "frame";
   const status = props.snapshot?.playback;
   const health = props.snapshot?.health;
   const available = health?.state === "available";
@@ -105,7 +105,7 @@ export const NowPlayingPresentation: React.FC<NowPlayingPresentationProps> = pro
         : status?.state === "pause"
           ? { label: t("nowPlaying.visualizer.paused"), help: t("nowPlaying.visualizer.helpPaused") }
           : { label: t("nowPlaying.vuUnavailable"), help: t("nowPlaying.visualizer.helpPreparing") };
-  const immersive = props.fullscreen && !props.embedded && available && status?.state === "play"
+  const immersive = ((props.fullscreen && !props.embedded) || (layout === "psycho" && psychoPlacement === "fullscreen")) && available && status?.state === "play"
     && !props.busy && !props.isSeeking && !props.hostingError && !props.controlFailed && !playbackNotice;
   return <NowPlayingImmersive enabled={Boolean(immersive)} className={`np-shell np-look-${layout} text-[color:var(--theme-fg-primary,#ffffff)]${props.embedded ? " np-embedded" : ""}`}
     data-now-playing-layout={layout}

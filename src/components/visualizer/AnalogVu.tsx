@@ -9,4 +9,4 @@ interface AnalogVuProps {
 }
 export const AnalogVu: React.FC<AnalogVuProps> = ({ levels, active, variant, leftLabel, rightLabel, relativeLabel, fullscreen, compact }) =>
   <InstrumentCanvas levels={levels} active={active} mode={`vu-${variant}`}
-    labels={{ left: leftLabel, right: rightLabel, relative: relativeLabel }} label={`${leftLabel} / ${rightLabel} — ${relativeLabel} · RMS dBFS`} fullscreen={fullscreen} compact={compact} />;
+    labels={{ left: leftLabel, right: rightLabel, relative: relativeLabel }} label={`${leftLabel} / ${rightLabel} — ${relativeLabel} · VU`} fullscreen={fullscreen} compact={compact} />;

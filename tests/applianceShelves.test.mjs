@@ -1,5 +1,5 @@
 // The Appliance Home's data hook against slow, failing and dead sources.
-import test from "node:test";
+import test, { mock } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
@@ -7,6 +7,7 @@ import * as applianceHome from "../src/utils/applianceHome.ts";
 import * as homeShelves from "../src/utils/homeShelves.ts";
 import * as homeCache from "../src/utils/homeCache.ts";
 import * as musicSources from "../src/utils/musicSources.ts";
+import * as connectionRetry from "../src/utils/connectionRetry.ts";
 import * as carousel from "../src/utils/applianceAlbumCarousel.ts";
 import { hookRunner, wait } from "./support/hookRunner.mjs";
 
@@ -41,7 +42,7 @@ function visit(behaviour = {}, props = {}) {
     "../../utils/frontendDiagnostics": { logError() {} },
     "../../services/sqliteLibrary": { sqliteLibrary: { albumForTrack: command("sqlite.albumForTrack", async () => null) } },
     "../../utils/applianceHome": applianceHome, "../../utils/homeShelves": homeShelves, "../../utils/homeCache": homeCache,
-    "../../utils/musicSources": musicSources, "../../utils/applianceAlbumCarousel.ts": carousel,
+    "../../utils/connectionRetry": connectionRetry, "../../utils/musicSources": musicSources, "../../utils/applianceAlbumCarousel.ts": carousel,
   };
   const code = ts.transpileModule(readFileSync(new URL("../src/components/appliance/useApplianceShelves.ts", import.meta.url), "utf8"),
     { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -166,4 +167,45 @@ test("history: a dead source holds nothing back and keeps what was kept of it", 
   assert.deepEqual(titles(down.home.heard), ["Jellyfin heard", "Plex heard"]);
   assert.equal(down.home.heard.status, "error");
   down.close();
+});
+
+test("a list that the network kept away comes back by itself, keeps its button and stops after four tries", async t => {
+  map.clear();
+  const settle = async () => { for (let turn = 0; turn < 60; turn++) await Promise.resolve(); };
+  mock.timers.enable({ apis: ["setTimeout"] }); t.after(() => mock.timers.reset());
+  let network = false;
+  const answer = value => async () => { if (!network) throw "NAVIDROME_OFFLINE"; return value; };
+  const page = { albums: [navAlbum("back", "back again")], offset: 0, more: false };
+  const home = visit({ "navidrome.albums": answer(page), "navidrome.favorites": answer([navAlbum("star", "star again")]) }, {
+    config: { sources: { local: false, plex: false, navidrome: true, jellyfin: false }, local_folders: [] }, remoteConfigured: { navidrome: true, jellyfin: false } });
+  await settle();
+  assert.deepEqual([home.home.recent.status, home.home.favorites.status], ["error", "error"]);
+  mock.timers.tick(2_000); await settle();
+  assert.equal(count(home.calls, "navidrome.albums"), 2);
+  assert.ok(home.runner.paints.slice(-2).every(paint => paint.recent.status === "error"), "the message does not blink meanwhile");
+  network = true;
+  mock.timers.tick(5_000); await settle();
+  assert.deepEqual([titles(home.home.recent), titles(home.home.favorites)], [["back again"], ["star again"]]);
+  assert.deepEqual([home.home.recent.status, home.home.favorites.status], ["ready", "ready"]);
+  network = false;
+  home.home.recent.retry(); await settle();
+  for (const delay of [2_000, 5_000, 10_000, 30_000, 60_000, 60_000]) { mock.timers.tick(delay); await settle(); }
+  assert.equal(count(home.calls, "navidrome.albums"), 3 + 5);
+  home.home.recent.retry(); await settle();
+  assert.equal(count(home.calls, "navidrome.albums"), 9, "the button still asks");
+  home.close();
+  mock.timers.tick(120_000); await settle();
+  assert.equal(count(home.calls, "navidrome.albums"), 9, "nothing goes on after leaving the Home");
+});
+
+test("a list that was refused waits for the button", async t => {
+  map.clear();
+  const settle = async () => { for (let turn = 0; turn < 60; turn++) await Promise.resolve(); };
+  mock.timers.enable({ apis: ["setTimeout"] }); t.after(() => mock.timers.reset());
+  const home = visit({ "navidrome.albums": async () => { throw "NAVIDROME_AUTH"; } }, {
+    config: { sources: { local: false, plex: false, navidrome: true, jellyfin: false }, local_folders: [] }, remoteConfigured: { navidrome: true, jellyfin: false } });
+  await settle(); mock.timers.tick(120_000); await settle();
+  assert.equal(count(home.calls, "navidrome.albums"), 1);
+  assert.equal(home.home.recent.status, "error");
+  home.close();
 });

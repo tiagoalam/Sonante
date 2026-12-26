@@ -4,6 +4,7 @@ import { sqliteLibrary, type PersonalCollectionTarget, type PersonalCollectionAr
 import { localAlbumCatalog } from "../utils/localAlbumCatalogSession";
 import { localArtworkResolver } from "../utils/localArtworkSession";
 import { createCollectionArtworkFallback } from "../utils/collectionArtworkFallback.mjs";
+import { useConnectionRetry } from "../utils/useConnectionRetry";
 import { PlexImage } from "./PlexImage";
 import { Artwork as SubsonicArtwork } from "./NavidromeArtwork";
 import { RemoteSource } from "./source/RemoteSource";
@@ -25,6 +26,8 @@ export function PersonalCollectionArtwork({ target, artwork, source, preferFullA
   const key = JSON.stringify([target, artwork]);
   const ref = useRef<HTMLSpanElement>(null);
   const [near, setNear] = useState(false);
+  // Plex, Subsonic and Jellyfin covers repeat in their own components; this is for the local ones.
+  const retry = useConnectionRetry(ref, JSON.stringify([key, near]), "200px");
   const onArtworkSettledRef = useRef(onArtworkSettled);
   onArtworkSettledRef.current = onArtworkSettled;
   const reportArtworkRef = useRef<(available: boolean) => void>(() => {});
@@ -37,10 +40,11 @@ export function PersonalCollectionArtwork({ target, artwork, source, preferFullA
   }, []);
   useEffect(() => {
     let live = true;
-    let settled = false;
+    let settled: boolean | undefined;
+    // A cover that failed for lack of connection may still arrive.
     const report = (available: boolean) => {
-      if (settled || !live) return;
-      settled = true;
+      if (!live || settled === available || settled) return;
+      settled = available;
       onArtworkSettledRef.current?.(available);
     };
     reportArtworkRef.current = report;
@@ -55,9 +59,10 @@ export function PersonalCollectionArtwork({ target, artwork, source, preferFullA
         return localArtworkResolver.resolve(album, false, () => localAlbumCatalog.getSnapshot().loading || Boolean(localAlbumCatalog.getSnapshot().error), undefined, current, false, preferFullArtwork);
       },
       artwork,
-    }, () => live).then(result => { if (live) { setCover(result); if (!result) report(false); } }).catch(() => report(false));
+      failed: error => { retry.failed(error); },
+    }, () => live).then(result => { if (live) { if (result) retry.settled(); setCover(result); if (!result) report(false); } }).catch(() => report(false));
     return () => { live = false; reportArtworkRef.current = () => {}; };
-  }, [key, near, preferFullArtwork]);
+  }, [key, near, preferFullArtwork, retry.attempt]);
   const Icon = source === "plex" || source === "jellyfin" ? Server : source === "subsonic" ? Database : Folder;
   const fallback = <Icon size={34} />;
   return <span ref={ref} className="flex h-full w-full items-center justify-center overflow-hidden rounded-lg">

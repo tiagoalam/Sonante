@@ -10,6 +10,7 @@ import { recentlyHeardAlbums, type HeardAlbum, type HeardProgress } from "../../
 import { createHomeSources, favoriteItems, heardMemory, localRecent } from "../../utils/homeShelves";
 import { accountMark, cachedAccount, cachedShelf, cachedTabs, keepShelf, onHomeSourcePurged, pruneHomeCache,
   readRecentTab, rememberTabs, saveRecentTab, type HomeItem, type ShelfName } from "../../utils/homeCache";
+import { ConnectionRetry } from "../../utils/connectionRetry";
 import { MUSIC_SOURCES, sourceEnabled } from "../../utils/musicSources";
 import type { MusicSource } from "../../types/config";
 import { APPLIANCE_HOME_ALBUM_LIMIT } from "../../utils/applianceAlbumCarousel.ts";
@@ -60,7 +61,15 @@ export function useApplianceShelves({ config, localAlbums, localReady, localCata
   const [preferred, setPreferred] = useState<MusicSource | null>(() => readRecentTab());
   const [remembered] = useState(() => cachedTabs());
   const [attempts, setAttempts] = useState({ recent: 0, heard: 0, favorites: 0 });
-  const retry = (shelf: ShelfName) => () => setAttempts(value => ({ ...value, [shelf]: value[shelf] + 1 }));
+  const askAgain = (shelf: ShelfName) => setAttempts(value => ({ ...value, [shelf]: value[shelf] + 1 }));
+  // A list that the network kept away asks again by itself, with the limit of the covers.
+  const repeats = useRef<Partial<Record<ShelfName, ConnectionRetry>>>({});
+  const settle = (shelf: ShelfName) => { repeats.current[shelf]?.stop(); delete repeats.current[shelf]; };
+  const repeat = (shelf: ShelfName, error: unknown) => {
+    (repeats.current[shelf] ??= new ConnectionRetry(() => askAgain(shelf))).failed(error);
+  };
+  useEffect(() => () => { for (const pending of Object.values(repeats.current)) pending.stop(); repeats.current = {}; }, []);
+  const retry = (shelf: ShelfName) => () => { settle(shelf); askAgain(shelf); };
 
   const sources = useRef<ReturnType<typeof createHomeSources> | null>(null);
   if (!sources.current) sources.current = createHomeSources({
@@ -99,23 +108,27 @@ export function useApplianceShelves({ config, localAlbums, localReady, localCata
   useEffect(() => { if (localItems) keepShelf("local", "local", "recent", localItems); }, [localItems]);
 
   // Only the open tab asks its source.
+  useEffect(() => () => settle("recent"), [tab]);
   useEffect(() => {
     if (!tab || tab === "local") return;
     let current = true;
-    setRecentAnswers(value => ({ ...value, [tab]: { items: value[tab]?.items } }));
+    // While it repeats by itself, what the shelf says does not blink.
+    if (!repeats.current.recent) setRecentAnswers(value => ({ ...value, [tab]: { items: value[tab]?.items } }));
     // What was kept stays on screen until every library answered; with nothing, show what arrives.
     const kept = !!cachedShelf(tab, "recent")?.length;
     const read = tab === "plex"
       ? sources.current!.plexRecent(config.plex_server_id ?? "", language, plexAccount, APPLIANCE_HOME_ALBUM_LIMIT,
         items => { if (current && !kept && items.length) setRecentAnswers(value => ({ ...value, plex: { items } })); })
       : sources.current!.remoteRecent(tab, APPLIANCE_HOME_ALBUM_LIMIT);
-    void read.then(({ account, items, partial }) => {
+    void read.then(({ account, items, partial, offline }) => {
       if (!current) return;
+      if (offline) repeat("recent", "HOME_OFFLINE"); else settle("recent");
       // A library that did not answer must not shorten what is kept.
       if (!partial) keepShelf(tab, account, "recent", items);
       setRecentAnswers(value => ({ ...value, [tab]: { items, done: true, failed: partial } }));
     }).catch(error => {
       if (!current) return;
+      repeat("recent", error);
       if (tab === "plex") logError("plex.albums-load", error); else logRemoteError(tab, "catalog", error);
       setRecentAnswers(value => ({ ...value, [tab]: { items: value[tab]?.items, done: true, failed: true } }));
     });
@@ -149,9 +162,10 @@ export function useApplianceShelves({ config, localAlbums, localReady, localCata
       setHeardAnswers(Object.fromEntries(MUSIC_SOURCES.map(source => [source, { items: [], done: true }])));
       return;
     }
-    let current = true;
-    const show = ({ entries, settled, failed }: HeardProgress) => {
+    let current = true, unreached = false;
+    const show = ({ entries, settled, failed, offline }: HeardProgress) => {
       if (!current) return;
+      unreached = offline.size > 0;
       setHeardAnswers(previous => Object.fromEntries(MUSIC_SOURCES.map(source => {
         const live = entries.filter(item => item.album.kind === source).map(({ album, entry }): HomeItem => ({ album, rank: entry.played_at,
           played: { id: entry.id, title: entry.track.title, artist: entry.track.artist, album: entry.track.album } }));
@@ -171,6 +185,7 @@ export function useApplianceShelves({ config, localAlbums, localReady, localCata
       APPLIANCE_HEARD_LIMIT, HEARD_SCAN, { onProgress: progress => show(progress) })
       .then(entries => {
         if (!current) return;
+        if (unreached) repeat("heard", "HOME_OFFLINE"); else settle("heard");
         // Sources with no listen at all report no progress of their own.
         const asked = new Set(history.entries.map(entry => entry.track.media_locator?.kind));
         const unused = MUSIC_SOURCES.filter(source => !asked.has(source) && !entries.some(item => item.album.kind === source));
@@ -209,6 +224,7 @@ export function useApplianceShelves({ config, localAlbums, localReady, localCata
       setFavoriteAnswers(value => ({ ...value, ...next }));
     }).catch(error => {
       if (!current) return;
+      repeat("favorites", error);
       logError("favorites.load", error);
       setFavoriteAnswers(value => ({ ...value,
         local: { items: value.local?.items, done: true, failed: true }, plex: { items: value.plex?.items, done: true, failed: true } }));
@@ -226,7 +242,7 @@ export function useApplianceShelves({ config, localAlbums, localReady, localCata
       if (!current) return;
       // A server that is not set up is not a failure.
       const absent = error instanceof Error && error.message === "HOME_NOT_CONNECTED";
-      if (!absent) logRemoteError(kind, "catalog", error);
+      if (!absent) { repeat("favorites", error); logRemoteError(kind, "catalog", error); }
       setFavoriteAnswers(value => ({ ...value, [kind]: { items: absent ? [] : value[kind]?.items, done: true, failed: !absent } }));
     });
     return () => { current = false; };

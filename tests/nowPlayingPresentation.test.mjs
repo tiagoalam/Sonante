@@ -6,6 +6,7 @@ import * as instrumentModels from "../src/utils/instrumentModels.ts";
 import * as instrumentMotion from "../src/utils/instrumentMotion.ts";
 import * as layoutHelpers from "../src/utils/nowPlayingLayout.ts";
 import * as psychoScene from "../src/utils/psychoScene.ts";
+import * as psychoPalette from "../src/utils/psychoPalette.ts";
 import { passiveQueueInsertion } from "./support/passiveQueueInsertion.mjs";
 import * as queuePresentationHelpers from "../src/utils/queuePresentation.ts";
 import { LocalPlaybackThumbnail } from "../src/utils/localPlaybackThumbnail.ts";
@@ -28,7 +29,7 @@ import { analyzerOwnerMatches } from '../src/utils/nowPlayingHosting.ts';
 import { signalPathInformation, requiresDeviceVolumeControl } from '../src/utils/signalPath.ts';
 const i18n=i18next.createInstance();await i18n.init({lng:'en',resources:Object.fromEntries(['en','pt-BR'].map(l=>[l,{translation:JSON.parse(readFileSync(new URL(`../src/locales/${l}.json`,import.meta.url)))}]))});
 globalThis.window={localStorage:{getItem:()=>null,setItem(){}},screen:{availWidth:1920,availHeight:1040},crypto:{randomUUID:()=> 'synthetic-session'},setTimeout,clearTimeout,addEventListener(){},removeEventListener(){}};
-const dependencies={'../../utils/instrumentModels':instrumentModels,'../utils/instrumentMotion':instrumentMotion,'../utils/nowPlayingFullscreen':{NowPlayingFullscreen},'./TrackLyrics':{TrackLyrics:()=>null},'./DirectVolumeChoiceDialog':{DirectVolumeChoiceDialog:()=>null},'./SleepTimerControl':{SleepTimerControl:()=>null},'./playerBar.css':{},'../utils/nowPlayingLayout':layoutHelpers,'../utils/playbackNoticePresentation':playbackNoticeHelpers,'../../utils/psychoScene':psychoScene,...passiveQueueInsertion,'../utils/queuePresentation':queuePresentationHelpers,'../utils/localCoverBatch':{createLocalCoverBatch},'../utils/localSourceReadQueue':{createLocalSourceReadQueue,localSourceReadQueue:createLocalSourceReadQueue()},'../utils/sqliteExperimentalMode':{isSqliteCatalogEnabled:()=>true},'./config':{ensureDirectOutputChoice:async()=>{}},'../utils/playbackIntent':{...playbackIntents,beginPlaybackIntent:()=>({current:()=>true,confirmCurrent:async()=>true,token:Promise.resolve(null),cancel(){}}),configurePlaybackIntents(){}},'../utils/useNavidromeQueueArtwork':{useNavidromeQueueArtwork:()=>item=>item},'../utils/useLocalQueueArtwork':{useLocalQueueArtwork:()=>item=>item},'react':{...React,default:React},'react/jsx-runtime':jsx,'lucide-react':icons,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'../utils/nowPlayingHosting':{analyzerOwnerMatches},'../utils/signalPath':{...directVolumeHelpers,signalPathInformation,requiresDeviceVolumeControl},'../utils/nowPlayingPresentation':{nowPlayingWindowBounds,queueItemArtwork,queueItemIsCurrent,queueVisibleRange,QueuePreviewReader,playConfirmedQueuePosition},'./nowPlaying.css':{},'../utils/frontendDiagnostics':{logError(){}}};
+const dependencies={'../../utils/instrumentModels':instrumentModels,'../utils/instrumentMotion':instrumentMotion,'../utils/nowPlayingFullscreen':{NowPlayingFullscreen},'./TrackLyrics':{TrackLyrics:()=>null},'./DirectVolumeChoiceDialog':{DirectVolumeChoiceDialog:()=>null},'./SleepTimerControl':{SleepTimerControl:()=>null},'./playerBar.css':{},'../utils/nowPlayingLayout':layoutHelpers,'../utils/playbackNoticePresentation':playbackNoticeHelpers,'../../utils/psychoScene':psychoScene,'../../utils/psychoPalette':psychoPalette,'../../utils/psychoPainter':{createPsychoPainter:()=>({busy:false,separate:true,ask:()=>true,dispose(){}})},...passiveQueueInsertion,'../utils/queuePresentation':queuePresentationHelpers,'../utils/localCoverBatch':{createLocalCoverBatch},'../utils/localSourceReadQueue':{createLocalSourceReadQueue,localSourceReadQueue:createLocalSourceReadQueue()},'../utils/sqliteExperimentalMode':{isSqliteCatalogEnabled:()=>true},'./config':{ensureDirectOutputChoice:async()=>{}},'../utils/playbackIntent':{...playbackIntents,beginPlaybackIntent:()=>({current:()=>true,confirmCurrent:async()=>true,token:Promise.resolve(null),cancel(){}}),configurePlaybackIntents(){}},'../utils/useNavidromeQueueArtwork':{useNavidromeQueueArtwork:()=>item=>item},'../utils/useLocalQueueArtwork':{useLocalQueueArtwork:()=>item=>item},'react':{...React,default:React},'react/jsx-runtime':jsx,'lucide-react':icons,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'../utils/nowPlayingHosting':{analyzerOwnerMatches},'../utils/signalPath':{...directVolumeHelpers,signalPathInformation,requiresDeviceVolumeControl},'../utils/nowPlayingPresentation':{nowPlayingWindowBounds,queueItemArtwork,queueItemIsCurrent,queueVisibleRange,QueuePreviewReader,playConfirmedQueuePosition},'./nowPlaying.css':{},'../utils/frontendDiagnostics':{logError(){}}};
 const compile=(file,extra={})=>{const js=ts.transpileModule(readFileSync(new URL(`../src/${file}`,import.meta.url),'utf8'),{fileName:file,compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;const ex={};new Function('require','exports',js)(name=>{if(name==='../utils/useVolumeControl')return volumeHookFrom({...dependencies,...extra});assert.ok(name in extra||name in dependencies,name);return extra[name]??dependencies[name];},ex);return ex;};
 dependencies['./PlexImage']={PlexImage:({alt,className})=>React.createElement('div',{'data-plex-artwork':true,'aria-label':alt,className})};
 dependencies['./TrackArtwork']=compile('components/TrackArtwork.tsx');
@@ -714,50 +715,60 @@ test('layout and placement selectors change only visual preferences in both host
  }finally{window.localStorage=stored;window.addEventListener=add;window.removeEventListener=remove;}
 });
 
-test('all Psycho scenes bound geometry, reject invalid telemetry and reduce drawing work in economy',()=>{
- assert.deepEqual(psychoScene.psychoCanvasSize(7680,4320,3),{width:1280,height:720});
- assert.deepEqual(psychoScene.psychoCanvasSize(7680,4320,3,'light'),{width:896,height:504});
- for(const scene of psychoScene.PSYCHO_SCENES){
-  const counts=[];
-  for(const detail of ['rich','light']){
-   const args=[];const gradient={addColorStop(){}};
-   const ctx=new Proxy({createRadialGradient:()=>gradient,createLinearGradient:()=>gradient},{get(target,key){return target[key]??((...values)=>args.push([key,...values]));},set(target,key,value){target[key]=value;return true;}});
-   const canvas={width:1280,height:720,getContext:()=>ctx};
-   psychoScene.drawPsychoScene(canvas,2,psychoScene.psychoEnergy({leftRms:NaN,rightRms:Infinity,leftPeak:-1,rightPeak:3,spectrum:[NaN,Infinity,-2,8]}),scene,detail);
-   assert.ok(args.length<2400,'bounded geometry for '+scene);counts.push(args.length);
-   for(const [, ...values]of args)for(const n of values)if(typeof n==='number')assert.ok(Number.isFinite(n));
-  }
-  assert.ok(counts[1]<counts[0]*.7,'economy actually reduces geometry for '+scene);
- }
-});
 
-test('Psycho animation caps draws and releases frames/listeners when paused, hidden, offscreen or reduced-motion',()=>{
- const originalWindow=globalThis.window,originalDocument=globalThis.document,originalResize=globalThis.ResizeObserver,originalIntersection=globalThis.IntersectionObserver;
+function mountPsycho({reduced=false,levels=props.levels}={}){
+ // A browser small enough to follow: one frame clock, one painter answered by hand.
+ const before={window:globalThis.window,document:globalThis.document,resize:globalThis.ResizeObserver,intersection:globalThis.IntersectionObserver,image:globalThis.ImageData,performance:Object.getOwnPropertyDescriptor(globalThis,'performance')};
+ const raf=new Map(),doc=new Map(),win=new Map(),motionEvents=new Map(),slots=[],pending=[],asked=[],painted=[];let clock=0,cursor=0,nextId=0,stored=null,intersect,resize,painter,created=0;
+ const motion={matches:reduced,addEventListener:(k,f)=>motionEvents.set(k,f),removeEventListener:k=>motionEvents.delete(k)};
+ globalThis.window={localStorage:{getItem:()=>stored,setItem:(_k,v)=>{stored=v}},matchMedia:()=>motion,requestAnimationFrame:f=>{raf.set(++nextId,f);return nextId},cancelAnimationFrame:id=>raf.delete(id),addEventListener:(k,f)=>win.set(k,f),removeEventListener:k=>win.delete(k),setTimeout:()=>0,clearTimeout(){}};
+ globalThis.document={hidden:false,addEventListener:(k,f)=>doc.set(k,f),removeEventListener:k=>doc.delete(k)};
+ globalThis.ResizeObserver=class{constructor(f){resize=f}observe(){}disconnect(){resize=null}};globalThis.IntersectionObserver=class{constructor(f){intersect=f}observe(){}disconnect(){intersect=null}};
+ globalThis.ImageData=class{constructor(data,width,height){Object.assign(this,{data,width,height})}};
+ Object.defineProperty(globalThis,'performance',{configurable:true,value:{now:()=>clock}});
+ const changed=(a,b)=>!a||a.length!==b.length||a.some((v,i)=>!Object.is(v,b[i]));
+ const hooks={...React,default:React,useRef:initial=>slots[cursor++]??=({current:initial}),useState:initial=>{const i=cursor++;if(!(i in slots))slots[i]=typeof initial==='function'?initial():initial;return[slots[i],next=>{slots[i]=typeof next==='function'?next(slots[i]):next}]},useEffect:(fn,deps)=>{const i=cursor++,old=slots[i];if(changed(old?.deps,deps))pending.push(()=>{old?.cleanup?.();slots[i]={deps,cleanup:fn()}})}};
+ const createPsychoPainter=done=>{created++;let request=null;painter={separate:true,get busy(){return !!request},ask(value){if(request)return false;request=value;asked.push(value);return true},dispose(){painter.disposed=true;request=null},answer(ms=5){const value=request;request=null;done({width:value.width,height:value.height,pixels:new ArrayBuffer(value.width*value.height*4),ms})}};return painter};
+ const {PsychoVisualizer}=compile('components/visualizer/PsychoVisualizer.tsx',{'react':hooks,'../../utils/psychoPainter':{createPsychoPainter}});
+ const canvas={clientWidth:3840,clientHeight:2160,width:0,height:0,closest:()=>null,getContext:()=>({putImageData:image=>painted.push(image)})};
+ const render=(change={})=>{cursor=0;const tree=PsychoVisualizer({levels,active:true,inactiveLabel:'Inactive',...change});nodes(tree,n=>n.type==='canvas')[0].props.ref.current=canvas;pending.splice(0).forEach(fn=>fn());return tree};
+ return {render,asked,painted,canvas,raf,motion,motionEvents,doc,get painter(){return painter},get created(){return created},get stored(){return stored},intersect:value=>intersect([{isIntersecting:value}]),resize:()=>resize(),
+  tick:time=>{clock=time;for(const [id,fn]of [...raf]){raf.delete(id);fn(time)}},
+  unmount(){for(const slot of slots)slot?.cleanup?.();assert.equal(raf.size,0);assert.equal(doc.size,0);assert.equal(win.size,0);assert.equal(motionEvents.size,0);assert.equal(resize,null);assert.equal(intersect,null);assert.equal(painter.disposed,true)},
+  restore(){Object.assign(globalThis,{window:before.window,document:before.document,ResizeObserver:before.resize,IntersectionObserver:before.intersection,ImageData:before.image});Object.defineProperty(globalThis,'performance',before.performance)}};
+}
+
+test('Psycho asks for one picture at a time and never makes the interface wait for it',()=>{
+ const view=mountPsycho();
  try{
-  for(const active of [true,false])for(const reduced of [true,false])for(const frozen of [true,false]){
-   let nextId=0,draws=0,disconnected=0;const raf=new Map(),docListeners=new Map(),motionListeners=new Map();let intersection;
-   const motion={matches:reduced,addEventListener:(name,fn)=>motionListeners.set(name,fn),removeEventListener:name=>motionListeners.delete(name)};
-   globalThis.window={devicePixelRatio:3,matchMedia:()=>motion,requestAnimationFrame:fn=>{raf.set(++nextId,fn);return nextId},cancelAnimationFrame:id=>raf.delete(id)};
-   globalThis.document={hidden:false,addEventListener:(name,fn)=>docListeners.set(name,fn),removeEventListener:name=>docListeners.delete(name)};
-   globalThis.ResizeObserver=class{observe(){}disconnect(){disconnected++}};
-   globalThis.IntersectionObserver=class{constructor(fn){intersection=fn}observe(){}disconnect(){disconnected++}};
-   const effects=[],canvas={clientWidth:3840,clientHeight:2160,width:0,height:0};let ref=0,state=0;
-   const hooks={...React,default:React,useState:value=>[state++===0?frozen:value,()=>{}],useEffect:fn=>effects.push(fn),useRef:value=>({current:ref++===0?canvas:value})};
-   const {PsychoVisualizer}=compile('components/visualizer/PsychoVisualizer.tsx',{'react':hooks,'../../utils/psychoScene':{...psychoScene,drawPsychoScene:()=>draws++}});
-   PsychoVisualizer({levels:props.levels,active,inactiveLabel:'Inactive'});const cleanup=effects[0]();
-   assert.equal(canvas.width,1280);assert.equal(canvas.height,720);
-   assert.equal(raf.size,active&&!reduced&&!frozen?1:0);
-   const initial=draws;
-   for(let time=1;time<=1000;time+=1000/120){for(const [id,fn]of [...raf]){raf.delete(id);fn(time)}}
-   assert.ok(draws-initial<=30);if(active&&!reduced&&!frozen)assert.ok(draws-initial>=20);
-   document.hidden=true;docListeners.get('visibilitychange')();assert.equal(raf.size,0);
-   document.hidden=false;docListeners.get('visibilitychange')();
-   intersection([{isIntersecting:false}]);assert.equal(raf.size,0);
-   intersection([{isIntersecting:true}]);assert.equal(raf.size,active&&!reduced&&!frozen?1:0);
-   motion.matches=true;motionListeners.get('change')();assert.equal(raf.size,0);
-   cleanup();assert.equal(raf.size,0);assert.equal(docListeners.size,0);assert.equal(motionListeners.size,0);assert.equal(disconnected,2);
-  }
- }finally{globalThis.window=originalWindow;globalThis.document=originalDocument;globalThis.ResizeObserver=originalResize;globalThis.IntersectionObserver=originalIntersection;}
+  view.render();for(let time=1;time<=1000;time+=1000/120){view.tick(time);if(view.painter.busy)view.painter.answer();}
+  assert.ok(view.asked.length>=27&&view.asked.length<=32,`${view.asked.length} pictures in a second`);
+  assert.ok(view.asked.every(request=>request.steps===1&&request.width<=512&&request.seconds<=.1));
+  assert.equal(view.canvas.width,view.asked.at(-1).width);
+  const count=view.asked.length;for(let time=1001;time<=3000;time+=1000/60)view.tick(time);
+  assert.equal(view.asked.length,count+1,'a slow picture is waited for without a queue');assert.equal(view.raf.size,1);
+  view.painter.answer(90);view.tick(3020);assert.equal(view.asked.length,count+2);
+  view.unmount();
+ }finally{view.restore();}
+});
+test('Psycho stops asking while hidden, offscreen, paused, frozen or with reduced motion, and keeps its picture',()=>{
+ const view=mountPsycho();
+ try{
+  let tree=view.render();view.tick(1);view.painter.answer();const still=()=>{const count=view.asked.length;for(let time=5000;time<6000;time+=16)view.tick(time);assert.equal(view.raf.size,0);assert.equal(view.asked.length,count)};
+  document.hidden=true;view.doc.get('visibilitychange')();still();document.hidden=false;view.doc.get('visibilitychange')();assert.equal(view.raf.size,1);
+  view.intersect(false);still();view.intersect(true);assert.equal(view.raf.size,1);
+  view.render({active:false});still();view.render();assert.equal(view.raf.size,1);
+  nodes(tree,n=>n.type==='button')[0].props.onClick();view.render();still();
+  assert.equal(view.created,1,'pausing keeps the same worker');
+  // A new choice is still visible while nothing moves: one repaint of the same moment.
+  const count=view.asked.length;nodes(tree,n=>n.type==='select')[0].props.onChange({target:{value:'mandala'}});tree=view.render();
+  assert.equal(view.asked.length,count+1);assert.deepEqual([view.asked.at(-1).scene,view.asked.at(-1).seconds],['mandala',0]);assert.ok(view.asked.at(-1).steps>1);
+  nodes(tree,n=>n.type==='input')[0].props.onChange({target:{value:'0.5'}});view.render();assert.equal(view.asked.length,count+1);
+  view.painter.answer();assert.equal(view.asked.at(-1).intensity,.5,'a change made meanwhile is painted next');view.painter.answer();
+  view.unmount();
+ }finally{view.restore();}
+ const reduced=mountPsycho({reduced:true});
+ try{reduced.render();assert.equal(reduced.raf.size,0);assert.equal(reduced.asked.length,1);reduced.painter.answer();assert.equal(reduced.painted.length,1);assert.equal(reduced.raf.size,0);reduced.unmount();}finally{reduced.restore();}
 });
 
 
@@ -769,7 +780,7 @@ test('the visible layout picker exposes five translated choices and scopes Effec
    const selects=nodes(tree,n=>n.type==='select');assert.equal(selects.length,layout==='psycho'?2:1);
    assert.deepEqual(nodes(selects[0],n=>n.type==='option').map(n=>n.props.children),layoutHelpers.NOW_PLAYING_LAYOUTS.map(value=>i18n.t('nowPlaying.layouts.'+value)));
    selects[0].props.onChange({target:{value:'poster'}});selects[0].props.onChange({target:{value:'invalid'}});assert.deepEqual(changes,['poster']);
-   if(layout==='psycho'){selects[1].props.onChange({target:{value:'background'}});assert.deepEqual(changes,['poster','background']);}
+   if(layout==='psycho'){selects[1].props.onChange({target:{value:'background'}});assert.deepEqual(changes,['poster','background']);selects[1].props.onChange({target:{value:'fullscreen'}});selects[1].props.onChange({target:{value:'other'}});assert.deepEqual(changes,['poster','background','fullscreen']);}
   }
  }await i18n.changeLanguage('en');
 });
@@ -817,29 +828,29 @@ test('Encarte and Poster skip analyzer subscriptions while visual layouts still 
 });
 
 
-test('Psycho budget reduces once under sustained cost, ignores isolated slow frames and never probes higher quality',()=>{
- const fast=new psychoScene.PsychoRenderBudget();
- for(let i=0;i<100;i++)fast.observe(i===30?80:2,i===30?200:34);
- assert.equal(fast.detail,'rich');
- const slow=new psychoScene.PsychoRenderBudget();
- for(let i=0;i<40;i++)slow.observe(19,34);
- assert.equal(slow.detail,'light');assert.ok(slow.interval>fast.interval);
- for(let i=0;i<500;i++)slow.observe(1,34);
- assert.equal(slow.detail,'light');
- const delayed=new psychoScene.PsychoRenderBudget();for(let i=0;i<12;i++)delayed.observe(1,100);
- assert.equal(delayed.detail,'light');
- const economy=new psychoScene.PsychoRenderBudget('economy');assert.equal(economy.detail,'light');
+test('Psycho quality follows the time each picture takes, without swinging',()=>{
+ const run=(costAt512,quality)=>{const control=new psychoScene.PsychoQualityControl(quality);const bases=[];for(let i=0;i<1500;i++){control.observe(costAt512*(control.base/512)**2,control.interval);bases.push(control.base);}return{control,bases}};
+ const fast=run(8);assert.equal(fast.control.base,512);
+ const board=run(75);assert.ok(board.control.base>=160&&board.control.base<=240);assert.ok(75*(board.control.base/512)**2<=17);
+ for(const cost of [8,22,40,75,130]){const {bases}=run(cost);const settled=bases.slice(700);assert.equal(new Set(settled).size,1,`settles at ${cost}`);}
+ assert.ok(run(500).control.interval>60,'the slowest machine gets fewer pictures');
+ const economy=run(1,'economy').control;assert.equal(economy.base,240);assert.equal(economy.interval,50);
+ const alone=new psychoScene.PsychoQualityControl('auto');alone.confine();assert.equal(alone.base,192);assert.equal(alone.interval,50);
+ const screen=new psychoScene.PsychoQualityControl();for(let i=0;i<20;i++)screen.observe(3,140);assert.ok(screen.interval>60,'a screen that cannot keep up also slows down');
 });
 
 test('Psycho scene preferences validate unknown values, survive remount and remain usable without storage',()=>{
  const old=window.localStorage;let stored=null;
  try{
   window.localStorage={getItem:()=>stored,setItem:(_key,value)=>{stored=value}};
-  for(const scene of psychoScene.PSYCHO_SCENES){psychoScene.savePsychoPreferences({scene,quality:'economy'});assert.deepEqual(psychoScene.readPsychoPreferences(),{scene,quality:'economy'});}
-  for(const value of [null,'invalid','{"scene":"unknown","quality":"ultra"}','null'])assert.deepEqual(psychoScene.parsePsychoPreferences(value),{scene:'aurora',quality:'auto'});
+  for(const scene of psychoScene.PSYCHO_SCENES){psychoScene.savePsychoPreferences({scene,quality:'economy',intensity:.6});assert.deepEqual(psychoScene.readPsychoPreferences(),{scene,quality:'economy',intensity:.6});}
+  for(const value of [null,'invalid','{"scene":"unknown","quality":"ultra"}','null'])assert.deepEqual(psychoScene.parsePsychoPreferences(value),{scene:'kaleidoscope',quality:'auto',intensity:1});
+  // Choices saved by 0.9.2 or restored from its backup.
+  for(const [old,scene]of [['aurora','oil'],['mandala','mandala'],['cosmos','tunnel']])assert.deepEqual(psychoScene.parsePsychoPreferences(JSON.stringify({scene:old,quality:'economy'})),{scene,quality:'economy',intensity:1});
+  for(const [value,intensity]of [[9,1.5],[-3,.2],['x',1],[null,1]])assert.equal(psychoScene.parsePsychoPreferences(JSON.stringify({scene:'oil',intensity:value})).intensity,intensity);
   window.localStorage={getItem(){throw Error('blocked')},setItem(){throw Error('blocked')}};
-  assert.deepEqual(psychoScene.readPsychoPreferences(),{scene:'aurora',quality:'auto'});
-  assert.doesNotThrow(()=>psychoScene.savePsychoPreferences({scene:'mandala',quality:'auto'}));
+  assert.deepEqual(psychoScene.readPsychoPreferences(),{scene:'kaleidoscope',quality:'auto',intensity:1});
+  assert.doesNotThrow(()=>psychoScene.savePsychoPreferences({scene:'mandala',quality:'auto',intensity:1}));
  }finally{window.localStorage=old;}
 });
 
@@ -854,41 +865,14 @@ test('Psycho scene controls are translated and save only artistic preferences',a
    const selects=nodes(tree,n=>n.type==='select');assert.equal(selects.length,2);
    assert.equal(selects[0].props['aria-label'],i18n.t('nowPlaying.psycho.scene'));
    assert.deepEqual(nodes(selects[0],n=>n.type==='option').map(n=>n.props.children),psychoScene.PSYCHO_SCENES.map(scene=>i18n.t('nowPlaying.psycho.scenes.'+scene)));
-   selects[0].props.onChange({target:{value:'cosmos'}});assert.deepEqual(JSON.parse(saved),{scene:'cosmos',quality:'auto'});
-   selects[1].props.onChange({target:{value:'economy'}});assert.deepEqual(JSON.parse(saved),{scene:'aurora',quality:'economy'});
+   selects[0].props.onChange({target:{value:'tunnel'}});assert.deepEqual(JSON.parse(saved),{scene:'tunnel',quality:'auto',intensity:1});
+   selects[1].props.onChange({target:{value:'economy'}});assert.deepEqual(JSON.parse(saved),{scene:'kaleidoscope',quality:'economy',intensity:1});
+   const slider=nodes(tree,n=>n.type==='input')[0];assert.equal(slider.props['aria-label'],i18n.t('nowPlaying.psycho.intensity'));slider.props.onChange({target:{value:'1.3'}});assert.equal(JSON.parse(saved).intensity,1.3);
   }
  }finally{window.localStorage=original;await i18n.changeLanguage('en');}
 });
 
 
-test('real Psycho host lowers its canvas budget under cost and preserves scene time through pause and scene changes',()=>{
- const before={window:globalThis.window,document:globalThis.document,resize:globalThis.ResizeObserver,intersection:globalThis.IntersectionObserver,performance:Object.getOwnPropertyDescriptor(globalThis,'performance')};
- try{
-  const raf=new Map(),docListeners=new Map(),winListeners=new Map(),motionListeners=new Map(),draws=[],slots=[],pending=[];
-  let clock=0,cursor=0,nextId=0,stored=JSON.stringify({scene:'cosmos',quality:'auto'});
-  const motion={matches:false,addEventListener:(key,fn)=>motionListeners.set(key,fn),removeEventListener:key=>motionListeners.delete(key)};
-  globalThis.window={devicePixelRatio:3,localStorage:{getItem:()=>stored,setItem:(_key,value)=>{stored=value}},matchMedia:()=>motion,requestAnimationFrame:fn=>{raf.set(++nextId,fn);return nextId},cancelAnimationFrame:id=>raf.delete(id),addEventListener:(key,fn)=>winListeners.set(key,fn),removeEventListener:key=>winListeners.delete(key)};
-  globalThis.document={hidden:false,addEventListener:(key,fn)=>docListeners.set(key,fn),removeEventListener:key=>docListeners.delete(key)};
-  globalThis.ResizeObserver=class{observe(){}disconnect(){}};globalThis.IntersectionObserver=class{observe(){}disconnect(){}};
-  Object.defineProperty(globalThis,'performance',{configurable:true,value:{now:()=>clock}});
-  const changed=(a,b)=>!a||a.length!==b.length||a.some((value,index)=>!Object.is(value,b[index]));
-  const hooks={...React,default:React,useRef:initial=>{const index=cursor++;return slots[index]??={current:initial}},useState:initial=>{const index=cursor++;if(!(index in slots))slots[index]=typeof initial==='function'?initial():initial;return[slots[index],next=>{slots[index]=typeof next==='function'?next(slots[index]):next}]},useEffect:(fn,deps)=>{const index=cursor++,old=slots[index];if(changed(old?.deps,deps))pending.push(()=>{old?.cleanup?.();slots[index]={deps,cleanup:fn()}})}};
-  const {PsychoVisualizer}=compile('components/visualizer/PsychoVisualizer.tsx',{'react':hooks,'../../utils/psychoScene':{...psychoScene,drawPsychoScene:(canvas,time,_energy,scene,detail)=>{draws.push({time,scene,detail,width:canvas.width});clock+=18}}});
-  const canvas={clientWidth:3840,clientHeight:2160,width:0,height:0};
-  const render=()=>{cursor=0;const tree=PsychoVisualizer({levels:props.levels,active:true,inactiveLabel:'Inactive'});nodes(tree,n=>n.type==='canvas')[0].props.ref.current=canvas;pending.splice(0).forEach(fn=>fn());return tree};
-  let tree=render();const tick=time=>{for(const [id,fn]of [...raf]){raf.delete(id);fn(time)}};
-  for(let i=0;i<42;i++)tick(1+i*40);
-  assert.equal(canvas.width,896);assert.equal(draws.at(-1).detail,'light');assert.ok(draws.every(draw=>draw.scene==='cosmos'));
-  const time=draws.at(-1).time;
-  nodes(tree,n=>n.type==='button')[0].props.onClick();tree=render();assert.equal(raf.size,0);assert.equal(draws.at(-1).time,time);
-  nodes(tree,n=>n.type==='button')[0].props.onClick();tree=render();tick(2000);assert.equal(draws.at(-1).time,time);tick(2060);assert.ok(draws.at(-1).time>time);
-  const beforeScene=draws.at(-1).time;nodes(tree,n=>n.type==='select')[0].props.onChange({target:{value:'mandala'}});tree=render();
-  assert.equal(draws.at(-1).scene,'mandala');assert.equal(draws.at(-1).time,beforeScene);assert.equal(draws.at(-1).detail,'light','scene changes do not probe higher quality again');
-  document.hidden=true;docListeners.get('visibilitychange')();assert.equal(raf.size,0);
-  for(const slot of slots)slot?.cleanup?.();
-  assert.equal(raf.size,0);assert.equal(winListeners.size,0);assert.equal(docListeners.size,0);assert.equal(motionListeners.size,0);
- }finally{globalThis.window=before.window;globalThis.document=before.document;globalThis.ResizeObserver=before.resize;globalThis.IntersectionObserver=before.intersection;Object.defineProperty(globalThis,'performance',before.performance);}
-});
 
 
 test('fullscreen immersion is enabled only for healthy uninterrupted playback, keeping errors and interactions visible',()=>{
@@ -1071,4 +1055,18 @@ test('Desktop and Appliance expose edit-only Subsonic actions while Local and Pl
  }
  render(false,false);
  assert.equal(requests.some(request=>request.track.media_locator.kind==='navidrome'),false);
+});
+
+test('full screen effects fill the window, are never remembered and give the old place back',()=>{
+ const {placePsycho,leavePsychoFullscreen,parseNowPlayingLook,saveNowPlayingLook}=layoutHelpers;
+ const look={layout:'psycho',psychoPlacement:'background'},full=placePsycho(look,'fullscreen');
+ assert.equal(full.psychoPlacement,'fullscreen');assert.deepEqual(leavePsychoFullscreen(full),look);assert.deepEqual(leavePsychoFullscreen(placePsycho(full,'fullscreen')),look);
+ const original=window.localStorage;let saved=null;
+ try{window.localStorage={getItem:()=>saved,setItem:(_key,value)=>{saved=value}};saveNowPlayingLook(full);assert.deepEqual(parseNowPlayingLook(saved),look);}finally{window.localStorage=original;}
+ assert.equal(parseNowPlayingLook('{"layout":"psycho","psychoPlacement":"fullscreen"}').psychoPlacement,'frame');
+ for(const embedded of [true,false]){
+  const tree=View({...props,embedded,layout:'psycho',psychoPlacement:'fullscreen'});
+  assert.equal(tree.props['data-psycho-placement'],'fullscreen');assert.equal(tree.props.enabled,true,'controls fade in both hosts');
+ }
+ assert.equal(View({...props,embedded:true,layout:'poster',psychoPlacement:'fullscreen'}).props.enabled,false);
 });

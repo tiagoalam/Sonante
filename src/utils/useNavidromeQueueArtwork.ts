@@ -12,7 +12,7 @@ export function useNavidromeQueueArtwork(items: TrackMetadata[], visibleIndices:
     const [, redraw] = useState(0);
     const controller = useMemo(() => new VisibleNavidromeQueueArtwork(async (connection, song, current, kind) => {
         try { return await remoteSongCover[kind](connection, song, current); }
-        catch (error) { if (current()) logError('artwork.album-load', error); return null; }
+        catch (error) { if (current()) logError('artwork.album-load', error); throw error; }
     }, () => redraw(value => value + 1)), []);
     useLayoutEffect(() => {
         controller.begin(session);

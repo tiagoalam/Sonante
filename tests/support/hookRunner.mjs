@@ -1,6 +1,7 @@
 // Enough of React's hooks to run a data hook by hand: state, refs, memos and effects with their
 // dependencies. A change of state paints again on the next turn.
-export function hookRunner() {
+/** `attach` receives what was painted before the effects run: there a component gets its elements. */
+export function hookRunner(attach = () => {}) {
   let cursor = 0, hook, scheduled = false, closed = false;
   const slots = [], effects = [];
   const same = (left, right) => !!left && !!right && left.length === right.length && left.every((value, index) => Object.is(value, right[index]));
@@ -26,12 +27,14 @@ export function hookRunner() {
       if (!same(old?.deps, deps)) effects.push(() => { old?.cleanup?.(); slots[at] = { deps, cleanup: run() }; });
     },
   };
+  react.useLayoutEffect = react.useEffect;
   const runner = {
     react, result: null, paints: [],
     render(next = hook) {
       hook = next; cursor = 0;
       runner.result = hook();
       runner.paints.push(runner.result);
+      attach(runner.result);
       effects.splice(0).forEach(effect => effect());
       return runner.result;
     },

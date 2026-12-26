@@ -42,8 +42,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ## Compatibility with Sonante Linux
 
-Sonante Remote 0.2.0 works with Sonante Linux 0.9.0, 0.9.1 and 0.9.2, and Sonante
-Remote 0.1.0 keeps working with Sonante 0.9.1 and 0.9.2. Enable **Preferences → Network & Services →
+Sonante Remote 0.2.0 works with Sonante Linux 0.9.0 to 0.9.3, and Sonante
+Remote 0.1.0 keeps working with Sonante 0.9.1 to 0.9.3. Enable **Preferences → Network & Services →
 Sonante Remote**. Connect the phone to the
 local network that can reach Sonante.
 Use **Find devices** or choose **Add a device manually** and enter the private

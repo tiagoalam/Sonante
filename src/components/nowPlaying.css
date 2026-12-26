@@ -234,7 +234,7 @@
 .np-look-psycho[data-psycho-placement=background] .np-psycho-inactive { inset: 70px 20px 200px; z-index: 1; }
 .np-look-psycho[data-psycho-placement=background] .np-cover { margin: 24px; width: calc(100% - 24px); z-index: 1; }
 .np-look-psycho[data-psycho-placement=background] .np-details { position: relative; z-index: 1; margin: 0 24px 20px; }
-.np-look-psycho[data-psycho-placement=background] .np-media { --theme-fg-primary: #f5f5ff; --theme-fg-secondary: #dedfee; --theme-fg-muted: #b1b4ce; --theme-fg-accent: #d4b7ff; }
+.np-look-psycho:is([data-psycho-placement=background],[data-psycho-placement=fullscreen]) .np-media { --theme-fg-primary: #f5f5ff; --theme-fg-secondary: #dedfee; --theme-fg-muted: #b1b4ce; --theme-fg-accent: #d4b7ff; }
 
 @container (max-height: 700px) {
  .np-look-sleeve .np-details { gap: 10px; padding: 10px 0; }.np-sleeve-notes { padding: 12px 0; margin: 0; }
@@ -275,6 +275,17 @@
 .np-psycho-toolbar option { background: #101224; color: #eee; }
 .np-psycho-toolbar label:focus-within { outline: 2px solid #d4b7ff; outline-offset: 3px; }
 .np-psycho-toolbar button:focus-visible { outline-color: #d4b7ff; }
+.np-psycho-toolbar .np-psycho-intensity { gap: 8px; color: #e4e5f9; font-size: 11px; }
+.np-psycho-intensity input { width: 84px; accent-color: #d4b7ff; cursor: pointer; }
+/* Full screen: the scene fills the window behind everything; controls fade with the immersion. */
+.np-look-psycho[data-psycho-placement=fullscreen] .np-psycho-stage { position: fixed; inset: 0; z-index: 0; min-height: 0; height: auto; border: 0; border-radius: 0; }
+.np-look-psycho[data-psycho-placement=fullscreen] .np-psycho-stage::after { content: ""; position: absolute; inset: 55% 0 0; background: linear-gradient(transparent,#080b19d9 85%); pointer-events: none; }
+.np-look-psycho[data-psycho-placement=fullscreen] .np-psycho-caption { top: 76px; padding-inline: 28px; background: none; z-index: 2; }
+.np-look-psycho[data-psycho-placement=fullscreen] .np-psycho-inactive { inset: 130px 20px 220px; z-index: 1; }
+.np-look-psycho[data-psycho-placement=fullscreen] .np-header { position: relative; z-index: 3; color: #f5f5ff; }
+.np-look-psycho[data-psycho-placement=fullscreen] .np-queue { position: relative; z-index: 2; }
+.np-look-psycho[data-psycho-placement=fullscreen] .np-cover, .np-look-psycho[data-psycho-placement=fullscreen] .np-details { position: relative; z-index: 1; }
+@container (max-width: 760px) { .np-look-psycho[data-psycho-placement=fullscreen] .np-media { padding-top: 45cqh; } .np-look-psycho[data-psycho-placement=fullscreen] .np-psycho-caption { top: 110px; } }
 .np-look-sleeve .np-cover { outline: 1px solid var(--theme-border-soft,#ffffff18); outline-offset: 7px; box-shadow: 0 1px 0 #ffffff12,0 18px 28px #0003,0 40px 70px #0002; }
 .np-look-sleeve .np-sleeve-caption > span:first-child { color: var(--theme-fg-accent,#e5a00d); }
 .np-look-poster .np-track-heading h2.np-title-long { font-size: clamp(38px,5.3cqw,96px); line-height: 1; }

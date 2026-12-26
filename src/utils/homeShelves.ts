@@ -11,6 +11,7 @@ import { recentlyAddedLocalAlbums, withDeadline, type HeardAlbum, type ResolvedH
 import { localAlbumForFavorite } from "./favoriteArtwork.ts";
 import { localAlbumForMedia } from "./playerNavigation.ts";
 import { sourceEnabled } from "./musicSources.ts";
+import { isConnectionFailure } from "./connectionRetry.ts";
 import type { MusicSource } from "../types/config";
 import type { HomeItem } from "./homeCache.ts";
 
@@ -36,7 +37,7 @@ export interface HomeServices {
   plexNavigation: (entryId: string) => Promise<{ album: { server_id?: string; library_id?: string; rating_key?: string } }>;
   resolveSqliteAlbum: (uri: string) => Promise<{ album: { id: string } }>;
 }
-export interface Loaded { account: string; items: HomeItem[]; partial?: boolean }
+export interface Loaded { account: string; items: HomeItem[]; partial?: boolean; offline?: boolean }
 
 const localIdentity = (album: LocalAlbum) => JSON.stringify(["local", album.source_id ?? null, album.id]);
 export const localItem = (album: LocalAlbum, rank: number): HomeItem =>
@@ -118,9 +119,10 @@ export function createHomeSources(services: HomeServices, deadlineMs = HOME_DEAD
           return value;
         })));
       const read = answers.flatMap(answer => answer.status === "fulfilled" ? [answer.value] : []);
-      if (libraries.length && !read.length) throw new Error("HOME_PLEX_UNAVAILABLE");
+      const unreached = answers.find(answer => answer.status === "rejected" && isConnectionFailure(answer.reason)) as PromiseRejectedResult | undefined;
+      if (libraries.length && !read.length) throw unreached?.reason ?? new Error("HOME_PLEX_UNAVAILABLE");
       const items = newest(read);
-      return { account, items, partial: read.length < libraries.length };
+      return { account, items, partial: read.length < libraries.length, offline: !!unreached };
     },
 
     /** Local and Plex favorites come in one list; `rank` keeps its order. */

@@ -64,7 +64,7 @@ pub(super) fn authorization(device: &str, token: Option<&str>) -> String {
 pub(super) fn server(value: &str) -> Result<Url, String> {
     crate::navidrome::api::server(value).map_err(|_| INVALID.into())
 }
-fn transport(error: reqwest::Error) -> String {
+pub(super) fn transport(error: reqwest::Error) -> String {
     let mut cause: Option<&dyn std::error::Error> = Some(&error);
     while let Some(error) = cause {
         if error.to_string().to_ascii_lowercase().contains("certificate") { return TLS.into(); }

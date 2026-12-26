@@ -103,7 +103,8 @@ import {
   StatePoller,
   resolveRemoteBackAction,
   retryUntilRead,
-  type QueueViewState, panelPoll, watchReturn, followPending, stateWatch, STATE_STALE_MS, reloadStuckPage, reloadedView, outageEnded } from "./remoteAsync.ts";
+  type QueueViewState, panelPoll, watchReturn, followPending, stateWatch, STATE_STALE_MS, reloadStuckPage, reloadedView, outageEnded, connectionLost } from "./remoteAsync.ts";
+import { ConnectionRetry, watchOnScreen } from "../../../src/utils/connectionRetry.ts";
 import { albumCardOpenHandler, artistNavigationDetail, beginAlbumNavigation, libraryDetailSurface, returnFromAlbum, type RemoteView } from "./remoteNavigation.ts";
 import { audioRetryOffered, type RemoteFolderProblem, makePowerCommand, makeSleepCommand, sleepChoices, sleepMinutesLeft, type PowerAction, type RemotePower } from "./remoteDevice.ts";
 import { albumSortApplies, albumSortFor, albumSortLabelKey, albumSortModesFor, parseAlbumSorts, withAlbumSort, type AlbumSorts } from "./remoteSort.ts";
@@ -1128,16 +1129,6 @@ const tabStore: Pick<Storage, "getItem" | "setItem" | "removeItem"> = {
   setItem: (key, value) => { try { globalThis.sessionStorage?.setItem(key, value); } catch { /* the screen is not restored */ } },
   removeItem: (key) => { try { globalThis.sessionStorage?.removeItem(key); } catch { /* nothing kept */ } },
 };
-/** A request of another kind than the ones that may be stuck. */
-const pcAnswers = () => new Promise<boolean>((resolve) => {
-  const request = new XMLHttpRequest();
-  request.open("GET", "/");
-  request.timeout = 5_000;
-  request.onload = () => resolve(request.status === 200);
-  request.onerror = request.ontimeout = () => resolve(false);
-  request.send();
-});
-
 type Connection = "connecting" | "connected" | "reconnecting" | "disconnected";
 
 /** How long the Remote reconnects before the page says so. */
@@ -1302,14 +1293,12 @@ function QueueArtwork({
     }
     const observer = new IntersectionObserver(
       (entries) => {
-        if (!entries.some((entry) => entry.isIntersecting)) return;
-        loader.request(artwork);
-        observer.disconnect();
+        if (entries.at(-1)?.isIntersecting) loader.request(artwork); else loader.leave(artwork);
       },
       { rootMargin: "280px" },
     );
     observer.observe(node);
-    return () => observer.disconnect();
+    return () => { observer.disconnect(); loader.forget(artwork); };
   }, [artwork, loader]);
 
   return (
@@ -1924,21 +1913,16 @@ function AlbumArtwork({
     setUrl(null);
     const controller = new AbortController();
     let objectUrl: string | null = null;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let attempts = 0;
+    const retry = new ConnectionRetry(() => load(), watchOnScreen(target, "220px"), connectionLost);
     const load = (prioritize = false) => {
       if (controller.signal.aborted) return;
-      attempts += 1;
       const poolKey = `${globalThis.location?.origin || "remote"}\0${source}\0${artwork}`;
       void pool.load(poolKey, controller.signal, prioritize).then((blob) => {
         if (controller.signal.aborted) return;
+        retry.stop();
         objectUrl = URL.createObjectURL(blob);
         setUrl(objectUrl);
-      }).catch((reason: unknown) => {
-        if (controller.signal.aborted || attempts >= 3 || ["artwork_missing", "changed", "invalid", "unauthorized", "cancelled"].includes(errorCode(reason))) return;
-        pool.invalidate(poolKey);
-        timer = globalThis.setTimeout(load, attempts * 600);
-      });
+      }).catch((reason: unknown) => { if (!controller.signal.aborted) retry.failed(reason); });
     };
     if (typeof IntersectionObserver === "undefined") load(true);
     else {
@@ -1953,13 +1937,13 @@ function AlbumArtwork({
       return () => {
         observer.disconnect();
         controller.abort();
-        if (timer !== null) globalThis.clearTimeout(timer);
+        retry.stop();
         if (objectUrl) URL.revokeObjectURL(objectUrl);
       };
     }
     return () => {
       controller.abort();
-      if (timer !== null) globalThis.clearTimeout(timer);
+      retry.stop();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [artwork, client, decodeAttempt, pool, source]);
@@ -2824,6 +2808,10 @@ function HomeDashboard({
   const [favoritesPending, setFavoritesPending] = useState(true);
   const [favoritesFailed, setFavoritesFailed] = useState(false);
   const [favoritesAttempt, setFavoritesAttempt] = useState(0);
+  // A list that the connection kept away asks again by itself, with the limit of the covers.
+  const recentRepeat = useRef<ConnectionRetry | null>(null), favoritesRepeat = useRef<ConnectionRetry | null>(null);
+  useEffect(() => () => { recentRepeat.current?.stop(); recentRepeat.current = null; }, [tab]);
+  useEffect(() => () => { favoritesRepeat.current?.stop(); favoritesRepeat.current = null; }, []);
   useEffect(() => { memory.set("home", { recent: recentBySource, favorites: favoritesBySource, suggested, rediscovery, listening } satisfies HomeShelves); },
     [favoritesBySource, listening, memory, recentBySource, rediscovery, suggested]);
   const recent = tab ? recentBySource[tab] : undefined;
@@ -2865,7 +2853,8 @@ function HomeDashboard({
   }, [capabilities, favoritesAvailable, recentSourceKey, suggestionSource]);
   // Only the open tab asks its source; what was on screen stays until the new answer arrives.
   useEffect(() => {
-    setRecentFailed(null);
+    // While it repeats by itself, what the shelf says does not blink.
+    if (!recentRepeat.current) setRecentFailed(null);
     if (!tab) return;
     const controller = new AbortController();
     let shown = Boolean(memory.get<HomeShelves>("home")?.recent[tab]?.length);
@@ -2874,10 +2863,15 @@ function HomeDashboard({
       show: (items) => { shown = items.length > 0; setRecent((bySource) => ({ ...bySource, [tab]: items })); },
       shown: () => shown,
       signal: controller.signal,
+    }).then(() => {
+      if (controller.signal.aborted) return;
+      recentRepeat.current?.stop(); recentRepeat.current = null;
+      setRecentFailed(null);
     }).catch((reason: unknown) => {
       if (controller.signal.aborted) return;
-      if (errorCode(reason) === "unauthorized") onUnauthorized();
-      else setRecentFailed(tab);
+      if (errorCode(reason) === "unauthorized") { onUnauthorized(); return; }
+      (recentRepeat.current ??= new ConnectionRetry(() => setRecentAttempt((value) => value + 1), undefined, connectionLost)).failed(reason);
+      setRecentFailed(tab);
     });
     return () => controller.abort();
   }, [client, memory, onUnauthorized, recentAttempt, tab]);
@@ -2896,16 +2890,28 @@ function HomeDashboard({
     if (!favoritesAvailable || !capabilities) return;
     const controller = new AbortController();
     setFavoritesPending(true);
-    setFavoritesFailed(false);
+    if (!favoritesRepeat.current) setFavoritesFailed(false);
+    let failed = false;
+    const failure = (reason: unknown) => {
+      failed = true;
+      setFavoritesFailed(true);
+      (favoritesRepeat.current ??= new ConnectionRetry(() => setFavoritesAttempt((value) => value + 1), undefined, connectionLost)).failed(reason);
+    };
     void Promise.all(favoriteSources.map((kind) => client.getLibraryFavorites(0, controller.signal, kind, true).then(({ items, unavailable }) => {
       if (controller.signal.aborted) return;
-      if (unavailable?.length) setFavoritesFailed(true);
+      if (unavailable?.length) failure(new RemoteApiError("source_offline"));
       else setFavorites((bySource) => ({ ...bySource, [kind]: items.slice(0, 6) }));
     }).catch((reason: unknown) => {
       if (controller.signal.aborted) return;
       if (errorCode(reason) === "unauthorized") onUnauthorized();
-      else setFavoritesFailed(true);
-    }))).then(() => { if (!controller.signal.aborted) setFavoritesPending(false); });
+      else failure(reason);
+    }))).then(() => {
+      if (controller.signal.aborted) return;
+      setFavoritesPending(false);
+      if (failed) return;
+      favoritesRepeat.current?.stop(); favoritesRepeat.current = null;
+      setFavoritesFailed(false);
+    });
     return () => controller.abort();
   }, [capabilities, client, favoritesAttempt, favoritesAvailable, onUnauthorized, recentSourceKey]);
   useEffect(() => {
@@ -2972,7 +2978,7 @@ function HomeDashboard({
             onClick={() => { setPreferredTab(kind); storageSet(HOME_TAB_STORAGE, kind); }}>{kind === "local" ? t.localSource : homeServerNames[kind]}</button>)}
         </div> : null}
         {strip(t.recentlyAdded, recent, !capabilities || recentFailed !== tab, recentFailed !== null && recentFailed === tab,
-          () => setRecentAttempt((value) => value + 1))}
+          () => { recentRepeat.current?.stop(); recentRepeat.current = null; setRecentAttempt((value) => value + 1); })}
       </section> : null}
       {listening === null || listening.length ? <section className="remote-subsection">
         <h2>{t.recentlyListened}</h2>
@@ -2993,7 +2999,7 @@ function HomeDashboard({
       {!capabilities || favoritesAvailable ? <section className="remote-subsection">
         <div className="section-heading"><h2>{t.favorites}</h2><button type="button" className="text-action" onClick={() => onNavigate("favorites")}>{t.viewAll}</button></div>
         {strip(t.favorites, favorites.length || !favoritesPending ? favorites : undefined, favoritesPending, favoritesFailed,
-          () => setFavoritesAttempt((value) => value + 1))}
+          () => { favoritesRepeat.current?.stop(); favoritesRepeat.current = null; setFavoritesAttempt((value) => value + 1); })}
       </section> : null}
       {rediscoveryAvailable && rediscovery?.items.length ? <section className="remote-subsection" aria-labelledby="remote-rediscovery-title">
         <h2 id="remote-rediscovery-title">{rediscovery.mode === "collection" ? t.collectionSuggestions : t.rediscover}</h2>
@@ -5792,7 +5798,7 @@ export default function App() {
         if (poller.isPaused) poller.resume();
         else poller.kick(new RemoteApiError("unavailable"));
         void reloadStuckPage({ silentFor, online: navigator.onLine !== false,
-          view: viewRef.current, store: tabStore, reachable: pcAnswers, reload: () => window.location.reload() });
+          view: viewRef.current, store: tabStore, reachable: () => client.answers(), reload: () => window.location.reload() });
       },
     });
     const savedToken = storageGet("sonante.remote.token.v1") || "";
@@ -5819,9 +5825,11 @@ export default function App() {
         setConnection("reconnecting");
         connectionDiagnostic("network-online");
       }
+      client.networkBack();
       poller.restart();
     };
     const lost = () => {
+      client.networkLost();
       setOffline(true);
       if (!TOKEN.test(tokenRef.current)) return;
       setConnection("reconnecting");

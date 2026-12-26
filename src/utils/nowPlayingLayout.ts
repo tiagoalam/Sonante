@@ -1,7 +1,19 @@
 export const NOW_PLAYING_LAYOUTS = ["audiophile", "psycho", "sleeve", "poster", "lyrics"] as const;
 export type NowPlayingLayout = typeof NOW_PLAYING_LAYOUTS[number];
-export type PsychoPlacement = "frame" | "background";
-export interface NowPlayingLook { layout: NowPlayingLayout; psychoPlacement: PsychoPlacement; }
+export type PsychoPlacement = "frame" | "background" | "fullscreen";
+export interface NowPlayingLook {
+  layout: NowPlayingLayout;
+  psychoPlacement: PsychoPlacement;
+  /** Where the effects go back to; full screen itself is never remembered. */
+  psychoReturn?: "frame" | "background";
+}
+export function placePsycho(look: NowPlayingLook, placement: PsychoPlacement): NowPlayingLook {
+  const { layout, psychoPlacement, psychoReturn } = look;
+  if (placement !== "fullscreen") return { layout, psychoPlacement: placement };
+  return { layout, psychoPlacement: placement, psychoReturn: psychoPlacement === "fullscreen" ? psychoReturn : psychoPlacement };
+}
+export const leavePsychoFullscreen = (look: NowPlayingLook): NowPlayingLook =>
+  look.psychoPlacement === "fullscreen" ? placePsycho(look, look.psychoReturn ?? "frame") : look;
 export const NOW_PLAYING_LOOK_KEY = "sonante.nowPlaying.look.v1";
 
 export const nowPlayingLayout = (value: unknown): NowPlayingLayout =>
@@ -26,7 +38,7 @@ export function readNowPlayingLook(): NowPlayingLook {
 }
 // Presentation only: no profile/config transaction, queue or audio command.
 export function saveNowPlayingLook(look: NowPlayingLook): void {
-  try { window.localStorage.setItem(NOW_PLAYING_LOOK_KEY, JSON.stringify(look)); }
+  try { window.localStorage.setItem(NOW_PLAYING_LOOK_KEY, JSON.stringify(leavePsychoFullscreen(look))); }
   catch { /* The selected look remains usable for this window's session. */ }
 }
 

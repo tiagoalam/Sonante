@@ -26,10 +26,11 @@ export const NowPlayingLayoutPicker: React.FC<Props> = ({ layout, placement, onL
       <span>{t("nowPlaying.look.placement")}</span>
       <span className="np-look-picker-current">{t(`nowPlaying.look.${placement}`)}</span>
       <select className="np-look-picker-select" value={placement} aria-label={t("nowPlaying.look.placement")} onChange={event => {
-        if (event.target.value === "frame" || event.target.value === "background") onPlacement?.(event.target.value);
+        if (event.target.value === "frame" || event.target.value === "background" || event.target.value === "fullscreen") onPlacement?.(event.target.value);
       }}>
         <option value="frame">{t("nowPlaying.look.frame")}</option>
         <option value="background">{t("nowPlaying.look.background")}</option>
+        <option value="fullscreen">{t("nowPlaying.look.fullscreen")}</option>
       </select><ChevronDown size={13} aria-hidden="true" />
     </label>}
   </div>;

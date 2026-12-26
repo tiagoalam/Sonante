@@ -39,6 +39,7 @@ function compile(artwork, IntersectionObserver = class {}) {
     react: { __esModule: true, ...hooks, default: hooks }, "react/jsx-runtime": jsx, "lucide-react": icons,
     "./source/RemoteSource": remoteSource(), "./PlexImage": { PlexImage: function PlexImage() {} }, "./NavidromeArtwork": { Artwork: function NavArtwork() {} },
     "../utils/localArtworkSession": artwork,
+    "../utils/useConnectionRetry": { useConnectionRetry: () => ({ attempt: 0, failed: () => false, settled() {} }) },
     "../utils/frontendDiagnostics": { logError: (...args) => artwork.errors.push(args) },
   };
   const source = readFileSync(path.join(root, "src/components/SearchAlbumArtwork.tsx"), "utf8");

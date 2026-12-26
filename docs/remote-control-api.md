@@ -3,7 +3,7 @@
 The desktop application remains the player. The web controller sends commands;
 no audio is streamed to the browser. The Sonante Remote Android app opens this web UI,
 and app and page are updated separately: app 0.1.0 and 0.2.0 both work with Sonante
-0.9.0, 0.9.1 and 0.9.2. The web UI has artwork and poster layouts, transport, seeking,
+0.9.0 to 0.9.3. The web UI has artwork and poster layouts, transport, seeking,
 supported volume control, a paginated playback queue, and library browsing by source,
 artist, genre, year, folder, playlist and collection.
 Audio-reactive visualizers are not included.

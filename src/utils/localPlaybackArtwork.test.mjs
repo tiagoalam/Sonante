@@ -11,6 +11,7 @@ import { LocalArtworkResolver, artworkReadBlocked } from "./localArtwork.ts";
 import { LocalAlbumCatalog } from "./localAlbumCatalog.ts";
 import { currentMediaKey, localAlbumForMedia } from "./playerNavigation.ts";
 import { logError } from "./frontendDiagnostics.ts";
+import * as connectionRetry from "./connectionRetry.ts";
 import { getRememberedAudioDeviceName } from "./audioDeviceNames.ts";
 const coverPaths = calls => calls.flatMap(c=>c[0]==="get_local_covers"?c[1].paths:c[0]==="get_local_cover"?[c[1].path]:[]);
 const read = file => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
@@ -33,7 +34,9 @@ const flush = async () => { for(let i=0;i<30;i++) await Promise.resolve(); };
 function mount({ cover = async () => "local-cover", cached = async () => null, inventory = albums, online = true, presentation, cardCover = () => null, thumbnail = new LocalPlaybackThumbnail(() => ({ getItem: () => null })), sqliteMode = false, albumForTrack = async () => null } = {}) {
   const calls = [], slots = [], effects = []; let cursor = 0, disposed = false, late = 0;
   const react = {
-    useState(initial) { const i=cursor++; if(!(i in slots)) slots[i]=initial; return [slots[i], value=>{if(disposed)late++;slots[i]=value;}]; },
+    useState(initial) { const i=cursor++; if(!(i in slots)) slots[i]=initial; return [slots[i], value=>{if(disposed)late++;slots[i]=typeof value==="function"?value(slots[i]):value;}]; },
+    useRef(initial) { return slots[cursor++]??={current:initial}; },
+    useMemo(make,deps) { const i=cursor++; if(!slots[i]||deps.some((d,n)=>!Object.is(d,slots[i].deps[n])))slots[i]={deps,value:make()}; return slots[i].value; },
     useEffect(fn,deps) { const i=cursor++,old=slots[i]; if(!old||deps.some((d,n)=>!Object.is(d,old.deps[n])))effects.push(()=>{old?.cleanup?.();slots[i]={deps,cleanup:fn()};}); },
   };
   react.useLayoutEffect=react.useEffect;
@@ -55,7 +58,7 @@ function mount({ cover = async () => "local-cover", cached = async () => null, i
     react, "./localPlaybackThumbnail": { localPlaybackThumbnail: thumbnail }, "./playerNavigation": {currentMediaKey,localAlbumForMedia}, "./localArtwork": {artworkReadBlocked},
     "./localArtworkSession": {localArtworkResolver:resolver,localAlbumThumbnails:{get:cardCover}}, "../services/audio": {audioService},
     "../services/sqliteLibrary": {sqliteLibrary:{albumForTrack:async locator=>{calls.push(["sqlite_library_album_for_track",{trackLocator:locator}]);return albumForTrack(locator);},albumCover:async path=>{calls.push(["sqlite_library_album_cover",{virtualAlbumPath:path}]);return cover(path);}}},
-    "./frontendDiagnostics": {logError},
+    "./frontendDiagnostics": {logError}, "./useConnectionRetry": compile("utils/useConnectionRetry.ts", {react,"./connectionRetry":connectionRetry}),
   }).useLocalPlaybackArtwork;
   const ensure = ()=>catalog.ensureLoaded(false,true);
   const f = { status:raw(),available:true,showSettings:false,showAbout:false,online,catalog,calls,resolver,
