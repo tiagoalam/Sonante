@@ -35,16 +35,18 @@ Changes since 0.9.2. The profile and the library stay as they are: 0.9.2 still o
 - Meters and spectrum rest for about a second and a half near the end of a track in which you skipped.
 - Pausing in the last four seconds of such a track may resume up to one second ahead.
 - On an ARM64 board, the first opening after a restart may take 5 to 7 seconds longer. The cause is not known yet; this version records how long each step takes.
-- On Windows, a Plex cover that failed to load does not ask again.
 
 No app update is needed: Sonante Remote 0.2.0 and 0.1.0 keep working; the computer serves the new page.
 
 ## What was validated, and how
 
-- **The code was tested by the maintainer in test packages** (Arch and ARM64) on a PC, on an Orange Pi and, through Sonante Remote, on a phone: the silence at a track change, the meters, the spectrum, Psycho, the Wi-Fi returning with the Signal Path open, the automatic opening on the Orange Pi, the covers after a network failure and the reopening after a crash. The test packages carry the same application code and audio engines, but they are not the files of this release.
-- **The final packages had not been installed by the maintainer when this release was published.** The amd64 `.deb` and the `.rpm` were not tested by the maintainer on any machine, not even as test packages.
+- **Before publication, the code was tested by the maintainer in test packages** (Arch and ARM64) on a PC, on an Orange Pi and, through Sonante Remote, on a phone: the silence at a track change, the meters, the spectrum, Psycho, the Wi-Fi returning with the Signal Path open, the automatic opening on the Orange Pi, the covers after a network failure and the reopening after a crash. The test packages carry the same application code and audio engines, but they are not the files of this release.
+- **After publication, the maintainer installed the published release with `install.sh`, and everything worked:**
+  - Arch package on a PC with CachyOS.
+  - ARM64 package on an Orange Pi.
+  - amd64 `.deb` in Debian 13 and Ubuntu 22.04 virtual machines, and the `.rpm` in a Fedora virtual machine. The amd64 `.deb` and the `.rpm` were not tested on physical hardware.
 - **Checked automatically:** the project's test suites and the installation of the four final packages on clean systems.
-- **Not tested:** Windows and going back to 0.9.2.
+- **Not tested:** going back to 0.9.2.
 
 ## Installation
 

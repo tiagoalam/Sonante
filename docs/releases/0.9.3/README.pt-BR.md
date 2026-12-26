@@ -35,16 +35,18 @@ Mudanças desde a 0.9.2. O perfil e a biblioteca continuam como estão: a 0.9.2 
 - Medidores e espectro param por cerca de um segundo e meio perto do fim de uma faixa em que você pulou.
 - Pausar nos últimos quatro segundos dessa faixa pode retomar até um segundo adiante.
 - Em placa ARM64, a primeira abertura depois de reiniciar pode demorar de 5 a 7 segundos a mais. A causa ainda não é conhecida; esta versão registra quanto cada etapa demora.
-- No Windows, uma capa do Plex que falhou ao carregar não é pedida de novo.
 
 Não é preciso atualizar o app: o Sonante Remote 0.2.0 e o 0.1.0 continuam funcionando; o computador envia a página nova.
 
 ## O que foi validado, e como
 
-- **O código foi testado pelo mantenedor em pacotes de teste** (Arch e ARM64) em um PC, em uma Orange Pi e, pelo Sonante Remote, no celular: o silêncio na troca de faixa, os medidores, o espectro, o Psico, a volta do Wi-Fi com o Signal Path aberto, a abertura automática na Orange, as capas depois de uma falha de rede e a reabertura depois de uma queda. Os pacotes de teste levam o mesmo código do aplicativo e os mesmos motores de áudio, mas não são os arquivos desta release.
-- **Os pacotes finais ainda não tinham sido instalados pelo mantenedor quando esta release foi publicada.** O `.deb` amd64 e o `.rpm` não foram testados pelo mantenedor em nenhuma máquina, nem como pacote de teste.
+- **Antes da publicação, o código foi testado pelo mantenedor em pacotes de teste** (Arch e ARM64) em um PC, em uma Orange Pi e, pelo Sonante Remote, no celular: o silêncio na troca de faixa, os medidores, o espectro, o Psico, a volta do Wi-Fi com o Signal Path aberto, a abertura automática na Orange, as capas depois de uma falha de rede e a reabertura depois de uma queda. Os pacotes de teste levam o mesmo código do aplicativo e os mesmos motores de áudio, mas não são os arquivos desta release.
+- **Depois da publicação, o mantenedor instalou a release publicada com o `install.sh`, e tudo funcionou:**
+  - Pacote Arch em um PC com CachyOS.
+  - Pacote ARM64 em uma Orange Pi.
+  - `.deb` amd64 em máquinas virtuais Debian 13 e Ubuntu 22.04, e o `.rpm` em uma máquina virtual Fedora. O `.deb` amd64 e o `.rpm` não foram testados em equipamento físico.
 - **Conferido automaticamente:** as suítes de testes do projeto e a instalação dos quatro pacotes finais em sistemas limpos.
-- **Não testado:** Windows e voltar para a 0.9.2.
+- **Não testado:** voltar para a 0.9.2.
 
 ## Instalação
 
