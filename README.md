@@ -15,7 +15,7 @@ Use it at your computer, on a screen by the stereo or from your phone.
 
 </div>
 
-**Sonante 0.9.5 is available.** [What changed](CHANGELOG.md)
+**Sonante 0.9.5 is available.** [What changed](CHANGELOG.md) · Sonante is in beta until version 1.0.
 
 ## Install
 
@@ -67,7 +67,7 @@ To build a dedicated player with an ARM64 board, read [Dedicated device](docs/AP
 
 ## Take part
 
-Tell us how Sonante works with your system, your library and your DAC. [Report a problem](https://github.com/tiagoalam/Sonante/issues/new/choose) or read [how to contribute](CONTRIBUTING.md).
+Tell us how Sonante works with your system, your library and your DAC. [Report a problem](https://github.com/tiagoalam/Sonante/issues/new/choose) or read [how to contribute](CONTRIBUTING.md). Bugs, suggestions and ideas are also welcome at sonanteplayer@gmail.com.
 
 ## For developers
 
