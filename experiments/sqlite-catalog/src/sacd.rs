@@ -1055,6 +1055,8 @@ mod tests {
         std::fs::create_dir_all(&source_path).unwrap();
         let image_path = source_path.join("fixture.iso");
         std::fs::write(&image_path, SYNTHETIC_ISO).unwrap();
+        // Cleanup needs one known file to still be there.
+        std::fs::write(source_path.join("kept.flac"), b"kept").unwrap();
         let mut catalog = Catalog::open(temp.path().join("catalog.sqlite")).unwrap();
         let source_id = catalog
             .add_source(&source_path, "Fixture")

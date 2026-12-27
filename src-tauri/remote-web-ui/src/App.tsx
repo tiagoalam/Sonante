@@ -1,4 +1,5 @@
 import { reconcileScreen, type ScreenSelection } from "./screenSelection";
+import { SPECTRUM_MODEL_IDS, VU_MODEL_IDS } from "../../../src/utils/instrumentModels.ts";
 import {
   Fragment,
   createContext,
@@ -56,7 +57,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { ListMemory, pushRoute, readPages, ScrollRestorer } from "./remoteListMemory.ts";
+import { ListMemory, localFolderKey, pushRoute, readPages, ScrollRestorer } from "./remoteListMemory.ts";
 import { VirtuosoGrid } from "react-virtuoso";
 import sonanteIcon from "../../icons/icon.png?inline";
 import {
@@ -566,6 +567,8 @@ const copy = {
     screenRefused: "The Appliance refused the layout change.",
     screenUnavailable: "Open Appliance on Sonante to control its screen.",
     screenLayouts: { cover: "Cover", vu: "VU Meter", spectrum: "Spectrum", technical: "Technical", lyrics: "Lyrics" },
+    screenModel: "Model",
+    screenModels: { "vu-amber": "Amber level meters", "vu-blue": "Blue level meters", "vu-radial": "Circular level meters", "vu-studio-silver": "Studio Silver", "vu-broadcast-green": "Broadcast Green", "spectrum-neon": "Neon Spectrum", "spectrum-segmented": "Segmented Spectrum", "spectrum-contour": "Contour", "spectrum-orbit": "Orbit" },
     footer: "The phone is a controller. Audio continues to play on your Sonante.",
     httpWarning: "Use Sonante Remote on a trusted local network. HTTP communication is not encrypted.",
     errorUnauthorized: "This access expired or was revoked. Generate a new pairing code on your Sonante.",
@@ -1053,6 +1056,8 @@ const copy = {
     screenRefused: "O Appliance recusou a mudança de layout.",
     screenUnavailable: "Abra o Appliance no Sonante para controlar a tela.",
     screenLayouts: { cover: "Capa", vu: "VU Meter", spectrum: "Espectro", technical: "Informações técnicas", lyrics: "Letras" },
+    screenModel: "Modelo",
+    screenModels: { "vu-amber": "Medidores âmbar", "vu-blue": "Medidores azuis", "vu-radial": "Medidores circulares", "vu-studio-silver": "Studio Silver", "vu-broadcast-green": "Broadcast Green", "spectrum-neon": "Espectro neon", "spectrum-segmented": "Espectro segmentado", "spectrum-contour": "Contour", "spectrum-orbit": "Orbit" },
     footer: "O celular funciona como controle. O áudio continua no seu Sonante.",
     httpWarning: "Utilize o Sonante Remote em uma rede local confiável. A comunicação HTTP não é criptografada.",
     errorUnauthorized: "Este acesso expirou ou foi revogado. Gere outro código no seu Sonante.",
@@ -1122,7 +1127,7 @@ const copy = {
 } as const;
 
 type Locale = keyof typeof copy;
-type TextKey = Exclude<keyof (typeof copy)["en"], "screenLayouts">;
+type TextKey = Exclude<keyof (typeof copy)["en"], "screenLayouts" | "screenModels">;
 type View = RemoteView;
 const tabStore: Pick<Storage, "getItem" | "setItem" | "removeItem"> = {
   getItem: (key) => { try { return globalThis.sessionStorage?.getItem(key) ?? null; } catch { return null; } },
@@ -1147,6 +1152,8 @@ function useLasting(on: boolean, milliseconds: number): boolean {
 
 /** Lists already on screen, so that going back does not start them again. */
 const ListMemoryContext = createContext(new ListMemory());
+/** Which local folders the PC has; lists that mix them depend on it. Empty until the sources are read. */
+const LocalFoldersContext = createContext("");
 
 const SacdPreparationContext = createContext<SacdPlaybackFeedback | null>(null);
 
@@ -2027,8 +2034,16 @@ function CollectionPanel({
       : sourceChoices.find((item) => item.id === source) ?? sourceChoices[0];
   }, [source, sourceChoices, sources]);
   // The menu is read again on every reconnection; only a real change may restart the open list.
+  const localFolders = useContext(LocalFoldersContext);
   const activeSource = useMemo(() => chosenSource,
-    [chosenSource && JSON.stringify([chosenSource.id, chosenSource.name, chosenSource.capabilities])]);
+    [chosenSource && JSON.stringify([chosenSource.id, chosenSource.name, chosenSource.capabilities,
+      chosenSource.id === null ? localFolders : ""])]);
+  useEffect(() => {
+    if (!capabilities || !source?.startsWith("sqlite-") || capabilities.sources.some(({ id }) => id === source)) return;
+    setFolderTrail([]);
+    setFilter(null);
+    onSourceChange(null);
+  }, [capabilities, source]);
   const memory = useContext(ListMemoryContext);
   const [section, setSection] = useState<CatalogSection>(() => navigationMemory.current.section);
   const [sorts, setSorts] = useState<AlbumSorts>(() => parseAlbumSorts(storageGet(ALBUM_SORTS_KEY)));
@@ -2795,6 +2810,7 @@ function HomeDashboard({
   const favoritesAvailable = feature("favorites");
   const rediscoveryAvailable = hasSource("rediscovery");
   const memory = useContext(ListMemoryContext);
+  const localFolders = useContext(LocalFoldersContext);
   const [kept] = useState(() => memory.get<HomeShelves>("home"));
   const [recentBySource, setRecent] = useState<ShelvesBySource>(kept?.recent ?? {});
   const [favoritesBySource, setFavorites] = useState<FavoriteShelves>(kept?.favorites ?? {});
@@ -2874,7 +2890,7 @@ function HomeDashboard({
       setRecentFailed(tab);
     });
     return () => controller.abort();
-  }, [client, memory, onUnauthorized, recentAttempt, tab]);
+  }, [client, memory, onUnauthorized, recentAttempt, tab, tab === "local" ? localFolders : ""]);
   // Suggestions are only shown before there is any listening history.
   const wantsSuggestions = listening !== null && listening.length === 0;
   useEffect(() => {
@@ -4752,9 +4768,13 @@ function ScreenControls({ snapshot, connection, locale, notice, onChoose }: {
   connection: Connection;
   locale: Locale;
   notice: string | null;
-  onChoose: (layout: ScreenLayout) => void;
+  onChoose: (layout: ScreenLayout, model?: string) => void;
 }) {
   const t = copy[locale];
+  const layout = snapshot?.screen?.layout;
+  // Only a computer that says which drawing is in use can change it.
+  const view = layout === "vu" || layout === "spectrum" ? layout : null;
+  const model = view ? snapshot?.screen?.[view] : undefined;
   return <section className="screen-panel">
     {notice ? <p role="status">{notice}</p> : null}
     {!snapshot?.screen ? <p>{t.screenUnavailable}</p> : null}
@@ -4764,6 +4784,15 @@ function ScreenControls({ snapshot, connection, locale, notice, onChoose }: {
         aria-pressed={snapshot?.screen?.layout === layout}
         onClick={() => onChoose(layout)}>{t.screenLayouts[layout]}</button>)}
     </div>
+    {view && model ? <>
+      <h3 className="screen-models-title">{t.screenModel}</h3>
+      <div className="screen-options" aria-label={t.screenModel} role="group">
+        {(view === "vu" ? VU_MODEL_IDS : SPECTRUM_MODEL_IDS).map(id => <button key={id} type="button"
+          disabled={connection !== "connected"}
+          aria-pressed={id === model}
+          onClick={() => onChoose(view, id)}>{t.screenModels[id]}</button>)}
+      </div>
+    </> : null}
   </section>;
 }
 
@@ -5503,16 +5532,16 @@ export default function App() {
     key: "screenConflict" | "screenUnconfirmed" | "screenCommunication" | "screenRefused";
   } | null>(null);
 
-  const sendScreen = useCallback(async (layout: ScreenLayout, revision: string) => {
+  const sendScreen = useCallback(async (layout: ScreenLayout, revision: string, model?: string) => {
     const intent = Array.from(crypto.getRandomValues(new Uint8Array(16)),
       byte => byte.toString(16).padStart(2, "0")).join("");
     const selection: NonNullable<typeof screenSelection.current> = {
-      layout, latest: layout, revision, intent, auth: authGeneration.current,
+      layout, latest: layout, latestModel: model, revision, intent, auth: authGeneration.current,
     };
     screenSelection.current = selection;
     setScreenNotice(null);
     try {
-      await client.sendControl({ action: "screen_layout", layout, revision, intent }, requestId());
+      await client.sendControl({ action: "screen_layout", layout, revision, intent, ...(model ? { model } : {}) }, requestId());
       selection.outcome = "accepted";
     } catch (error) {
       if (selection.auth !== authGeneration.current) return;
@@ -5527,15 +5556,16 @@ export default function App() {
     }
   }, [client, stopSession]);
 
-  const chooseScreen = (layout: ScreenLayout) => {
+  const chooseScreen = (layout: ScreenLayout, model?: string) => {
     const screen = snapshot?.screen;
     if (!screen || connection !== "connected") return;
     const active = screenSelection.current;
     if (active?.auth === authGeneration.current) {
       active.latest = layout;
+      active.latestModel = model;
       return;
     }
-    void sendScreen(layout, screen.revision);
+    void sendScreen(layout, screen.revision, model);
   };
 
   useEffect(() => {
@@ -5556,7 +5586,7 @@ export default function App() {
     if (result.kind === "superseded") {
       connectionDiagnostic("screen-superseded");
     } else if (result.kind === "next" && screen) {
-      void sendScreen(result.layout, screen.revision);
+      void sendScreen(result.layout, screen.revision, result.model);
     }
   }, [snapshot, screenResponse, screenNotice, sendScreen]);
 
@@ -5575,6 +5605,16 @@ export default function App() {
     }, 6_000);
     return () => clearTimeout(timer);
   }, [screenResponse]);
+
+  // The PC left the Appliance: there is no screen to control, so leave it quietly.
+  useEffect(() => {
+    if (!capabilities || capabilities.equipmentMode === "appliance") return;
+    screenSelection.current = null;
+    setScreenNotice(null);
+    setScreenOverlayOpen(false);
+    backStack.current = backStack.current.filter((item) => item !== "screen");
+    if (viewRef.current === "screen") openDestination("home");
+  }, [capabilities?.equipmentMode]);
 
   const addToQueue = (album: string, selection: TrackSelection, placement: "end" | "next") =>
     runPlaybackAction(async (isCurrent) => {
@@ -5652,7 +5692,13 @@ export default function App() {
       onValue: (value) => {
         setCapabilitiesFailed(false);
         // An equal answer keeps the same object, so the open list is not loaded again.
-        setCapabilities((current) => JSON.stringify(current) === JSON.stringify(value) ? current : value);
+        setCapabilities((current) => {
+          if (JSON.stringify(current) === JSON.stringify(value)) return current;
+          if (current && localFolderKey(current.sources) !== localFolderKey(value.sources)) {
+            listMemory.forgetChangedFolders(value.sources.map(({ id }) => id));
+          }
+          return value;
+        });
       },
       onFailure: (reason) => {
         if (errorCode(reason) !== "unauthorized") { setCapabilitiesFailed(true); return true; }
@@ -5678,6 +5724,15 @@ export default function App() {
     },
     [connection, controlBusy, issueControl, snapshot],
   );
+
+  // The PC changed its mode, its name or its sources: ask for them once. An older PC does not say.
+  const capabilitiesRevision = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    const next = snapshot?.capabilities_revision;
+    if (next === undefined) return;
+    if (capabilitiesRevision.current !== undefined && next !== capabilitiesRevision.current) setCapabilitiesAttempt((value) => value + 1);
+    capabilitiesRevision.current = next;
+  }, [snapshot?.capabilities_revision]);
 
   // A source that did not answer comes back by itself: ask again once a minute.
   useEffect(() => {
@@ -5936,6 +5991,7 @@ export default function App() {
 
   return (
     <ListMemoryContext.Provider value={listMemory}>
+    <LocalFoldersContext.Provider value={localFolderKey(capabilities?.sources)}>
     <CollectionEditContext.Provider value={capabilities?.features.collectionEdit === true}>
     <RefreshListsContext.Provider value={refreshLists}>
     <SacdPreparationContext.Provider value={sacdFeedback}>
@@ -6070,7 +6126,7 @@ export default function App() {
               />
             ) : view === "screen" ? (
               <ScreenControls snapshot={snapshot} connection={connection} locale={locale}
-                notice={screenNotice ? t[screenNotice.key] : null} onChoose={(next) => chooseScreen(next)} />
+                notice={screenNotice ? t[screenNotice.key] : null} onChoose={chooseScreen} />
             ) : view === "queue" ? (
               <QueuePanel
                 state={queueState}
@@ -6118,7 +6174,7 @@ export default function App() {
                 onRestoreScroll={scrollTo}
               />
             ) : view === "favorites" ? (
-              <FavoritesPanel client={client} locale={locale} enabled={canStart} onOpenAlbum={openAlbum} onPlay={(album, index, preparation) => playFromCollection(album, index, preparation)} onUnauthorized={handleLibraryUnauthorized}
+              <FavoritesPanel key={localFolderKey(capabilities?.sources)} client={client} locale={locale} enabled={canStart} onOpenAlbum={openAlbum} onPlay={(album, index, preparation) => playFromCollection(album, index, preparation)} onUnauthorized={handleLibraryUnauthorized}
                 playlistEdit={capabilities?.features.playlistEdit === true}
                 onAddToQueue={addFromList} />
             ) : view === "explore" ? (
@@ -6127,7 +6183,7 @@ export default function App() {
                 playlistEdit={capabilities?.features.playlistEdit === true}
                 onAddToQueue={addFromList} />
             ) : view === "playlists" ? (
-              <PlaylistsPanel client={client} locale={locale} enabled={canStart}
+              <PlaylistsPanel key={localFolderKey(capabilities?.sources)} client={client} locale={locale} enabled={canStart}
                 editable={capabilities?.features.playlistEdit === true} selected={selectedPlaylist}
                 onSelect={(id) => {
                   if (!selectedPlaylist) scrollPositions.current.playlists = scrollParent?.scrollTop ?? 0;
@@ -6135,7 +6191,7 @@ export default function App() {
                   scrollTo(0);
                 }} onPlay={(id, revision, index) => void playPlaylist(id, revision, index)} onUnauthorized={handleLibraryUnauthorized} />
             ) : view === "personalCollections" ? (
-              <PersonalCollectionsPanel client={client} locale={locale} enabled={canStart}
+              <PersonalCollectionsPanel key={localFolderKey(capabilities?.sources)} client={client} locale={locale} enabled={canStart}
                 selected={selectedPersonalCollection}
                 onSelect={(id) => {
                   scrollPositions.current.personalCollections = scrollParent?.scrollTop ?? 0;
@@ -6231,13 +6287,14 @@ export default function App() {
         <section className="screen-overlay-panel" role="dialog" aria-modal="true" aria-label={t.screenPanelTitle} onClick={(event) => event.stopPropagation()}>
           <div className="screen-overlay-heading"><span className="screen-overlay-icon"><Monitor size={21} aria-hidden="true" /></span><h2>{t.screenPanelTitle}</h2><button className="header-icon" type="button" onClick={() => setScreenOverlayOpen(false)} aria-label={t.closeMenu}><X size={20} aria-hidden="true" /></button></div>
           <ScreenControls snapshot={snapshot} connection={connection} locale={locale}
-            notice={screenNotice ? t[screenNotice.key] : null} onChoose={(next) => chooseScreen(next)} />
+            notice={screenNotice ? t[screenNotice.key] : null} onChoose={chooseScreen} />
         </section>
       </div> : null}
     </div>
     </SacdPreparationContext.Provider>
     </RefreshListsContext.Provider>
     </CollectionEditContext.Provider>
+    </LocalFoldersContext.Provider>
     </ListMemoryContext.Provider>
   );
 }

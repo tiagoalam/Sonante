@@ -6413,6 +6413,14 @@ impl AudioEngine {
     /// cross the invalidation boundary. Queue IDs, never paths or titles, are
     /// used to remove exact occurrences; other sources and duplicate entries
     /// remain untouched.
+    /// The local locators in the queue, to count what a change to the library touches.
+    pub(crate) fn queued_local_uris(&self) -> Vec<String> {
+        self.queue.iter().filter_map(|track| match &track.media_locator {
+            Some(MediaLocator::Local { uri }) => Some(uri.clone()),
+            _ => None,
+        }).collect()
+    }
+
     pub(crate) fn remove_sqlite_source_with<T>(
         &mut self,
         source_id: i64,

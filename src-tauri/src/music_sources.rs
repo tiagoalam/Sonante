@@ -3,12 +3,23 @@ use crate::{
     audio::{MediaLocator, TrackMetadata},
     config::{AppConfig, EnabledSources},
 };
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 const LOCAL: u8 = 1;
 const PLEX: u8 = 2;
 const NAVIDROME: u8 = 4;
 const JELLYFIN: u8 = 8;
 static ENABLED: AtomicU8 = AtomicU8::new(7);
+static SERVERS: AtomicU64 = AtomicU64::new(0);
+/// A music server was connected, changed or forgotten.
+pub(crate) fn servers_changed() {
+    SERVERS.fetch_add(1, Ordering::Relaxed);
+}
+pub(crate) fn servers_revision() -> u64 {
+    SERVERS.load(Ordering::Relaxed)
+}
+pub(crate) fn enabled_mask() -> u8 {
+    ENABLED.load(Ordering::Acquire)
+}
 fn mask(s: EnabledSources) -> u8 {
     u8::from(s.local) | (u8::from(s.plex) << 1) | (u8::from(s.navidrome) << 2) | (u8::from(s.jellyfin) << 3)
 }

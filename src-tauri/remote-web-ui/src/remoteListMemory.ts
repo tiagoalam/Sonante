@@ -46,6 +46,18 @@ export class ListMemory {
 
   clear(): void { this.lists.clear(); this.scrolls.clear(); }
 
+  /**
+   * A music folder entered or left the PC. What mixes folders, or belongs to one that left, is read
+   * again when opened; the lists of the servers and of the folders still there are kept.
+   */
+  forgetChangedFolders(present: readonly string[]): void {
+    const unaffected = (key: string) => ["navidrome", "jellyfin", "plex-", ...present].some((source) =>
+      key.startsWith(`explore:${source}`) || key.startsWith(`library:["${source}${source === "plex-" ? "" : '"'}`));
+    for (const map of [this.lists, this.scrolls]) {
+      for (const key of map.keys()) if (!unaffected(key)) map.delete(key);
+    }
+  }
+
   setFavorite(id: string, favorite: boolean): void {
     for (const [key, value] of this.lists) this.lists.set(key, withFavorite(value, id, favorite));
   }
@@ -60,6 +72,11 @@ export async function readPages<T>(read: (offset: number) => Promise<LibraryPage
     items.push(...page.items);
   }
   return { ...page, items, offset: 0 };
+}
+
+/** The local folders among the sources, as one value that only changes when one enters or leaves. */
+export function localFolderKey(sources: readonly { id: string }[] | undefined): string {
+  return (sources ?? []).map(({ id }) => id).filter((id) => id.startsWith("sqlite-")).sort().join();
 }
 
 export type ScrollTarget = { scrollTop: number; scrollTo(x: number, y: number): void };

@@ -3,7 +3,9 @@
 //! over USB on this architecture, and the DAC is on an xHCI controller
 //! (docs/audio-digital-validation.md says what was measured and what is inferred). It never compares the current samples and
 //! says nothing about the inside of the DAC. Anything missing means no badge.
-use crate::{alsa_observation::Observation, audio::{CurrentMedia, VolumeBackend, VolumeStatus}};
+//! A track of Plex, Jellyfin or Subsonic also needs the loopback bridge to have
+//! witnessed its stream: the header the engine received, and no fault since.
+use crate::{alsa_observation::Observation, audio::{CurrentMedia, VolumeBackend, VolumeStatus}, stream_witness::{self, Verdict}};
 use serde::Serialize;
 use std::{collections::VecDeque, fs, os::unix::fs::OpenOptionsExt, path::{Path, PathBuf}, sync::Mutex};
 
@@ -59,13 +61,24 @@ const CAPTURED: &[Captured] = &[
     row("aarch64", 24, 192_000, "orange-E70-20261223-090621/24-192000", true),
 ];
 
+/// What was captured from a server: the same bridge and engine, fed over HTTP,
+/// only the formats of the test tracks (stereo FLAC, S32_LE).
+const CAPTURED_HTTP: &[Captured] = &[
+    row("x86_64", 16, 44_100, "pc-jellyfin-K17-20261226-223624/16-44100", false),
+    row("x86_64", 24, 96_000, "pc-jellyfin-K17-20261226-223624/24-96000", false),
+    row("x86_64", 24, 192_000, "pc-jellyfin-K17-20261226-223835/24-192000", false),
+    row("aarch64", 16, 44_100, "orange-jellyfin-E70-20261226-224603/16-44100", false),
+    row("aarch64", 24, 96_000, "orange-jellyfin-E70-20261226-224603/24-96000", false),
+    row("aarch64", 24, 192_000, "orange-jellyfin-E70-20261226-224603/24-192000", false),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reason {
     NotPlaying, NotDirect, EngineUnverified, OutputUnobserved, NotUsb, UsbControllerUnreadable,
     UsbControllerNotXhci, EngineStateUnavailable,
     TrackChanged, NotALocalFile, SourceNotRead, NotFlac, NotStereo, BitDepth, SourceFormatDiffers,
     RateDiffers, ChannelsDiffer, OutputNotS32, VolumeNotUnity, ReplayGain, Crossfade, MixRamp,
-    NotCaptured,
+    NotCaptured, StreamUnproven, StreamDisturbed,
 }
 
 /// What the header of the file the engine is playing says.
@@ -165,6 +178,8 @@ pub(crate) struct Inputs<'a> {
     pub volume: &'a VolumeStatus,
     pub state: Option<&'a EngineState>,
     pub source: Option<&'a Source>,
+    /// What the bridge saw of the stream `state.file` names, for a server track.
+    pub stream: Verdict,
 }
 
 /// The controller is judged last, so a controller reason means that nothing else is missing.
@@ -182,10 +197,27 @@ pub(crate) fn evaluate(input: &Inputs) -> Result<Badge, Reason> {
     let state = input.state.ok_or(EngineStateUnavailable)?;
     require(state.playing && !state.failed, EngineStateUnavailable)?;
     let media = input.media.ok_or(TrackChanged)?;
-    let CurrentMedia::Local { queue_index, .. } = media else { return Err(NotALocalFile) };
+    let (queue_index, served) = match media {
+        CurrentMedia::Local { queue_index, .. } => (queue_index, false),
+        CurrentMedia::Plex { queue_index, .. } | CurrentMedia::Jellyfin { queue_index, .. }
+            | CurrentMedia::Navidrome { queue_index, .. } => (queue_index, true),
+        CurrentMedia::Radio { .. } | CurrentMedia::Upnp { .. } => return Err(NotALocalFile),
+    };
     require(state.position == Some(*queue_index) && state.audio == input.audio_format, TrackChanged)?;
-    require(!state.ranged && !state.file.is_empty() && !state.file.contains("://"), NotALocalFile)?;
-    let source = input.source.ok_or(SourceNotRead)?;
+    let streamed;
+    let source = if served {
+        // Only the bridge of this PC can say what arrived.
+        require(!state.ranged && bridged(&state.file), StreamUnproven)?;
+        streamed = match input.stream {
+            Verdict::Sound(flac) => Source { flac: true, bits: flac.bits, rate: flac.rate, channels: flac.channels },
+            Verdict::Faulty(_) => return Err(StreamDisturbed),
+            Verdict::Unknown => return Err(StreamUnproven),
+        };
+        &streamed
+    } else {
+        require(!state.ranged && !state.file.is_empty() && !state.file.contains("://"), NotALocalFile)?;
+        input.source.ok_or(SourceNotRead)?
+    };
     require(source.flac, NotFlac)?;
     require(source.channels == 2, NotStereo)?;
     require(matches!(source.bits, 16 | 24), BitDepth)?;
@@ -200,7 +232,8 @@ pub(crate) fn evaluate(input: &Inputs) -> Result<Badge, Reason> {
     require(state.replay_gain_off, ReplayGain)?;
     require(state.crossfade_off, Crossfade)?;
     require(state.mixramp_off, MixRamp)?;
-    let captured = CAPTURED.iter()
+    // A server is covered only at the depth and rate of a capture over HTTP.
+    let captured = if served { CAPTURED_HTTP } else { CAPTURED }.iter()
         .find(|row| row.arch == input.arch && row.bits == source.bits && row.rate == source.rate)
         .ok_or(NotCaptured)?;
     let controller = device.controller().ok_or(UsbControllerUnreadable)?;
@@ -211,6 +244,10 @@ pub(crate) fn evaluate(input: &Inputs) -> Result<Badge, Reason> {
         device_model: device.model().to_owned(), usb_controller: controller.to_owned(), engine_sha256: sha.to_owned(),
         capture: captured.source, capture_with_analyzer: captured.analyzer_on,
     })
+}
+
+fn bridged(file: &str) -> bool {
+    file.starts_with("http://127.0.0.1:")
 }
 
 fn outcome(input: &Inputs, result: Result<Badge, Reason>) -> Option<Outcome> {
@@ -322,6 +359,16 @@ pub(crate) fn sample(request: Request) -> Option<Outcome> {
     let state = (request.playing && request.direct && observed && request.engine_sha.is_some())
         .then(|| query("command_list_begin\nstatus\nreplay_gain_status\ncurrentsong\ncommand_list_end"))
         .flatten().and_then(|lines| parse_state(&lines));
+    let stream = state.as_ref().map_or(Verdict::Unknown, |state| {
+        if !bridged(&state.file) { return Verdict::Unknown; }
+        stream_witness::verdict(&state.file)
+    });
+    // Streams that are neither playing nor next are forgotten.
+    if let Some(state) = state.as_ref().filter(|_| stream_witness::any()) {
+        let next = state.next_id.and_then(|next| query(&format!("playlistid {next}")))
+            .and_then(|lines| lines.iter().find_map(|line| line.strip_prefix("file: ").map(str::to_owned)));
+        stream_witness::forget_all_but(&[state.file.as_str(), next.as_deref().unwrap_or("")]);
+    }
     let source = state.as_ref().and_then(|state| {
         let path = file_path(request.library, &state.file)?;
         source_for((request.pid, state.song_id?, path))
@@ -341,7 +388,7 @@ pub(crate) fn sample(request: Request) -> Option<Outcome> {
         arch: std::env::consts::ARCH, playing: request.playing, direct: request.direct,
         engine_sha: request.engine_sha.as_deref(), output: request.output, media: request.media,
         audio_format: request.audio_format, volume: request.volume, state: state.as_ref(),
-        source: source.as_ref(),
+        source: source.as_ref(), stream,
     };
     let result = evaluate(&inputs);
     if let Ok(mut log) = LOG.lock() {

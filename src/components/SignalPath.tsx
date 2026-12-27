@@ -59,11 +59,14 @@ export function SignalPathInfo({ children, title, openLabel, closeLabel, trigger
 // the controller is all that is missing.
 export function BitPerfectBadge({ evidence }: { evidence: NonNullable<PlaybackStatus["bit_perfect"]> }) {
   const { t } = useTranslation();
+  // A server track says where the samples came from and what was watched on the way.
+  const server = ["plex", "jellyfin", "navidrome"].includes(evidence.media.kind);
   const checks = [
     t("signalPath.bitPerfect.route", { device: evidence.device_model }),
     t("signalPath.bitPerfect.controller", { controller: evidence.usb_controller }),
     t("signalPath.bitPerfect.engine", { engine: evidence.engine_sha256.slice(0, 8) }),
-    t("signalPath.bitPerfect.source", { bits: evidence.bits, rate: evidence.rate / 1000 }),
+    t(server ? "signalPath.bitPerfect.sourceServer" : "signalPath.bitPerfect.source", { bits: evidence.bits, rate: evidence.rate / 1000 }),
+    ...(server ? [t("signalPath.bitPerfect.network")] : []),
     t("signalPath.bitPerfect.output", { format: evidence.output_format, rate: evidence.rate / 1000 }),
     t("signalPath.bitPerfect.volume"),
     t("signalPath.bitPerfect.processing"),
@@ -73,7 +76,7 @@ export function BitPerfectBadge({ evidence }: { evidence: NonNullable<PlaybackSt
     <SignalPathInfo title={t("signalPath.bitPerfect.title")} openLabel={t("signalPath.bitPerfect.open")} closeLabel={t("signalPath.bitPerfect.close")}
       trigger={t("signalPath.bitPerfect.label")}
       triggerClassName="inline-flex h-6 shrink-0 items-center rounded-md border border-[color:var(--theme-border-accent,#E5A00D)]/40 bg-[var(--theme-surface-accent,var(--color-amber-950))] px-1.5 text-[10px] font-semibold leading-none text-[color:var(--theme-fg-accent,#E5A00D)] focus-visible:outline focus-visible:outline-[color:var(--theme-border-accent,#E5A00D)]">
-      <p className="text-sm">{t("signalPath.bitPerfect.help")}</p>
+      <p className="text-sm">{t(server ? "signalPath.bitPerfect.helpServer" : "signalPath.bitPerfect.help")}</p>
       <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-[color:var(--theme-fg-secondary,rgb(255_255_255_/_0.75))]">
         {checks.map(check => <li key={check}>{check}</li>)}
       </ul>

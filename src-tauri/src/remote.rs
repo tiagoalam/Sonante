@@ -140,11 +140,33 @@ pub(crate) struct QueuePage {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ScreenLayout { Cover, Vu, Spectrum, Technical, Lyrics }
 
+/// The meters and spectrum drawings of the Appliance screen (`src/utils/instrumentModels.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum InstrumentModel {
+    VuAmber, VuBlue, VuRadial, VuStudioSilver, VuBroadcastGreen,
+    SpectrumNeon, SpectrumSegmented, SpectrumContour, SpectrumOrbit,
+}
+
+impl InstrumentModel {
+    pub(crate) fn layout(self) -> ScreenLayout {
+        match self {
+            Self::VuAmber | Self::VuBlue | Self::VuRadial | Self::VuStudioSilver | Self::VuBroadcastGreen => ScreenLayout::Vu,
+            Self::SpectrumNeon | Self::SpectrumSegmented | Self::SpectrumContour | Self::SpectrumOrbit => ScreenLayout::Spectrum,
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub(crate) struct Screen {
     pub layout: Option<ScreenLayout>,
     pub confirmation: Option<String>,
     pub revision: String,
+    /// The drawing each view uses, also while another view is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vu: Option<InstrumentModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spectrum: Option<InstrumentModel>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -181,7 +203,14 @@ pub(crate) enum Command {
     AudioPreset { revision: String, reference: crate::equalizer::PresetRef },
     AudioPresetCreate { revision: String, name: String, source: Option<crate::equalizer::PresetRef>, preset: crate::equalizer::EqPreset },
     AudioPresetUpdate { revision: String, id: String, preset: crate::equalizer::EqPreset },
-    ScreenLayout { layout: ScreenLayout, revision: String, intent: String },
+    ScreenLayout {
+        layout: ScreenLayout,
+        revision: String,
+        intent: String,
+        /// Also choose the drawing of that view; an older phone page never sends it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<InstrumentModel>,
+    },
     Play { media: String },
     Pause { media: String },
     Next { media: String },
@@ -260,7 +289,8 @@ impl Command {
                 media(revision) && crate::equalizer::valid_id(id) && preset.id == *id
                     && crate::equalizer::validate_v1(preset).is_ok()
             }
-            Self::ScreenLayout { revision, intent, .. } => valid_screen_revision(revision) && valid_screen_revision(intent),
+            Self::ScreenLayout { layout, revision, intent, model } => valid_screen_revision(revision) && valid_screen_revision(intent)
+                && model.is_none_or(|model| model.layout() == *layout),
             Self::Volume { value } => *value <= 100,
             Self::SharedMute { context, .. } => opaque(context),
             Self::QueueRemove { occurrence, revision } | Self::QueueNext { occurrence, revision } =>
@@ -315,6 +345,14 @@ pub(crate) struct Equipment {
 pub(crate) enum InterfaceMode { Desktop, Appliance }
 
 impl Equipment {
+    /// Changes with the name, the mode or anything in `sources`. Small enough for a browser number.
+    pub(crate) fn revision(&self, sources: impl std::hash::Hash) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        (self.name.as_deref(), self.mode_key(), sources).hash(&mut hash);
+        hash.finish() >> 11
+    }
+
     pub(crate) fn mode_key(&self) -> &'static str {
         match self.mode {
             Some(InterfaceMode::Appliance) => "appliance",
@@ -422,6 +460,9 @@ pub(crate) trait Backend: Send + Sync + 'static {
     fn folders_missing(&self) -> bool { false }
     /// Music folders that cannot be used, named without their path.
     fn music_folders(&self) -> Option<serde_json::Value> { None }
+    /// Changes when what the phone reads once, on connecting, is no longer the same: how the screen
+    /// is used, the name of the device and its sources. The phone then reads it again.
+    fn capabilities_revision(&self) -> Option<u64> { None }
     fn output(&self) -> Result<serde_json::Value, String> { Err("REMOTE_UNAVAILABLE".into()) }
     fn lyrics(&self) -> Result<serde_json::Value, String> { Err("REMOTE_UNAVAILABLE".into()) }
     /// Whether the interface in use is the appliance one.
@@ -1336,7 +1377,32 @@ impl Auth {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capabilities_revision_follows_the_mode_the_name_and_the_sources() {
+        let desktop = Equipment { name: None, mode: Some(InterfaceMode::Desktop) };
+        let appliance = Equipment { name: None, mode: Some(InterfaceMode::Appliance) };
+        let named = Equipment { name: Some("Sala".into()), mode: Some(InterfaceMode::Desktop) };
+        let now = desktop.revision((1u64, 7u8));
+        assert_eq!(now, desktop.revision((1u64, 7u8)));
+        for other in [appliance.revision((1u64, 7u8)), named.revision((1u64, 7u8)), desktop.revision((2u64, 7u8)), desktop.revision((1u64, 3u8))] {
+            assert_ne!(now, other);
+        }
+        assert!(now < 1 << 53, "the phone reads it as a number");
+    }
+
     use super::*;
+    #[test]
+    fn a_screen_model_is_optional_and_belongs_to_its_view() {
+        let command = |extra: &str| serde_json::from_str::<Command>(&format!(
+            r#"{{"action":"screen_layout","layout":"vu","revision":"{0}","intent":"{0}"{extra}}}"#, "a".repeat(32)));
+        // What an older phone page sends.
+        assert!(command("").unwrap().valid());
+        assert!(command(r#","model":"vu-broadcast-green""#).unwrap().valid());
+        assert!(!command(r#","model":"spectrum-orbit""#).unwrap().valid());
+        assert!(command(r#","model":"vu-unknown""#).is_err());
+        assert_eq!(serde_json::to_string(&InstrumentModel::VuStudioSilver).unwrap(), "\"vu-studio-silver\"");
+    }
+
     #[test]
     fn lyrics_is_a_mechanical_screen_layout_value() {
         assert_eq!(serde_json::to_string(&ScreenLayout::Lyrics).unwrap(), "\"lyrics\"");

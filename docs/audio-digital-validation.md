@@ -204,3 +204,19 @@ e a redução de volta a 16 bits aplica dither. Alcança, em princípio, DACs qu
 aceitem 16 bits; nenhum dispositivo físico assim foi capturado. Não corrigido.
 O caso está em `tools/usb-capture/test_virtual.py` (kit privado).
 
+## Capturas com origem em servidor (26/12/2026, 0.9.4)
+
+O próprio Sonante 0.9.4 de teste tocou as faixas "Sonante selo" do Jellyfin, pela ponte local, em Direct, e o
+USB foi capturado. Todos os quadros iguais, com apenas zeros depois. É o que sustenta o selo das faixas de
+Plex, Jellyfin e Subsonic (`CAPTURED_HTTP`): os três chegam ao motor pela mesma ponte. Subsonic (só no PC,
+3 formatos) e Plex direto, antes da ponte (PC e Orange), também foram aprovados. O estado do analisador não
+foi registrado nessas capturas.
+
+| Pasta da captura | Arquitetura | DAC | Fonte | Analisador | Negociado | Controlador | Veredito |
+|---|---|---|---|---|---|---|---|
+| pc-jellyfin-K17-20261226-223624/16-44100 | x86_64 | FiiO K17 | PCM 16/44,1 | não registrado | S32_LE 44100 | xhci_hcd | approved |
+| pc-jellyfin-K17-20261226-223624/24-96000 | x86_64 | FiiO K17 | PCM 24/96 | não registrado | S32_LE 96000 | xhci_hcd | approved |
+| pc-jellyfin-K17-20261226-223835/24-192000 | x86_64 | FiiO K17 | PCM 24/192 | não registrado | S32_LE 192000 | xhci_hcd | approved |
+| orange-jellyfin-E70-20261226-224603/16-44100 | aarch64 | Topping E70 | PCM 16/44,1 | não registrado | S32_LE 44100 | xhci-hcd | approved |
+| orange-jellyfin-E70-20261226-224603/24-96000 | aarch64 | Topping E70 | PCM 24/96 | não registrado | S32_LE 96000 | xhci-hcd | approved |
+| orange-jellyfin-E70-20261226-224603/24-192000 | aarch64 | Topping E70 | PCM 24/192 | não registrado | S32_LE 192000 | xhci-hcd | approved |

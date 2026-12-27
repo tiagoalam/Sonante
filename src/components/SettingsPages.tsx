@@ -38,12 +38,14 @@ export function SettingsPages({
   const scroll = useRef<HTMLDivElement>(null);
   const pages = [
     { id: "interface" as const, label: t("settings.pages.interface"), icon: Languages, content: interfacePage },
-    { id: "appearance" as const, label: t("settings.pages.appearance"), icon: Palette, content: appearance },
+    { id: "appearance" as const, parent: "interface", label: t("settings.pages.appearance"), icon: Palette, content: appearance },
     { id: "audio" as const, label: t("settings.pages.audio"), icon: Radio, content: audio },
     { id: "sources" as const, label: t("settings.pages.sources"), icon: Server, content: sources },
     { id: "network" as const, label: t("settings.pages.network"), icon: Network, content: network },
     { id: "backup" as const, label: t("settings.pages.backup"), icon: Archive, content: backup },
   ];
+  // A sub-page follows its page in the same list, so the keyboard walks them in the order shown.
+  const openParent = pages.find(page => page.id === activePage)?.parent;
   function select(index: number, focus = false) {
     if (disabledPages.includes(pages[index].id)) return;
     setActive(pages[index].id);
@@ -66,7 +68,7 @@ export function SettingsPages({
           <button key={page.id} type="button" role="tab" id={`${id}-tab-${page.id}`}
             aria-selected={activePage === page.id} aria-controls={`${id}-panel-${page.id}`}
             disabled={disabledPages.includes(page.id)} aria-disabled={disabledPages.includes(page.id) || undefined}
-            tabIndex={activePage === page.id ? 0 : -1}
+            tabIndex={activePage === page.id ? 0 : -1} data-settings-parent={page.parent}
             ref={element => { tabs.current[index] = element; }}
             onClick={() => select(index)}
             onKeyDown={event => {
@@ -79,9 +81,10 @@ export function SettingsPages({
               event.preventDefault();
               select(next, true);
             }}
-            className={`flex shrink-0 items-center gap-2 px-3 py-3 rounded-lg text-left font-semibold whitespace-nowrap cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-not-allowed disabled:opacity-45 ${activePage === page.id
-              ? "bg-[var(--theme-surface-accent,#221B0E)] text-[color:var(--theme-fg-accent,#E5A00D)]" : "text-[color:var(--theme-fg-secondary,#999999)] hover:bg-[var(--theme-surface-raised,#222222)] hover:text-[color:var(--theme-fg-primary,#ffffff)]"}`}>
-            <page.icon size={16} aria-hidden="true" className="shrink-0" />
+            className={`flex shrink-0 items-center gap-2 py-3 rounded-lg text-left font-semibold whitespace-nowrap cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-not-allowed disabled:opacity-45 ${page.parent
+              ? "settings-subpage -ml-1 sm:ml-0 px-3 sm:pl-9 text-[11px]" : "px-3"} ${activePage === page.id
+              ? "bg-[var(--theme-surface-accent,#221B0E)] text-[color:var(--theme-fg-accent,#E5A00D)]" : `${openParent === page.id ? "text-[color:var(--theme-fg-primary,#ffffff)]" : "text-[color:var(--theme-fg-secondary,#999999)]"} hover:bg-[var(--theme-surface-raised,#222222)] hover:text-[color:var(--theme-fg-primary,#ffffff)]`}`}>
+            <page.icon size={page.parent ? 14 : 16} aria-hidden="true" className="shrink-0" />
             {page.label}
           </button>
         ))}

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{alsa_observation::Reason as Unverified, direct_volume::Gain};
+use crate::{alsa_observation::Reason as Unverified, direct_volume::Gain, stream_witness::{Fault, Flac}};
 
 const X86: &str = ENGINES[0].1;
 const ARM: &str = ENGINES[1].1;
@@ -21,6 +21,7 @@ struct Case {
     volume: VolumeStatus,
     state: Option<EngineState>,
     source: Option<Source>,
+    stream: Verdict,
 }
 
 fn output(format: &str, rate: u32, channels: u32, usb: bool) -> Observation {
@@ -47,6 +48,7 @@ fn good() -> Case {
             backend: VolumeBackend::DirectEquipment },
         state: parse_state(&lines(STATUS)),
         source: Some(Source { flac: true, bits: 16, rate: 44_100, channels: 2 }),
+        stream: Verdict::Unknown,
     }
 }
 
@@ -58,7 +60,7 @@ impl Case {
     fn inputs(&self) -> Inputs<'_> {
         Inputs { arch: self.arch, playing: self.playing, direct: self.direct, engine_sha: self.engine,
             output: Some(&self.output), media: self.media.as_ref(), audio_format: self.audio,
-            volume: &self.volume, state: self.state.as_ref(), source: self.source.as_ref() }
+            volume: &self.volume, state: self.state.as_ref(), source: self.source.as_ref(), stream: self.stream }
     }
 }
 
@@ -201,7 +203,8 @@ fn source_conditions() {
     refused(Reason::SourceFormatDiffers, |c| c.source.as_mut().unwrap().bits = 24);
     // DSD never matches a PCM header.
     refused(Reason::SourceFormatDiffers, |c| { c.audio = "dsd64:2"; with_status(c, "audio: 44100:16:2", "audio: dsd64:2"); });
-    refused(Reason::NotALocalFile, |c| c.media = Some(CurrentMedia::Plex { server_id: "s".into(), part_key: "p".into(), queue_index: 0 }));
+    // A server track never leans on the header of a file: without the bridge it is unproven.
+    refused(Reason::StreamUnproven, |c| c.media = Some(CurrentMedia::Plex { server_id: "s".into(), part_key: "p".into(), queue_index: 0 }));
     refused(Reason::NotALocalFile, |c| c.media = Some(CurrentMedia::Radio { station_id: "r".into(), queue_index: 0 }));
     refused(Reason::NotALocalFile, |c| with_status(c, "file: Album/01.flac", "file: http://host/01.flac"));
     refused(Reason::NotALocalFile, |c| with_status(c, "Pos: 0", "Range: 0.000-10.000\nPos: 0"));
@@ -233,7 +236,7 @@ fn a_rate_without_capture_has_no_badge_and_each_row_is_per_architecture() {
 #[test]
 fn only_the_published_engines_are_proven() {
     let binary = |text: &str, name: &str| serde_json::from_str::<serde_json::Value>(text).unwrap()["binaries"][name].as_str().unwrap().to_owned();
-    let published = include_str!("../../packaging/distribution-0.9.3/aarch64.runtime.json");
+    let published = include_str!("../../packaging/distribution-0.9.4/aarch64.runtime.json");
     assert!(ENGINES.contains(&("aarch64", binary(published, "mpd-direct").as_str())));
     let digest = <sha2::Sha256 as sha2::Digest>::digest(published.as_bytes());
     assert_eq!(format!("{digest:x}"), "e3d8b23445256df6e46706987b62a25627f77f71faeb1b354bb4b729ecc2f3e0");
@@ -247,11 +250,14 @@ fn measured(arch: &str) -> &'static str { if arch == "aarch64" { "xhci-hcd" } el
 #[test]
 fn every_listed_row_names_an_approved_capture_in_the_validation_record() {
     let record = include_str!("../../docs/audio-digital-validation.md");
-    for row in CAPTURED {
+    for row in CAPTURED.iter().chain(CAPTURED_HTTP) {
         let line = record.lines().find(|line| line.starts_with(&format!("| {} |", row.source))).expect(row.source);
         assert!(line.contains(&format!("| {} |", row.arch)) && line.ends_with("| approved |"), "{line}");
         assert!(line.contains(&format!("S32_LE {} |", row.rate)), "{line}");
-        assert!(line.contains(if row.analyzer_on { "| ligado |" } else { "| desligado |" }), "{line}");
+        // The captures from a server did not record the analyzer, and do not claim it.
+        let analyzer = if CAPTURED_HTTP.iter().any(|http| http.source == row.source) { "| não registrado |" }
+            else if row.analyzer_on { "| ligado |" } else { "| desligado |" };
+        assert!(line.contains(analyzer) && !(analyzer == "| não registrado |" && row.analyzer_on), "{line}");
         // The capture itself ran on the xHCI controller measured on that architecture.
         let controller = measured(row.arch);
         assert!(XHCI_DRIVERS.contains(&controller));
@@ -390,4 +396,67 @@ fn sampling_shows_the_badge_after_the_header_is_read_and_reads_the_next_entry() 
     assert_eq!(badge.map(|b| (b.bits, b.rate)), Some((16, 44_100)));
     assert!(known(std::process::id(), 908), "the next entry was not read ahead");
     fs::remove_dir_all(directory).unwrap();
+}
+
+const BRIDGED: &str = "http://127.0.0.1:41000/nav/secret/616263";
+
+/// A server track through the bridge, with everything else in order.
+fn served(arch: &'static str, bits: u8, rate: u32) -> Case {
+    let mut case = good();
+    case.arch = arch;
+    case.engine = Some(if arch == "aarch64" { ARM } else { X86 });
+    case.output = output_on("S32_LE", rate, 2, true, Some(measured(arch)));
+    case.media = Some(CurrentMedia::Jellyfin { connection_id: "c".into(), song_id: "s".into(), queue_index: 0 });
+    case.audio = Box::leak(format!("{rate}:{bits}:2").into_boxed_str());
+    case.state = parse_state(&lines(&STATUS.replace("Album/01.flac", BRIDGED)
+        .replace("audio: 44100:16:2", &format!("audio: {}", case.audio))));
+    case.source = None;
+    case.stream = Verdict::Sound(Flac { bits, rate, channels: 2 });
+    case
+}
+
+#[test]
+fn a_server_track_is_covered_only_at_the_formats_captured_over_http() {
+    for arch in ["x86_64", "aarch64"] {
+        for (bits, rate) in [(16, 44_100), (24, 96_000), (24, 192_000)] {
+            let badge = run(&served(arch, bits, rate)).unwrap();
+            assert!(badge.capture.contains("jellyfin"), "{}", badge.capture);
+        }
+        // Covered for a local file, not captured from a server.
+        for (bits, rate) in [(16, 48_000), (24, 44_100), (24, 48_000), (24, 88_200), (24, 176_400), (16, 96_000)] {
+            assert_eq!(run(&served(arch, bits, rate)), Err(Reason::NotCaptured), "{arch} {bits}/{rate}");
+        }
+    }
+    for media in [CurrentMedia::Plex { server_id: "s".into(), part_key: "/p.flac".into(), queue_index: 0 },
+        CurrentMedia::Navidrome { connection_id: "c".into(), song_id: "s".into(), queue_index: 0 }] {
+        let mut case = served("x86_64", 24, 96_000);
+        case.media = Some(media);
+        assert!(run(&case).is_ok());
+    }
+}
+
+#[test]
+fn a_server_track_needs_the_witness_of_the_stream_the_engine_plays() {
+    let case = |change: fn(&mut Case)| { let mut case = served("x86_64", 24, 96_000); change(&mut case); run(&case) };
+    assert_eq!(case(|c| c.stream = Verdict::Unknown), Err(Reason::StreamUnproven));
+    for fault in [Fault::Partial, Fault::Status, Fault::UnknownLength, Fault::LengthChanged, Fault::Stalled,
+        Fault::Cut, Fault::Silence, Fault::NoEngineLog] {
+        let mut broken = served("x86_64", 24, 96_000);
+        broken.stream = Verdict::Faulty(fault);
+        assert_eq!(run(&broken), Err(Reason::StreamDisturbed), "{fault:?}");
+    }
+    // The header disagrees with what the engine decodes.
+    assert_eq!(case(|c| c.stream = Verdict::Sound(Flac { bits: 16, rate: 96_000, channels: 2 })), Err(Reason::SourceFormatDiffers));
+    // A server address given to the engine directly has no witness to trust.
+    assert_eq!(case(|c| c.state = parse_state(&lines(&STATUS.replace("Album/01.flac", "https://server.invalid/library/parts/1/file.flac")
+        .replace("44100:16:2", "96000:24:2")))), Err(Reason::StreamUnproven));
+    assert_eq!(case(|c| c.media = Some(CurrentMedia::Radio { station_id: "r".into(), queue_index: 0 })), Err(Reason::NotALocalFile));
+    // The same checks as a local file still apply.
+    assert_eq!(case(|c| c.volume.value = 99), Err(Reason::VolumeNotUnity));
+    assert_eq!(case(|c| c.direct = false), Err(Reason::NotDirect));
+    // And a local file never leans on a witness.
+    let mut local = good();
+    local.stream = Verdict::Sound(Flac { bits: 16, rate: 44_100, channels: 2 });
+    local.source = None;
+    assert_eq!(run(&local), Err(Reason::SourceNotRead));
 }

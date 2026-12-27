@@ -7,6 +7,7 @@ export type CatalogErrorText = { key: string; values?: Record<string, number | s
 
 export function catalogErrorText(raw: string): CatalogErrorText | null {
   const message = String(raw);
+  if (/^SQLITE_SOURCE_NOW_EMPTY_DECLINED\b/.test(message)) return { key: "sqliteLibrary.errors.nowEmptyKept" };
   if (/^SQLITE_WIZARD_INDEX_BUSY\b/.test(message)) return { key: "sqliteLibrary.errors.indexBusy" };
   if (/^SQLITE_WIZARD_SOURCE_PENDING\b/.test(message)) return { key: "sqliteLibrary.errors.sourcePending" };
   // A new folder that contains, is inside, or equals an existing source. The catalog sends the

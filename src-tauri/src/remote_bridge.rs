@@ -322,8 +322,15 @@ pub(crate) fn publish_appliance_screen(
     revision: Option<String>,
     layout: Option<remote::ScreenLayout>,
     confirmation: Option<String>,
+    vu: Option<remote::InstrumentModel>,
+    spectrum: Option<remote::InstrumentModel>,
 ) -> Result<(), String> {
     require_main(&window)?;
+    if vu.is_some_and(|model| model.layout() != remote::ScreenLayout::Vu)
+        || spectrum.is_some_and(|model| model.layout() != remote::ScreenLayout::Spectrum)
+    {
+        return Err("REMOTE_CHANGED".into());
+    }
     if [revision.as_deref(), confirmation.as_deref()].into_iter().flatten()
         .any(|value| !remote::valid_screen_revision(value))
     {
@@ -331,7 +338,7 @@ pub(crate) fn publish_appliance_screen(
     }
     let state = window.state::<MediaState>();
     *state.screen.lock().map_err(|_| "REMOTE_BUSY")? = ScreenState {
-        confirmed: revision.map(|revision| remote::Screen { layout, revision, confirmation }),
+        confirmed: revision.map(|revision| remote::Screen { layout, revision, confirmation, vu, spectrum }),
         requested: false,
     };
     Ok(())
@@ -1515,6 +1522,14 @@ impl Backend for Adapter {
     }
     fn folders_missing(&self) -> bool { self.0.state::<crate::network_folders::State>().missing() }
     fn music_folders(&self) -> Option<serde_json::Value> { folder_list(&recent_folder_problems(&self.0)) }
+    fn capabilities_revision(&self) -> Option<u64> {
+        let catalog = self.0.try_state::<crate::sqlite_library::SqliteLibraryState>()?.catalog_revision();
+        // All of it is held in memory: the state is asked for every second or two.
+        let plex = music_sources::plex()
+            .then(|| self.0.state::<PlexState>().0.lock().ok().and_then(|client| client.selected_server_id()))
+            .flatten();
+        Some(self.equipment().revision((catalog, music_sources::enabled_mask(), music_sources::servers_revision(), plex)))
+    }
     fn lyrics(&self) -> Result<serde_json::Value, String> { crate::remote_lyrics::current(&self.0) }
     fn output(&self) -> Result<serde_json::Value, String> {
         use crate::remote_output::{Driver, Phase};
@@ -1578,12 +1593,12 @@ impl Backend for Adapter {
                 crate::equalizer_commands::remote_update_preset(app.clone(), revision.clone(), id.clone(), preset.clone(), current)),
             _ => {}
         }
-        if let Command::ScreenLayout { layout, revision, intent } = &command {
+        if let Command::ScreenLayout { layout, revision, intent, model } = &command {
             return remote::authorized_effect(&current, || {
                 let media = app.state::<MediaState>();
                 let mut screen = media.screen.lock().map_err(|_| "REMOTE_BUSY")?;
                 screen.request(revision, || {
-                    app.emit_to("main", "remote-appliance-screen", (layout, revision, intent))
+                    app.emit_to("main", "remote-appliance-screen", (layout, revision, intent, model))
                         .map_err(|_| "REMOTE_UNAVAILABLE".into())
                 })
             });
@@ -3798,14 +3813,14 @@ pub(crate) mod tests {
 #[cfg(test)]
 #[test]
 fn remote_screen_revision_allows_one_request_until_appliance_confirms() {
-    let initial = remote::Screen { layout: Some(remote::ScreenLayout::Vu), revision: "first".into(), confirmation: None };
+    let initial = remote::Screen { layout: Some(remote::ScreenLayout::Vu), revision: "first".into(), confirmation: None, vu: None, spectrum: None };
     let mut state = ScreenState { confirmed: Some(initial), requested: false };
     assert!(state.request("first", || Err("emit failed".into())).is_err());
     assert!(state.request("first", || Ok(())).is_ok());
     assert_eq!(state.confirmed.as_ref().unwrap().layout, Some(remote::ScreenLayout::Vu));
     assert!(state.request("first", || panic!("duplicate must not emit")).is_err());
     state = ScreenState {
-        confirmed: Some(remote::Screen { layout: Some(remote::ScreenLayout::Spectrum), revision: "second".into(), confirmation: None }),
+        confirmed: Some(remote::Screen { layout: Some(remote::ScreenLayout::Spectrum), revision: "second".into(), confirmation: None, vu: None, spectrum: None }),
         requested: false,
     };
     let stale = state.request("first", || panic!("stale client must not emit")).unwrap_err();
@@ -3813,7 +3828,7 @@ fn remote_screen_revision_allows_one_request_until_appliance_confirms() {
     assert_eq!(remote::public_error("QUEUE_EDIT_CHANGED"), "changed");
     assert!(state.request("second", || Ok(())).is_ok());
     state = ScreenState {
-        confirmed: Some(remote::Screen { layout: Some(remote::ScreenLayout::Lyrics), revision: "lyrics".into(), confirmation: None }),
+        confirmed: Some(remote::Screen { layout: Some(remote::ScreenLayout::Lyrics), revision: "lyrics".into(), confirmation: None, vu: None, spectrum: None }),
         requested: false,
     };
     assert_eq!(state.confirmed.as_ref().unwrap().layout, Some(remote::ScreenLayout::Lyrics));

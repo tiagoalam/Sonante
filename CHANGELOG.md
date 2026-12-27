@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.4 — stable release
+
+Sonante 0.9.4 shows the bit-perfect badge for FLAC from Plex, Jellyfin and Subsonic at 16/44.1, 24/96 and 24/192 (not on the phone); sends Plex FLAC through the local bridge; can keep the screen on while music plays; removes unavailable entries from the catalog, finds a moved or renamed source folder and asks before marking a source that shows no music; lets the phone follow folder and interface changes without reconnecting and choose the Appliance VU and spectrum models; and reorganizes the Interface preferences. Sonante is beta until version 1.0. See the [release notes](docs/releases/0.9.4/README.md).
+
 ## 0.9.3 — stable release
 
 Sonante 0.9.3 removes the short silence at the first track change after a seek with the meters or the spectrum on screen; asks again for covers and Home lists after a network failure; starts the audio engine when the music folders come back; reconnects the phone after the Wi-Fi drops with the Signal Path open; moves the meters and the spectrum with the sound, with needles calibrated as VU meters and separate bass bars; replaces the Psycho scenes with four drawn from the cover; opens again after a crash in the Appliance interface; and writes the time of each startup stage to the journal. The bit-perfect badge for Plex and Jellyfin is left for 0.9.4. Sonante is beta until version 1.0. See the [release notes](docs/releases/0.9.3/README.md).

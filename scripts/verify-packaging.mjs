@@ -30,11 +30,11 @@ assert.match(updateChecker,
 assert.match(about, /updateCheckerService\.check\(true\)/,
   "The manual update check in AboutModal must remain connected");
 // API/SONAME 4.1 alone does not guarantee the WebKit 2.40 APIs used by Tauri/Wry.
-for (const dep of ["alsa-utils", "xdg-utils", "xdg-desktop-portal", "libasound2", "libssl3"]) assert.ok(tauri.bundle.linux.deb.depends.includes(dep), dep);
+for (const dep of ["alsa-utils", "xdg-utils", "xdg-desktop-portal", "libasound2", "libssl3", "libxss1"]) assert.ok(tauri.bundle.linux.deb.depends.includes(dep), dep);
 assert.ok(!tauri.bundle.linux.deb.depends.includes("mpd"), "The private MPD runtime must not pull in the system daemon");
 // Tauri CLI 2.12.0 emits Dependency::any: only RPM's parenthesized rich
 // dependency grammar interprets the comparison in the name field.
-for (const dep of ["alsa-utils", "xdg-utils", "xdg-desktop-portal", "alsa-lib", "(webkit2gtk4.1 >= 2.40)", "openssl-libs"]) assert.ok(tauri.bundle.linux.rpm.depends.includes(dep), dep);
+for (const dep of ["alsa-utils", "xdg-utils", "xdg-desktop-portal", "alsa-lib", "(webkit2gtk4.1 >= 2.40)", "openssl-libs", "libXss.so.1()(64bit)"]) assert.ok(tauri.bundle.linux.rpm.depends.includes(dep), dep);
 assert.ok(!tauri.bundle.linux.rpm.depends.includes("mpd"), "The private MPD runtime must not pull in the system daemon");
 assert.ok(!tauri.bundle.linux.rpm.depends.includes("webkit2gtk4.1 >= 2.40"));
 assert.ok(tauri.bundle.linux.deb.depends.includes("libwebkit2gtk-4.1-0 (>= 2.40)"));

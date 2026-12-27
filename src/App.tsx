@@ -142,6 +142,7 @@ import { AlbumGenreGrid } from "./components/AlbumGenreGrid";
 import { SidebarNavItem } from "./components/SidebarNavItem";
 import { plexService } from "./services/plex";
 import { audioService, LOCAL_LIBRARY_RECONCILED_EVENT } from "./services/audio";
+import { askingIfEmptied } from "./utils/emptiedSource";
 import { sqliteLibrary, type LibraryDetails, type Source as SqliteSource, type SqliteIndexProgress, type SqliteInitialIndexSnapshot, type PersonalCollectionMember, type PersonalCollectionTarget } from "./services/sqliteLibrary";
 import { configService } from "./services/config";
 import { createImportArtworkCache } from "./utils/importArtworkCache";
@@ -159,7 +160,8 @@ import {
 } from "./services/nowPlayingWindow";
 import { plexCollectionCacheKey } from "./services/plexArtworkCache";
 import { invoke } from "@tauri-apps/api/core";
-import { readAppliancePlayerView, saveAppliancePlayerView, type AppliancePlayerView } from "./utils/appliancePlayerPresentation";
+import { publishKeepScreenOn } from "./utils/keepScreenOn";
+import { readApplianceInstrument, saveApplianceInstrument, readAppliancePlayerView, saveAppliancePlayerView, type AppliancePlayerView } from "./utils/appliancePlayerPresentation";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import {
   PlexLibrary,
@@ -418,6 +420,10 @@ export function App() {
     void invoke("publish_remote_interface", { mode: interfaceMode })
       .catch(error => logError("remote.interface-publish", error));
   }, [configLoaded, interfaceMode]);
+  useEffect(() => {
+    if (!configLoaded) return;
+    return publishKeepScreenOn(interfaceMode, enabled => invoke("set_keep_screen_on", { enabled }), window);
+  }, [configLoaded, interfaceMode]);
   // The phone searches lyrics online only if this screen allows it.
   useEffect(() => publishLyricsPreference(enabled => invoke("set_lyrics_online_preference", { enabled }), window), []);
   useEffect(() => {
@@ -452,6 +458,12 @@ export function App() {
     else leaveEqualizer(() => publishAppliancePage(page));
   }, []);
   const [screenLayout, setScreenLayout] = useState(readAppliancePlayerView);
+  const [vuModel, setVuModel] = useState(() => readApplianceInstrument("vu"));
+  const [spectrumModel, setSpectrumModel] = useState(() => readApplianceInstrument("spectrum"));
+  const chooseApplianceInstrument = (view: "vu" | "spectrum", model: string) => {
+    if (view === "vu") setVuModel(saveApplianceInstrument(view, model));
+    else setSpectrumModel(saveApplianceInstrument(view, model));
+  };
   const [screenRequest, setScreenRequest] = useState(0);
   const [screenListening, setScreenListening] = useState(false);
   const screenRevision = useRef<string | null>(null);
@@ -466,9 +478,10 @@ export function App() {
   };
   useEffect(() => {
     let disposed = false;
-    const listener = listen<[AppliancePlayerView, string, string]>("remote-appliance-screen", ({ payload: [layout, revision, intent] }) => {
+    const listener = listen<[AppliancePlayerView, string, string, string | null]>("remote-appliance-screen", ({ payload: [layout, revision, intent, model] }) => {
       if (disposed || screenRevision.current !== revision) return;
       chooseScreenLayout(layout, intent);
+      if (model && (layout === "vu" || layout === "spectrum")) chooseApplianceInstrument(layout, model);
       setAppliancePage("player");
     });
     void listener.then(() => { if (!disposed) setScreenListening(true); }).catch(error => logError("remote.screen-listener", error));
@@ -751,10 +764,11 @@ export function App() {
       if (screenRevision.current !== revision) return;
       await invoke("publish_appliance_screen", {
         revision, confirmation, layout: revision && appliancePage === "player" ? screenLayout : null,
+        vu: vuModel, spectrum: spectrumModel,
       });
     }).catch(error => logError("remote.screen-publish", error));
     return () => { screenRevision.current = null; };
-  }, [screenAvailable, appliancePage, screenLayout, screenListening, screenRequest]);
+  }, [screenAvailable, appliancePage, screenLayout, screenListening, screenRequest, vuModel, spectrumModel]);
   const [updateNotice, setUpdateNotice] = useState<UpdateCheckResult | null>(null);
 
   useEffect(() => {
@@ -1461,7 +1475,8 @@ export function App() {
       } catch (error) {
         logError("sqlite-library.progress-listener", error);
       }
-      const result = await sqliteLibrary.verify(Number(match[1]), operationId);
+      const result = await askingIfEmptied(confirmEmpty => sqliteLibrary.verify(Number(match[1]), operationId, confirmEmpty),
+        count => window.confirm(t("sqliteLibrary.nowEmptyConfirm", { count })));
       setSqliteProgress({ operationId, operation: "verify", sourceName: result.source.displayName, phase: "completed",
         entriesVisited: result.metrics.entriesVisited, filesExamined: result.metrics.filesExamined,
         audioFilesFound: result.source.trackCount, metadataProcessed: result.source.trackCount, metadataTotal: result.source.trackCount,
@@ -1484,7 +1499,7 @@ export function App() {
       if (sqliteOperationIdRef.current === operationId) sqliteOperationIdRef.current = null;
       setSqliteIndexing(false);
     }
-  }, [sqliteMode, refreshSqliteArtworkContext]);
+  }, [sqliteMode, refreshSqliteArtworkContext, t]);
 
   const reindexSqliteSource = useCallback(async (sourceKey: string): Promise<void> => {
     if (!sqliteMode) return;
@@ -1506,7 +1521,8 @@ export function App() {
           if (sqliteOperationIdRef.current === operationId && event.payload.operationId === operationId) setSqliteProgress(event.payload);
         });
       } catch (error) { logError("sqlite-library.progress-listener", error); }
-      const result = await sqliteLibrary.reindex(sourceId, operationId);
+      const result = await askingIfEmptied(confirmEmpty => sqliteLibrary.reindex(sourceId, operationId, confirmEmpty),
+        count => window.confirm(t("sqliteLibrary.nowEmptyConfirm", { count })));
       setSqliteProgress({ operationId, operation: "reindex", sourceName: result.source.displayName, phase: "completed",
         entriesVisited: result.metrics.entriesVisited, filesExamined: result.metrics.filesExamined,
         audioFilesFound: result.source.trackCount, metadataProcessed: result.source.trackCount, metadataTotal: result.source.trackCount,
@@ -3146,6 +3162,7 @@ export function App() {
             <div className="appliance-playback-main">
               <AppliancePlayer
                 immersiveView={screenLayout}
+                vuModel={vuModel} spectrumModel={spectrumModel} onChooseInstrument={chooseApplianceInstrument}
                 onChooseImmersiveView={chooseScreenLayout}
                 status={presentationPlayback}
                 health={mpdHealth}

@@ -3,6 +3,9 @@
 //! The systemd-logind `idle` inhibitor affects automatic idle handling only.
 //! It does not request a `sleep`, key, lid, or display-idle inhibitor. D-Bus
 //! calls run on this worker, away from the audio engine and UI threads.
+//!
+//! Keeping the screen on is a second, optional request with its own worker
+//! (`screen_awake`); it never changes this one.
 
 use gio::{prelude::*, BusType, DBusCallFlags, DBusConnection, UnixFDList};
 use std::{
@@ -37,61 +40,101 @@ struct Inner {
     worker_available: AtomicBool,
 }
 
-#[derive(Clone)]
-pub(crate) struct EnergyInhibitionState {
-    inner: Arc<Inner>,
-}
+impl Inner {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            signals: Mutex::new(Signals { desired_playing: false, stopping: false, wake_pending: false }),
+            wake: Condvar::new(),
+            worker: Mutex::new(None),
+            worker_available: AtomicBool::new(false),
+        })
+    }
 
-impl EnergyInhibitionState {
-    pub(crate) fn new() -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                signals: Mutex::new(Signals {
-                    desired_playing: false,
-                    stopping: false,
-                    wake_pending: false,
-                }),
-                wake: Condvar::new(),
-                worker: Mutex::new(None),
-                worker_available: AtomicBool::new(false),
-            }),
+    fn want(&self, held: bool) {
+        if !self.worker_available.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut signals) = self.signals.lock() else {
+            return;
+        };
+        if signals.stopping || signals.desired_playing == held {
+            return;
+        }
+        signals.desired_playing = held;
+        signals.wake_pending = true;
+        self.wake.notify_one();
+    }
+
+    fn stop(&self) {
+        if let Ok(mut signals) = self.signals.lock() {
+            signals.stopping = true;
+            signals.wake_pending = true;
+            self.wake.notify_one();
         }
     }
 
-    pub(crate) fn start_worker(&self) -> bool {
-        let Ok(mut worker) = self.inner.worker.lock() else {
+    fn start<B: InhibitorBackend>(self: &Arc<Self>, name: &str, backend: impl FnOnce() -> B + Send + 'static) -> bool {
+        let Ok(mut worker) = self.worker.lock() else {
             return false;
         };
         if worker.is_some() {
             return true;
         }
-        let inner = self.inner.clone();
+        let inner = self.clone();
         match thread::Builder::new()
-            .name("sonante-energy-inhibit".into())
-            .spawn(move || worker_loop(inner))
+            .name(name.into())
+            .spawn(move || worker_loop_with_backend(inner, backend()))
         {
             Ok(handle) => {
                 *worker = Some(handle);
-                self.inner.worker_available.store(true, Ordering::Release);
+                self.worker_available.store(true, Ordering::Release);
                 true
             }
             Err(_) => false,
         }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ScreenInputs {
+    enabled: bool,
+    playing: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct EnergyInhibitionState {
+    inner: Arc<Inner>,
+    screen: Arc<Inner>,
+    screen_inputs: Arc<Mutex<ScreenInputs>>,
+}
+
+impl EnergyInhibitionState {
+    pub(crate) fn new() -> Self {
+        Self { inner: Inner::new(), screen: Inner::new(), screen_inputs: Arc::default() }
+    }
+
+    pub(crate) fn start_worker(&self) -> bool {
+        let idle = self.inner.start("sonante-energy-inhibit", LogindIdleInhibitor::default);
+        let screen = self.screen.start("sonante-screen-awake", crate::screen_awake::ScreenInhibitor::default);
+        idle && screen
+    }
 
     pub(crate) fn observe_playing(&self, playing: bool) {
-        if !self.inner.worker_available.load(Ordering::Acquire) {
-            return;
-        }
-        let Ok(mut signals) = self.inner.signals.lock() else {
+        self.inner.want(playing);
+        self.screen_inputs(|inputs| inputs.playing = playing);
+    }
+
+    /// The listener's choice; off until the interface publishes it.
+    pub(crate) fn set_keep_screen_on(&self, enabled: bool) {
+        self.screen_inputs(|inputs| inputs.enabled = enabled);
+    }
+
+    fn screen_inputs(&self, change: impl FnOnce(&mut ScreenInputs)) {
+        let Ok(mut inputs) = self.screen_inputs.lock() else {
             return;
         };
-        if signals.stopping || signals.desired_playing == playing {
-            return;
-        }
-        signals.desired_playing = playing;
-        signals.wake_pending = true;
-        self.inner.wake.notify_one();
+        change(&mut inputs);
+        self.screen.want(inputs.enabled && inputs.playing);
     }
 
     pub(crate) fn observe_mpd_status(
@@ -103,15 +146,25 @@ impl EnergyInhibitionState {
     }
 
     pub(crate) fn shutdown(&self) {
-        if let Ok(mut signals) = self.inner.signals.lock() {
-            signals.stopping = true;
-            signals.wake_pending = true;
-            self.inner.wake.notify_one();
-        }
+        self.inner.stop();
+        self.screen.stop();
     }
 }
 
-trait InhibitorBackend {
+#[tauri::command]
+pub(crate) fn set_keep_screen_on(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, EnergyInhibitionState>,
+    enabled: bool,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("KEEP_SCREEN_ON_UNAVAILABLE".into());
+    }
+    state.set_keep_screen_on(enabled);
+    Ok(())
+}
+
+pub(crate) trait InhibitorBackend {
     fn acquire(&mut self) -> Result<(), &'static str>;
     fn release(&mut self);
     fn owner_is_current(&mut self) -> Result<bool, &'static str>;
@@ -153,8 +206,11 @@ fn reconcile<B: InhibitorBackend>(
     Ok(())
 }
 
-fn worker_loop(inner: Arc<Inner>) {
-    worker_loop_with_backend(inner, LogindIdleInhibitor::default());
+fn thread_label() -> &'static str {
+    match thread::current().name() {
+        Some("sonante-screen-awake") => "Keeping the screen on",
+        _ => "Automatic-idle inhibition",
+    }
 }
 
 fn worker_loop_with_backend<B: InhibitorBackend>(inner: Arc<Inner>, mut backend: B) {
@@ -191,7 +247,7 @@ fn worker_loop_with_backend<B: InhibitorBackend>(inner: Arc<Inner>, mut backend:
         match reconcile(&mut backend, &mut held, playing, check_due) {
             Ok(()) => {
                 if last_error.take().is_some() {
-                    eprintln!("[Power] Automatic-idle inhibition recovered.");
+                    eprintln!("[Power] {} recovered.", thread_label());
                 }
                 if held && check_due {
                     next_owner_check = Instant::now() + RECHECK_INTERVAL;
@@ -201,7 +257,7 @@ fn worker_loop_with_backend<B: InhibitorBackend>(inner: Arc<Inner>, mut backend:
             }
             Err(error) => {
                 if last_error != Some(error) {
-                    eprintln!("[Power] Automatic-idle inhibition unavailable: {error}.");
+                    eprintln!("[Power] {} unavailable: {error}.", thread_label());
                     last_error = Some(error);
                 }
                 next_owner_check = Instant::now() + RECHECK_INTERVAL;
@@ -608,6 +664,36 @@ mod tests {
         expect_worker_event(&events, "release");
         worker.join().unwrap();
         assert!(!state.inner.worker_available.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn the_screen_is_asked_only_while_playing_with_the_option_on() {
+        let state = EnergyInhibitionState::new();
+        state.screen.worker_available.store(true, Ordering::Release);
+        let (sender, events) = mpsc::channel();
+        let inner = state.screen.clone();
+        let worker = thread::spawn(move || worker_loop_with_backend(inner, WorkerBackend(sender)));
+
+        // Off until the interface says otherwise.
+        state.observe_mpd_status(true, Some(("play", true)));
+        assert_no_worker_event(&events);
+        state.set_keep_screen_on(true);
+        expect_worker_event(&events, "acquire");
+        state.observe_mpd_status(true, Some(("pause", true)));
+        expect_worker_event(&events, "release");
+        state.observe_mpd_status(true, Some(("play", true)));
+        expect_worker_event(&events, "acquire");
+        state.observe_mpd_status(true, Some(("stop", true)));
+        expect_worker_event(&events, "release");
+        state.observe_mpd_status(true, Some(("play", true)));
+        expect_worker_event(&events, "acquire");
+        state.set_keep_screen_on(false);
+        expect_worker_event(&events, "release");
+        state.set_keep_screen_on(true);
+        expect_worker_event(&events, "acquire");
+        state.shutdown();
+        expect_worker_event(&events, "release");
+        worker.join().unwrap();
     }
 
     #[test]

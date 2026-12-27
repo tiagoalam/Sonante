@@ -86,7 +86,11 @@ async function fixture(language = "en", storage, hooks = {}) {
     options: { repeat: false, single: "off", random: false },
     volume: { value: 100, muted: false, writable: true, available: true, backend: "mpd_software" }, is_updating: false,
   };
-  const props = { immersiveView: "cover", onChooseImmersiveView() {}, status, health: { state: "available" }, route: { mode: "direct", endpoint: "hw:CARD=Fixture,DEV=0" }, selectedOutputName: "Topping E70 Velvet", onOpenLibrary() {} };
+  // The App keeps the chosen drawings; here they live in the same storage it uses.
+  const props = { immersiveView: "cover", onChooseImmersiveView() {},
+    get vuModel() { return presentation.readApplianceInstrument("vu", storage); },
+    get spectrumModel() { return presentation.readApplianceInstrument("spectrum", storage); },
+    onChooseInstrument: (view, model) => presentation.saveApplianceInstrument(view, model, storage), status, health: { state: "available" }, route: { mode: "direct", endpoint: "hw:CARD=Fixture,DEV=0" }, selectedOutputName: "Topping E70 Velvet", onOpenLibrary() {} };
   return {
     i18n, player, miniPlayer, props, calls, diagnostics,
     render: changes => renderToStaticMarkup(React.createElement(player, { ...props, ...changes })),

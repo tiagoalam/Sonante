@@ -1,6 +1,8 @@
+import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ListMemory, pushRoute, readPages, ScrollRestorer } from "../src/remoteListMemory.ts";
+import { ListMemory, pushRoute, readPages, ScrollRestorer, localFolderKey } from "../src/remoteListMemory.ts";
 import { resolveRemoteBackAction } from "../src/remoteAsync.ts";
 
 test("going back finds the loaded pages, and opening forward starts fresh", () => {
@@ -89,4 +91,35 @@ test("an open album closes before the genre, year or folder behind it", () => {
   const open = { dialogOpen: false, menuOpen: false, collectionLevelOpen: true, albumDetailOpen: true, playlistDetailOpen: false, routeDepth: 1 };
   assert.equal(resolveRemoteBackAction(open), "album-detail");
   assert.equal(resolveRemoteBackAction({ ...open, albumDetailOpen: false }), "collection-level");
+});
+
+test("a folder that enters or leaves forgets only the lists it can change", () => {
+  const memory = new ListMemory();
+  const kept = ['library:["sqlite-2","albums",null,[],null]', 'library:["navidrome","albums",null,[],null]',
+    'library:["plex-abc","albums",null,[],null]', "explore:sqlite-2", "explore:jellyfin", "explore:plex-abc"];
+  const gone = ['library:["local","albums",null,[],null]', 'library:["sqlite-1","albums",null,[],null]',
+    'library:["sqlite-20","albums",null,[],null]', "explore:sqlite-1", "home", "favorites", "playlists", "search:so what"];
+  for (const key of [...kept, ...gone]) { memory.set(key, key); memory.setScroll(key, 40); }
+  memory.forgetChangedFolders(["sqlite-2"]);
+  assert.deepEqual(kept.map((key) => [memory.get(key), memory.scroll(key)]), kept.map((key) => [key, 40]));
+  assert.deepEqual(gone.map((key) => [memory.get(key), memory.scroll(key)]), gone.map(() => [undefined, 0]));
+});
+
+test("the local folder key follows folders, not their counts, order or the servers", () => {
+  const key = localFolderKey([{ id: "sqlite-2" }, { id: "navidrome" }, { id: "sqlite-1" }]);
+  assert.equal(localFolderKey([{ id: "sqlite-1" }, { id: "sqlite-2", trackCount: 9 }, { id: "jellyfin" }]), key);
+  assert.notEqual(localFolderKey([{ id: "sqlite-1" }]), key);
+  assert.equal(localFolderKey(undefined), "");
+});
+
+test("the page reads its sources again only when the PC says its folders changed", () => {
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(app, /if \(next === undefined\) return;/u);
+  assert.match(app, /capabilitiesRevision\.current !== undefined && next !== capabilitiesRevision\.current\) setCapabilitiesAttempt/u);
+  assert.match(app, /listMemory\.forgetChangedFolders\(/u);
+});
+
+test("leaving the Appliance closes its screen without an error", async () => {
+  const app = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(app, /equipmentMode === "appliance"\) return;\s*screenSelection\.current = null;\s*setScreenNotice\(null\);\s*setScreenOverlayOpen\(false\);/u);
 });

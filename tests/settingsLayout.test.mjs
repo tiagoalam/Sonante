@@ -41,6 +41,8 @@ test("settings categories classify every existing group without a General page",
   const modal = read("SettingsModal.tsx");
   const ids = [...pages.matchAll(/id: "([a-z]+)" as const/g)].map(match => match[1]);
   assert.deepEqual(ids, ["interface", "appearance", "audio", "sources", "network", "backup"]);
+  assert.match(pages, /id: "appearance" as const, parent: "interface",/, "Appearance is a sub-page of Interface");
+  assert.equal([...pages.matchAll(/parent: "/g)].length, 1);
   assert.doesNotMatch(pages, /"general"|settings\.pages\.general/);
 
   for (const prop of ["interfacePage", "appearance", "audio", "sources", "network", "backup"]) {

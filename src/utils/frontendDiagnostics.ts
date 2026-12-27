@@ -28,7 +28,7 @@ const operations = [
   "settings.pick-folder", "settings.reload", "settings.reload-confirmed",
   "remote.screen-listener", "remote.screen-publish", "remote.interface-publish", "interface-mode.migrate", "interface-mode.change", "library-sort.save",
   "settings.save", "settings.save-status", "sqlite-library.progress-listener", "sqlite-library.verify", "sqlite-library.shortcut-refresh", "sqlite-library.trash", "sqlite-library.purge-trash", "sqlite-library.trash-refresh",
-  "sqlite-library.reindex", "sqlite-library.remove-source", "wizard.pick-folder", "wizard.save"
+  "sqlite-library.reindex", "sqlite-library.remove-source", "sqlite-library.missing-folders", "sqlite-library.locate", "sqlite-library.locate-refresh", "wizard.pick-folder", "wizard.save"
 ] as const;
 export type DiagnosticOperation = typeof operations[number];
 const safeCodes = new Set([

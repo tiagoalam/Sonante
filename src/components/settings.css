@@ -63,3 +63,11 @@
   .settings-section-list > .settings-section:first-child,
   .settings-page-content > .settings-section:first-child { padding-top: 0; }
 }
+
+/* In the row of a narrow window there is no room to indent: a rule ties the sub-page to its page. */
+@media (max-width: 639px) {
+  .settings-subpage {
+    border-left: 2px solid var(--theme-border-soft, #2b2b2b);
+    border-radius: 0 8px 8px 0;
+  }
+}

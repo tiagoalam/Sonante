@@ -24,8 +24,13 @@ function signalComponent(t, view="SignalPath") {
     react: { ...React, default: React }, "react/jsx-runtime": jsx, "lucide-react": icons,
     "react-i18next": { useTranslation: () => ({ t }) }, "../utils/signalPath": { signalPathInformation, observedAlsaOutput, observedDsdTransport, requiresDeviceVolumeControl, bitPerfectEvidence, suggestsOtherUsbPort },
   };
+  if (view === "BitPerfectDetails") {
+    // The details of the badge live in a dialog that renders only when open: render its content.
+    dependencies["react/jsx-runtime"] = { ...jsx, jsx: (type, props, key) => jsx.jsx(type?.name === "SignalPathInfo" ? "div" : type, type?.name === "SignalPathInfo" ? { children: props.children } : props, key),
+      jsxs: (type, props, key) => jsx.jsxs(type?.name === "SignalPathInfo" ? "div" : type, type?.name === "SignalPathInfo" ? { children: props.children } : props, key) };
+  }
   new Function("require", "exports", js)(id => { assert.ok(id in dependencies, id); return dependencies[id]; }, exports);
-  return exports[view];
+  return exports[view === "BitPerfectDetails" ? "BitPerfectBadge" : view];
 }
 
 test("configured route projection is minimal and never publishes arbitrary PCM names or configuration secrets", () => {
@@ -633,6 +638,26 @@ test("the bit-perfect badge shows with matching evidence, in Portuguese and Engl
       assert.match(t("signalPath.bitPerfect.controller", { controller: "xhci_hcd" }), /USB.*xhci_hcd/);
       assert.doesNotMatch(html, /signalPath\.bitPerfect/);
     }
+  }
+});
+
+test("a server track says the file came from the server and what was watched on the way", async () => {
+  for (const [language, source] of [["pt-BR", /recebido do servidor/], ["en", /received from the server/]]) {
+    const instance = i18next.createInstance();
+    await instance.init({ lng: language, resources: { [language]: { translation: resource(language) } } });
+    const t = instance.t.bind(instance);
+    for (const media of [{ kind: "plex", server_id: "s", part_key: "/p.flac", queue_index: 0 },
+      { kind: "jellyfin", connection_id: "c", song_id: "s", queue_index: 0 },
+      { kind: "navidrome", connection_id: "c", song_id: "s", queue_index: 0 }]) {
+      const evidence = { ...bitPerfectStatus().bit_perfect, media };
+      const html = renderToStaticMarkup(React.createElement(signalComponent(t, "BitPerfectDetails"), { evidence }));
+      assert.match(html, /data-bitperfect/, media.kind);
+      assert.match(html, source);
+      assert.doesNotMatch(html, /signalPath\.bitPerfect/);
+    }
+    const local = renderToStaticMarkup(React.createElement(signalComponent(t, "BitPerfectDetails"), { evidence: bitPerfectStatus().bit_perfect }));
+    assert.match(local, /FLAC/);
+    assert.doesNotMatch(local, source);
   }
 });
 

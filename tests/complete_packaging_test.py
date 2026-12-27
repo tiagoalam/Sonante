@@ -50,12 +50,13 @@ class CompletePackagingTests(unittest.TestCase):
         requires, recommends = c.rpm_dependencies(base_requires, elf_requires)
 
         self.assertEqual(requires, {
-            'pipewire-utils', '(webkit2gtk4.1 >= 2.40)', 'nettle >= 3.10',
+            'pipewire-utils', '(webkit2gtk4.1 >= 2.40)', 'nettle >= 3.10', 'libXss.so.1()(64bit)',
             'libc.so.6()(64bit)',
         })
         self.assertEqual(recommends, {'wireplumber', 'xdg-desktop-portal-gtk'})
         self.assertEqual(c.rpm_dependency_fields(requires, recommends),
                          'Requires: (webkit2gtk4.1 >= 2.40)\n'
+                         'Requires: libXss.so.1()(64bit)\n'
                          'Requires: libc.so.6()(64bit)\n'
                          'Requires: nettle >= 3.10\n'
                          'Requires: pipewire-utils\n'

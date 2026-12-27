@@ -733,6 +733,7 @@ div.action-error .icon-button { flex: none; }
 
 
 .screen-panel p { color: var(--muted); }
+.screen-models-title { margin: 6px 4px 0; font-size: 14px; color: var(--muted); }
 .screen-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .screen-options button {
   min-height: 48px;

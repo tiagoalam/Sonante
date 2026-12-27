@@ -104,6 +104,7 @@ async fn reject(stream: &mut TcpStream, status: &str) -> Result<(), String> {
         .map_err(|_| UNAVAILABLE.into())
 }
 async fn serve<C: Upstream>(mut stream: TcpStream, connection: &C) -> Result<(), String> {
+    let port = stream.local_addr().map_err(|_| UNAVAILABLE)?.port();
     let mut buffer = Vec::new();
     let request = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -134,13 +135,20 @@ async fn serve<C: Upstream>(mut stream: TcpStream, connection: &C) -> Result<(),
     if !connection.active() {
         return reject(&mut stream, "410 Gone").await;
     }
+    // The address the engine knows this stream by, as it reports it in `file`.
+    let key = api::proxy_id(&song).map(|id| format!("http://127.0.0.1:{port}/nav/{}/{id}", connection.secret()));
+    let key = key.ok_or(UNAVAILABLE)?;
+    let refused = |key: &str| if !head { crate::stream_witness::refused(key) };
     let mut request = connection.original(&song)?;
     if let Some(range) = range {
         request = request.header(reqwest::header::RANGE, range)
     }
     let mut response = match request.send().await {
         Ok(response) => response,
-        Err(_) => return reject(&mut stream, "502 Bad Gateway").await,
+        Err(_) => {
+            refused(&key);
+            return reject(&mut stream, "502 Bad Gateway").await;
+        }
     };
     if !connection.active() {
         return reject(&mut stream, "410 Gone").await;
@@ -149,7 +157,10 @@ async fn serve<C: Upstream>(mut stream: TcpStream, connection: &C) -> Result<(),
         200 => "200 OK",
         206 => "206 Partial Content",
         416 => "416 Range Not Satisfiable",
-        _ => return reject(&mut stream, "502 Bad Gateway").await,
+        _ => {
+            refused(&key);
+            return reject(&mut stream, "502 Bad Gateway").await;
+        }
     };
     let content_type = response
         .headers()
@@ -160,8 +171,11 @@ async fn serve<C: Upstream>(mut stream: TcpStream, connection: &C) -> Result<(),
         || content_type.contains("xml")
         || content_type.contains("html")
     {
+        refused(&key);
         return reject(&mut stream, "502 Bad Gateway").await;
     }
+    let mut witness = (!head).then(|| crate::stream_witness::begin(
+        &key, range.is_some(), response.status().as_u16(), response.content_length()));
     let mut header = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
     for name in [
         reqwest::header::CONTENT_TYPE,
@@ -185,16 +199,28 @@ async fn serve<C: Upstream>(mut stream: TcpStream, connection: &C) -> Result<(),
         .await
         .map_err(|_| UNAVAILABLE)?
         .map_err(|_| UNAVAILABLE)?;
-    if !head {
-        while let Some(chunk) = response.chunk().await.map_err(|_| UNAVAILABLE)? {
+    if let Some(witness) = witness.as_mut() {
+        loop {
+            witness.waiting();
+            let Some(chunk) = response.chunk().await.map_err(|_| UNAVAILABLE)? else { break };
+            witness.received(&chunk);
             if !connection.active() {
                 return Err(UNAVAILABLE.into());
             }
-            tokio::time::timeout(Duration::from_secs(20), stream.write_all(&chunk))
-                .await
-                .map_err(|_| UNAVAILABLE)?
-                .map_err(|_| UNAVAILABLE)?;
+            // A paused engine reads nothing for as long as the pause lasts. It closes
+            // the socket when it gives the stream up; only a retired connection is
+            // dropped from this side.
+            let write = stream.write_all(&chunk);
+            tokio::pin!(write);
+            loop {
+                match tokio::time::timeout(Duration::from_secs(5), &mut write).await {
+                    Ok(written) => break written.map_err(|_| UNAVAILABLE)?,
+                    Err(_) if connection.active() => {}
+                    Err(_) => return Err(UNAVAILABLE.into()),
+                }
+            }
         }
+        witness.finish();
     }
     Ok(())
 }

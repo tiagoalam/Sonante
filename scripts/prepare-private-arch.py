@@ -42,7 +42,7 @@ def prepare(stage,source_manifest,sidecar,application,app_receipt,output,check_o
     if sidecar.name!=identity['filename'] or verifier.digest(sidecar)!=identity['sha256']:
         raise ValueError('Exact corresponding source sidecar required')
     packages=set(inventory['arch_packages'])-{'glibc','gcc-libs'}
-    packages.update(['glibc>=2.35','gcc-libs>=12','alsa-utils','gtk3','openssl','webkit2gtk-4.1>=2.40','xdg-utils','xdg-desktop-portal','pipewire','wireplumber'])
+    packages.update(['glibc>=2.35','gcc-libs>=12','alsa-utils','gtk3','openssl','webkit2gtk-4.1>=2.40','xdg-utils','xdg-desktop-portal','pipewire','wireplumber','libxss'])
     if any(p.startswith('lib32-') for p in packages):raise ValueError('Wrong dependency architecture')
     app=json.loads(app_receipt.read_text())
     app_hash=verifier.digest(application)

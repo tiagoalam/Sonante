@@ -11,9 +11,9 @@ const home = read("../src/components/appliance/ApplianceHome.tsx");
 const bootstrap = read("../src/utils/appBootstrap.ts");
 
 test("Local refresh reuses verify and keeps the existing per-operation progress path", () => {
-  assert.match(service, /invoke<IndexResult>\("sqlite_library_verify_source", \{ sourceId, operationId \}\)/);
+  assert.match(service, /invoke<IndexResult>\("sqlite_library_verify_source", \{ sourceId, operationId, confirmEmpty \}\)/);
   assert.match(app, /sqlite-library-index-progress/);
-  assert.match(app, /sqliteLibrary\.verify\(Number\(match\[1\]\), operationId\)/);
+  assert.match(app, /sqliteLibrary\.verify\(Number\(match\[1\]\), operationId, confirmEmpty\)/);
   assert.match(browser, /async sourceId => await onSqliteVerifySource\?\.\(sourceId\)/);
   assert.match(browser, /t\("sqliteLibrary\.refreshLibrary"\)/);
   assert.match(app, /onSqliteVerifySource=\{verifySqliteSource\}/);
@@ -21,15 +21,16 @@ test("Local refresh reuses verify and keeps the existing per-operation progress 
 
 test("trash query and purge use backend eligibility, confirmation, source scope and returned counts", () => {
   assert.match(service, /invoke<TrashResult>\("sqlite_library_trash"/);
-  assert.match(service, /invoke<PurgeTrashResult>\("sqlite_library_purge_trash", \{ sourceId \}\)/);
+  assert.match(service, /invoke<PurgeTrashResult>\("sqlite_library_purge_trash", \{ sourceId, keys \}\)/);
+  assert.match(service, /invoke<RemovalEffects>\("sqlite_library_removal_effects", \{ sourceId, keys \}\)/);
   assert.doesNotMatch(browser, /sqliteLibrary\.trash|trashPanel|purgeTrash/);
   assert.match(settings, /sqliteLibrary\.trash\(\)/);
   assert.match(settings, /file\.eligible/);
-  assert.match(settings, /window\.confirm\(t\("sqliteLibrary\.purgeConfirm"/);
-  assert.match(settings, /sqliteLibrary\.purgeTrash\(source\.sourceId\)/);
+  assert.match(settings, /t\("sqliteLibrary\.purgeConfirm"[\s\S]*window\.confirm\(question\)[\s\S]*sqliteLibrary\.purgeTrash\(source\.sourceId, keys\)/);
   assert.match(settings, /purgeResult", result/);
   assert.match(settings, /trashNoPhysicalDelete/);
-  assert.match(settings, /network_origin_unverified/);
+  assert.match(settings, /sqliteLibrary\.unknownStorage/);
+  assert.match(settings, /sqliteLibrary\.removalBlocked\./);
   assert.match(settings, /onCatalogChanged/);
   assert.match(settings, /libraryMaintenance/);
   assert.match(settings, /incrementalUpdateAction/);

@@ -18,7 +18,7 @@ for package in "${packages[@]}"; do
       dpkg-deb --fsys-tarfile "$package" | tar -xOf - usr/share/doc/sonante/copyright | cmp - packaging/debian-copyright
       contents="$(dpkg-deb --fsys-tarfile "$package" | tar -tf -)"
       depends="$(dpkg-deb -f "$package" Depends)"
-      for dep in alsa-utils xdg-utils xdg-desktop-portal libasound2 libwebkit2gtk-4.1-0 libssl3; do
+      for dep in alsa-utils xdg-utils xdg-desktop-portal libasound2 libwebkit2gtk-4.1-0 libssl3 libxss1; do
         [[ "$depends" == *"$dep"* ]]
       done
       if printf '%s\n' "$depends" | tr ',' '\n' | sed 's/^[[:space:]]*//' | grep -Eq '^mpd(:[^[:space:]]+)?([[:space:]]|$)'; then
@@ -37,7 +37,7 @@ for package in "${packages[@]}"; do
       test "$(rpm -qp --queryformat '%{ARCH}' "$package")" = x86_64
       contents="$(rpm -qlp "$package")"
       depends="$(rpm -qp --requires "$package")"
-      for dep in alsa-utils xdg-utils xdg-desktop-portal alsa-lib webkit2gtk4.1 openssl-libs 'libssl.so.3()(64bit)'; do
+      for dep in alsa-utils xdg-utils xdg-desktop-portal alsa-lib webkit2gtk4.1 openssl-libs 'libssl.so.3()(64bit)' 'libXss.so.1()(64bit)'; do
         [[ "$depends" == *"$dep"* ]]
       done
       ! printf '%s\n' "$depends" | grep -Eq '^mpd$'

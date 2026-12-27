@@ -144,6 +144,7 @@ async function modal(overrides = {}) {
     "./UsageModeSetting": { UsageModeSetting: function UsageModeSetting() {} },
     "./UpdateCheckPreference": { UpdateCheckPreference: function UpdateCheckPreference() {} },
     "./AutostartPreference": { AutostartPreference: function AutostartPreference() {} },
+    "./KeepScreenOnPreference": { KeepScreenOnPreference: function KeepScreenOnPreference() {} },
     "./ExperimentalFeatures": { ExperimentalFeaturesSetting: function ExperimentalFeaturesSetting() {} },
     "./UpnpSetting": { UpnpSetting: function UpnpSetting() {} },
     "./RemoteControlSetting": { RemoteControlSetting: function RemoteControlSetting() {} },
@@ -1081,14 +1082,15 @@ test("SQLite null-output profile keeps network restrictions in the Network categ
   f.h.dispose();
 });
 
-test("interface language and usage mode are the Interface settings; appearance has its own category", async () => {
+test("interface language and usage mode are the Interface settings; appearance has its own page under it", async () => {
   const f = await modal();
   const pages = pageProps(f.tree());
   const primarySettings = React.Children.toArray(pages.interfacePage.props.children)[0];
   assert.equal(primarySettings.props["data-settings-interface-primary"], true);
   assert.match(primarySettings.props.className, /settings-section-list/);
-  const sections = React.Children.toArray(primarySettings.props.children);
-  assert.deepEqual(sections.map(section => section.type === "fieldset" ? "language" : section.type.name), ["language", undefined, "AutostartPreference", "UpdateCheckPreference"]);
+  const [presentation, ...sections] = React.Children.toArray(primarySettings.props.children);
+  assert.equal(presentation.props["data-settings-interface-mode"], true, "the presentation is the first choice of the page");
+  assert.deepEqual(sections.map(section => section.type === "fieldset" ? "language" : section.type.name), ["language", undefined, "AutostartPreference", "KeepScreenOnPreference", "UpdateCheckPreference"]);
   assert.equal(pages.appearance.type.name, "AppearanceSetting");
   assert.match(sections[0].props.className, /settings-section/);
   const languageBlock = sections[0];

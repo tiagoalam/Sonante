@@ -15,7 +15,7 @@ VERSION = runtime.VERSION
 # Versions whose ARM64 DEB must declare the system libpipewire, because the MPD
 # engines link libpipewire-0.3.so.0 and no private copy is shipped. Earlier
 # versions shipped a private copy and keep their reviewed dependency lines.
-ARM64_SYSTEM_PIPEWIRE = {'0.8.6': 'libpipewire-0.3-0t64', '0.8.7': 'libpipewire-0.3-0t64', '0.8.8': 'libpipewire-0.3-0t64', '0.8.9': 'libpipewire-0.3-0t64', '0.9.0': 'libpipewire-0.3-0t64', '0.9.1': 'libpipewire-0.3-0t64', '0.9.2': 'libpipewire-0.3-0t64', '0.9.3': 'libpipewire-0.3-0t64'}
+ARM64_SYSTEM_PIPEWIRE = {'0.8.6': 'libpipewire-0.3-0t64', '0.8.7': 'libpipewire-0.3-0t64', '0.8.8': 'libpipewire-0.3-0t64', '0.8.9': 'libpipewire-0.3-0t64', '0.9.0': 'libpipewire-0.3-0t64', '0.9.1': 'libpipewire-0.3-0t64', '0.9.2': 'libpipewire-0.3-0t64', '0.9.3': 'libpipewire-0.3-0t64', '0.9.4': 'libpipewire-0.3-0t64'}
 TARGETS = {
     'deb-amd64': ('x86_64', 'linux'),
     'rpm-x86_64': ('x86_64', 'fedora'),
@@ -152,6 +152,9 @@ def assemble(args, legacy):
     if args.target.startswith('deb-'):
         validate_deb_dependencies(args.target, receipt)
         depends = receipt['deb_depends']
+        # Loaded while running, to keep the screen on, so the reviewed line does not name it.
+        if 'libxss1' not in depends.split(', '):
+            depends += ', libxss1'
         if arch == 'x86_64':
             legacy.elf_info(args.app)
     else:

@@ -670,7 +670,7 @@ def deb_control(base, version, revision, stage):
     for bundled in ('libshout3', 'libssh2-1', 'libsndio7.0'):
         text = remove_control_dependency(text, 'Depends', bundled)
     for dependency in ('libnettle8 | libnettle8t64', 'libasound2', 'libbsd0', 'libcairo2',
-                       'libogg0', 'libspeex1', 'libssl3', 'libvorbis0a', 'zlib1g'):
+                       'libogg0', 'libspeex1', 'libssl3', 'libvorbis0a', 'libxss1', 'zlib1g'):
         text = ensure_control_dependency(text, 'Depends', dependency)
     require(not re.search(r'(?m)^(?:Depends|Recommends):.*\bwireplumber\b', text), 'Required WirePlumber is not supported')
     require(not re.search(r'(?m)^Depends:.*(?:^|[,| ])mpd(?::[a-z0-9-]+)?(?:\s|,|$)', text),
@@ -697,6 +697,8 @@ def rpm_dependencies(base_requires, elf_requires):
                 if not rpm_dependency_is(line, 'mpd')
                 and not rpm_dependency_is(line, 'wireplumber')}
     requires.update(elf_requires)
+    # Loaded while running, to keep the screen on, so no ELF entry names it.
+    requires.add('libXss.so.1()(64bit)')
     recommends = {'xdg-desktop-portal-gtk', 'wireplumber'}
     return requires, recommends
 
@@ -889,7 +891,8 @@ def arch_info(previous, version, revision, glibc, size, epoch):
                 lines.extend(['depend = libcrypto.so=3-64', 'depend = libssl.so=3-64'])
                 continue
             lines.append(key + ' = ' + value)
-    required_system = {'alsa-lib', 'libbsd', 'cairo', 'libogg', 'libvorbis', 'speex', 'zlib'}
+    # libxss is loaded while running, to keep the screen on.
+    required_system = {'alsa-lib', 'libbsd', 'cairo', 'libogg', 'libvorbis', 'libxss', 'speex', 'zlib'}
     lines.extend('depend = ' + package for package in sorted(required_system - {
         line.partition(' = ')[2] for line in lines if line.startswith('depend = ')
     }))

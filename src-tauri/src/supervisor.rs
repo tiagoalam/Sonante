@@ -864,6 +864,9 @@ impl MpdSupervisor {
         };
         let (log_file, extra_options) =
             Self::mpd_log_settings(self.null_output_test_mode, application_data_root.as_deref(), &dir)?;
+        // The bit-perfect indication of a server track needs the engine's own warnings.
+        crate::stream_witness::set_engine_log(
+            (log_file != "/dev/null" && !log_file.contains('\\')).then(|| PathBuf::from(&log_file)));
         let extra_options = if self.requested_eq_pipe().is_some()
             && cfg.coordinated_audio_mode == Some(crate::config::CoordinatedAudioMode::Equalizer)
             && engine.supports_coordinated_eq()

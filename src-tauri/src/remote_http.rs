@@ -406,6 +406,7 @@ fn dispatch(
             if let Some(audio) = backend.audio() { snapshot["audio"] = audio; }
             if backend.folders_missing() { snapshot["folders_missing"] = true.into(); }
             if let Some(folders) = backend.music_folders() { snapshot["folder_problems"] = folders; }
+            if let Some(revision) = backend.capabilities_revision() { snapshot["capabilities_revision"] = revision.into(); }
             response(200, snapshot)
         }
         ("GET", "/api/v1/output") => match backend.output() {

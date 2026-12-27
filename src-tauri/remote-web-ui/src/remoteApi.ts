@@ -43,7 +43,8 @@ export const screenLayouts = ["cover", "vu", "spectrum", "technical", "lyrics"] 
 export type ScreenLayout = typeof screenLayouts[number];
 
 export type RemoteSnapshot = {
-  screen?: { layout: ScreenLayout | null; revision: string; confirmation?: string | null };
+  /** `vu` and `spectrum` are the drawings in use; absent before Sonante 0.9.4. */
+  screen?: { layout: ScreenLayout | null; revision: string; confirmation?: string | null; vu?: string; spectrum?: string };
   playback_error?: { code: "output_busy" | "output_unavailable" | "format_unsupported" | "dop_unsupported" | "dsd_conversion_requires_authorization" | "playback_error" | "queue_uncertain" | "persistence_failed" } | null;
   schema: 1;
   available: boolean;
@@ -68,6 +69,8 @@ export type RemoteSnapshot = {
   audio?: RemoteAudio;
   /** A network folder of music was not mounted in time when Sonante opened with the system. */
   folders_missing?: boolean;
+  /** Changes when the PC gains or loses a music folder; absent before Sonante 0.9.4. */
+  capabilities_revision?: number;
   folder_problems?: RemoteFolderProblem[];
 };
 
@@ -217,7 +220,7 @@ export type RemoteCommand =
   | { action: "audio_preset"; revision: string; reference: AudioPresetRef }
   | { action: "audio_preset_create"; revision: string; name: string; source: AudioPresetRef | null; preset: EqPreset }
   | { action: "audio_preset_update"; revision: string; id: string; preset: EqPreset }
-  | { action: "screen_layout"; layout: ScreenLayout; revision: string; intent: string }
+  | { action: "screen_layout"; layout: ScreenLayout; revision: string; intent: string; model?: string }
   | { action: "play" | "pause" | "next" | "previous"; media: string }
   | { action: "seek"; media: string; seconds: number }
   | { action: "volume"; value: number }

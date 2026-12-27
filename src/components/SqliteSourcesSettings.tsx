@@ -37,6 +37,9 @@ export const SqliteSourcesSettings: React.FC<Props> = ({
   const [trashError, setTrashError] = useState<string | null>(null);
   const [trashFeedback, setTrashFeedback] = useState<string | null>(null);
   const [purgingSource, setPurgingSource] = useState<number | null>(null);
+  const [missing, setMissing] = useState<number[]>([]);
+  const [locating, setLocating] = useState<number | null>(null);
+  const [locateFeedback, setLocateFeedback] = useState<{ source: number; text: string } | null>(null);
   const operationError = progress?.phase === "failed" ? localizedSqliteError(t, progress.errorMessage) : null;
   const sourceIds = sources.map(source => source.id).join(",");
 
@@ -55,15 +58,67 @@ export const SqliteSourcesSettings: React.FC<Props> = ({
 
   useEffect(() => { void reloadTrash(); }, [reloadTrash, sourceIds]);
 
-  const purgeTrashSource = async (source: TrashSource) => {
+  const sourceState = sources.map(source => `${source.id}:${source.generation}`).join(",");
+  const reloadMissing = useCallback(async () => {
+    try { setMissing(await sqliteLibrary.missingFolders()); }
+    catch (error) { logError("sqlite-library.missing-folders", error); }
+  }, []);
+  useEffect(() => { void reloadMissing(); }, [reloadMissing, sourceState]);
+
+  const locateFolder = async (source: Source) => {
+    if (busy || locating !== null) return;
+    setLocating(source.id);
+    setLocateFeedback(null);
+    let token: string | undefined;
+    try {
+      token = (await sqliteLibrary.chooseFolder())?.token;
+      if (!token) return;
+      const found = await sqliteLibrary.relocationMatches(source.id, token);
+      if (found.matched === 0) {
+        setLocateFeedback({ source: source.id, text: t("sqliteLibrary.locateNoMatch", found) });
+        return;
+      }
+      if (!window.confirm(t("sqliteLibrary.locateConfirm", found))) return;
+      await sqliteLibrary.relocate(source.id, token);
+      token = undefined;
+      await reloadMissing();
+      await reloadTrash();
+      try { await onCatalogChanged?.(); }
+      catch (error) { logError("sqlite-library.locate-refresh", error); }
+    } catch (error) {
+      logError("sqlite-library.locate", error);
+      const message = error instanceof Error ? error.message : String(error);
+      setLocateFeedback({ source: source.id, text: message.startsWith("SQLITE_SOURCE_OVERLAP")
+        ? localizedSqliteError(t, message) ?? t("sqliteLibrary.locateFailed") : t("sqliteLibrary.locateFailed") });
+    } finally {
+      if (token) await sqliteLibrary.cancelFolderSelection(token).catch(() => {});
+      setLocating(null);
+    }
+  };
+
+  // `key` names one entry; without it, every entry of the source that may leave.
+  const removeFromCatalog = async (source: TrashSource, key?: string) => {
     if (busy || purgingSource !== null) return;
-    const eligible = source.files.filter(file => file.eligible).length;
-    if (!eligible || !window.confirm(t("sqliteLibrary.purgeConfirm", { count: eligible }))) return;
+    const keys = key === undefined ? undefined : [key];
     setPurgingSource(source.sourceId);
     setTrashFeedback(null);
     try {
-      const result = await sqliteLibrary.purgeTrash(source.sourceId);
-      setTrashFeedback(t("sqliteLibrary.purgeResult", result));
+      // The disk is read again now: the question tells what is true at this moment.
+      const effects = await sqliteLibrary.removalEffects(source.sourceId, keys);
+      if (effects.blocked || effects.count === 0) {
+        setTrashFeedback(effects.blocked ? t(`sqliteLibrary.removalBlocked.${effects.blocked}`) : t("sqliteLibrary.removalNothing"));
+        await reloadTrash();
+        return;
+      }
+      const question = [
+        t("sqliteLibrary.purgeConfirm", { count: effects.count }),
+        t("sqliteLibrary.purgeEffects", effects),
+        t(effects.sameStorage ? "sqliteLibrary.sameStorage" : "sqliteLibrary.unknownStorage"),
+      ].join("\n\n");
+      if (!window.confirm(question)) return;
+      const result = await sqliteLibrary.purgeTrash(source.sourceId, keys);
+      setTrashFeedback([t("sqliteLibrary.purgeResult", result),
+        result.reason ? t(`sqliteLibrary.removalBlocked.${result.reason}`) : ""].filter(Boolean).join(" "));
       await reloadTrash();
       try { await onCatalogChanged?.(); }
       catch (error) { logError("sqlite-library.trash-refresh", error); }
@@ -113,6 +168,14 @@ export const SqliteSourcesSettings: React.FC<Props> = ({
               <Trash2 size={12} className="mr-1 inline" />{t("sqliteLibrary.removeShort")}
             </button>
           </div>
+
+          {missing.includes(source.id) && <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+            <p role="alert" className="text-[11px] text-[color:var(--theme-fg-error,var(--color-red-400))]">{t("sqliteLibrary.folderMissing")}</p>
+            <button type="button" disabled={busy || locating !== null} onClick={() => void locateFolder(source)}
+              className="shrink-0 rounded border border-[color:var(--theme-border-soft,#383838)] px-3 py-1.5 text-[11px] text-[color:var(--theme-fg-secondary,#bbb)] disabled:opacity-40">
+              {t("sqliteLibrary.locateFolder")}</button>
+          </div>}
+          {locateFeedback?.source === source.id && <p role="status" className="mt-2 text-[11px] text-[color:var(--theme-fg-secondary,#bbb)]">{locateFeedback.text}</p>}
 
           <div className="mt-3 rounded border border-[color:var(--theme-border-soft,#292929)] p-3" role="group" aria-label={t("sqliteLibrary.libraryMaintenance")}>
             <h5 className="text-[11px] font-semibold text-[color:var(--theme-fg-secondary,#ccc)]">{t("sqliteLibrary.libraryMaintenance")}</h5>
@@ -169,30 +232,37 @@ export const SqliteSourcesSettings: React.FC<Props> = ({
         const sourceTrash = trash?.sources.find(item => item.sourceId === source.id);
         if (!sourceTrash || sourceTrash.total === 0) return null;
         const eligible = sourceTrash.files.filter(file => file.eligible).length;
-        const originLabel = sourceTrash.originStatus === "confirmed" ? t("sqliteLibrary.origin.confirmed")
-          : sourceTrash.originStatus === "unconfirmed" ? t("sqliteLibrary.origin.unconfirmed")
-            : sourceTrash.originStatus === "changed" ? t("sqliteLibrary.origin.changed")
-              : sourceTrash.originStatus === "network_origin_unverified" ? t("sqliteLibrary.origin.network_origin_unverified")
-                : sourceTrash.originStatus === "unavailable_or_unconfirmed" ? t("sqliteLibrary.origin.unavailable_or_unconfirmed")
-                  : sourceTrash.originStatus === "pending_reconciliation" ? t("sqliteLibrary.origin.pending_reconciliation")
-                    : t("sqliteLibrary.origin.revalidation_failed");
         return <article key={source.id} className="rounded-lg border border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-base,#121212)] p-3">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div><h4 className="text-xs font-semibold text-[color:var(--theme-fg-primary,#fff)]">{source.displayName}</h4>
-              <p className="mt-1 text-[10px] text-[color:var(--theme-fg-muted,#888)]">{originLabel}</p>
+              <p className="mt-1 text-[10px] text-[color:var(--theme-fg-muted,#888)]">
+                {t(sourceTrash.originStatus === "confirmed" ? "sqliteLibrary.sameStorage" : "sqliteLibrary.unknownStorage")}
+              </p>
               <p className="mt-1 text-[11px] text-[color:var(--theme-fg-secondary,#bbb)]">
                 {t("sqliteLibrary.trashSourceCount", { count: sourceTrash.total, eligible })}
               </p></div>
             <button type="button" disabled={!eligible || busy || purgingSource !== null || trashLoading}
-              onClick={() => void purgeTrashSource(sourceTrash)}
+              onClick={() => void removeFromCatalog(sourceTrash)}
               className="shrink-0 rounded border border-[color:var(--theme-border-soft,#383838)] px-3 py-1.5 text-[11px] text-[color:var(--theme-fg-secondary,#bbb)] disabled:cursor-not-allowed disabled:opacity-40">
               {purgingSource === source.id ? t("sqliteLibrary.purging") : t("sqliteLibrary.purgeSource")}
             </button>
           </div>
+          {sourceTrash.blocked && <p role="alert" className="mt-2 text-[11px] text-[color:var(--theme-fg-error,var(--color-red-400))]">
+            {t(`sqliteLibrary.removalBlocked.${sourceTrash.blocked}`)}</p>}
+          {!sourceTrash.blocked && sourceTrash.files.some(file => file.recovered) &&
+            <p className="mt-2 text-[10px] text-[color:var(--theme-fg-muted,#888)]">{t("sqliteLibrary.recoveredHelp")}</p>}
+          {!sourceTrash.blocked && sourceTrash.files.some(file => !file.eligible && !file.recovered) &&
+            <p className="mt-2 text-[10px] text-[color:var(--theme-fg-muted,#888)]">{t("sqliteLibrary.removalBlocked.cue_in_use")}</p>}
           <ul className="mt-2 max-h-36 space-y-1 overflow-y-auto text-[10px] text-[color:var(--theme-fg-muted,#999)]">
-            {sourceTrash.files.map(file => <li key={file.relativePath} className="break-all">
-              <span>{file.relativePath}</span><span> · {t("sqliteLibrary.trashFileImpact", { albums: file.albumIds.length, tracks: file.trackLocators.length })}</span>
-              <span> · {file.recovered ? t("sqliteLibrary.recovered") : file.eligible ? t("sqliteLibrary.eligible") : t("sqliteLibrary.blocked")}</span>
+            {sourceTrash.files.map(file => <li key={file.key} className="flex items-start justify-between gap-2">
+              <span className="min-w-0 break-all">
+                <span>{file.relativePath}</span><span> · {t("sqliteLibrary.trashFileImpact", { albums: file.albumIds.length, tracks: file.trackLocators.length })}</span>
+                <span> · {file.recovered ? t("sqliteLibrary.recovered") : file.eligible ? t("sqliteLibrary.eligible") : t("sqliteLibrary.blocked")}</span>
+              </span>
+              {file.eligible && <button type="button" disabled={busy || purgingSource !== null || trashLoading}
+                onClick={() => void removeFromCatalog(sourceTrash, file.key)}
+                className="shrink-0 rounded px-2 py-0.5 text-[color:var(--theme-fg-secondary,#bbb)] hover:bg-[var(--theme-surface-raised,#242424)] disabled:opacity-40">
+                {t("sqliteLibrary.removeEntry")}</button>}
             </li>)}
           </ul>
         </article>;

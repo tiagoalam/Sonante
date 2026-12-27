@@ -484,6 +484,7 @@ class DistributionPackagesTest(unittest.TestCase):
             self.assertEqual(legacy.run('dpkg-deb', '-f', package, 'Version').strip(), '0.8.3-1')
             self.assertIn('libssl3t64 (>= 3.2.0)',
                           legacy.run('dpkg-deb', '-f', package, 'Depends'))
+            self.assertIn('libxss1', legacy.run('dpkg-deb', '-f', package, 'Depends'))
             payload, _ = legacy.inspect_package(package, 'ubuntu')
             self.assertEqual(payload['usr/bin/sonante']['sha256'], legacy.digest(app))
             self.assertEqual(payload['usr/share/licenses/sonante/runtimes/copyrights.txt']['sha256'],

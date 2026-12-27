@@ -6,6 +6,8 @@ export type ScreenSelection = {
   intent: string;
   layout: ScreenLayout;
   latest: ScreenLayout;
+  /** The drawing asked together with the layout, when the choice was of a model. */
+  latestModel?: string;
 };
 
 export function reconcileScreen(selection: ScreenSelection, screen: Screen | undefined) {
@@ -13,6 +15,9 @@ export function reconcileScreen(selection: ScreenSelection, screen: Screen | und
   if (screen.confirmation !== selection.intent || screen.layout !== selection.layout) {
     return { kind: "superseded" } as const;
   }
-  if (screen.layout === selection.latest) return { kind: "confirmed" } as const;
-  return { kind: "next", layout: selection.latest } as const;
+  const { latest, latestModel } = selection;
+  if (screen.layout === latest && (!latestModel || screen[latest as "vu" | "spectrum"] === latestModel)) {
+    return { kind: "confirmed" } as const;
+  }
+  return { kind: "next", layout: latest, ...(latestModel ? { model: latestModel } : {}) } as const;
 }

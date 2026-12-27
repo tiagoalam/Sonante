@@ -40,6 +40,8 @@ mod draw_delay;
 mod engine_start_diagnostics;
 #[cfg(target_os = "linux")]
 mod energy_inhibition;
+#[cfg(target_os = "linux")]
+mod screen_awake;
 #[cfg(feature = "homologation-package")]
 mod homologation_control;
 mod equalizer_commands;
@@ -79,6 +81,8 @@ mod mpd_engine;
 mod mpris;
 mod mpris_shutdown;
 mod navidrome;
+mod stream_witness;
+mod plex_stream;
 mod jellyfin;
 mod online_artwork;
 mod online_lyrics;
@@ -5097,7 +5101,10 @@ async fn resolve_playback_uris(
             track.uri.clone()
         };
         source_quarantine::check_default_uri(&uri)?;
-        uris.push(uri);
+        uris.push(match &track.media_locator {
+            Some(locator) => plex_stream::for_engine(locator, uri),
+            None => uri,
+        });
     }
     Ok(uris)
 }
@@ -8375,7 +8382,7 @@ async fn play_saved_playlist(
                     PlexMediaAvailability::Available => {
                         match plex_client
                         .resolve_media_locator(&item.media_locator).await {
-                        Ok(uri) => Some((uri, artwork)),
+                        Ok(uri) => Some((plex_stream::for_engine(&item.media_locator, uri), artwork)),
                         Err(error) => {
                             eprintln!("[Playlist] Failed to resolve Plex item {}.", item.id);
                             return Err(error)
@@ -11582,6 +11589,8 @@ pub fn run() {
             remote_bridge::get_remote_control,
             remote_bridge::publish_appliance_screen,
             remote_bridge::publish_remote_interface,
+            #[cfg(target_os = "linux")]
+            energy_inhibition::set_keep_screen_on,
             set_interface_mode,
             set_library_sort,
             remote_bridge::set_remote_control,
@@ -11825,6 +11834,10 @@ pub fn run() {
             sqlite_library::sqlite_library_verify_source,
             sqlite_library::sqlite_library_trash,
             sqlite_library::sqlite_library_purge_trash,
+            sqlite_library::sqlite_library_removal_effects,
+            sqlite_library::sqlite_library_missing_folders,
+            sqlite_library::sqlite_library_relocation_matches,
+            sqlite_library::sqlite_library_relocate_source,
             sqlite_library::sqlite_library_reindex_source,
             sqlite_library::sqlite_library_remove_source,
             sqlite_library::sqlite_library_open_view,
@@ -12193,6 +12206,27 @@ pub(crate) fn run_local_folder_action(app: &AppHandle, folder: &str, action: Fol
         && (action == FolderAction::Remove || problem.can_use_current)) {
         return Err(folder_refusal("no_problem"));
     }
+    with_engine_stopped(app, |owner| {
+        let library = app.state::<SqliteLibraryState>();
+        match action {
+            FolderAction::UseCurrent => {
+                folder_recovery::use_current(&MpdSupervisor::library_dir(), folder,
+                    &|root| library.known_files(root), &folder_recovery::mounted)?;
+                // An unreadable saved queue stays as it is; it does not hold the folder back.
+                if let Err(error) = app.state::<AudioState>().0.lock().map_err(|_| "Playback unavailable")?.drop_saved_tracks(|_| false) {
+                    eprintln!("[Folders] saved_queue_kept cause={}", crate::diagnostics::error_summary(&error));
+                }
+                Ok(())
+            }
+            FolderAction::Remove => remove_local_folder(app, owner, &config, folder, false),
+        }
+    })
+}
+
+/// A change to the folders the engine serves: nothing else is saving, the engine is
+/// stopped for it and starts again afterwards, done or not.
+fn with_engine_stopped(app: &AppHandle,
+    change: impl FnOnce(&profile_lease::Lease) -> Result<(), String>) -> Result<(), String> {
     let transactions = app.state::<ConfigTransactionState>();
     if transactions.shutdown_requested() || transactions.shutdown_started() { return Err(folder_refusal("closing")); }
     transactions.operations.reject_active()?;
@@ -12215,19 +12249,8 @@ pub(crate) fn run_local_folder_action(app: &AppHandle, folder: &str, action: Fol
             stopped = true;
         }
         FOLDER_ACTIONS.fetch_add(1, Ordering::SeqCst);
-        let library = app.state::<SqliteLibraryState>();
-        match action {
-            FolderAction::UseCurrent => {
-                folder_recovery::use_current(&MpdSupervisor::library_dir(), folder,
-                    &|root| library.known_files(root), &folder_recovery::mounted)?;
-                // An unreadable saved queue stays as it is; it does not hold the folder back.
-                if let Err(error) = app.state::<AudioState>().0.lock().map_err(|_| "Playback unavailable")?.drop_saved_tracks(|_| false) {
-                    eprintln!("[Folders] saved_queue_kept cause={}", crate::diagnostics::error_summary(&error));
-                }
-            }
-            FolderAction::Remove => remove_local_folder(app, &owner, &config, folder)?,
-        }
-        library.forget_views();
+        change(&owner)?;
+        app.state::<SqliteLibraryState>().forget_views();
         Ok(())
     })();
     gate.set_startup(previous);
@@ -12238,7 +12261,9 @@ pub(crate) fn run_local_folder_action(app: &AppHandle, folder: &str, action: Fol
     result
 }
 
-fn remove_local_folder(app: &AppHandle, owner: &profile_lease::Lease, config: &AppConfig, folder: &str) -> Result<(), String> {
+/// `keep_source` takes the folder away from the engine and leaves the library's source,
+/// which is about to be pointed at where the folder is now.
+fn remove_local_folder(app: &AppHandle, owner: &profile_lease::Lease, config: &AppConfig, folder: &str, keep_source: bool) -> Result<(), String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let library_dir = MpdSupervisor::library_dir();
     let library = app.state::<SqliteLibraryState>();
@@ -12264,9 +12289,9 @@ fn remove_local_folder(app: &AppHandle, owner: &profile_lease::Lease, config: &A
         eprintln!("[Folders] previous_generation_kept cause={}", crate::diagnostics::error_summary(&error));
     }
     // Only once the folder is gone from the settings: a failed save keeps the whole queue.
-    app.state::<AudioState>().0.lock().map_err(|_| "Playback unavailable")?.drop_saved_tracks(|track| removed.owns(track))?;
+    app.state::<AudioState>().0.lock().map_err(|_| "Playback unavailable")?.drop_saved_tracks(|track| !keep_source && removed.owns(track))?;
     music_sources::install(&next);
-    if let Some(source_id) = source {
+    if let Some(source_id) = source.filter(|_| !keep_source) {
         library.retire_folder_source(source_id, |path| {
             owner.validate()?;
             sqlite_initial_index::PendingRoots::retire(owner.root(), path)
@@ -12275,6 +12300,26 @@ fn remove_local_folder(app: &AppHandle, owner: &profile_lease::Lease, config: &A
     }
     install_saved_folders_watcher(app, None, true);
     Ok(())
+}
+
+/// The setting that names the folder of a library source, if one does.
+fn configured_folder(config: &AppConfig, root: &Path) -> Option<String> {
+    let library = MpdSupervisor::library_dir();
+    config.local_folders.iter().find(|folder| Path::new(folder.as_str()) == root || {
+        let others = config.local_folders.iter().filter(|other| other != folder).cloned().collect::<Vec<_>>();
+        folder_recovery::recorded_root(&library, folder, &others, &folder_recovery::mounted).is_ok_and(|path| path == root)
+    }).cloned()
+}
+
+/// Takes a folder that no longer exists out of the engine's settings. `keep_source`
+/// leaves the library source to be relocated; without it the source goes too.
+/// False when no setting names this folder, and nothing was done.
+pub(crate) fn forget_missing_folder(app: &AppHandle, root: &Path, keep_source: bool) -> Result<bool, String> {
+    let config = app.state::<ConfigState>().0.lock().map_err(|_| "Config unavailable")?.clone();
+    if config.first_run { return Ok(false); }
+    let Some(folder) = configured_folder(&config, root) else { return Ok(false) };
+    with_engine_stopped(app, |owner| remove_local_folder(app, owner, &config, &folder, keep_source))?;
+    Ok(true)
 }
 
 #[tauri::command]

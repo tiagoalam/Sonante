@@ -335,6 +335,7 @@ pub(crate) async fn navidrome_connect(
     replace(next)?;
     state().loaded.store(true, Ordering::Release);
     let result=status()?;
+    crate::music_sources::servers_changed();
     let _ = tauri::Emitter::emit(&app,"navidrome-configuration-changed",());
     Ok(result)
 }
@@ -352,6 +353,7 @@ pub(crate) async fn navidrome_disconnect(app: AppHandle) -> Result<Status, Strin
     replace(None)?;
     state().loaded.store(true, Ordering::Release);
     let result=status()?;
+    crate::music_sources::servers_changed();
     let _ = tauri::Emitter::emit(&app,"navidrome-configuration-changed",());
     Ok(result)
 }

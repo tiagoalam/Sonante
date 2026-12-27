@@ -267,6 +267,7 @@ pub(crate) async fn jellyfin_connect(app: AppHandle, server: String, username: S
     replace(next)?;
     state().loaded.store(true, Ordering::Release);
     let result = status()?;
+    crate::music_sources::servers_changed();
     let _ = app.emit(EVENT, ());
     Ok(result)
 }
@@ -279,6 +280,7 @@ pub(crate) async fn jellyfin_disconnect(app: AppHandle) -> Result<Status, String
     replace(None)?;
     state().loaded.store(true, Ordering::Release);
     let result = status()?;
+    crate::music_sources::servers_changed();
     let _ = app.emit(EVENT, ());
     // Removing works offline; ending the session on the server is a courtesy.
     if let Some(previous) = previous { let _ = api::logout(&client()?, &previous).await; }

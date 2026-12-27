@@ -199,7 +199,7 @@ test("Screen selection has a separate path from navigation and playback", () => 
   const desktop = readFileSync("src/App.tsx", "utf8");
   const bridge = readFileSync("src-tauri/src/remote_bridge.rs", "utf8");
   const screen = remote.split("const sendScreen =")[1].split("const addToQueue")[0];
-  assert.match(screen, /sendControl\(\{ action: "screen_layout", layout, revision, intent \}/);
+  assert.match(screen, /sendControl\(\{ action: "screen_layout", layout, revision, intent, \.\.\.\(model \? \{ model \} : \{\}\) \}/);
   assert.doesNotMatch(screen, /runPlaybackAction|setSnapshot|setView/);
   const navigation = remote.split("const openDestination =")[1].split("const changeLayout")[0];
   assert.doesNotMatch(navigation, /sendControl|chooseScreen/);
@@ -208,6 +208,11 @@ test("Screen selection has a separate path from navigation and playback", () => 
   assert.match(remote, /if \(screenOverlayOpen\) \{ setScreenOverlayOpen\(false\); return true; \}/u);
   assert.match(desktop, /screenRevision.current !== revision\) return/);
   assert.match(desktop, /publish_appliance_screen/);
+  // One place keeps the drawings: the screen draws it, publishes it and takes the phone's choice into it.
+  assert.match(desktop, /vu: vuModel, spectrum: spectrumModel,/u);
+  assert.match(desktop, /chooseApplianceInstrument\(layout, model\)/u);
+  assert.match(desktop, /vuModel=\{vuModel\} spectrumModel=\{spectrumModel\} onChooseInstrument=\{chooseApplianceInstrument\}/u);
+  assert.match(desktop, /screenListening, screenRequest, vuModel, spectrumModel\]\);/u);
   const dispatch = bridge.split("if let Command::ScreenLayout")[1].split("transactions.operations.reject_playback")[0];
   assert.match(dispatch, /authorized_effect/);
   assert.doesNotMatch(dispatch, /AudioState|Volume|\.play\(/);

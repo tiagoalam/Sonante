@@ -202,7 +202,7 @@ The displayed sample rate, bit depth, and channel information are **reported by 
 
 ### Bit-perfect badge
 
-In Direct mode Sonante shows **Bit-perfect** only when all of this is true for the playing track: a stereo FLAC file on this computer (16-bit at 44.1 or 48 kHz; 24-bit from 44.1 to 192 kHz), a USB DAC on an xHCI controller, output in S32_LE at the file's rate, volume at 100 and not muted, and no ReplayGain, crossfade or MixRamp. It covers the path up to the USB output, not what the DAC does inside. The rule was measured on one x86_64 PC and one Orange Pi 5 ([evidence](audio-digital-validation.md)). No badge does not mean the sound is altered.
+In Direct mode Sonante shows **Bit-perfect** only when all of this is true for the playing track: a stereo FLAC file on this computer (16-bit at 44.1 or 48 kHz; 24-bit from 44.1 to 192 kHz) or a stereo FLAC served by Plex, Jellyfin or a Subsonic server (only 16/44.1, 24/96 and 24/192), a USB DAC on an xHCI controller, output in S32_LE at the file's rate, volume at 100 and not muted, and no ReplayGain, crossfade or MixRamp. For a server track the format is read from what the server actually delivered, and the badge stays off for the rest of the track if the transfer stalls, is cut or arrives in parts. It covers the path up to the USB output, not what the DAC does inside, nor the file on the server's disk. It is not shown on the phone. The rule was measured on one x86_64 PC and one Orange Pi 5 ([evidence](audio-digital-validation.md)). No badge does not mean the sound is altered.
 
 ### Which USB port to use for a DAC
 
@@ -278,7 +278,7 @@ cargo check --manifest-path src-tauri/Cargo.toml --locked
 python3 -m unittest discover -s tests -p '*packaging_test.py'
 ```
 
-The 0.9.3 package set contains DEB ARM64, DEB amd64, Arch x86_64 and Fedora/RPM x86_64 installers. Each target has an admitted source receipt, package record and independent installation check. These automated checks do not replace physical testing across devices and distributions. See [0.9.3 release provenance](releases/0.9.3/BUILD-PROVENANCE.md) and [complete-package assembly](../packaging/COMPLETE_PACKAGES.md). AppImage is not provided.
+The 0.9.4 package set contains DEB ARM64, DEB amd64, Arch x86_64 and Fedora/RPM x86_64 installers. Each target has an admitted source receipt, package record and independent installation check. These automated checks do not replace physical testing across devices and distributions. See [0.9.4 release provenance](releases/0.9.4/BUILD-PROVENANCE.md) and [complete-package assembly](../packaging/COMPLETE_PACKAGES.md). AppImage is not provided.
 
 ## Project status and scope
 

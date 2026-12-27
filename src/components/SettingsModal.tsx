@@ -30,6 +30,7 @@ import { SqliteSourcesSettings } from "./SqliteSourcesSettings";
 import type { Source as SqliteSource, SqliteIndexProgress } from "../services/sqliteLibrary";
 import { SettingsPages, type SettingsPage } from "./SettingsPages";
 import { AutostartPreference } from "./AutostartPreference";
+import { KeepScreenOnPreference } from "./KeepScreenOnPreference";
 import { RemoteControlSetting } from "./RemoteControlSetting";
 import { UpnpSetting } from "./UpnpSetting";
 import { ScrobblingSetting } from "./ScrobblingSetting";
@@ -734,6 +735,19 @@ export const SettingsModal: React.FC<Props> = ({
           readOnly={readOnly}
           interfacePage={<>
             <div className="settings-section-list" data-settings-interface-primary>
+              <fieldset className="settings-section" data-settings-interface-mode>
+                <legend className="settings-section-title">{t("interfaceMode.title")}</legend>
+                <div className="grid max-w-2xl grid-cols-1 gap-2 sm:grid-cols-2 sm:gap-3">
+                  {(["desktop", "appliance"] as const).map(mode => <label key={mode}
+                    className={"flex min-h-12 cursor-pointer items-center gap-3 rounded-xl border px-4 py-3 text-sm font-semibold transition-colors focus-within:ring-2 focus-within:ring-[color:var(--theme-border-accent,#E5A00D)] " + (interfaceMode === mode
+                      ? "border-[color:var(--theme-border-accent,#E5A00D)] bg-[var(--theme-surface-accent,#221B0E)] text-[color:var(--theme-fg-accent,#E5A00D)]"
+                      : "border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-base,#121212)] text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:text-[color:var(--theme-fg-primary,#ffffff)]")}>
+                    <input type="radio" name="sonante-interface-mode" value={mode} checked={interfaceMode === mode}
+                      onChange={() => onInterfaceModeChange(mode)} className="accent-[var(--theme-fg-accent,#E5A00D)]" />
+                    <span>{mode === "desktop" ? t("interfaceMode.desktop") : t("interfaceMode.appliance")}</span>
+                  </label>)}
+                </div>
+              </fieldset>
               <fieldset className="settings-section" data-settings-section="language">
                 <legend className="settings-section-title">
                   <Languages size={14} aria-hidden="true" />
@@ -773,22 +787,8 @@ export const SettingsModal: React.FC<Props> = ({
                 <span className="settings-section-note">{t("remote.equipmentNameHelp")}</span>
               </label>
               {!windowsPreview && <AutostartPreference disabled={readOnly || saving} />}
+              {!windowsPreview && <KeepScreenOnPreference interfaceMode={interfaceMode} disabled={readOnly || saving} />}
               <UpdateCheckPreference disabled={readOnly || saving} />
-            </div>
-            <div className="settings-section-list" data-settings-interface-mode>
-              <fieldset className="settings-section">
-                <legend className="settings-section-title">{t("interfaceMode.title")}</legend>
-                <div className="grid max-w-2xl grid-cols-1 gap-2 sm:grid-cols-2 sm:gap-3">
-                  {(["desktop", "appliance"] as const).map(mode => <label key={mode}
-                    className={"flex min-h-12 cursor-pointer items-center gap-3 rounded-xl border px-4 py-3 text-sm font-semibold transition-colors focus-within:ring-2 focus-within:ring-[color:var(--theme-border-accent,#E5A00D)] " + (interfaceMode === mode
-                      ? "border-[color:var(--theme-border-accent,#E5A00D)] bg-[var(--theme-surface-accent,#221B0E)] text-[color:var(--theme-fg-accent,#E5A00D)]"
-                      : "border-[color:var(--theme-border-soft,#2B2B2B)] bg-[var(--theme-surface-base,#121212)] text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:text-[color:var(--theme-fg-primary,#ffffff)]")}>
-                    <input type="radio" name="sonante-interface-mode" value={mode} checked={interfaceMode === mode}
-                      onChange={() => onInterfaceModeChange(mode)} className="accent-[var(--theme-fg-accent,#E5A00D)]" />
-                    <span>{mode === "desktop" ? t("interfaceMode.desktop") : t("interfaceMode.appliance")}</span>
-                  </label>)}
-                </div>
-              </fieldset>
             </div>
             {interfaceMode === "appliance" && <button
               ref={aboutButtonRef}

@@ -132,10 +132,12 @@ export type SqliteInitialIndexSnapshot = {
   }[];
 };
 
-export type TrashFile = { relativePath: string; albumIds: string[]; trackLocators: string[]; eligible: boolean; recovered: boolean };
-export type TrashSource = { sourceId: number; originStatus: "confirmed" | "unconfirmed" | "changed" | "network_origin_unverified" | "unavailable_or_unconfirmed" | "pending_reconciliation" | "revalidation_failed"; total: number; files: TrashFile[] };
+export type TrashFile = { key: string; relativePath: string; albumIds: string[]; trackLocators: string[]; eligible: boolean; recovered: boolean };
+export type TrashSource = { sourceId: number; originStatus: "confirmed" | "unconfirmed" | "changed" | "network_origin_unverified" | "unavailable_or_unconfirmed"; blocked: RemovalBlock | null; total: number; files: TrashFile[] };
 export type TrashResult = { total: number; sources: TrashSource[] };
-export type PurgeTrashResult = { eligible: number; removed: number; recovered: number; blocked: number };
+export type RemovalBlock = "folder_missing" | "folder_empty" | "no_known_file" | "read_error" | "timeout" | "tag_edit_pending" | "cue_in_use";
+export type RemovalEffects = { count: number; favorites: number; playlistItems: number; queueTracks: number; collections: number; sameStorage: boolean; blocked: RemovalBlock | null };
+export type PurgeTrashResult = { eligible: number; removed: number; recovered: number; blocked: number; reason: RemovalBlock | null };
 
 export type MigrationBackups = { count: number; totalBytes: number; folder: string; beyondKept: number };
 
@@ -160,14 +162,21 @@ export const sqliteLibrary = {
     invoke<LegacySourceImportResult>("sqlite_library_import_legacy_sources", { operationId }),
   addAndIndex: (selectedFolderToken: string, operationId: string) =>
     invoke<IndexResult>("sqlite_library_add_and_index", { selectedFolderToken, operationId }),
-  verify: (sourceId: number, operationId: string) =>
-    invoke<IndexResult>("sqlite_library_verify_source", { sourceId, operationId }),
+  verify: (sourceId: number, operationId: string, confirmEmpty?: boolean) =>
+    invoke<IndexResult>("sqlite_library_verify_source", { sourceId, operationId, confirmEmpty }),
   trash: (sourceId?: number) =>
     invoke<TrashResult>("sqlite_library_trash", sourceId === undefined ? {} : { sourceId }),
-  purgeTrash: (sourceId: number) =>
-    invoke<PurgeTrashResult>("sqlite_library_purge_trash", { sourceId }),
-  reindex: (sourceId: number, operationId: string) =>
-    invoke<IndexResult>("sqlite_library_reindex_source", { sourceId, operationId }),
+  missingFolders: () => invoke<number[]>("sqlite_library_missing_folders"),
+  relocationMatches: (sourceId: number, selectedFolderToken: string) =>
+    invoke<{ folder: string; matched: number; total: number }>("sqlite_library_relocation_matches", { sourceId, selectedFolderToken }),
+  relocate: (sourceId: number, selectedFolderToken: string) =>
+    invoke<void>("sqlite_library_relocate_source", { sourceId, selectedFolderToken }),
+  removalEffects: (sourceId: number, keys?: string[]) =>
+    invoke<RemovalEffects>("sqlite_library_removal_effects", { sourceId, keys }),
+  purgeTrash: (sourceId: number, keys?: string[]) =>
+    invoke<PurgeTrashResult>("sqlite_library_purge_trash", { sourceId, keys }),
+  reindex: (sourceId: number, operationId: string, confirmEmpty?: boolean) =>
+    invoke<IndexResult>("sqlite_library_reindex_source", { sourceId, operationId, confirmEmpty }),
   remove: (sourceId: number) =>
     invoke<RemoveSourceResult>("sqlite_library_remove_source", { sourceId }),
   openView: (sourceId: number) =>

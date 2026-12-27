@@ -2588,17 +2588,28 @@ fn canonical_dir(p: &Path) -> Result<PathBuf> {
 /// The user interface recognises the code and shows its own translated text.
 pub const SOURCE_OVERLAP_CODE: &str = "SQLITE_SOURCE_OVERLAP";
 
+/// A verification or reindex found no music where there was some, and was told
+/// to ask first: an unmounted disk looks exactly like this.
+pub const SOURCE_NOW_EMPTY_CODE: &str = "SQLITE_SOURCE_NOW_EMPTY";
+
 fn overlap_error(display_name: &str) -> String {
     let name: String = display_name.chars().filter(|c| !c.is_control()).take(60).collect();
     format!("{SOURCE_OVERLAP_CODE}: {}", name.trim())
 }
 
 fn validate_non_overlap(connection: &Connection, path: &Path) -> Result<()> {
+    validate_non_overlap_except(connection, path, None)
+}
+
+fn validate_non_overlap_except(connection: &Connection, path: &Path, except: Option<i64>) -> Result<()> {
     for row in query(
         connection,
-        "SELECT path_format,canonical_path,display_name FROM sources",
+        "SELECT path_format,canonical_path,display_name,id FROM sources",
         &[],
     )? {
+        if Some(int(&row, 3)) == except {
+            continue;
+        }
         let existing_format = int(&row, 0);
         let existing = path_codec::decode_root(existing_format, &blob(&row, 1))?;
         if existing == path || existing.starts_with(path) || path.starts_with(&existing) {
@@ -4049,6 +4060,7 @@ fn compare_track_indexes(tracks: &[AlbumTrack], left: usize, right: usize) -> st
 
 pub struct Catalog {
     db: Db,
+    refuse_emptied: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -4672,6 +4684,7 @@ impl Catalog {
         }
         Ok(Self {
             db: Db::open(path.as_ref())?,
+            refuse_emptied: false,
         })
     }
 
@@ -5382,6 +5395,12 @@ impl Catalog {
         indexed.extend(sacd::indexed_paths(&self.db.connection, id)?);
         let unavailable: BTreeSet<_> = indexed.difference(&present).cloned().collect();
         let previously_unavailable = unavailable_files(&self.db.connection, id)?;
+        if self.refuse_emptied && present.is_empty() {
+            let available = indexed.difference(&previously_unavailable).count();
+            if available > 0 {
+                return Err(format!("{SOURCE_NOW_EMPTY_CODE}: {available}"));
+            }
+        }
         after_scan();
 
         if !force
@@ -5568,6 +5587,12 @@ impl Catalog {
             },
         })
     }
+    /// Makes later verifications and reindexes stop, changing nothing, when a
+    /// source that had music now shows none.
+    pub fn refuse_emptied_sources(&mut self) {
+        self.refuse_emptied = true;
+    }
+
     pub fn remove_source(&mut self, id: i64) -> Result<usize> {
         if self.source_tag_edit_pending(id)? {
             return Err("source has a tag edit requiring reconciliation".into());

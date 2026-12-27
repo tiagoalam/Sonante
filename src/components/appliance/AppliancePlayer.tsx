@@ -11,7 +11,7 @@ import { observedAlsaOutput, observedDsdTransport, bitPerfectEvidence, suggestsO
 import { useVolumeControl } from "../../utils/useVolumeControl";
 import { SleepTimerControl } from "../SleepTimerControl";
 import { BitPerfectBadge } from "../SignalPath";
-import { APPLIANCE_INSTRUMENT_MODELS, readApplianceInstrument, saveApplianceInstrument, applianceAnalyzerDemand as getAnalyzerDemand, formatApplianceMpdAudio, formatApplianceObservedOutput, formatApplianceSourceAudio, type AppliancePlayerView } from "../../utils/appliancePlayerPresentation";
+import { APPLIANCE_INSTRUMENT_MODELS, type ApplianceInstrumentModel, applianceAnalyzerDemand as getAnalyzerDemand, formatApplianceMpdAudio, formatApplianceObservedOutput, formatApplianceSourceAudio, type AppliancePlayerView } from "../../utils/appliancePlayerPresentation";
 import { repeatMode } from "../PlaybackOptionsControls";
 import { TrackArtwork } from "../TrackArtwork";
 import { TrackLyrics } from "../TrackLyrics";
@@ -26,6 +26,10 @@ export interface AppliancePlayerProps {
   selectedOutputName?: string | null;
   sourceInfo?: PlayerSourceInfo | null;
   onOpenLibrary: () => void;
+  /** The drawings in use; the phone can choose them too, so the App keeps them. */
+  vuModel: ApplianceInstrumentModel<"vu">;
+  spectrumModel: ApplianceInstrumentModel<"spectrum">;
+  onChooseInstrument: (view: "vu" | "spectrum", model: string) => void;
   onAnalyzerDemandChange?: (active: boolean) => void;
   interactionDisabled?: boolean;
 }
@@ -36,7 +40,7 @@ const formatTime = (seconds: number) => {
   return String(Math.floor(total / 60)) + ":" + String(total % 60).padStart(2, "0");
 };
 
-export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, health, route, selectedOutputName, sourceInfo, onOpenLibrary, onAnalyzerDemandChange = () => {}, interactionDisabled = false }: AppliancePlayerProps) {
+export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, health, route, selectedOutputName, sourceInfo, onOpenLibrary, vuModel, spectrumModel, onChooseInstrument, onAnalyzerDemandChange = () => {}, interactionDisabled = false }: AppliancePlayerProps) {
   const { t, i18n } = useTranslation();
   const available = health.state === "available";
   const hasTrack = Boolean(status.current_media);
@@ -44,8 +48,6 @@ export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, 
   const volume = useVolumeControl(status, route, available, interactionDisabled);
   const [optionBusy, setOptionBusy] = useState(false);
   const [optionFailed, setOptionFailed] = useState(false);
-  const [vuModel, setVuModel] = useState(() => readApplianceInstrument("vu"));
-  const [spectrumModel, setSpectrumModel] = useState(() => readApplianceInstrument("spectrum"));
   const instrumentNavigation = immersiveView === "vu" || immersiveView === "spectrum"
     ? { view: immersiveView, model: immersiveView === "vu" ? vuModel : spectrumModel } : null;
   const moveInstrument = (direction: -1 | 1) => {
@@ -53,8 +55,7 @@ export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, 
     const { view, model } = instrumentNavigation;
     const choices = Object.keys(APPLIANCE_INSTRUMENT_MODELS[view]);
     const next = choices[(choices.indexOf(model) + direction + choices.length) % choices.length];
-    if (view === "vu") setVuModel(saveApplianceInstrument(view, next));
-    else setSpectrumModel(saveApplianceInstrument(view, next));
+    onChooseInstrument(view, next);
   };
   const seeking = useRef(false);
   const optionPending = useRef(false);
