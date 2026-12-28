@@ -3,7 +3,7 @@
 The desktop application remains the player. The web controller sends commands;
 no audio is streamed to the browser. The Sonante Remote Android app opens this web UI,
 and app and page are updated separately: app 0.1.0 and 0.2.0 both work with Sonante
-0.9.0 to 0.9.4. The web UI has artwork and poster layouts, transport, seeking,
+0.9.0 to 0.9.5. The web UI has artwork and poster layouts, transport, seeking,
 supported volume control, a paginated playback queue, and library browsing by source,
 artist, genre, year, folder, playlist and collection.
 Audio-reactive visualizers are not included.
@@ -146,6 +146,12 @@ name of the device and never send it again by themselves.
 `GET /api/v1/lyrics` answers the lyrics of the current Local or Plex track: `kind` is
 `chosen` (picked on the computer), `local`, `online`, `not_found`, `offline`, `service`,
 `read_error`, `changed`, `none` or `unsupported`.
+
+While the computer's screen shows the bit-perfect badge, `GET /api/v1/state` carries `bit_perfect`
+(`server`, `bits`, `rate`, `output_format`, `device_model`, `usb_controller`, `engine`). The computer
+decides; the phone only repeats it. The field is absent when the screen does not show the badge, when its
+last report is older than four seconds, or when the report does not match the frame being sent (track,
+format, playing, full volume). Sonante before 0.9.5 never sends it.
 
 While a music folder cannot be used, `GET /api/v1/state` carries `folder_problems`.
 `{ "action": "music_folder", "key", "operation": "use" | "remove" }` acts on one of them

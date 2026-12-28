@@ -9,6 +9,7 @@ pub(crate) enum Request {
     Local {album_id:String},
     Plex {server_id:String,library_id:String,album_id:String},
     Navidrome {connection_id:String,account_id:String,album_id:String},
+    Jellyfin {connection_id:String,account_id:String,album_id:String},
 }
 fn number(value:&serde_json::Value)->Option<u64> {
     let n=value.as_u64().or_else(||{let s=value.as_str()?;if s.is_empty()||s.len()>16||!s.bytes().all(|b|b.is_ascii_digit()){return None;}s.parse().ok()})?;
@@ -86,6 +87,15 @@ pub(crate) fn navidrome_profile(value:&serde_json::Value,album:&str)->Option<Pro
     let mut profile=Profile::new(navidrome(value,album),rows.iter().map(|r|r["title"].as_str().map(str::to_owned)));
     profile.cover_id=value["coverArt"].as_str().filter(|id|!id.is_empty() && id.len()<=512 && id.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))).map(str::to_owned);
     Some(profile)
+}
+/// The tracks of one Jellyfin album, as `Items` lists them. A track without a size leaves
+/// the sizes unknown; the titles still count.
+pub(crate) fn jellyfin_profile(rows:&[serde_json::Value])->Option<Profile> {
+    if rows.is_empty()||rows.len()>MAX_FILES{return None;}
+    let mut ids=HashSet::new();
+    for row in rows { if row["Type"].as_str()!=Some("Audio")||!ids.insert(row["Id"].as_str()?){return None;} }
+    let sizes=rows.iter().map(|row|row["MediaSources"].as_array().filter(|media|media.len()==1).and_then(|media|number(&media[0]["Size"]))).collect();
+    Some(Profile::new(sizes,rows.iter().map(|row|row["Name"].as_str().map(str::to_owned))))
 }
 #[derive(PartialEq, Eq)]
 struct Stamp { dev:u64, ino:u64, bytes:u64, mtime:(i64,i64), ctime:(i64,i64) }

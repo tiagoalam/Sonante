@@ -51,6 +51,7 @@ impl ScreenState {
 pub(crate) struct MediaState {
     screen: Mutex<ScreenState>,
     interface: Mutex<Option<remote::InterfaceMode>>,
+    badge: Mutex<Option<(ScreenBadge, std::time::Instant)>>,
     current: Mutex<Option<Media>>,
     art: Mutex<Option<(String, String, Vec<u8>)>>,
     queue_art: Mutex<QueueArtworkIndex>,
@@ -341,6 +342,45 @@ pub(crate) fn publish_appliance_screen(
         confirmed: revision.map(|revision| remote::Screen { layout, revision, confirmation, vu, spectrum }),
         requested: false,
     };
+    Ok(())
+}
+
+/// The bit-perfect badge the computer's screen is showing. The phone only repeats it.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct ScreenBadge {
+    #[serde(skip_serializing)]
+    media: CurrentMedia,
+    #[serde(skip_serializing)]
+    audio_format: String,
+    server: bool,
+    bits: u8,
+    rate: u32,
+    output_format: String,
+    device_model: String,
+    usb_controller: String,
+    engine: String,
+}
+
+/// The screen reports about once a second; a report older than this is no report.
+const BADGE_LIFE: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// The badge for the frame the phone is about to receive, or nothing when in doubt: an old
+/// report, another track or format, or a frame that is not plainly playing at full volume.
+fn badge_for(badge: &Option<(ScreenBadge, std::time::Instant)>, frame: &Snapshot) -> Option<serde_json::Value> {
+    let (badge, at) = badge.as_ref()?;
+    let holds = at.elapsed() < BADGE_LIFE
+        && frame.available && frame.state == "play" && frame.playback_error.is_none()
+        && !frame.muted && frame.volume == 100
+        && key(&Some(badge.media.clone())) == frame.media
+        && clean(&badge.audio_format, 100) == frame.audio_format;
+    holds.then(|| serde_json::to_value(badge).ok()).flatten()
+}
+
+#[tauri::command]
+pub(crate) fn publish_remote_badge(window: tauri::WebviewWindow, badge: Option<ScreenBadge>) -> Result<(), String> {
+    require_main(&window)?;
+    *window.state::<MediaState>().badge.lock().map_err(|_| "REMOTE_BUSY")? =
+        badge.map(|badge| (badge, std::time::Instant::now()));
     Ok(())
 }
 
@@ -1506,6 +1546,9 @@ impl Backend for Adapter {
     fn keeps_idle_devices(&self) -> bool { keeps_idle_devices(&self.0) }
     fn credential_path(&self) -> Option<std::path::PathBuf> {
         Some(crate::persistence::sonante_config_dir().join("remote-clients.json"))
+    }
+    fn bit_perfect(&self, frame: &Snapshot) -> Option<serde_json::Value> {
+        badge_for(&*self.0.state::<MediaState>().badge.lock().ok()?, frame)
     }
     fn screen(&self) -> Option<remote::Screen> {
         self.0.state::<MediaState>().screen.lock().ok()?.confirmed.clone()
@@ -3841,6 +3884,43 @@ mod home_favorite_tests {
         assert_eq!(super::kept_favorite_kinds("desktop"), (true, true));
         for server in ["navidrome", "jellyfin"] {
             assert_eq!(super::kept_favorite_kinds(server), (false, false));
+        }
+    }
+}
+
+#[cfg(test)]
+mod badge_tests {
+    use super::*;
+
+    fn playing() -> (ScreenBadge, Snapshot) {
+        let media: CurrentMedia = serde_json::from_value(serde_json::json!({"kind":"local","uri":"a.flac","queue_index":0})).unwrap();
+        let badge: ScreenBadge = serde_json::from_value(serde_json::json!({"media":media,"audio_format":"96000:24:2","server":false,
+            "bits":24,"rate":96000,"output_format":"S32_LE","device_model":"DAC","usb_controller":"xhci_hcd","engine":"63b99069"})).unwrap();
+        let frame = Snapshot { available: true, state: "play".into(), media: key(&Some(media)), audio_format: "96000:24:2".into(),
+            volume: 100, ..Snapshot::default() };
+        (badge, frame)
+    }
+
+    #[test]
+    fn the_phone_gets_the_screen_badge_only_for_the_very_frame_it_reads() {
+        let (badge, frame) = playing();
+        let now = std::time::Instant::now();
+        let shown = Some((badge.clone(), now));
+        let sent = badge_for(&shown, &frame).expect("same track, playing, fresh");
+        assert_eq!(sent["device_model"], "DAC");
+        // The track's path never travels with it.
+        assert!(sent.get("media").is_none() && sent.get("audio_format").is_none());
+        assert!(badge_for(&None, &frame).is_none(), "a screen without the badge");
+        assert!(badge_for(&Some((badge, now - BADGE_LIFE)), &frame).is_none(), "an old report");
+        let doubts: [fn(&mut Snapshot); 7] = [
+            |f| f.state = "pause".into(), |f| f.media = "other".into(), |f| f.audio_format = "44100:16:2".into(),
+            |f| f.volume = 99, |f| f.muted = true, |f| f.available = false,
+            |f| f.playback_error = Some(crate::audio::PlaybackDiagnostic::PlaybackError),
+        ];
+        for (n, doubt) in doubts.iter().enumerate() {
+            let mut changed = frame.clone();
+            doubt(&mut changed);
+            assert!(badge_for(&shown, &changed).is_none(), "doubt {n}");
         }
     }
 }

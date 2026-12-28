@@ -1,13 +1,14 @@
 {
   "name": "sonante",
   "private": true,
-  "version": "0.9.4",
+  "version": "0.9.5",
   "license": "GPL-3.0-only",
   "type": "module",
   "scripts": {
     "dev": "vite --configLoader runner",
     "build": "tsc && vite build --configLoader runner",
     "build:remote": "tsc -p tsconfig.remote.json && vite build --config vite.remote.config.ts",
+    "test:browser": "node tests/browser/navigation.mjs && node tests/browser/cards.mjs",
     "test:remote": "node --experimental-strip-types --test src-tauri/remote-web-ui/tests/*.test.mjs",
     "test:frontend": "node --experimental-strip-types --test src/utils/*.test.mjs tests/*.test.mjs src-tauri/remote-web-ui/tests/*.test.mjs",
     "preview": "vite preview",

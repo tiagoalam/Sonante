@@ -52,7 +52,7 @@ function fixture(options = {}) {
     './ExperimentalFeatures': { BetaBadge: () => null, ExperimentalNotice: () => null },
     './AlbumABComparison': { AlbumABComparison: () => null },
     './LibrarySourceTabs': { LibrarySourceTabs: Tabs },
-    './EditionCard': { EditionCard: Card }, './EditionArtwork': { EditionArtwork: () => null }, './AlbumView': { AlbumView: Plex }, './ArtistView': { ArtistView: Artist }, './LocalBrowserView': { LocalBrowserEntry: Local, LocalBrowserView: Local }, './deferredViews': { NavidromeView: Nav },
+    './source/RemoteSource': { RemoteSource: ({ children }) => children }, './EditionCard': { EditionCard: Card }, './EditionArtwork': { EditionArtwork: () => null }, './AlbumView': { AlbumView: Plex }, './ArtistView': { ArtistView: Artist }, './LocalBrowserView': { LocalBrowserEntry: Local, LocalBrowserView: Local }, './deferredViews': { NavidromeView: Nav },
   };
   const exported = compile('components/AlbumEditionsView.tsx', deps, { requestAnimationFrame: fn => fn(), IntersectionObserver: options.observe ? Observer : undefined });
   const View = options.wrapper ? exported.AlbumEditionsView : exported.SourceAlbumEditionsView;

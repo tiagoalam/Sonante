@@ -463,6 +463,12 @@ small, .muted { color: var(--muted); }
 .track-info h2 { font-size: clamp(22px, 6vw, 28px); line-height: 1.14; }
 .artist-name { color: var(--muted); font-size: 15px; }
 .album-name { color: var(--muted); font-size: 13px; }
+.bit-perfect { justify-self: center; max-width: 100%; font-size: 13px; }
+.bit-perfect summary { display: inline-flex; min-height: 32px; align-items: center; padding: 0 10px; border: 1px solid rgb(229 160 13 / 45%); border-radius: 6px; color: #e5a00d; font-size: 11px; font-weight: 700; list-style: none; cursor: pointer; }
+.bit-perfect summary::-webkit-details-marker { display: none; }
+.bit-perfect[open] { justify-self: stretch; padding: 10px; border-radius: 8px; background: rgb(127 127 127 / 12%); text-align: left; }
+.bit-perfect p { margin: 6px 0; }
+.bit-perfect ul { margin: 0; padding-left: 18px; color: var(--muted); }
 .transport {
   width: 100%;
   min-width: 0;

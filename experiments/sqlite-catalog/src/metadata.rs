@@ -282,7 +282,7 @@ fn parse_dff_inner<R: Read + Seek>(reader: &mut R) -> Result<Attempt, String> {
     })
 }
 
-fn read_dff_chunk_header<R: Read + Seek>(
+pub(crate) fn read_dff_chunk_header<R: Read + Seek>(
     reader: &mut R,
     parent_end: u64,
 ) -> Result<([u8; 4], u64, u64, u64, u64), String> {
@@ -369,7 +369,7 @@ fn parse_dff_diinfo<R: Read + Seek>(
     Ok(())
 }
 
-fn read_id3v2_bytes_at<R: Read + Seek>(
+pub(crate) fn read_id3v2_bytes_at<R: Read + Seek>(
     reader: &mut R,
     offset: u64,
     file_len: u64,
@@ -418,6 +418,11 @@ fn synchsafe_size(bytes: &[u8]) -> Result<usize, String> {
 /// Reuse Lofty's ID3 implementation by wrapping the already-capped tag in a
 /// tiny synthetic MPEG stream. No supplied audio bytes are copied or decoded.
 fn parse_id3v2_bytes(bytes: &[u8]) -> Result<Option<Tag>, String> {
+    let tagged: TaggedFile = parse_id3v2_mpeg(bytes)?.into();
+    Ok(tagged.tag(TagType::Id3v2).cloned())
+}
+
+pub(crate) fn parse_id3v2_mpeg(bytes: &[u8]) -> Result<MpegFile, String> {
     if bytes.len() < 10 || &bytes[..3] != b"ID3" || !(2..=4).contains(&bytes[3]) || bytes[4] == 0xff
     {
         return Err("id3_header_invalid".to_owned());
@@ -447,8 +452,7 @@ fn parse_id3v2_bytes(bytes: &[u8]) -> Result<Option<Tag>, String> {
         .parsing_mode(ParsingMode::BestAttempt);
     let parsed = MpegFile::read_from(&mut std::io::Cursor::new(stream), options)
         .map_err(|_| "id3_parse_failed".to_owned())?;
-    let tagged: TaggedFile = parsed.into();
-    Ok(tagged.tag(TagType::Id3v2).cloned())
+    Ok(parsed)
 }
 
 /// DSD tags may carry legacy ID3 dates that Lofty does not combine. Preserve a

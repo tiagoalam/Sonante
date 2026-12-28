@@ -810,6 +810,63 @@ impl SqliteLibraryState {
 
     pub(crate) fn database_path(&self) -> &Path { &self.inner.database_path }
 
+    /// Every file of every source, for the credits read apart from the catalog.
+    pub(crate) fn sources_with_tracks(&self) -> Result<Vec<(sonante_sqlite_catalog::Source, Vec<sonante_sqlite_catalog::Track>)>, String> {
+        let catalog = self.catalog()?;
+        catalog.sources()?.into_iter().map(|source| { let tracks = catalog.tracks(source.id)?; Ok((source, tracks)) }).collect()
+    }
+
+    /// The last play of each listed album among these recorded tracks.
+    pub(crate) fn albums_last_played(&self, plays: Vec<(audio::TrackMetadata, u64)>) -> Result<std::collections::BTreeMap<String, u64>, String> {
+        let mut index = LocalBrowserHistoryIndex::default();
+        let plays: Vec<(String, u64)> = plays.into_iter().filter_map(|(track, at)| match track.media_locator {
+            Some(audio::MediaLocator::Local { uri }) => Some((uri, at)),
+            _ => None,
+        }).collect();
+        for (uri, _) in &plays { index.expect(uri); }
+        let mut last = std::collections::BTreeMap::new();
+        if index.is_empty() { return Ok(last); }
+        let albums = self.local_browser_history_albums(&mut index)?;
+        for (uri, at) in plays {
+            if let Some(album) = index.album(&uri).and_then(|album| albums.get(album)) {
+                let value = last.entry(album.id.clone()).or_insert(at);
+                *value = (*value).max(at);
+            }
+        }
+        Ok(last)
+    }
+
+    /// Which listed album each file belongs to, as the history finds it. A file of no
+    /// album, or of two, says nothing.
+    pub(crate) fn albums_of_files<T>(&self, files: Vec<(i64, PathBuf, T)>) -> Result<Vec<(String, T)>, String> {
+        let mut index = LocalBrowserHistoryIndex::default();
+        let cues = {
+            let catalog = self.catalog()?;
+            let mut cues = HashMap::<(i64, PathBuf), Vec<(PathBuf, u32)>>::new();
+            for source in catalog.sources()? {
+                for track in catalog.cue_tracks_for_source(source.id)? {
+                    cues.entry((source.id, track.audio_path)).or_default().push((track.cue_path, track.track_number));
+                }
+            }
+            cues
+        };
+        let mut wanted = Vec::with_capacity(files.len());
+        for (source, path, value) in files {
+            let mut uris = Vec::new();
+            if let Ok(uri) = sqlite_track_locator(source, &path) { uris.push(uri); }
+            for (cue, number) in cues.get(&(source, path)).into_iter().flatten() {
+                if let Ok(uri) = sqlite_cue_locator(source, cue, *number) { uris.push(uri); }
+            }
+            for uri in &uris { index.expect(uri); }
+            wanted.push((uris, value));
+        }
+        let albums = self.local_browser_history_albums(&mut index)?;
+        Ok(wanted.into_iter().filter_map(|(uris, value)| {
+            let album = uris.iter().rev().find_map(|uri| index.album(uri))?;
+            Some((albums.get(album)?.id.clone(), value))
+        }).collect())
+    }
+
     /// The next reading builds the lists again. Track details change without a
     /// new source generation, so the lists cannot notice them by themselves.
     pub(crate) fn forget_views(&self) {

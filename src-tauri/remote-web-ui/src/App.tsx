@@ -1,3 +1,4 @@
+import { bitPerfectLines } from "./remoteBitPerfect";
 import { reconcileScreen, type ScreenSelection } from "./screenSelection";
 import { SPECTRUM_MODEL_IDS, VU_MODEL_IDS } from "../../../src/utils/instrumentModels.ts";
 import {
@@ -91,6 +92,7 @@ import {
   type RemoteCommand,
   type RemoteErrorCode,
   type RemoteSnapshot,
+  type RemoteBitPerfect,
 } from "./remoteApi.ts";
 import {
   collectionSources,
@@ -1139,6 +1141,16 @@ type Connection = "connecting" | "connected" | "reconnecting" | "disconnected";
 /** How long the Remote reconnects before the page says so. */
 const RECONNECTING_NOTICE_MS = 10_000;
 
+function PhoneBitPerfect({ badge, locale }: { badge: RemoteBitPerfect; locale: Locale }) {
+  const text = bitPerfectLines(badge, locale);
+  return <details className="bit-perfect" data-bitperfect>
+    <summary aria-label={text.title}>{text.label}</summary>
+    <strong>{text.title}</strong>
+    <p>{text.help}</p>
+    <ul>{text.checks.map(check => <li key={check}>{check}</li>)}</ul>
+  </details>;
+}
+
 /** True once `on` has held for `milliseconds` without a break. */
 function useLasting(on: boolean, milliseconds: number): boolean {
   const [lasted, setLasted] = useState(false);
@@ -1652,6 +1664,7 @@ function NowPlaying({
         {snapshot?.album ? <p className="album-name">{snapshot.media && ["Local", "Plex", "Subsonic", "Jellyfin"].includes(snapshot.source)
           ? <button type="button" className="artist-inline" onClick={() => onOpenCurrentNavigation(snapshot.media, "album")}>{snapshot.album}</button> : snapshot.album}
           {snapshot.audio_format ? ` · ${formatAudioFormat(snapshot.audio_format, locale) || snapshot.audio_format}` : ""}</p> : null}
+        {connected && snapshot?.bit_perfect ? <PhoneBitPerfect badge={snapshot.bit_perfect} locale={locale} /> : null}
       </div>
 
       <div className="transport">

@@ -1773,6 +1773,7 @@
       "jellyfin_favorites": "Jellyfin favorites",
       "headphones": "Headphones and tunings",
       "smart_playlists": "Smart playlists",
+      "jellyfin_smart_playlists": "Jellyfin smart playlists",
       "radio_favorites": "Favorite radio stations",
       "local_references": "Proofs of the local music"
     },
@@ -2079,6 +2080,15 @@
     "personalHint": "Local favorites and albums sharing artists or genres represented in the available history.",
     "outsideRoutine": "Outside your recent routine",
     "outsideRoutineHint": "Local artists or genres not represented in the available history.",
+    "forgotten": "Forgotten",
+    "forgottenOff": "Listening history is off, so there is no telling what went unplayed.",
+    "forgottenShort": "The history starts on {{date}} and is still too short to say a record was not played. It takes 90 days.",
+    "forgottenEmpty": "No plays recorded yet.",
+    "forgottenNone": "No forgotten records for now.",
+    "forgottenLongAgo": "More than 90 days ago",
+    "forgottenLongAgoHint": "Records you have played, the longest ago first.",
+    "forgottenNever": "No play recorded since {{date}}",
+    "forgottenNeverHint": "Since the available history begins. You may have heard them before or outside Sonante.",
     "generalSuggestions": "Suggestions are based on this library. Personal listening history is disabled or has no matching Local records yet.",
     "historyUnavailable": "Listening history is currently unavailable; general library suggestions remain available.",
     "favoritesUnavailable": "Favorites could not be loaded; history based selections remain available.",
@@ -2881,7 +2891,8 @@
     "sources": {
       "navidrome": "Subsonic",
       "local": "Local",
-      "plex": "Plex"
+      "plex": "Plex",
+      "jellyfin": "Jellyfin"
     },
     "useCurrentServer": "Use the current Plex server",
     "title": "Smart playlists",
@@ -2890,7 +2901,7 @@
     "loading": "Loading playlists…",
     "retry": "Try again",
     "empty": "Start with a template or build your own rules.",
-    "noSources": "Configure an enabled Local, Plex or Subsonic source to create a smart playlist.",
+    "noSources": "Configure an enabled Local, Plex, Subsonic or Jellyfin source to create a smart playlist.",
     "manual": "Manual playlists",
     "rulesHint": "All conditions apply to albums. Tracks from matching albums form the selection, spread across albums or kept in sequence, as selected. Opening or refreshing rebuilds the list; only Play changes playback.",
     "name": "Playlist name",
@@ -2964,7 +2975,7 @@
   "diagnostic": {
     "copy": "Copy diagnostics",
     "preparing": "Preparing diagnostics…",
-    "hint": "Local summary of this session, without paths, server addresses, music or credentials. Nothing is sent automatically.",
+    "hint": "A local summary of this session and computer (distribution, engines, output and sources), without paths, user names, server addresses, music or credentials. Nothing is sent automatically.",
     "copied": "Diagnostics copied.",
     "failed": "Could not prepare diagnostics.",
     "select": "Select and copy the report below."
@@ -4065,5 +4076,16 @@
       "EQ_UNSAFE_HEADROOM": "This adjustment exceeds the gain protection limit.",
       "EQ_PRESET_INVALID": "The equalizer refused the copy. The limit of 64 presets may have been reached."
     }
+  },
+  "recordSleeve": {
+    "original_year": "Original year",
+    "labels": "Label",
+    "conductors": "Conductor",
+    "performers": "Musicians",
+    "producers": "Producer",
+    "lyricists": "Lyrics",
+    "arrangers": "Arranger",
+    "albums": "Records with {{name}}",
+    "more": "and {{count}} more"
   }
 }

@@ -585,10 +585,8 @@
 .appliance-mini-state[data-playback-state="playing"] .appliance-mini-state-dot { background: var(--theme-play-bg, var(--theme-fg-accent, #e5a00d)); box-shadow: 0 0 8px rgb(229 160 13 / 28%); }
 .appliance-mini-progress { display: flex; min-width: 0; flex-direction: column; justify-content: center; gap: 9px; }
 .appliance-mini-times { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: color-mix(in srgb, var(--theme-fg-primary, #f3f0e9) 66%, transparent); font-size: 12px; font-variant-numeric: tabular-nums; line-height: 1; }
-.appliance-mini-progress-bar { display: block; width: 100%; height: 5px; overflow: hidden; appearance: none; border: 0; border-radius: 999px; background: var(--theme-border-soft, #444); }
-.appliance-mini-progress-bar::-webkit-progress-bar { border-radius: 999px; background: var(--theme-border-soft, #444); }
-.appliance-mini-progress-bar::-webkit-progress-value { border-radius: 999px; background: var(--theme-play-bg, var(--theme-fg-accent, #e5a00d)); }
-.appliance-mini-progress-bar::-moz-progress-bar { border-radius: 999px; background: var(--theme-play-bg, var(--theme-fg-accent, #e5a00d)); }
+/* The finger needs more than the track: the input is tall and the row gives the height back. */
+.appliance-mini-seek { height: 40px; margin: -10px 0 -6px; touch-action: none; }
 .appliance-mini-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .appliance-mini-controls { display: flex; align-items: center; gap: 8px; }
 .appliance-mini-controls button {
@@ -629,7 +627,8 @@
   outline-offset: 3px;
 }
 @media (max-width: 1150px) {
-  .appliance-header { grid-template-columns: 1fr auto; }
+  /* Two rows here: a tall page must not squeeze the header and push the navigation over it. */
+  .appliance-header { grid-template-columns: 1fr auto; flex-shrink: 0; }
   .appliance-navigation { grid-column: 1 / -1; grid-row: 2; padding-bottom: 8px; }
   .appliance-header { padding-top: 9px; }
   .appliance-brand { grid-column: 1; grid-row: 1; }

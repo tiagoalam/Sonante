@@ -42,7 +42,14 @@ export type OutputTransport = { kind: "pcm" | "native_dsd" | "dop"; source_rate:
 export const screenLayouts = ["cover", "vu", "spectrum", "technical", "lyrics"] as const;
 export type ScreenLayout = typeof screenLayouts[number];
 
+/** The computer's bit-perfect badge, repeated as it is; absent before Sonante 0.9.5 and in doubt. */
+export type RemoteBitPerfect = {
+  server: boolean; bits: number; rate: number; output_format: string;
+  device_model: string; usb_controller: string; engine: string;
+};
+
 export type RemoteSnapshot = {
+  bit_perfect?: RemoteBitPerfect;
   /** `vu` and `spectrum` are the drawings in use; absent before Sonante 0.9.4. */
   screen?: { layout: ScreenLayout | null; revision: string; confirmation?: string | null; vu?: string; spectrum?: string };
   playback_error?: { code: "output_busy" | "output_unavailable" | "format_unsupported" | "dop_unsupported" | "dsd_conversion_requires_authorization" | "playback_error" | "queue_uncertain" | "persistence_failed" } | null;
@@ -1225,6 +1232,15 @@ function parseLibrarySearchTrack(value: unknown): LibrarySearch["tracks"][number
   return track;
 }
 
+function validBadge(value: unknown): RemoteBitPerfect | undefined {
+  const badge = value as RemoteBitPerfect | null | undefined;
+  return badge && typeof badge === "object" && typeof badge.server === "boolean"
+    && Number.isSafeInteger(badge.bits) && badge.bits > 0 && Number.isSafeInteger(badge.rate) && badge.rate > 0
+    && [badge.output_format, badge.device_model, badge.usb_controller, badge.engine]
+      .every(text => typeof text === "string" && text.length > 0 && text.length <= 256)
+    ? badge : undefined;
+}
+
 export function parseRemoteSnapshot(value: unknown): RemoteSnapshot {
   const snapshot = value as RemoteSnapshot | null;
   const index = snapshot?.index;
@@ -1275,7 +1291,7 @@ export function parseRemoteSnapshot(value: unknown): RemoteSnapshot {
     throw new RemoteApiError("unavailable");
   }
   // A timer or a power offer that this page does not understand is not shown; playback goes on.
-  return { ...snapshot, sleep: validSleep(snapshot.sleep), power: validPower(snapshot.power), audio: validAudio(snapshot.audio),
+  return { ...snapshot, bit_perfect: validBadge(snapshot.bit_perfect), sleep: validSleep(snapshot.sleep), power: validPower(snapshot.power), audio: validAudio(snapshot.audio),
     folders_missing: (snapshot as { folders_missing?: unknown }).folders_missing === true || undefined,
     folder_problems: validFolderProblems(snapshot.folder_problems) };
 }

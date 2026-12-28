@@ -5,7 +5,7 @@ export function smartRulesValid(r: SmartRules): boolean {
     const year = (n: number | null) => n === null || Number.isInteger(n) && n >= 1000 && n <= 9999;
     return (r.genre_family == null || r.source.kind === 'local' && !r.genre && isLocalGenreFamily(r.genre_family))
         && (r.track_mode === undefined || r.track_mode === 'varied' || r.track_mode === 'album')
-        && (r.source.kind === 'local' || r.source.kind === 'navidrome' && /^[a-f0-9]{64}$/.test(r.source.account_id) || r.source.kind === 'plex' && !!r.source.server_id && /^\d{1,32}$/.test(r.source.library_id)) && year(r.year_from) && year(r.year_to)
+        && (r.source.kind === 'local' || (r.source.kind === 'navidrome' || r.source.kind === 'jellyfin') && /^[a-f0-9]{64}$/.test(r.source.account_id) || r.source.kind === 'plex' && !!r.source.server_id && /^\d{1,32}$/.test(r.source.library_id)) && year(r.year_from) && year(r.year_to)
         && (r.year_from === null || r.year_to === null || r.year_from <= r.year_to) && Number.isInteger(r.limit) && r.limit >= 1 && r.limit <= 500
         && (r.added_days === null || Number.isInteger(r.added_days) && r.added_days >= 1 && r.added_days <= 3650);
 }

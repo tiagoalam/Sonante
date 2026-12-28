@@ -3990,7 +3990,7 @@ dependencies = [
 
 [[package]]
 name = "sonante"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "alsa",
  "audioadapter-buffers",
@@ -4000,6 +4000,7 @@ dependencies = [
  "gdk-pixbuf",
  "getrandom 0.3.4",
  "gio",
+ "gtk",
  "icu_normalizer",
  "libc",
  "lofty",

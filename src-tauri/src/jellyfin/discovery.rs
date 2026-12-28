@@ -1,6 +1,6 @@
 //! Artists, years, genres, search and Explore. Each reads one bounded page, or
 //! one page per music library, and never changes playback.
-use super::{api, current, Album, Connection, INVALID, PROTOCOL};
+use super::{api, current, Album, Connection, CHANGED, INVALID, PROTOCOL};
 use crate::navidrome::api::Song;
 use serde::Serialize;
 use serde_json::Value;
@@ -91,6 +91,49 @@ pub(super) async fn years(connection_id: String, decade: Option<u32>) -> Result<
     years.sort_unstable_by(|a, b| b.cmp(a));
     years.dedup();
     Ok(years)
+}
+/// Every album of the signed-in person, with what the rules of a smart playlist look at.
+fn smart_album(row: &Value) -> Result<crate::smart_playlists::Album, String> {
+    let album = api::album(row)?;
+    let mut genres: Vec<String> = row["Genres"].as_array().into_iter().flatten().take(64).filter_map(|v| v.as_str().map(str::to_owned)).collect();
+    if genres.iter().any(|v| v.len() > 256 || v.chars().any(char::is_control)) { return Err(PROTOCOL.into()); }
+    genres.sort();
+    genres.dedup();
+    // The server writes fractions of a second; only UTC is taken.
+    let created = row["DateCreated"].as_str().filter(|v| v.ends_with('Z')).and_then(|v| v.get(..19)).map(|v| format!("{v}Z"));
+    Ok(crate::smart_playlists::Album { id: album.id.clone(), title: album.title, artist: album.artist, genres, year: album.year,
+        added_at: crate::smart_playlists::local_added(created.as_deref()), favorite_key: album.id, image: None })
+}
+async fn every_album(c: &Connection, fields: &str) -> Result<Vec<Value>, String> {
+    let params = [user(c), ("includeItemTypes", "MusicAlbum".into()), ("recursive", "true".into()), ("fields", fields.to_owned()),
+        ("sortBy", "SortName".into())];
+    // User data stays on: without it the server leaves the number of tracks out.
+    all(c, "Items", &params).await
+}
+pub(crate) async fn smart_catalog(account_id: &str) -> Result<Vec<crate::smart_playlists::Album>, String> {
+    let c = super::library::connection_for_account(account_id)?;
+    let rows = every_album(&c, "Genres,DateCreated").await?;
+    api::still(c.active())?;
+    rows.iter().map(smart_album).collect()
+}
+pub(super) async fn edition_catalog(connection_id: &str, account_id: &str) -> Result<Vec<Album>, String> {
+    let c = current(connection_id)?;
+    if super::scope(&c.credentials) != account_id { return Err(CHANGED.into()); }
+    let rows = every_album(&c, "RecursiveItemCount").await?;
+    current(connection_id)?;
+    rows.iter().map(api::album).collect()
+}
+/// Titles and sizes of one album, for Compare versions. The path the server also
+/// sends is not read.
+pub(crate) async fn edition_profile(connection_id: &str, account_id: &str, id: &str) -> Result<Option<crate::album_file_sizes::Profile>, String> {
+    let c = current(connection_id)?;
+    if super::scope(&c.credentials) != account_id || !api::id(id) { return Err(CHANGED.into()); }
+    let params = [user(&c), ("parentId", id.to_owned()), ("includeItemTypes", "Audio".into()), ("recursive", "true".into()), ("fields", "MediaSources".into()),
+        ("enableUserData", "false".into()), ("limit", super::ALBUM_TRACKS.to_string()), ("sortBy", "ParentIndexNumber,IndexNumber,SortName".into())];
+    let value = c.request("Items", &params).await?;
+    current(connection_id)?;
+    let (rows, total) = api::page(&value, super::ALBUM_TRACKS)?;
+    Ok((total == rows.len()).then(|| crate::album_file_sizes::jellyfin_profile(rows)).flatten())
 }
 fn albums(value: &Value, max: usize) -> Result<Vec<Album>, String> { api::page(value, max)?.0.iter().map(api::album).collect() }
 

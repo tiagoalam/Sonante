@@ -220,11 +220,22 @@ test("Appliance mini-player omits made-up duration/progress when duration is unk
   const { i18n, renderMini, props } = await fixture("en");
   const unknown = renderMini({ status: { ...props.status, duration: 0, elapsed: 18 } });
   assert.ok(unknown.includes("0:18"));
-  assert.ok(!unknown.includes("<progress"));
+  assert.ok(!unknown.includes('type="range"'));
   assert.ok(!unknown.includes("3:30"));
+
+  const radio = renderMini({ status: { ...props.status, current_media: { kind: "radio", uri: "station", queue_index: 0 } } });
+  assert.ok(!radio.includes('type="range"'), "a radio has no position to drag");
 
   const unavailable = renderMini({ health: { state: "unavailable" } });
   assert.ok(unavailable.includes(i18n.t("signalPath.unavailableCompact")));
+  assert.match(unavailable, /<input[^>]*type="range"[^>]*disabled=""/, "the same lock as the player screen");
+});
+
+test("the bottom bar and the player screen send one seek, on release or on a key", () => {
+  const source = readFileSync(new URL("../components/appliance/AppliancePlayer.tsx", import.meta.url), "utf8");
+  assert.equal((source.match(/useSeekBar\(status, available, hasTrack\)/g) ?? []).length, 2);
+  assert.equal((source.match(/<input \{\.\.\.seek\.input\}/g) ?? []).length, 2);
+  assert.equal((source.match(/audioService\.seek\(/g) ?? []).length, 1);
 });
 
 test("idle and paused playback are distinct, and an idle player offers the real collection action", async () => {
@@ -481,4 +492,9 @@ test("the Appliance player offers the sleep timer of the Desktop player, with or
   const { render, props } = await fixture();
   assert.match(render(), /data-sleep-timer="true"/);
   assert.match(render({ status: { ...props.status, state: "stop", current_media: null } }), /data-sleep-timer="true"/);
+});
+
+test("a two-row Appliance header is never squeezed by a tall page", () => {
+  const css = readFileSync(new URL("../components/appliance/appliance.css", import.meta.url), "utf8");
+  assert.match(css, /@media \(max-width: 1150px\) \{[\s\S]*?\.appliance-header \{ grid-template-columns: 1fr auto; flex-shrink: 0; \}/);
 });

@@ -15,7 +15,7 @@ Use it at your computer, on a screen by the stereo or from your phone.
 
 </div>
 
-**Sonante 0.9.4 is available.** [What changed](CHANGELOG.md)
+**Sonante 0.9.5 is available.** [What changed](CHANGELOG.md)
 
 ## Install
 
@@ -51,7 +51,6 @@ Run it as your normal user. It recognizes your system, downloads the official pa
 
 ## Good to know
 
-- Smart playlists, listening sessions and Compare versions do not include Jellyfin yet.
 - Direct tries the format of the file. If your device refuses it, the sound is converted, and the signal path shows the output.
 - Missing covers, online lyrics and the new-version notice use the internet and are on by default. You can turn them off. [What each one sends](https://tiagoalam.github.io/Sonante/help.html)
 - There is no Windows, macOS, Flatpak or AppImage version.

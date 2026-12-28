@@ -30,5 +30,5 @@ test("a composer opens from the search and from the album, on the page that list
   assert.match(search, /initialComposer=\{currentDetail\.kind === "composer" \? currentDetail\.artist\.name : undefined\}/);
   const browser = readFileSync(new URL("../src/components/LocalBrowserView.tsx", import.meta.url), "utf8");
   assert.match(browser, /composerPage \? albumsForLocalComposer : albumsForLocalArtist/);
-  assert.match(browser, /setSelectedArtist\(composer, true\)/);
+  assert.match(browser, /openNameFromRecord\(composer, true\)/);
 });

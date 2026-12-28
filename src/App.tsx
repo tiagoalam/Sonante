@@ -47,6 +47,7 @@ import { NowPlayingHost } from "./components/NowPlayingHost";
 import { NowPlayingHosting, capturePagePresentation } from "./utils/nowPlayingHosting";
 import { APPLIANCE_ANALYZER_DEMAND_EVENT, APPLIANCE_ANALYZER_FRAME_EVENT, APPLIANCE_ANALYZER_STATUS_EVENT, NOW_PLAYING_WINDOW_LABEL, claimAudioAnalyzerHost, closeDetachedWindow, exchangeDetachedHost, onDetachedWindowClosed, releaseAudioAnalyzerHost, REINCORPORATE_EVENT, NAVIGATE_EVENT, OPEN_AUDIO_SETTINGS_EVENT } from "./services/nowPlayingWindow";
 import { configuredSignalRoute } from "./utils/signalPath";
+import { phoneBadge } from "./utils/phoneBadge";
 import { audioModeConfig, audioModeFailureKey, equalizerIsActive, latestEqualizerSnapshot } from "./utils/audioExperience";
 import { finishAudioModeRequest } from "./utils/audioModeRequest";
 import { AUDIO_MODE_CHANGED, equalizerService } from "./services/equalizer";
@@ -916,6 +917,13 @@ export function App() {
   const presentationPlayback = useLocalPlaybackArtwork(sourceArtworkPlayback, localCatalog, isPlaybackAvailable,
     Boolean(sourceEnabled(config, "local") && config && !config.first_run && !showSettings && !showAbout),
     (sourceEnabled(config, "local") && config?.online_artwork_enabled) ?? false, ensurePlaybackArtworkCatalog);
+  // The phone repeats the bit-perfect badge of this screen. Sent with every status, so that
+  // it lapses by itself if this screen stops looking.
+  useEffect(() => {
+    const badge = phoneBadge(configuredSignalRoute(config), presentationPlayback, mpdHealth);
+    void invoke("publish_remote_badge", { badge })
+      .catch(error => logError("remote.badge-publish", error));
+  }, [config, presentationPlayback, mpdHealth]);
   // Source facts depend on the playing origin. Local indexing must not clear
   // Plex labels or invalidate their in-flight read in either player host.
   const playerSourceKind = playbackStatus.current_media?.kind;
@@ -3269,7 +3277,7 @@ export function App() {
         ) : centralSection === "editions" ? (
           <AlbumEditionsView readiness={sourceReadiness.statuses} retrySource={sourceReadiness.retry} reportSource={sourceReadiness.report} config={config} available={isPlaybackAvailable} status={playbackStatus} anchor={editionAnchor}
             active={!playerTarget && !showSettings && !showAbout && !nowPlayingEmbedded}
-            sourceIdentity={plexConnectionIdentity} navidromeRevision={navidromeConfiguration.revision} catalogRefreshRevision={localCatalogRevision}
+            sourceIdentity={plexConnectionIdentity} navidromeRevision={navidromeConfiguration.revision} jellyfinRevision={jellyfinConfiguration.revision} catalogRefreshRevision={localCatalogRevision}
             localBrowserCatalogContext={localBrowserCatalogContext} />
         ) : centralSection === "sessions" ? (
           <ListeningSessionsView config={config} available={isPlaybackAvailable} status={playbackStatus}

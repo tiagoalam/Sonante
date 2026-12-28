@@ -12,6 +12,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod credits;
 mod metadata;
 mod path_codec;
 mod scanner;
@@ -28,6 +29,7 @@ pub mod mounts;
 mod details;
 
 pub use metadata::{AttemptStatus as MetadataStatus, Values as TrackMetadataValues};
+pub use credits::{read_credits, Credits, Performer};
 pub use details::{DetailsProgress, DetailsRead, PendingDetails};
 pub use sacd::{
     SacdAlbumRecord, SacdAreaSlot, SacdResolvedTrack, SacdTrackLocator, SacdTrackRecord,

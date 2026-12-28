@@ -1773,6 +1773,7 @@
       "jellyfin_favorites": "Favoritos do Jellyfin",
       "headphones": "Fones e ajustes",
       "smart_playlists": "Playlists inteligentes",
+      "jellyfin_smart_playlists": "Playlists inteligentes do Jellyfin",
       "radio_favorites": "Rádios favoritas",
       "local_references": "Provas das músicas locais"
     },
@@ -2079,6 +2080,15 @@
     "personalHint": "Favoritos Locais e álbuns dos artistas ou gêneros presentes no histórico disponível.",
     "outsideRoutine": "Fora da rotina recente",
     "outsideRoutineHint": "Artistas ou gêneros Locais que não aparecem no histórico disponível.",
+    "forgotten": "Esquecidos",
+    "forgottenOff": "O histórico de reprodução está desligado: não é possível dizer o que ficou sem tocar.",
+    "forgottenShort": "O histórico começa em {{date}} e ainda é curto para afirmar que um disco não foi tocado. São necessários 90 dias.",
+    "forgottenEmpty": "Ainda não há reproduções registradas.",
+    "forgottenNone": "Nenhum disco esquecido por enquanto.",
+    "forgottenLongAgo": "Há mais de 90 dias",
+    "forgottenLongAgoHint": "Discos já ouvidos, o mais antigo primeiro.",
+    "forgottenNever": "Sem reprodução registrada desde {{date}}",
+    "forgottenNeverHint": "Desde o início do histórico disponível. Podem ter sido ouvidos antes ou fora do Sonante.",
     "generalSuggestions": "As sugestões usam esta biblioteca. O histórico pessoal está desativado ou ainda não tem registros Locais correspondentes.",
     "historyUnavailable": "O histórico está indisponível no momento; as sugestões gerais da biblioteca continuam disponíveis.",
     "favoritesUnavailable": "Não foi possível carregar os favoritos; seleções baseadas no histórico continuam disponíveis.",
@@ -2881,7 +2891,8 @@
     "sources": {
       "navidrome": "Subsonic",
       "local": "Local",
-      "plex": "Plex"
+      "plex": "Plex",
+      "jellyfin": "Jellyfin"
     },
     "useCurrentServer": "Usar o servidor Plex atual",
     "title": "Playlists inteligentes",
@@ -2890,7 +2901,7 @@
     "loading": "Carregando playlists…",
     "retry": "Tentar novamente",
     "empty": "Comece por um modelo ou monte suas próprias regras.",
-    "noSources": "Configure uma fonte Local, Plex ou Subsonic ativada para criar uma playlist inteligente.",
+    "noSources": "Configure uma fonte Local, Plex, Subsonic ou Jellyfin ativada para criar uma playlist inteligente.",
     "manual": "Playlists manuais",
     "rulesHint": "Todas as condições se aplicam aos álbuns. As faixas dos álbuns correspondentes formam a seleção, distribuídas entre álbuns ou em sequência, conforme a opção escolhida. A lista é refeita ao abrir ou atualizar; só tocar altera a reprodução.",
     "name": "Nome da playlist",
@@ -2964,7 +2975,7 @@
   "diagnostic": {
     "copy": "Copiar diagnóstico",
     "preparing": "Preparando diagnóstico…",
-    "hint": "Resumo local desta sessão, sem caminhos, endereços de servidores, músicas ou credenciais. Nada é enviado automaticamente.",
+    "hint": "Resumo local desta sessão e do computador (distribuição, motores, saída e fontes), sem caminhos, nomes de usuário, endereços de servidores, músicas ou credenciais. Nada é enviado automaticamente.",
     "copied": "Diagnóstico copiado.",
     "failed": "Não foi possível preparar o diagnóstico.",
     "select": "Selecione e copie o relatório abaixo."
@@ -4065,5 +4076,16 @@
       "EQ_UNSAFE_HEADROOM": "Este ajuste passa do limite da proteção de ganho.",
       "EQ_PRESET_INVALID": "O equalizador recusou a cópia. O limite de 64 presets pode ter sido atingido."
     }
+  },
+  "recordSleeve": {
+    "original_year": "Ano original",
+    "labels": "Gravadora",
+    "conductors": "Regência",
+    "performers": "Músicos",
+    "producers": "Produção",
+    "lyricists": "Letra",
+    "arrangers": "Arranjo",
+    "albums": "Discos de {{name}}",
+    "more": "e mais {{count}}"
   }
 }

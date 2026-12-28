@@ -50,7 +50,7 @@ export function analyzeEditionGroup(group: EditionGroup, profiles: EditionProfil
   for (const variant of variants) {
     const entry = variant.entries[0], profile = profiles.get(entry.key);
     if (profile?.titles) inventories.add(JSON.stringify(profile.titles.map(normalized).sort()));
-    const count = profile?.titles?.length ?? (entry.source === 'local' ? entry.album.track_count : entry.source === 'navidrome' ? entry.album.song_count : null);
+    const count = profile?.titles?.length ?? (entry.source === 'local' ? entry.album.track_count : entry.source === 'navidrome' || entry.source === 'jellyfin' ? entry.album.song_count : null);
     if (typeof count === 'number' && Number.isSafeInteger(count) && count > 0) counts.add(count);
   }
   if (inventories.size > 1 || counts.size > 1) reasons.push('tracks');
@@ -65,7 +65,7 @@ export function editionCandidateKey(group: EditionGroup): string {
 export function editionComparisonEntries(group: EditionGroup, limit: number): EditionEntry[] {
   const signatures = new Set<string>(), representatives: EditionEntry[] = [], rest: EditionEntry[] = [];
   for (const entry of group.entries) {
-    const count = entry.source === 'local' ? entry.album.track_count : entry.source === 'navidrome' ? entry.album.song_count : null;
+    const count = entry.source === 'local' ? entry.album.track_count : entry.source === 'navidrome' || entry.source === 'jellyfin' ? entry.album.song_count : null;
     const signature = JSON.stringify([normalized(entry.album.title), count ?? null]);
     if (signatures.has(signature)) rest.push(entry);
     else { signatures.add(signature); representatives.push(entry); }
@@ -154,7 +154,7 @@ export async function checkEditionCandidates(groups: readonly EditionGroup[], re
 // changes for which the server supplies no revision. Nothing touches startup.
 export function createEditionProfileCache(now = Date.now) {
   const scopes = new WeakMap<object, Map<string, { at: number; value: EditionProfile; weight: number }>>();
-  const keyFor = (entry: EditionEntry) => JSON.stringify([entry.key, entry.album, entry.source === 'navidrome' ? entry.connectionId : null]);
+  const keyFor = (entry: EditionEntry) => JSON.stringify([entry.key, entry.album, entry.source === 'navidrome' || entry.source === 'jellyfin' ? entry.connectionId : null]);
   const peek = (entry: EditionEntry, scope: object): EditionProfile | null => {
     const cache = scopes.get(scope), key = keyFor(entry), cached = cache?.get(key);
     if (!cached) return null;

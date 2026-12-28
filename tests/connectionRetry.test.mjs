@@ -108,11 +108,11 @@ scenes["the queue, Local"] = ask => mount(react => {
 }, { active: true });
 const sessions = read("components/ListeningSessionsView.tsx");
 const sessionCover = `import { useEffect, useRef, useState } from "react"; import * as all from "all"; import { useConnectionRetry } from "../utils/useConnectionRetry";
-const { checkSessionSource, sessionLocalAlbum, localAlbumCatalog, localArtworkResolver, navidromeService, navidromeAlbumCover, TrackArtwork } = all;
+const { checkSessionSource, sessionLocalAlbum, localAlbumCatalog, localArtworkResolver, remoteLibraries, remoteAlbumCover, TrackArtwork } = all;
 ${sessions.slice(sessions.indexOf("function SessionCover"), sessions.indexOf("export function ListeningSessionsView"))} export { SessionCover };`;
 const session = source => ask => mount((react, retry) => {
   const { SessionCover } = evaluate("", { react, "react/jsx-runtime": jsx, "../utils/useConnectionRetry": retry, all: { checkSessionSource: async () => {}, sessionLocalAlbum: () => localAlbum, ...catalogSession, ...resolverOf(ask),
-    navidromeService: { status: async () => ({ connection_id: "c", account_id: "a" }), album: async () => ({ album: { cover_id: "art" } }) }, navidromeAlbumCover: async () => { await ask(); return cover; },
+    remoteLibraries: { navidrome: { status: async () => ({ connection_id: "c", account_id: "a" }), album: async () => ({ album: { cover_id: "art" } }) } }, remoteAlbumCover: { navidrome: async () => { await ask(); return cover; } },
     TrackArtwork: "track" } }, sessionCover);
   return props => { const tree = SessionCover(props), track = nodes(tree, node => node.type === "track")[0]; return jsx.jsxs("div", { children: [tree, shown(jsx, track.props.track.thumb)] }); };
 }, { album: localAlbum, source, localEnabled: true });

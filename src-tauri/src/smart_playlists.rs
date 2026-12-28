@@ -18,6 +18,9 @@ const STORAGE: &str = "SMART_PLAYLIST_STORAGE";
 const SOURCE: &str = "SMART_PLAYLIST_SOURCE";
 const READ: &str = "SMART_PLAYLIST_READ";
 const FILE: &str = "smart-playlists.json";
+/// Jellyfin lists live apart. Versions before 0.9.5 refuse a file with a source they do
+/// not know, which would take every other smart playlist with it.
+const JELLYFIN_FILE: &str = "smart-playlists-jellyfin.json";
 const MAX_BYTES: u64 = 1_048_576;
 static NEXT: AtomicU64 = AtomicU64::new(0);
 #[derive(Default)]
@@ -31,6 +34,7 @@ pub enum Source {
         library_id: String,
     },
     Navidrome { account_id: String },
+    Jellyfin { account_id: String },
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -73,7 +77,7 @@ impl Rules {
     fn validate(&self) -> Result<(), String> {
         let source_ok = match &self.source {
             Source::Local {} => true,
-            Source::Navidrome { account_id } => crate::navidrome::valid_account(account_id),
+            Source::Navidrome { account_id } | Source::Jellyfin { account_id } => crate::navidrome::valid_account(account_id),
             Source::Plex {
                 server_id,
                 library_id,
@@ -226,6 +230,52 @@ pub(crate) fn validate_portable(bytes: &[u8]) -> Result<usize, String> {
     store.validate()?;
     Ok(store.playlists.len())
 }
+/// Both files. Each is checked alone: an older version, which only sees the first, may
+/// have repeated there a name used in the second.
+fn load_all(dir: &Path) -> Result<Store, String> {
+    let mut store = load(&dir.join(FILE))?;
+    for other in load(&dir.join(JELLYFIN_FILE))?.playlists {
+        // The same identifier in both is a move cut in the middle: the newest stays.
+        match store.playlists.iter_mut().find(|p| p.id == other.id) {
+            Some(found) if found.updated_at < other.updated_at => *found = other,
+            Some(_) => {}
+            None => store.playlists.push(other),
+        }
+    }
+    Ok(store)
+}
+fn split(store: &Store) -> [(&'static str, Store); 2] {
+    let (jellyfin, others) = store.playlists.iter().cloned().partition(|p| matches!(p.rules.source, Source::Jellyfin { .. }));
+    [(FILE, Store { version: 1, playlists: others }), (JELLYFIN_FILE, Store { version: 1, playlists: jellyfin })]
+}
+/// Writes what changed, the file that receives a playlist first.
+fn save_all(dir: &Path, before: &Store, after: &Store, allowed: impl Fn() -> Result<(), String>) -> Result<(), String> {
+    let mut changed = Vec::new();
+    for ((name, old), (_, new)) in split(before).into_iter().zip(split(after)) {
+        if serde_json::to_vec(&old).ok() == serde_json::to_vec(&new).ok() { continue; }
+        new.validate()?;
+        let bytes = serde_json::to_vec_pretty(&new).map_err(|_| STORAGE)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(STORAGE.into());
+        }
+        let receives = new.playlists.iter().any(|p| !old.playlists.iter().any(|q| q.id == p.id));
+        changed.push((!receives, name, bytes));
+    }
+    changed.sort_by_key(|(later, ..)| *later);
+    for (_, name, bytes) in changed {
+        allowed()?;
+        crate::persistence::atomic_write_private_synced(&dir.join(name), &bytes, name).map_err(|_| STORAGE)?;
+    }
+    Ok(())
+}
+fn enabled(source: &Source) -> bool {
+    match source {
+        Source::Local {} => crate::music_sources::local(),
+        Source::Plex { .. } => crate::music_sources::plex(),
+        Source::Navidrome { .. } => crate::music_sources::navidrome(),
+        Source::Jellyfin { .. } => crate::music_sources::jellyfin(),
+    }
+}
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -293,19 +343,13 @@ pub async fn smart_playlist_store(
             .lease()
             .map_err(|_| STORAGE)?;
         lease.validate().map_err(|_| STORAGE)?;
-        let path = crate::persistence::sonante_config_dir().join(FILE);
-        let mut store = load(&path)?;
+        let dir = crate::persistence::sonante_config_dir();
+        let mut store = load_all(&dir)?;
+        let before = Store { version: 1, playlists: store.playlists.clone() };
         if mutate(&mut store, action)? {
-            store.validate()?;
-            let bytes = serde_json::to_vec_pretty(&store).map_err(|_| STORAGE)?;
-            if bytes.len() as u64 > MAX_BYTES {
-                return Err(STORAGE.into());
-            }
-            lease.validate().map_err(|_| STORAGE)?;
-            crate::persistence::atomic_write_private_synced(&path, &bytes, FILE)
-                .map_err(|_| STORAGE)?;
+            save_all(&dir, &before, &store, || lease.validate().map_err(|_| STORAGE.into()))?;
         }
-        Ok(store.playlists.into_iter().filter(|definition| match definition.rules.source { Source::Local {} => crate::music_sources::local(), Source::Plex {..} => crate::music_sources::plex(), Source::Navidrome {..} => crate::music_sources::navidrome() }).collect())
+        Ok(store.playlists.into_iter().filter(|definition| enabled(&definition.rules.source)).collect())
     })
     .await
     .map_err(|_| STORAGE.to_string())?
@@ -315,14 +359,15 @@ pub struct Sources {
     local: bool,
     plex_server_id: Option<String>,
     navidrome_account_id: Option<String>,
+    jellyfin_account_id: Option<String>,
 }
 #[tauri::command]
 pub async fn smart_playlist_sources(app: AppHandle) -> Result<Sources, String> {
-    let (local_enabled, plex_server_id, navidrome) = {
+    let (local_enabled, plex_server_id, navidrome, jellyfin) = {
         let state = app.state::<crate::ConfigState>();
         let config = state.0.lock().map_err(|_| SOURCE)?;
         let sources = config.sources.unwrap_or_default();
-        (sources.local, config.plex_server_id.clone().filter(|_| sources.plex), sources.navidrome)
+        (sources.local, config.plex_server_id.clone().filter(|_| sources.plex), sources.navidrome, sources.jellyfin)
     };
     // SQLite owns Local in 0.6.4. `local_folders` belongs to the legacy MPD
     // catalog and is intentionally empty in this profile.
@@ -334,8 +379,9 @@ pub async fn smart_playlist_sources(app: AppHandle) -> Result<Sources, String> {
     } else {
         false
     };
-    let navidrome_account_id = if navidrome { crate::navidrome::navidrome_status(app).await.ok().and_then(|s| s.account_id) } else { None };
-    Ok(Sources { local, plex_server_id, navidrome_account_id })
+    let navidrome_account_id = if navidrome { crate::navidrome::navidrome_status(app.clone()).await.ok().and_then(|s| s.account_id) } else { None };
+    let jellyfin_account_id = if jellyfin { crate::jellyfin::jellyfin_status(app).await.ok().and_then(|s| s.account_id) } else { None };
+    Ok(Sources { local, plex_server_id, navidrome_account_id, jellyfin_account_id })
 }
 #[derive(Clone, Serialize)]
 pub struct Album {
@@ -375,9 +421,9 @@ fn plex_client(app: &AppHandle, server: &str) -> Result<PlexClient, String> {
     Ok(client)
 }
 fn check_source(app: &AppHandle, source: &Source) -> Result<(), String> {
-    let enabled = match source { Source::Local {} => crate::music_sources::local(), Source::Plex {..} => crate::music_sources::plex(), Source::Navidrome {..} => crate::music_sources::navidrome() };
-    if !enabled { return Err(SOURCE.into()); }
+    if !enabled(source) { return Err(SOURCE.into()); }
     if let Source::Navidrome { account_id } = source { crate::navidrome::account(account_id).map_err(|_| SOURCE)?; }
+    if let Source::Jellyfin { account_id } = source { crate::jellyfin::account(account_id).map_err(|_| SOURCE)?; }
     if let Source::Plex { server_id, .. } = source {
         plex_client(app, server_id)?;
     }
@@ -387,6 +433,7 @@ async fn catalog(app: &AppHandle, source: &Source) -> Result<Vec<Album>, String>
     check_source(app, source)?;
     let albums = match source {
         Source::Navidrome { account_id } => crate::navidrome::smart_catalog(account_id).await.map_err(|_| READ)?,
+        Source::Jellyfin { account_id } => crate::jellyfin::smart_catalog(account_id).await.map_err(|_| READ)?,
         Source::Local {} => {
             let library = app.state::<crate::sqlite_library::SqliteLibraryState>().inner().clone();
             tauri::async_runtime::spawn_blocking(move || library.smart_playlist_albums())
@@ -510,8 +557,10 @@ async fn preview(app: &AppHandle, r: Rules) -> Result<PreviewSelection, String> 
     r.validate()?;
     let albums = catalog(app, &r.source).await?;
     let mut favorites = HashSet::new();
-    if r.favorites_only && matches!(r.source, Source::Navidrome { .. }) {
-        if let Source::Navidrome { account_id } = &r.source { favorites.extend(crate::navidrome::smart_favorites(account_id).await.map_err(|_| READ)?); }
+    if let (true, Source::Navidrome { account_id }) = (r.favorites_only, &r.source) {
+        favorites.extend(crate::navidrome::smart_favorites(account_id).await.map_err(|_| READ)?);
+    } else if let (true, Source::Jellyfin { account_id }) = (r.favorites_only, &r.source) {
+        favorites.extend(crate::jellyfin::smart_favorites(account_id).await.map_err(|_| READ)?);
     } else if r.favorites_only {
         // Read favorites without rechecking every physical folder or writing migrations.
         let all = tauri::async_runtime::spawn_blocking(|| {
@@ -522,7 +571,7 @@ async fn preview(app: &AppHandle, r: Rules) -> Result<PreviewSelection, String> 
         .map_err(|_| READ)?;
         for a in &albums {
             if all.iter().any(|f| match &r.source {
-                Source::Navidrome { .. } => false,
+                Source::Navidrome { .. } | Source::Jellyfin { .. } => false,
                 Source::Local {} => {
                     f.source == "local"
                         && (f.id == a.id
@@ -853,6 +902,39 @@ mod tests {
         assert_eq!(restored.playlists[0].id, id);
         mutate(&mut store, Action::Delete { id }).unwrap();
         assert!(store.playlists.is_empty());
+    }
+    #[test]
+    fn jellyfin_lists_live_apart_so_that_older_versions_keep_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = "a".repeat(64);
+        let jellyfin = Rules { source: Source::Jellyfin { account_id: account.clone() }, ..rules() };
+        let change = |action: Action| {
+            let mut store = load_all(dir.path()).unwrap();
+            let before = Store { version: 1, playlists: store.playlists.clone() };
+            if mutate(&mut store, action)? { save_all(dir.path(), &before, &store, || Ok(()))?; }
+            Ok::<_, String>(store)
+        };
+        change(Action::Save { id: None, name: "Local".into(), rules: rules() }).unwrap();
+        let first = std::fs::read(dir.path().join(FILE)).unwrap();
+        assert!(!dir.path().join(JELLYFIN_FILE).exists(), "nothing is created before there is a Jellyfin list");
+        let all = change(Action::Save { id: None, name: "Servidor".into(), rules: jellyfin.clone() }).unwrap();
+        assert_eq!(all.playlists.len(), 2);
+        assert_eq!(std::fs::read(dir.path().join(FILE)).unwrap(), first, "the file an older version reads is not touched");
+        assert!(!String::from_utf8(first).unwrap().contains("jellyfin"));
+        assert_eq!(load(&dir.path().join(JELLYFIN_FILE)).unwrap().playlists.len(), 1);
+        assert_eq!(change(Action::Save { id: None, name: "servidor".into(), rules: rules() }).err().unwrap(), "SMART_PLAYLIST_DUPLICATE");
+        // Changing the source moves the list, and changing it back returns it.
+        let id = all.playlists[1].id.clone();
+        change(Action::Save { id: Some(id.clone()), name: "Servidor".into(), rules: rules() }).unwrap();
+        assert_eq!((load(&dir.path().join(FILE)).unwrap().playlists.len(), load(&dir.path().join(JELLYFIN_FILE)).unwrap().playlists.len()), (2, 0));
+        change(Action::Save { id: Some(id.clone()), name: "Servidor".into(), rules: jellyfin }).unwrap();
+        // An older version repeats the name it cannot see: both stay readable.
+        let mut old = load(&dir.path().join(FILE)).unwrap();
+        mutate(&mut old, Action::Save { id: None, name: "Servidor".into(), rules: rules() }).unwrap();
+        crate::persistence::atomic_write_private_synced(&dir.path().join(FILE), &serde_json::to_vec(&old).unwrap(), FILE).unwrap();
+        assert_eq!(load_all(dir.path()).unwrap().playlists.len(), 3);
+        change(Action::Delete { id }).unwrap();
+        assert_eq!(load_all(dir.path()).unwrap().playlists.len(), 2);
     }
     #[test]
     fn corrupt_or_unsafe_smart_store_is_preserved_and_normal_playlists_are_untouched() {

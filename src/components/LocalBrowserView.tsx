@@ -1,3 +1,6 @@
+import { RecordSleeve } from "./RecordSleeve";
+import { albumsWithCredit, CREDIT_FIELDS, type CreditField } from "../utils/recordCredits";
+import { useRecordCredits } from "../utils/useRecordCredits";
 import { AlbumEditionsButton } from "./AlbumEditionsButton";
 import { AlbumCatalog } from "./AlbumCatalog";
 import { ApplianceLibraryToolbar } from "./appliance/ApplianceLibraryToolbar";
@@ -437,9 +440,16 @@ const LocalAlbumCard: React.FC<{
 
 export type LocalSubview = "browser" | "metadata";
 export type LocalBrowserViewMode = "albums" | "artists" | "years" | "genres" | "folders";
+/** The screen a name was opened from. */
+type ReturnPlace = {
+  albumId: string | null; person: { name: string; composer: boolean; credit?: CreditField } | null; viewMode: LocalBrowserViewMode;
+  genre: string | null; decade: number | null; year: number | null; unknownYear: boolean;
+};
 
 /** An album with one composer per track would push the tracks off the screen. */
 const ALBUM_COMPOSERS_SHOWN = 6;
+/** Which credits have a screen: the fields present in at least 20 albums of the library counted for 0.9.5. */
+const RECORD_FIELDS: ReadonlySet<CreditField | "original_year"> = new Set([...CREDIT_FIELDS.filter(field => field !== "arrangers"), "original_year"]);
 
 export interface LocalBrowserViewProps {
   subview?: LocalSubview;
@@ -452,6 +462,8 @@ export interface LocalBrowserViewProps {
   albumNavigationAvailable?: boolean;
   onAlbumNavigationBack?: () => void;
   externalBackNavigation?: boolean;
+  /** While true, the screen's own arrow is the way back: a bar outside would skip the record. */
+  onNameFromRecordChange?: (open: boolean) => void;
   playerTarget?: Extract<PlayerNavigationTarget, { kind: "local" }>;
   onPlayerNavigationBack?: () => void;
   importPreview?: readonly PreviewAlbum[];
@@ -527,6 +539,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   albumNavigationAvailable = true,
   onAlbumNavigationBack,
   externalBackNavigation = false,
+  onNameFromRecordChange,
   playerTarget,
   onPlayerNavigationBack,
   importPreview = [],
@@ -620,12 +633,15 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     album: LocalAlbum;
     paths: { label: string | null; absolutePath: string }[];
   } | null>(null);
-  const [selectedPerson, setSelectedPerson] = useState<{ name: string; composer: boolean } | null>(() => {
+  /** Where each name was opened from, so "back" goes there instead of to the list of artists. */
+  const [returnTrail, setReturnTrail] = useState<ReturnPlace[]>([]);
+  const [selectedPerson, setSelectedPerson] = useState<{ name: string; composer: boolean; credit?: CreditField } | null>(() => {
     const name = playerTarget?.view === "artist" ? playerAlbum && localArtistToOpen(playerAlbum, playerAlbum.artist) : initialArtist || initialComposer || null;
     return name ? { name, composer: !initialArtist && playerTarget?.view !== "artist" } : null;
   });
-  const selectedArtist = selectedPerson?.name ?? null, composerPage = selectedPerson?.composer ?? false;
-  const setSelectedArtist = (name: string | null | undefined, composer = false) => setSelectedPerson(name ? { name, composer } : null);
+  const selectedArtist = selectedPerson?.name ?? null, composerPage = selectedPerson?.composer ?? false, creditPage = selectedPerson?.credit ?? null;
+  const setSelectedArtist = (name: string | null | undefined, composer = false, credit?: CreditField) => setSelectedPerson(name ? { name, composer, credit } : null);
+  const recordCredits = useRecordCredits(sqliteBacked && !metadataMode && (!!selectedAlbum || !!creditPage), selectedAlbum?.id ?? null);
   const [trackState, setTrackState] = useState<AlbumTracksState>({ albumId: null, phase: "waiting", groups: [], error: null, catalogVersion: null });
   const tracksLoader = useMemo(() => createAlbumTracksLoader(createPlayerAlbumLookup(
     playerTarget, () => localAlbumCatalog.getSnapshot().albums, audioService.getLocalAlbumTracks,
@@ -780,6 +796,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
 
   useEffect(() => {
     if (initialArtist || initialComposer) {
+      setReturnTrail([]);
       setSelectedArtist(initialArtist || initialComposer, !initialArtist);
       setSelectedAlbum(null);
       setViewMode("artists");
@@ -795,6 +812,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
       return;
     }
     if (!browserReads.current) return;
+    setReturnTrail([]);
     setSelectedSourceId(album.source_id ?? null);
     setSelectedAlbum(playerTarget.view === "album" ? album : null);
     setSelectedArtist(playerTarget.view === "artist"
@@ -1232,9 +1250,10 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   );
   const artistAlbums = useMemo(
     () => selectedArtist
-      ? sortLocalAlbums((composerPage ? albumsForLocalComposer : albumsForLocalArtist)(scopedAlbums, selectedArtist), "album-asc")
+      ? sortLocalAlbums(creditPage ? albumsWithCredit(scopedAlbums, recordCredits?.albums ?? {}, creditPage, selectedArtist)
+        : (composerPage ? albumsForLocalComposer : albumsForLocalArtist)(scopedAlbums, selectedArtist), "album-asc")
       : [],
-    [scopedAlbums, selectedArtist, composerPage],
+    [scopedAlbums, selectedArtist, composerPage, creditPage, recordCredits],
   );
   const yearAlbums = useMemo(() => {
     const selected = unknownYearSelected
@@ -1267,6 +1286,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   useEffect(() => {
     if (!selectedArtist || !catalog.loaded || catalog.loading) return;
     if (artistAlbums.length === 0) {
+      if (returnTrail.length) { returnFromName(); return; }
       setSelectedArtist(null);
       onClearInitialArtist?.();
     }
@@ -1317,7 +1337,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   const headerCount = selectedAlbum
     ? selectedAlbum.artist
     : selectedArtist
-      ? `${composerPage ? `${t("localBrowser.composer")} · ` : ""}${t("localBrowser.albumsCount", { count: artistAlbums.length })}`
+      ? `${composerPage ? `${t("localBrowser.composer")} · ` : creditPage ? `${t(`recordSleeve.${creditPage}`)} · ` : ""}${t("localBrowser.albumsCount", { count: artistAlbums.length })}`
       : activeGenre !== null
         ? t("localBrowser.albumsCount", { count: genreAlbums.length })
       : selectedYear !== null || unknownYearSelected
@@ -1335,7 +1355,45 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   const showLocalSourceHeader = !selectedAlbum && !selectedArtist && activeGenre === null
     && selectedYear === null && !unknownYearSelected && selectedDecade === null && currentPath === "";
 
+  /** Opens the records of a name written on the one on screen. */
+  const openNameFromRecord = (name: string | null | undefined, composer: boolean, credit?: CreditField) => {
+    if (!name) return;
+    setReturnTrail(trail => [...trail, { albumId: selectedAlbum?.id ?? null, person: selectedPerson, viewMode,
+      genre: selectedGenre, decade: selectedDecade, year: selectedYear, unknownYear: unknownYearSelected }]);
+    setSelectedArtist(name, composer, credit);
+    setSelectedAlbum(null);
+    setViewMode("artists");
+    setSelectedGenre(null);
+    setSelectedDecade(null);
+    setSelectedYear(null);
+    setUnknownYearSelected(false);
+  };
+  const returnFromName = () => {
+    const place = returnTrail[returnTrail.length - 1];
+    setReturnTrail(trail => trail.slice(0, -1));
+    setSelectedPerson(place.person);
+    setViewMode(place.viewMode);
+    setSelectedGenre(place.genre);
+    setSelectedDecade(place.decade);
+    setSelectedYear(place.year);
+    setUnknownYearSelected(place.unknownYear);
+    setSelectedAlbum(albums.find(album => album.id === place.albumId) ?? null);
+    setAlbumLocations(null);
+    setAlbumCover(null);
+  };
+  /** A name page reached from a record, with no other record opened on top of it. */
+  const onNameFromRecord = returnTrail.length > 0 && !selectedAlbum;
+  useEffect(() => {
+    if (!onNameFromRecord) return;
+    onNameFromRecordChange?.(true);
+    return () => onNameFromRecordChange?.(false);
+  }, [onNameFromRecord]);
+
   const handleContextBack = () => {
+    if (onNameFromRecord) {
+      returnFromName();
+      return;
+    }
     if (initialAlbumId && (!selectedAlbum || selectedAlbum.id === initialAlbumId)) {
       if (!tagEditorOpen.current && !doctorAlbum) onAlbumNavigationBack?.();
       return;
@@ -1369,6 +1427,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     setSelectedDecade(null);
     setSelectedYear(null);
     setUnknownYearSelected(false);
+    setReturnTrail([]);
     onClearInitialArtist?.();
   };
 
@@ -1501,7 +1560,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
           ? "flex items-center justify-between gap-3 px-8 pt-8 pb-4"
           : "flex flex-wrap items-center justify-between gap-4 px-8 pt-8 pb-4"}>
         <div data-appliance-artist-hero={appliance && selectedArtist ? "true" : undefined} className="flex min-w-0 flex-1 items-center space-x-3">
-          {showContextBack && !(externalBackNavigation && (initialAlbumId && (!selectedAlbum || selectedAlbum.id === initialAlbumId) || (initialArtist || initialComposer) && !selectedAlbum)) && (
+          {showContextBack && (onNameFromRecord || !(externalBackNavigation && (initialAlbumId && (!selectedAlbum || selectedAlbum.id === initialAlbumId) || (initialArtist || initialComposer) && !selectedAlbum))) && (
             <SourceBack detail={appliance && Boolean(selectedAlbum || selectedArtist)} onBack={handleContextBack} label={t("localBrowser.back")} />
           )}
 
@@ -1636,6 +1695,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                 {selectedAlbumIsSacd ? <span className="text-base text-[color:var(--theme-fg-secondary,#CCCCCC)] font-medium">{selectedAlbum.artist || t("localBrowser.unknownArtist")}</span> : <button
                   type="button"
                   onClick={() => {
+                    setReturnTrail([]);
                     setSelectedArtist(localArtistToOpen(selectedAlbum, selectedAlbum.artist));
                     setSelectedAlbum(null);
                     setViewMode("artists");
@@ -1651,15 +1711,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                 </button>}
                 {(selectedAlbum.composers?.length ?? 0) > 0 && <p data-album-composers className="text-xs text-[color:var(--theme-fg-secondary,#CCCCCC)]">
                   {t("localBrowser.composer")}: {selectedAlbum.composers!.slice(0, ALBUM_COMPOSERS_SHOWN).map((composer, index) => <React.Fragment key={composer}>{index > 0 && ", "}<button type="button"
-                    onClick={() => {
-                      setSelectedArtist(composer, true);
-                      setSelectedAlbum(null);
-                      setViewMode("artists");
-                      setSelectedGenre(null);
-                      setSelectedDecade(null);
-                      setSelectedYear(null);
-                      setUnknownYearSelected(false);
-                    }}
+                    onClick={() => openNameFromRecord(composer, true)}
                     title={t("localBrowser.composerAlbums", { name: composer })}
                     className="cursor-pointer text-left transition-colors hover:text-[color:var(--theme-fg-accent,#E5A00D)]">{composer}</button></React.Fragment>)}
                   {selectedAlbum.composers!.length > ALBUM_COMPOSERS_SHOWN && ` ${t("localBrowser.moreComposers", { count: selectedAlbum.composers!.length - ALBUM_COMPOSERS_SHOWN })}`}
@@ -1753,6 +1805,8 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                     <span>{t("localMetadata.review")}</span>
                   </button>}
                 </div>
+                {sqliteBacked && recordCredits?.albums[selectedAlbum.id] && <RecordSleeve credit={recordCredits.albums[selectedAlbum.id]} fields={RECORD_FIELDS} year={selectedAlbum.year ?? null}
+                  onOpen={(field, name) => openNameFromRecord(name, false, field)} />}
               </div>
             </div>
 
@@ -1861,7 +1915,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                 items={artistAlbums}
                 getItemKey={(album) => album.id}
                 scrollContainer={scrollContainer}
-                resetKey={JSON.stringify([activeSourceId, selectedArtist, composerPage])}
+                resetKey={JSON.stringify([activeSourceId, selectedArtist, composerPage, creditPage])}
                 renderItem={(album, carousel) => (
                   <LocalAlbumCard preferFullArtwork={carousel?.focused} layout={albumPresentation.layout === 'carousel' || albumPresentation.layout === 'shelf' ? 'grid' : albumPresentation.layout}
                     readEnabled={!metadataMode && catalog.loaded}

@@ -322,7 +322,14 @@ pub(crate) fn remote_data(connection_id: &str, value: impl Serialize) -> Result<
     crate::remote::validate_provider_text(&value, &[&c.credentials.token, &c.secret, &c.credentials.server, c.credentials.server.trim_end_matches('/')])?;
     Ok(value)
 }
-pub(crate) use discovery::{remote_artist_albums, remote_categories};
+pub(crate) use discovery::{edition_profile, remote_artist_albums, remote_categories, smart_catalog};
+pub(crate) use library::{account, smart_favorites};
+
+#[tauri::command]
+pub(crate) async fn jellyfin_edition_catalog(app: AppHandle, connection_id: String, account_id: String) -> Result<Vec<Album>, String> {
+    crate::require_completed_setup(&app)?;
+    discovery::edition_catalog(&connection_id, &account_id).await
+}
 
 #[derive(Serialize)]
 pub(crate) struct Page { albums: Vec<Album>, offset: usize, more: bool, total: Option<usize> }
@@ -507,4 +514,11 @@ pub(crate) async fn jellyfin_play_album(app: AppHandle, connection_id: String, i
             audio.play_tracks(tracks, uris, start_index)
         })
     }).await.map_err(|_| UNAVAILABLE.to_string())?
+}
+
+/// For the diagnostics: whether a server is connected, its kind and its version. Nothing else.
+pub(crate) fn diagnostic() -> Option<(Option<String>, Option<String>)> {
+    let status = status().ok()?;
+    status.connection_id?;
+    Some((status.server_type.map(str::to_owned), status.server_version))
 }

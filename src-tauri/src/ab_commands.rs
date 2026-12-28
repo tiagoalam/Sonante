@@ -56,7 +56,7 @@ fn enabled(source: &Source) -> bool {
     match source {
         Source::Local { .. } => music_sources::local(),
         Source::Plex { .. } => music_sources::plex(),
-        Source::Navidrome { .. } => false,
+        Source::Navidrome { .. } | Source::Jellyfin { .. } => false,
     }
 }
 fn local_tracks(app: &AppHandle, album: &str) -> Result<Vec<audio::LocalItem>, String> {

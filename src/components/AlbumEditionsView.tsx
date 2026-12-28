@@ -19,17 +19,18 @@ import { AlbumView } from './AlbumView';
 import { ArtistView } from './ArtistView';
 import { LocalBrowserEntry, type LocalBrowserCatalogContext } from './LocalBrowserView';
 import { NavidromeView } from './deferredViews';
+import { RemoteSource } from './source/RemoteSource';
 
 const button = 'inline-flex items-center justify-center gap-2 rounded-lg border border-[color:var(--theme-border-soft,#333)] px-3 py-2 text-xs font-semibold hover:bg-[var(--theme-surface-hover,#292929)] disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)]';
 const emptyLanes: EditionLane[] = [];
 type ListCheck = { context: object; checked: Set<string>; matches: Map<string, VerifiedEditionGroup[]>; restored: number | null; storageIssue: boolean };
-const sources: EditionSource[] = ['local', 'plex', 'navidrome'];
+const sources: EditionSource[] = ['local', 'plex', 'navidrome', 'jellyfin'];
 interface AlbumEditionsProps {
   config: AppConfig; available: boolean; active: boolean; status: PlaybackStatus; anchor?: EditionAnchor | null;
   readiness?: Readonly<Record<EditionSource, SourceReadiness>>;
   retrySource?: (source: EditionSource) => void;
   reportSource?: (source: EditionSource, phase: 'ready' | 'error') => void;
-  sourceIdentity: object; navidromeRevision: number; catalogRefreshRevision: number;
+  sourceIdentity: object; navidromeRevision: number; jellyfinRevision?: number; catalogRefreshRevision: number;
   localBrowserCatalogContext: LocalBrowserCatalogContext;
 }
 export function AlbumEditionsView(props: AlbumEditionsProps) {
@@ -47,7 +48,7 @@ export function AlbumEditionsView(props: AlbumEditionsProps) {
   return <main data-source-navigation data-album-editions className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--theme-surface-base,#121212)]">
     <header className="shrink-0 border-b border-[color:var(--theme-border-soft,#292929)] px-8 py-6"><h1 className="flex items-center gap-3 text-2xl font-bold"><Layers3 className="text-[color:var(--theme-fg-accent,#E5A00D)]" />{t('editions.title')}<BetaBadge /></h1><p className="mt-2 text-sm text-[color:var(--theme-fg-secondary,#aaa)]">{t('editions.subtitle')}</p><ExperimentalNotice /></header>
     {selected ? <LibrarySourceTabs source={selected} sources={enabled} idPrefix="editions-source" label={t('editions.sourceTabs')}
-      labels={{ local: t('smart.sources.local'), plex: t('smart.sources.plex'), navidrome: t('smart.sources.navidrome') }} onChange={source => {
+      labels={{ local: t('smart.sources.local'), plex: t('smart.sources.plex'), navidrome: t('smart.sources.navidrome'), jellyfin: t('smart.sources.jellyfin') }} onChange={source => {
         setVisited(previous => [...new Set([...previous, selected, source])]); setRequested(source);
       }} /> : <p role="status" className="p-8">{t('editions.noSources')}</p>}
     {enabled.filter(source => source === selected || visited.includes(source)).map(source => <section key={source} hidden={selected !== source}
@@ -57,7 +58,7 @@ export function AlbumEditionsView(props: AlbumEditionsProps) {
     </section>)}
   </main>;
 }
-export function SourceAlbumEditionsView({ config, available, active, status, anchor = null, sourceIdentity, navidromeRevision, catalogRefreshRevision, source, readiness, retrySource, reportSource, localBrowserCatalogContext }: AlbumEditionsProps & { source: EditionSource }) {
+export function SourceAlbumEditionsView({ config, available, active, status, anchor = null, sourceIdentity, navidromeRevision, jellyfinRevision = 0, catalogRefreshRevision, source, readiness, retrySource, reportSource, localBrowserCatalogContext }: AlbumEditionsProps & { source: EditionSource }) {
   const { t } = useTranslation();
   const [lanes, setLanes] = useState<EditionLane[]>([]), [retry, setRetry] = useState(0);
   const [profileState, setProfileState] = useState<{ context: object; profiles: Map<string, EditionProfile | null> } | null>(null);
@@ -72,7 +73,7 @@ export function SourceAlbumEditionsView({ config, available, active, status, anc
   const [artist, setArtist] = useState<SelectedArtist | null>(null);
   const heading = useRef<HTMLHeadingElement>(null), viewport = useRef<HTMLDivElement>(null), returnButton = useRef<HTMLButtonElement | null>(null);
   const savedScroll = useRef(0), groupHeading = useRef<HTMLHeadingElement>(null), moreMarker = useRef<HTMLDivElement>(null);
-  const scope = editionReadScope(config, sourceIdentity, navidromeRevision, catalogRefreshRevision, source);
+  const scope = editionReadScope(config, sourceIdentity, source === 'jellyfin' ? jellyfinRevision : navidromeRevision, catalogRefreshRevision, source);
   const ready = !readiness || readiness[source] === 'ready';
   const context = useMemo(() => ({}), [scope, retry]);
   const live = useRef({ active, context, ready }); live.current = { active, context, ready };
@@ -220,6 +221,7 @@ export function SourceAlbumEditionsView({ config, available, active, status, anc
     return () => { current = false; root.removeEventListener('scroll', onScroll); };
   }, [active, context, selectedKey, suggestions.length, pageSize, query, source]);
   useEffect(() => { if (active && selected) groupHeading.current?.focus(); }, [selectedKey, !!selected, active]);
+  const [nameFromRecord, setNameFromRecord] = useState(false);
   const closeDetail = () => {
     setOpened(null); setArtist(null);
     requestAnimationFrame(() => { if (!live.current.active) return; if (viewport.current) viewport.current.scrollTop = savedScroll.current; if (returnButton.current?.isConnected) returnButton.current.focus({ preventScroll: true }); else groupHeading.current?.focus(); });
@@ -287,8 +289,8 @@ export function SourceAlbumEditionsView({ config, available, active, status, anc
         </section>}
       </div>
     </div>
-    {detail?.source === 'local' && <section className="flex min-h-0 flex-1 flex-col"><div className="border-b border-[color:var(--theme-border-soft,#333)] px-8 py-4"><button type="button" className={button} onClick={closeDetail}><ArrowLeft size={14} />{t('editions.back')}</button></div><LocalBrowserEntry catalogContext={localBrowserCatalogContext} initialAlbumId={detail.album.id} externalBackNavigation onAlbumNavigationBack={closeDetail} albumNavigationAvailable={active} isPlaybackAvailable={available && active} isLibraryUpdating={status.is_updating} catalogRefreshRevision={catalogRefreshRevision} onlineArtworkEnabled={config.online_artwork_enabled} configuredLocalFolders={config.local_folders} /></section>}
+    {detail?.source === 'local' && <section className="flex min-h-0 flex-1 flex-col">{!nameFromRecord && <div className="border-b border-[color:var(--theme-border-soft,#333)] px-8 py-4"><button type="button" className={button} onClick={closeDetail}><ArrowLeft size={14} />{t('editions.back')}</button></div>}<LocalBrowserEntry catalogContext={localBrowserCatalogContext} initialAlbumId={detail.album.id} externalBackNavigation onNameFromRecordChange={setNameFromRecord} onAlbumNavigationBack={closeDetail} albumNavigationAvailable={active} isPlaybackAvailable={available && active} isLibraryUpdating={status.is_updating} catalogRefreshRevision={catalogRefreshRevision} onlineArtworkEnabled={config.online_artwork_enabled} configuredLocalFolders={config.local_folders} /></section>}
     {detail?.source === 'plex' && <>{artist && <ArtistView artist={artist} onBack={() => setArtist(null)} onSelectAlbum={album => { setArtist(null); setOpened({ context, entry: { ...detail, album: { ...album, server_id: detail.serverId, library_id: detail.libraryId }, key: JSON.stringify(['plex', detail.serverId, album.rating_key]) } }); }} status={status} isPlaybackAvailable={available} active={active} requestIdentity={context} />}<div hidden={!!artist} className={artist ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}><AlbumView album={detail.album} active={active && !artist} onBack={closeDetail} backLabel={t('editions.back')} onSelectArtist={setArtist} isPlaybackAvailable={available} /></div></>}
-    {detail?.source === 'navidrome' && <NavidromeView embedded initialAlbum={{ account_id: detail.accountId, id: detail.album.id }} active={active} available={available} onAlbumBack={closeDetail} backLabel={t('editions.back')} />}
+    {(detail?.source === 'navidrome' || detail?.source === 'jellyfin') && <RemoteSource key={detail.source} kind={detail.source}><NavidromeView embedded initialAlbum={{ account_id: detail.accountId, id: detail.album.id }} active={active} available={available} onAlbumBack={closeDetail} backLabel={t('editions.back')} /></RemoteSource>}
   </section>;
 }

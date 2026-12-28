@@ -1,3 +1,4 @@
+import { coverPlay } from "./support/coverPlay.mjs";
 import { passiveQueueInsertion } from "./support/passiveQueueInsertion.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -32,6 +33,7 @@ const dependencies={...passiveQueueInsertion, "../services/plex": { plexService:
 const choiceCompiled=ts.transpileModule(readFileSync(new URL('../src/components/MixChoiceCard.tsx',import.meta.url),'utf8'),{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
 const choiceExports={};new Function('require','exports',choiceCompiled)(name=>dependencies[name],choiceExports);
 dependencies['./MixChoiceCard']=choiceExports;
+dependencies['./source/CoverPlay']=coverPlay;
 const source=readFileSync(new URL("../src/components/PlexDiscoverView.tsx",import.meta.url),"utf8");
 const compiled=ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
 const exports={};new Function("require","exports",compiled)(name=>{assert.ok(name in dependencies,name);return dependencies[name];},exports);

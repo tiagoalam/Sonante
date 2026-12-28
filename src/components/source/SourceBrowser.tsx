@@ -1,5 +1,6 @@
 import type { MouseEvent as ReactMouseEvent, ReactNode, Ref } from "react";
-import { ArrowLeft, CalendarDays, Check, CloudOff, Disc3, Grid, Heart, Layers, ListPlus, ListTree, LoaderCircle, Play, RefreshCw, Search, Server, Tags, TriangleAlert, Users, X } from "lucide-react";
+import { CoverPlay } from "./CoverPlay";
+import { ArrowLeft, CalendarDays, Check, CloudOff, Disc3, Grid, Heart, Layers, ListPlus, ListTree, LoaderCircle, RefreshCw, Search, Server, Tags, TriangleAlert, Users, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { SOURCE_SEARCH } from "../../utils/sourceSearchFocus";
@@ -248,12 +249,7 @@ export function SourceAlbumCard({ title, artist, artwork, badge, detail, favorit
           ? "bg-black/60 text-[color:var(--theme-fg-accent,#E5A00D)]"
           : "bg-[var(--theme-surface-subtle,rgb(0_0_0_/_0.4))] text-[color:var(--theme-fg-secondary,rgb(255_255_255_/_0.7))] opacity-0 hover:text-[color:var(--theme-fg-primary,#ffffff)] group-hover:opacity-100"}`}>
         <Heart size={14} aria-hidden="true" fill={favorite ? "#E5A00D" : "none"} /></button>}
-      <div data-theme-surface="contrast" className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[var(--theme-surface-subtle,rgb(0_0_0_/_0.4))] opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-        <button type="button" onClick={event => { event.stopPropagation(); onPlay(event); }} disabled={!playable || !readable}
-          title={t("common.playAlbum")} aria-label={t("albumViews.play", { title })}
-          className="pointer-events-auto flex h-12 w-12 cursor-pointer items-center justify-center rounded-full bg-[#E5A00D] text-black shadow-lg transition-transform hover:bg-[#F5B01D] active:scale-95 disabled:cursor-not-allowed disabled:opacity-50">
-          <Play size={20} aria-hidden="true" className="ml-1" fill="black" /></button>
-      </div>
+      <CoverPlay label={t("albumViews.play", { title })} title={t("common.playAlbum")} disabled={!playable || !readable} onPlay={onPlay} />
     </div>
     <button type="button" disabled={!readable} title={title} onClick={event => { event.stopPropagation(); onOpen(); }}
       className="album-card-caption cursor-pointer truncate text-left text-sm font-semibold text-[color:var(--theme-fg-primary,#ffffff)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:cursor-default">{title}</button>

@@ -73,6 +73,9 @@ const placeholderUrl = dataModule('export const AlbumArtworkPlaceholder = () => 
 const applianceToolbarUrl = dataModule('export const ApplianceExploreToolbar = () => null;');
 const historyServiceUrl = dataModule('export const historyService = { list: async () => globalThis.__exploreHistoryFixture?.history ?? null, recentEvents: async () => globalThis.__exploreHistoryFixture?.events ?? [], subscribe: async callback => { const fixture = globalThis.__exploreHistoryFixture; fixture?.listeners?.push(callback); return () => {}; } };');
 const favoritesServiceUrl = dataModule('export const favoritesService = { getFavorites: async () => globalThis.__exploreHistoryFixture?.favorites ?? [] };');
+const coverPlayUrl = dataModule(compile(source("../components/source/CoverPlay.tsx"))
+  .replace(/from "(react\/jsx-runtime|lucide-react)"/g, (_, name) => `from ${JSON.stringify(import.meta.resolve(name))}`));
+const { CoverPlay } = await import(coverPlayUrl);
 const componentUrl = dataModule(compile(source("../components/ExploreView.tsx"))
   .replace('from "./QueueInsertionMenu"', `from ${JSON.stringify(dataModule('export const useQueueInsertion = () => ({open(){},trigger:()=>null,menu:null,notice:null});'))}`)
   .replace('from "../utils/queueAlbumLoader"', `from ${JSON.stringify(dataModule('export const loadLocalAlbumQueue = async () => { throw new Error("unexpected album read in Explore fixture"); };'))}`)
@@ -88,10 +91,13 @@ const componentUrl = dataModule(compile(source("../components/ExploreView.tsx"))
   .replace('from "../services/history"', `from ${JSON.stringify(historyServiceUrl)}`)
   .replace('from "../services/favorites"', `from ${JSON.stringify(favoritesServiceUrl)}`)
   .replace('from "../utils/musicInsights"', `from ${JSON.stringify(new URL("./musicInsights.ts", import.meta.url).href)}`)
+  .replace('from "../utils/forgottenAlbums"', `from ${JSON.stringify(new URL("./forgottenAlbums.ts", import.meta.url).href)}`)
+  .replace('from "@tauri-apps/api/core"', `from ${JSON.stringify(dataModule('export const invoke = async () => { throw new Error("unexpected command in Explore fixture"); };'))}`)
   .replace('from "./PlexImage"', `from ${JSON.stringify(plexImageUrl)}`)
   .replace('from "./ExploreGenreSlice"', `from ${JSON.stringify(genreSliceUrl)}`)
   .replace('from "./AlbumArtworkPlaceholder"', `from ${JSON.stringify(placeholderUrl)}`)
-  .replace('from "./appliance/ApplianceExploreToolbar"', `from ${JSON.stringify(applianceToolbarUrl)}`));
+  .replace('from "./appliance/ApplianceExploreToolbar"', `from ${JSON.stringify(applianceToolbarUrl)}`)
+  .replace('from "./source/CoverPlay"', `from ${JSON.stringify(coverPlayUrl)}`));
 const { ExploreGenreSlice } = await import(genreSliceUrl);
 const { ExploreView, ExploreAlbumCard, ExploreArtistArtwork: ExploreArtistPortrait, ExploreAlbumShelf } = await import(componentUrl);
 function host(Component, props) {
@@ -122,7 +128,7 @@ function host(Component, props) {
     effects() { effects.splice(0).forEach(fn=>fn());children.forEach(child=>child.effects()); }, close() {slots.forEach(s=>s?.cleanup?.());children.forEach(child=>child.close());},slots,
   }; return h;
 }
-function nodes(tree,predicate) { if(Array.isArray(tree))return tree.flatMap(n=>nodes(n,predicate));if(!tree||typeof tree!=="object")return[];return[...(predicate(tree)?[tree]:[]),...nodes(tree.props?.children,predicate)]; }
+function nodes(tree,predicate) { if(Array.isArray(tree))return tree.flatMap(n=>nodes(n,predicate));if(!tree||typeof tree!=="object")return[];if(tree.type===CoverPlay)return nodes(CoverPlay(tree.props),predicate);return[...(predicate(tree)?[tree]:[]),...nodes(tree.props?.children,predicate)]; }
 function shallowMarkup(tree) {
   if(Array.isArray(tree))return tree.map((child,index)=>{
     const node=shallowMarkup(child);
@@ -819,12 +825,14 @@ test("album card has sibling native Play/navigation buttons, translated focus ov
     const buttons=nodes(tree,n=>n.type==="button");assert.equal(buttons.length,2);
     for(const b of buttons)assert.equal(nodes(b.props.children,n=>n.type==="button").length,0);
     const [open,play]=buttons;
+    assert.match(open.props.className,/(^| )absolute inset-0 z-\[1\]( |$)/,"the button that opens the record is above the positioned cover");
+    assert.ok(nodes(tree,n=>n.props?.["data-cover-play"]!==undefined)[0].props.className.includes("z-[2]"),"and Play stays above it");
     assert.equal(play.props.type,"button");assert.equal(play.props.onKeyDown,undefined,"native Enter/Space activation, no duplicate key handler");
     assert.equal(play.props.title,translations[language].t("common.playAlbum"));assert.ok(play.props["aria-label"].includes(entry.album.title));
     assert.ok(nodes(tree,n=>n.props?.className?.includes("--theme-surface-subtle,rgb(0_0_0_/_0.4)")&&n.props.className.includes("group-focus-within:opacity-100")).length);
-    assert.ok(play.props.className.includes("w-12 h-12"));assert.equal(plays,0,"render/effects never play");
+    assert.ok(play.props.className.includes("h-12 w-12"));assert.equal(plays,0,"render/effects never play");
     for(const key of [" ","Enter"]){let stopped=0;tree.props.onKeyDown({key,stopPropagation(){stopped++;},preventDefault(){assert.fail("native activation must remain enabled");}});assert.equal(stopped,1);assert.equal(plays,0);}
-    const pending=play.props.onClick();await play.props.onClick();assert.equal(plays,1);assert.equal(opens,0);assert.equal(valid(),true);
+    const click={stopPropagation(){}},pending=play.props.onClick(click);await play.props.onClick(click);assert.equal(plays,1);assert.equal(opens,0);assert.equal(valid(),true);
     tree=h.render();h.effects();assert.equal(nodes(tree,n=>n.type==="button")[1].props.disabled,true);
     d.resolve();await pending;tree=h.render();h.effects();assert.equal(nodes(tree,n=>n.type==="button")[1].props.disabled,false);
     open.props.onClick();assert.equal(opens,1);assert.equal(plays,1);
@@ -838,7 +846,7 @@ test("card invalidates delayed playback after revision, visibility, MPD, update 
   for(const change of [{revision:2},{active:false},{isPlaybackAvailable:false},{artworkBlocked:true},"unmount"]){
     const c=context(),s=createExploreSession();s.syncContext(c,true);const entry=s.visibleEntries()[0],d=deferred();let submitted=0;
     const props={entry,revision:1,active:true,isPlaybackAvailable:true,current:()=>true,onOpen(){},onPlay:async(_,valid)=>{await d.promise;if(valid())submitted++;}};
-    const h=host(ExploreAlbumCard,props);let tree=h.render();h.effects();const run=nodes(tree,n=>n.type==="button")[1].props.onClick();
+    const h=host(ExploreAlbumCard,props);let tree=h.render();h.effects();const run=nodes(tree,n=>n.type==="button")[1].props.onClick({stopPropagation(){}});
     if(change==="unmount")h.close();else{h.render({...props,...change});h.effects();h.render(props);h.effects();}
     d.resolve();await run;assert.equal(submitted,0);
     if(change!=="unmount"){tree=h.render();assert.equal(nodes(tree,n=>n.type==="button")[1].props.disabled,false);h.close();}
@@ -850,10 +858,10 @@ test("card failures use sanitized Local playback diagnostics and translated feed
   try{
     const c=context(),s=createExploreSession();s.syncContext(c,true);let fail=true;
     const props={entry:s.visibleEntries()[0],revision:1,active:true,isPlaybackAvailable:true,current:()=>true,onOpen(){},onPlay:async()=>{if(fail)throw Error("/private/fixture?X-Plex-Token=secret");}};
-    const h=host(ExploreAlbumCard,props);let tree=h.render();h.effects();await nodes(tree,n=>n.type==="button")[1].props.onClick();tree=h.render();
+    const h=host(ExploreAlbumCard,props);let tree=h.render();h.effects();await nodes(tree,n=>n.type==="button")[1].props.onClick({stopPropagation(){}});tree=h.render();
     assert.ok(nodes(tree,n=>n.props?.role==="alert").some(n=>n.props.children===translations.en.t("explore.albumPlayError")));
     assert.equal(logs.length,1);assert.doesNotMatch(JSON.stringify(logs),/private|secret|X-Plex/);
-    fail=false;await nodes(tree,n=>n.type==="button")[1].props.onClick();tree=h.render();assert.equal(nodes(tree,n=>n.props?.role==="alert").length,0);h.close();
+    fail=false;await nodes(tree,n=>n.type==="button")[1].props.onClick({stopPropagation(){}});tree=h.render();assert.equal(nodes(tree,n=>n.props?.role==="alert").length,0);h.close();
   }finally{console.error=old;}
 });
 

@@ -1,7 +1,7 @@
 import { audioService } from './audio';
 import { smartPlaylistsService } from './smartPlaylists';
 import { plexService } from './plex';
-import { navidromeService } from './navidrome';
+import { remoteLibraries } from './navidrome';
 import { localSourceReadQueue } from '../utils/localSourceReadQueue';
 import { navidromeQueueTrack } from '../utils/navidromeTracks';
 import { sessionAlbum } from '../utils/listeningSessions';
@@ -30,7 +30,7 @@ export async function checkSessionSource(source: SmartSource, current: () => boo
   }
   const available = await smartPlaylistsService.sources(); check(current);
   if (source.kind === 'local' ? !available.local : source.kind === 'plex' ? available.plex_server_id !== source.server_id
-    : available.navidrome_account_id !== source.account_id) throw 'SESSION_SOURCE';
+    : (source.kind === 'jellyfin' ? available.jellyfin_account_id : available.navidrome_account_id) !== source.account_id) throw 'SESSION_SOURCE';
 }
 export async function sessionCatalog(source: SmartSource, current: () => boolean, localEnabled: boolean): Promise<SessionCandidate[]> {
   await checkSessionSource(source, current, localEnabled);
@@ -60,12 +60,13 @@ export async function sessionAlbumTracks(source: SmartSource, album: SessionCand
       album: track.album_title ?? album.title, media_locator: track.media_locator, plex_image: track.thumb ?? album.image,
       duration: track.duration_ms !== undefined ? track.duration_ms / 1000 : track.duration }));
   } else {
-    const nav = await navidromeService.status(); check(current);
+    const remote = remoteLibraries[source.kind];
+    const nav = await remote.status(); check(current);
     if (!nav.connection_id || nav.account_id !== source.account_id) throw 'SESSION_SOURCE';
-    const detail = await navidromeService.album(nav.connection_id, album.id); check(current);
-    const confirmed = await navidromeService.status(); check(current);
+    const detail = await remote.album(nav.connection_id, album.id); check(current);
+    const confirmed = await remote.status(); check(current);
     if (confirmed.connection_id !== nav.connection_id || confirmed.account_id !== source.account_id) throw 'SESSION_SOURCE';
-    tracks = [...detail.songs].sort((a, b) => a.disc - b.disc || a.track - b.track).map(song => navidromeQueueTrack(nav, song));
+    tracks = [...detail.songs].sort((a, b) => a.disc - b.disc || a.track - b.track).map(song => navidromeQueueTrack(nav, song, source.kind));
   }
   check(current); await checkSessionSource(source, current, localEnabled);
   sessionAlbum(album, tracks, source, 'discovery'); // Refuse incomplete/foreign batches, never truncate albums.

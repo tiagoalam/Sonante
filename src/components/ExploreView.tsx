@@ -1,8 +1,10 @@
+import { invoke } from "@tauri-apps/api/core";
+import { forgottenAlbums, type ForgottenHistory } from "../utils/forgottenAlbums";
 import { useQueueInsertion } from "./QueueInsertionMenu";
 import { loadLocalAlbumQueue } from "../utils/queueAlbumLoader";
 import { logError } from "../utils/frontendDiagnostics";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Play, ArrowLeft, Compass, RefreshCw, UserRound, ChevronLeft, ChevronRight, Guitar, Piano, Mic2, Radio, Headphones, Music2, Disc3, AudioLines, ListMusic } from "lucide-react";
+import { ArrowLeft, Compass, RefreshCw, UserRound, ChevronLeft, ChevronRight, Guitar, Piano, Mic2, Radio, Headphones, Music2, Disc3, AudioLines, ListMusic } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { createExploreSession, exploreOriginName, EXPLORE_PAGE_SIZE, EXPLORE_SUGGESTION_COUNT } from "../utils/explore";
 import { exploreGenreCardStyle, assignExploreGenreColors, assignExploreGenreIcons } from "../utils/exploreGenreCards";
@@ -16,6 +18,7 @@ import { localExploreCollections } from "../utils/musicInsights";
 import type { FavoriteAlbum } from "../types/favorite";
 import { ExploreGenreSlice } from "./ExploreGenreSlice";
 import { AlbumArtworkPlaceholder } from "./AlbumArtworkPlaceholder";
+import { CoverPlay } from "./source/CoverPlay";
 import { ApplianceExploreToolbar, type ApplianceExploreNavigation } from "./appliance/ApplianceExploreToolbar";
 
 const genreIcons = { guitar: Guitar, piano: Piano, mic: Mic2, radio: Radio, headphones: Headphones, music: Music2, disc: Disc3, audio: AudioLines, playlist: ListMusic };
@@ -96,7 +99,7 @@ export const ExploreAlbumCard: React.FC<{ entry: ExploreEntry; current: () => bo
       aria-label={isAlbumArtwork ? t("explore.artistAlbumCover", { album: entry.album.title }) : undefined}
       title={isAlbumArtwork ? t("explore.artistAlbumCover", { album: entry.album.title }) : undefined}
       className="relative aspect-square overflow-hidden rounded-lg bg-[var(--theme-surface-raised,#202020)]">
-      {cover ? <img src={cover} alt="" className="h-full w-full object-cover" onError={() => { setCover(null); setPhase("error"); }} /> : fallback ?? <AlbumArtworkPlaceholder />}
+      {cover ? <img src={cover} alt="" className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105" onError={() => { setCover(null); setPhase("error"); }} /> : fallback ?? <AlbumArtworkPlaceholder />}
     </div>;
   if (artworkOnly) return <div ref={cardNode as React.Ref<HTMLDivElement>} className="h-full w-full">{artwork}</div>;
   return <div ref={cardNode as React.Ref<HTMLDivElement>} onContextMenu={event => queueActions.open(event, albumRequest)}
@@ -104,15 +107,11 @@ export const ExploreAlbumCard: React.FC<{ entry: ExploreEntry; current: () => bo
     className="group relative w-full min-w-0 rounded-xl p-2 text-left hover:bg-[var(--theme-surface-raised,#222222)]">
     <button type="button" onClick={() => { if (active && live.current()) onOpen(); }} disabled={!active}
       aria-label={`${entry.album.title || t("explore.untitled")} · ${entry.album.artist || t("explore.artistNotProvided")}`}
-      className="absolute inset-0 rounded-xl focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:opacity-60" />
+      className="absolute inset-0 z-[1] rounded-xl focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:opacity-60" />
     {artwork}{queueActions.menu}<span className="album-queue-trigger">{queueActions.trigger(albumRequest)}</span>
-    {onPlay && <div data-theme-surface="contrast" data-appliance-explore-play={appliance ? "true" : undefined} className={`pointer-events-none absolute top-2 left-2 right-2 aspect-square rounded-lg ${appliance ? "bg-transparent opacity-100" : "bg-[var(--theme-surface-subtle,rgb(0_0_0_/_0.4))] opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"} transition-opacity flex items-center justify-center`}>
-      <button type="button" onClick={handlePlay} disabled={!active || !sourcePlaybackAvailable || artworkBlocked || playing}
-        aria-label={`${t("common.playAlbum")}: ${entry.album.title}`} title={t("common.playAlbum")}
-        className="pointer-events-auto w-12 h-12 rounded-full bg-[#E5A00D] hover:bg-[#F5B01D] text-black flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-[color:var(--theme-border-soft,#ffffff)]">
-        <Play size={20} className="ml-1" fill="black" aria-hidden="true" />
-      </button>
-    </div>}
+    {onPlay && <CoverPlay area="top-2 left-2 right-2 z-[2] aspect-square rounded-lg" touch={appliance ? "center" : undefined}
+      overlayProps={{ "data-appliance-explore-play": appliance ? "true" : undefined }} label={`${t("common.playAlbum")}: ${entry.album.title}`} title={t("common.playAlbum")}
+      disabled={!active || !sourcePlaybackAvailable || artworkBlocked || playing} onPlay={handlePlay} />}
     <p className="mt-2 truncate text-sm font-semibold text-[color:var(--theme-fg-primary,#ffffff)]" title={entry.album.title}>{entry.album.title || t("explore.untitled")}</p>
     <p className="truncate text-xs text-[color:var(--theme-fg-secondary,#AAAAAA)]" title={entry.album.artist}>{entry.album.artist || t("explore.artistNotProvided")}</p>
     <p className="mt-1 truncate text-[11px] text-[color:var(--theme-fg-muted,#777777)]" title={origin}>{origin}</p>
@@ -235,11 +234,12 @@ interface Props {
   loadingActivity?: "indexing" | "organizing" | null;
 }
 export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isCurrent, onOpen, onPlay, isPlaybackAvailable = false, sqliteBacked = false, sourceSelector, applianceNavigation, onlineArtworkEnabled = false, artworkBlocked = false, configurationReady = true, onConfigure, retryLocal, canRetryLocal = true, loadingActivity = null }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const session = useMemo(() => createExploreSession(), []);
   session.syncContext(configurationReady ? context : { ...context, local: { ...context.local, state: "loading" } }, active, false);
   const state = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
   const [musicSignals, setMusicSignals] = useState<{ history: HistoryFile | null; eventEntries: HistoryEntry[]; favorites: FavoriteAlbum[]; historyError: boolean; favoritesError: boolean }>({ history: null, eventEntries: [], favorites: [], historyError: false, favoritesError: false });
+  const [forgottenHistory, setForgottenHistory] = useState<ForgottenHistory | null>(null);
   const ensure = useRef(ensureLocal); ensure.current = ensureLocal;
   useEffect(() => { session.activate(); return () => session.close(); }, [session]);
   useEffect(() => { if (active && configurationReady && context.local.state !== "not_configured") ensure.current(); }, [active, configurationReady, context.local.state]);
@@ -261,6 +261,9 @@ export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isC
     let live = true, version = 0, unlisten: (() => void) | undefined;
     const reload = () => {
       const own = ++version;
+      // Apart from the others: it only exists with the SQLite library, and may take longer.
+      if (sqliteBacked) void invoke<ForgottenHistory>("forgotten_history").then(value => { if (live && own === version) setForgottenHistory(value); },
+        () => { if (live && own === version) setForgottenHistory(null); });
       void Promise.allSettled([historyService.list(), historyService.recentEvents(1000), favoritesService.getFavorites()]).then(([history, events, favorites]) => {
         if (!live || own !== version) return;
         const eventEntries = events.status === "fulfilled" ? events.value : [];
@@ -304,6 +307,10 @@ export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isC
     return localExploreCollections(context.local.albums, musicSignals.eventEntries, musicSignals.history?.enabled ?? false,
       musicSignals.favorites, sqliteBacked, Date.now(), alreadySuggested, EXPLORE_SUGGESTION_COUNT);
   }, [context.local.albums, context.local.state, musicSignals, sqliteBacked, state.selected, state.themes]);
+  const forgotten = useMemo(() => sqliteBacked && forgottenHistory && context.local.state === "ready"
+    ? forgottenAlbums(context.local.albums, forgottenHistory, Date.now(), EXPLORE_SUGGESTION_COUNT) : null,
+    [context.local.albums, context.local.state, forgottenHistory, sqliteBacked]);
+  const sinceDate = forgotten?.since ? new Date(forgotten.since).toLocaleDateString(i18n.language) : "";
   const dynamicCard = (album: typeof context.local.albums[number]) => {
     const entry: ExploreEntry = { key: JSON.stringify(["local", album.id]), source: "local", album, version: context.local.albums };
     return <ExploreAlbumCard key={entry.key} appliance={Boolean(applianceNavigation)} entry={entry} revision={state.revision} active={active} onPlay={onPlay}
@@ -432,6 +439,17 @@ export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isC
         ] as const).filter(([, , , albums]) => albums.length > 0).map(([id, title, hint, albums]) => <ExploreAlbumShelf key={`music-${id}`}
           id={`explore-music-${id}-shelf`} title={title} description={hint} cards={albums.map(dynamicCard)}
           active={active && !slice} waiting={waiting} resetRevision={0} positions={shelfPositions.current} />)}
+        {forgotten && <section data-explore-forgotten aria-label={t("explore.forgotten")} className="space-y-4">
+          <h2 className="text-lg font-bold text-[color:var(--theme-fg-primary,#ffffff)]">{t("explore.forgotten")}</h2>
+          {forgotten.state === "off" && <p role="note" className="text-xs text-[color:var(--theme-fg-muted,#999)]">{t("explore.forgottenOff")}</p>}
+          {forgotten.state === "short" && <p role="note" className="text-xs text-[color:var(--theme-fg-muted,#999)]">{sinceDate ? t("explore.forgottenShort", { date: sinceDate }) : t("explore.forgottenEmpty")}</p>}
+          {forgotten.state === "ready" && !forgotten.longAgo.length && !forgotten.never.length && <p role="note" className="text-xs text-[color:var(--theme-fg-muted,#999)]">{t("explore.forgottenNone")}</p>}
+          {([["long-ago", t("explore.forgottenLongAgo"), t("explore.forgottenLongAgoHint"), forgotten.longAgo],
+            ["never", t("explore.forgottenNever", { date: sinceDate }), t("explore.forgottenNeverHint"), forgotten.never]] as const)
+            .filter(([, , , albums]) => albums.length > 0).map(([id, title, hint, albums]) => <ExploreAlbumShelf key={id}
+              id={`explore-forgotten-${id}-shelf`} title={title} description={hint} cards={albums.map(dynamicCard)}
+              active={active && !slice} waiting={waiting} resetRevision={0} positions={shelfPositions.current} />)}
+        </section>}
       </div>}
     </div>
   </main>;

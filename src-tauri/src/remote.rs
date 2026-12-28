@@ -453,6 +453,8 @@ pub(crate) trait Backend: Send + Sync + 'static {
     fn active(&self) -> bool;
     fn equipment(&self) -> Equipment { Equipment::default() }
     fn screen(&self) -> Option<Screen> { None }
+    /// The badge of the computer's screen, when it belongs to this frame.
+    fn bit_perfect(&self, _: &Snapshot) -> Option<serde_json::Value> { None }
     fn sleep_timer(&self) -> Option<serde_json::Value> { None }
     fn power(&self) -> Option<serde_json::Value> { None }
     fn audio(&self) -> Option<serde_json::Value> { None }

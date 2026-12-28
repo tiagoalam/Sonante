@@ -169,7 +169,7 @@ function navigationFixture() {
     plexLibraryRequestGenerationRef: { current: 1 }, plexSearchRequestGenerationRef: { current: 1 },
     setDiscoverPages() {}, plexDiscover: { cancelArtist() {} },
     libraries: [{ key: "one" }, { key: "two" }],
-    onClearInitialArtist() {}, onPlayerNavigationBack() {}, setAlbumLocations() {}, setAlbumCover() {},
+    onClearInitialArtist() {}, onPlayerNavigationBack() {}, onNameFromRecord: false, setReturnTrail() {}, setAlbumLocations() {}, setAlbumCover() {},
     setAlbums() {}, setCollections() {}, setHasCollections() {}, setLoading() {},
     setSearchQuery() {}, setSearchResults() {}, setPlayerNavigation() {}, setPlayerNavigationError() {}, setLocalSelectedArtist() {},
     ...Object.fromEntries(Object.keys(state).map(key => [`set${key[0].toUpperCase()}${key.slice(1)}`, value => { state[key] = value; }])),

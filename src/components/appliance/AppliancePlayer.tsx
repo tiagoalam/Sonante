@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type PointerEvent } from "react";
 import { Activity, BarChart3, ChevronLeft, ChevronRight, Disc3, Info, ListMusic, Pause, Play, Repeat, Shuffle, SkipBack, SkipForward, Volume2, VolumeX } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { audioService } from "../../services/audio";
@@ -40,11 +40,48 @@ const formatTime = (seconds: number) => {
   return String(Math.floor(total / 60)) + ":" + String(total % 60).padStart(2, "0");
 };
 
+// One seek behaviour for the player screen and the bottom bar: the value follows the finger
+// while dragging and is sent once, on release or on a key.
+function useSeekBar(status: PlaybackStatus, available: boolean, hasTrack: boolean) {
+  const [preview, setPreview] = useState(status.elapsed);
+  const seeking = useRef(false);
+
+  useEffect(() => {
+    if (!seeking.current) setPreview(status.elapsed);
+  }, [status.elapsed]);
+
+  const commit = async (value: number) => {
+    seeking.current = false;
+    if (!available || !hasTrack) return;
+    try {
+      await audioService.seek(value);
+    } catch (error) {
+      logError("player.seek", error);
+    }
+  };
+
+  return {
+    preview,
+    input: {
+      type: "range" as const,
+      min: 0,
+      max: Math.max(status.duration, 0),
+      step: 1,
+      value: Math.min(preview, Math.max(status.duration, 0)),
+      disabled: !(available && hasTrack) || status.duration <= 0,
+      onChange: (event: ChangeEvent<HTMLInputElement>) => { seeking.current = true; setPreview(Number(event.currentTarget.value)); },
+      onPointerUp: (event: PointerEvent<HTMLInputElement>) => void commit(Number(event.currentTarget.value)),
+      onPointerCancel: () => { seeking.current = false; setPreview(status.elapsed); },
+      onKeyUp: (event: KeyboardEvent<HTMLInputElement>) => { if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key)) void commit(Number(event.currentTarget.value)); },
+    },
+  };
+}
+
 export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, health, route, selectedOutputName, sourceInfo, onOpenLibrary, vuModel, spectrumModel, onChooseInstrument, onAnalyzerDemandChange = () => {}, interactionDisabled = false }: AppliancePlayerProps) {
   const { t, i18n } = useTranslation();
   const available = health.state === "available";
   const hasTrack = Boolean(status.current_media);
-  const [seekPreview, setSeekPreview] = useState(status.elapsed);
+  const seek = useSeekBar(status, available, hasTrack);
   const volume = useVolumeControl(status, route, available, interactionDisabled);
   const [optionBusy, setOptionBusy] = useState(false);
   const [optionFailed, setOptionFailed] = useState(false);
@@ -57,7 +94,6 @@ export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, 
     const next = choices[(choices.indexOf(model) + direction + choices.length) % choices.length];
     onChooseInstrument(view, next);
   };
-  const seeking = useRef(false);
   const optionPending = useRef(false);
 
   const analyzerDemand = available && getAnalyzerDemand(immersiveView, hasTrack, status.state);
@@ -65,10 +101,6 @@ export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, 
     onAnalyzerDemandChange(analyzerDemand);
     return () => onAnalyzerDemandChange(false);
   }, [analyzerDemand, onAnalyzerDemandChange]);
-
-  useEffect(() => {
-    if (!seeking.current) setSeekPreview(status.elapsed);
-  }, [status.elapsed]);
 
   const run = async (action: "previous" | "togglePlay" | "next") => {
     if (!available || !hasTrack) return;
@@ -94,16 +126,6 @@ export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, 
     } finally {
       optionPending.current = false;
       setOptionBusy(false);
-    }
-  };
-
-  const commitSeek = async (value: number) => {
-    seeking.current = false;
-    if (!available || !hasTrack) return;
-    try {
-      await audioService.seek(value);
-    } catch (error) {
-      logError("player.seek", error);
     }
   };
 
@@ -220,14 +242,8 @@ export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, 
         ? (status.artist || status.album) && <p className="appliance-analyzer-subtitle">{[status.artist, status.album].filter(Boolean).join(" · ")}</p>
         : <>{status.artist && <p className="appliance-track-artist">{status.artist}</p>}{status.album && <p className="appliance-track-album">{status.album}</p>}</>}
       <div className={`appliance-transport${analyzerView ? " appliance-analyzer-transport" : ""}`}>
-        <div className="appliance-progress-labels"><span>{formatTime(seekPreview)}</span><span>{formatTime(status.duration)}</span></div>
-        <input className="appliance-progress" type="range" min={0} max={Math.max(status.duration, 0)} step={1}
-          value={Math.min(seekPreview, Math.max(status.duration, 0))} aria-label={t("nowPlaying.seek")}
-          disabled={!canControl || status.duration <= 0}
-          onChange={event => { seeking.current = true; setSeekPreview(Number(event.currentTarget.value)); }}
-          onPointerUp={event => void commitSeek(Number(event.currentTarget.value))}
-          onPointerCancel={() => { seeking.current = false; setSeekPreview(status.elapsed); }}
-          onKeyUp={event => { if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key)) void commitSeek(Number(event.currentTarget.value)); }} />
+        <div className="appliance-progress-labels"><span>{formatTime(seek.preview)}</span><span>{formatTime(status.duration)}</span></div>
+        <input {...seek.input} className="appliance-progress" aria-label={t("nowPlaying.seek")} />
         <div className="appliance-playback-controls">
           <button type="button" className="appliance-control-button appliance-option-button" disabled={!canChangeOptions} aria-label={randomLabel} aria-pressed={Boolean(status.options?.random)} onClick={() => void changeOption("toggle_random")}><Shuffle aria-hidden="true" /></button>
           <button type="button" className="appliance-control-button" disabled={!canControl} aria-label={t("player.previous")} onClick={() => void run("previous")}><SkipBack aria-hidden="true" /></button>
@@ -261,9 +277,11 @@ export function ApplianceMiniPlayer({ status, health, onOpenPlayer, onOpenQueue 
   const { t } = useTranslation();
   const available = health.state === "available";
   const hasTrack = Boolean(status.current_media);
-  const duration = Number.isFinite(status.duration) && status.duration > 0 ? status.duration : null;
-  const elapsed = Number.isFinite(status.elapsed) && status.elapsed > 0
-    ? duration === null ? status.elapsed : Math.min(status.elapsed, duration)
+  const seek = useSeekBar(status, available, hasTrack);
+  const duration = status.current_media?.kind !== "radio" && Number.isFinite(status.duration) && status.duration > 0 ? status.duration : null;
+  const position = duration === null ? status.elapsed : seek.preview;
+  const elapsed = Number.isFinite(position) && position > 0
+    ? duration === null ? position : Math.min(position, duration)
     : 0;
   const playbackState = !available ? "unavailable" : status.state === "play" ? "playing" : status.state === "pause" ? "paused" : "stopped";
   const playbackStateLabel = t(`signalPath.${playbackState}Compact`);
@@ -280,7 +298,7 @@ export function ApplianceMiniPlayer({ status, health, onOpenPlayer, onOpenQueue 
     </button>
     <div className="appliance-mini-progress" role="group" aria-label={t("appliance.progress")}>
       {hasTrack && <div className="appliance-mini-times"><span>{formatTime(elapsed)}</span>{duration !== null && <span>{formatTime(duration)}</span>}</div>}
-      {hasTrack && duration !== null && <progress className="appliance-mini-progress-bar" value={elapsed} max={duration} aria-label={t("appliance.progress")} />}
+      {hasTrack && duration !== null && <input {...seek.input} className="appliance-progress appliance-mini-seek" aria-label={t("nowPlaying.seek")} />}
     </div>
     <div className="appliance-mini-actions">
       <div className="appliance-mini-controls">

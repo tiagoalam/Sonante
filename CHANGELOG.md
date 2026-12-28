@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.5 — stable release
+
+Sonante 0.9.5 shows the record sleeve of local albums, from their tags, and the other records with the same name; adds forgotten records to Explore; brings smart playlists, listening sessions and Compare versions to Jellyfin; repeats the computer's bit-perfect badge on the phone; lets the Appliance seek from the bottom bar and keeps its two-row header whole; adds the system and the audio setup to Copy diagnostics, with no paths, names, addresses or passwords; gives the play button over a cover the same look in the Desktop; and returns to the record after a name opened from it. Sonante is beta until version 1.0. See the [release notes](docs/releases/0.9.5/README.md).
+
 ## 0.9.4 — stable release
 
 Sonante 0.9.4 shows the bit-perfect badge for FLAC from Plex, Jellyfin and Subsonic at 16/44.1, 24/96 and 24/192 (not on the phone); sends Plex FLAC through the local bridge; can keep the screen on while music plays; removes unavailable entries from the catalog, finds a moved or renamed source folder and asks before marking a source that shows no music; lets the phone follow folder and interface changes without reconnecting and choose the Appliance VU and spectrum models; and reorganizes the Interface preferences. Sonante is beta until version 1.0. See the [release notes](docs/releases/0.9.4/README.md).

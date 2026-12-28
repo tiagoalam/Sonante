@@ -49,7 +49,7 @@ function fixture(options = {}) {
     '../utils/localAlbumCatalogSession': { localAlbumCatalog: { subscribe() {}, getSnapshot: () => snapshot } },
     '../utils/localArtwork': compile('utils/localArtwork.ts'),
     '../utils/localArtworkSession': { localAlbumThumbnails: { get: () => options.thumbnail ?? null }, localArtworkResolver: { get: id => cache.get(id) ?? null, resolve: async (album, online, blocked, _phase, current) => { assert.equal(online, false); assert.equal(current(), true); calls.push(['local', album.id]); assert.equal(albums.includes(album), true); assert.equal(blocked(), false); return options.local ? options.local(album, blocked) : null; } } },
-    '../utils/navidromeArtwork': { navidromeAlbumCover: async (...args) => { calls.push(['navidrome', args[0], args[1]]); return options.nav ? options.nav(...args) : 'blob:nav-cover'; } },
+    '../utils/navidromeArtwork': { remoteAlbumCover: Object.fromEntries(['navidrome', 'jellyfin'].map(kind => [kind, async (...args) => { calls.push([kind, args[0], args[1]]); return options.nav ? options.nav(...args) : 'blob:nav-cover'; }])) },
     '../utils/connectionRetry': connectionRetry,
     '../utils/useConnectionRetry': compile('utils/useConnectionRetry.ts', { react: hooks, './connectionRetry': connectionRetry }),
   }, { IntersectionObserver: undefined });

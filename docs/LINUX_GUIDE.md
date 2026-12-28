@@ -139,7 +139,7 @@ The optional [UPnP receiver](UPNP_RECEIVER.md) lets compatible controllers such 
 Listening sessions and version comparison are available without a separate experimental setting. Remote still requires explicit activation.
 
 - **Listening sessions:** build a source-specific listening selection around a genre and an approximate 30, 60 or 90 minute target. Complete albums remain intact, so actual duration varies. Preview, play and explicitly save a session; playback alone does not save it.
-- **Compare versions:** find album editions within each enabled Local, Plex or Navidrome source. Analysis checks edition labels and track lists, groups matching file-size copies, caches its results and shows scanning progress. Results are suggestions based on available metadata, not proof of a different mastering.
+- **Compare versions:** find album editions within each enabled Local, Plex, Navidrome or Jellyfin source. Analysis checks edition labels and track lists, groups matching file-size copies, caches its results and shows scanning progress. Results are suggestions based on available metadata, not proof of a different mastering.
 - **Continuous A/B:** inside Compare versions, prepare 30, 60 or 90 second samples with an optional level balance and timing adjustment. The comparator uses PCM at 48 kHz through the system's shared audio output, with its own volume and without the normal player EQ. Direct output is outside this first phase. Format support can differ from normal playback.
 - **Backup:** Preferences → Backup keeps favorites, playlists, collections, history, equalizer presets, headphones and preferences in one file. Music, passwords, accounts and paired devices stay out, and the file is not encrypted. Restoring happens at the next start and can be undone.
 - **Open with the system:** Preferences → Interface → Open Sonante when the system starts (off by default). For a board that only plays music, see [Dedicated Sonante device](APPLIANCE_SETUP.md).
@@ -157,7 +157,7 @@ Navidrome supports manual and smart playlists, recent history, unified album/art
 
 ## Jellyfin
 
-Enable **Jellyfin** in **Preferences → Sources** and enter the server address, user name and password. The password is used once; only the session token is kept, in the owner-only `jellyfin.json` profile file. Sonante plays the original file (`/Items/{id}/File`, no transcoding) and writes nothing to the server: favorites and history are local. The API was checked against a 12.4.0 server; 10.11 was checked in the Jellyfin source code only. Personal collections, smart playlists, listening sessions, Compare versions and the Remote's library browsing do not include Jellyfin. Earlier Sonante versions may refuse playlists with Jellyfin tracks.
+Enable **Jellyfin** in **Preferences → Sources** and enter the server address, user name and password. The password is used once; only the session token is kept, in the owner-only `jellyfin.json` profile file. Sonante plays the original file (`/Items/{id}/File`, no transcoding) and writes nothing to the server: favorites and history are local. The API was checked against a 12.4.0 server; 10.11 was checked in the Jellyfin source code only. Personal collections, smart playlists, listening sessions, Compare versions and the Remote's library browsing include Jellyfin; the continuous A/B comparison does not. Sonante 0.9.4 and earlier do not show Jellyfin smart playlists or listening sessions (they are kept apart and left untouched), and cannot restore a backup that contains them. Earlier Sonante versions may refuse playlists with Jellyfin tracks.
 
 ## My headphones
 
@@ -171,7 +171,7 @@ Native timings describe configuration, engine start, readiness and the queue-res
 
 ## Smart playlists
 
-In **Playlists**, create a smart playlist from a template or your own rules. Choose **Local**, a library on the selected **Plex** server, or **Navidrome** (Jellyfin is not offered); a smart playlist uses one source. All conditions apply to album metadata: genre, album artist, inclusive year range, catalog added date and Sonante favorite albums. Preview the resulting tracks before saving, including an empty selection if you want to follow future additions. Added-date filters exclude albums with unknown dates; this never falls back to folder modification time.
+In **Playlists**, create a smart playlist from a template or your own rules. Choose **Local**, a library on the selected **Plex** server, **Navidrome** or **Jellyfin**; a smart playlist uses one source. All conditions apply to album metadata: genre, album artist, inclusive year range, catalog added date and Sonante favorite albums. Preview the resulting tracks before saving, including an empty selection if you want to follow future additions. Added-date filters exclude albums with unknown dates; this never falls back to folder modification time.
 
 Saving smart rules is separate from manual playlists. **Save this selection** creates an ordinary playlist with exactly the visible tracks and order, without changing the rules. Opening a saved smart playlist or choosing **Refresh selection** evaluates the current catalog without reindexing or changing playback. New rules distribute tracks across matching albums by default; album sequence remains available and existing rules retain it. Album order follows your selected sort, tracks retain disc/track order within each album, and the selection is limited to 1–500 tracks. Play uses the visible selection through Sonante's existing playback controls. Source/read failures remain errors rather than empty successful results. Editing rules requires a new preview before saving.
 
@@ -278,7 +278,7 @@ cargo check --manifest-path src-tauri/Cargo.toml --locked
 python3 -m unittest discover -s tests -p '*packaging_test.py'
 ```
 
-The 0.9.4 package set contains DEB ARM64, DEB amd64, Arch x86_64 and Fedora/RPM x86_64 installers. Each target has an admitted source receipt, package record and independent installation check. These automated checks do not replace physical testing across devices and distributions. See [0.9.4 release provenance](releases/0.9.4/BUILD-PROVENANCE.md) and [complete-package assembly](../packaging/COMPLETE_PACKAGES.md). AppImage is not provided.
+The 0.9.5 package set contains DEB ARM64, DEB amd64, Arch x86_64 and Fedora/RPM x86_64 installers. Each target has an admitted source receipt, package record and independent installation check. These automated checks do not replace physical testing across devices and distributions. See [0.9.5 release provenance](releases/0.9.5/BUILD-PROVENANCE.md) and [complete-package assembly](../packaging/COMPLETE_PACKAGES.md). AppImage is not provided.
 
 ## Project status and scope
 

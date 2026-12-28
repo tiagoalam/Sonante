@@ -130,3 +130,11 @@ test("a restore left by an older version still recovers before startup opens the
   assert.match(backup, /"applying" => \{[\s\S]*?apply_recovery_components/);
   assert.doesNotMatch(backup.slice(backup.indexOf("pub(crate) fn startup_restore"), backup.indexOf("fn read_private_file")), /staged\.snb/);
 });
+
+test("a backup from before 0.9.5 does not take the Jellyfin sessions away", () => {
+  const storage = memory({ "sonante.listeningSessions.jellyfin.v1": "mine", "sonante.listeningSessions.v1": "old" });
+  preferences.writeBackupPreferences({ appearance: null, language: null, interface_mode: null, values: {} }, storage);
+  assert.deepEqual(storage.all(), { "sonante.listeningSessions.jellyfin.v1": "mine" });
+  preferences.writeBackupPreferences({ appearance: null, language: null, interface_mode: null, values: { "sonante.listeningSessions.jellyfin.v1": "theirs" } }, storage);
+  assert.equal(storage.getItem("sonante.listeningSessions.jellyfin.v1"), "theirs");
+});

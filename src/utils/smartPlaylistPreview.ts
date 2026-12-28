@@ -45,8 +45,8 @@ export async function assembleSmartPreview(selection: SmartSelection, rules: Sma
                 identity = JSON.stringify(['local', locator.uri]);
             else if (rules.source.kind === 'plex' && locator?.kind === 'plex' && locator.server_id === rules.source.server_id)
                 identity = JSON.stringify(['plex', locator.server_id, locator.part_key]);
-            else if (rules.source.kind === 'navidrome' && locator?.kind === 'navidrome' && locator.account_id === rules.source.account_id)
-                identity = JSON.stringify(['navidrome', locator.account_id, locator.song_id]);
+            else if ((rules.source.kind === 'navidrome' || rules.source.kind === 'jellyfin') && locator?.kind === rules.source.kind && locator.account_id === rules.source.account_id)
+                identity = JSON.stringify([locator.kind, locator.account_id, locator.song_id]);
             else
                 throw 'SMART_PLAYLIST_SOURCE';
             if (!seen.has(identity)) {

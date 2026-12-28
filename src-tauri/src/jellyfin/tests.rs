@@ -184,6 +184,47 @@ async fn each_connection_failure_has_its_own_code() {
 }
 
 #[tokio::test]
+async fn smart_lists_sessions_and_versions_read_the_server_and_write_nothing() {
+    let server = Server::start(|r| {
+        let answer = library(r);
+        if !r.path.ends_with("/Items") { return answer; }
+        let q = |key: &str| r.query.get(key).map(String::as_str).unwrap_or("");
+        if q("includeItemTypes") == "MusicAlbum" && q("fields") == "Genres,DateCreated" {
+            let mut row = album_row(ALBUM, "Da lata");
+            row["Genres"] = serde_json::json!(["Samba", "MPB", "Samba"]);
+            row["DateCreated"] = "2026-11-01T08:30:00.1234567Z".into();
+            let mut bare = album_row(&song_id(7), "Sem data");
+            bare.as_object_mut().unwrap().remove("ProductionYear");
+            return rows(vec![row, bare], 2);
+        }
+        if q("includeItemTypes") == "Audio" && q("fields") == "MediaSources" {
+            let tracks = [1usize, 2].map(|n| { let mut row = song_row(n, None, Some(n as u32));
+                row["MediaSources"] = serde_json::json!([{"Size": 1000 * n, "Path": "/private/music/a.flac"}]); row });
+            return rows(tracks.to_vec(), 2);
+        }
+        answer
+    });
+    let active = Active::session(&server).await;
+    let account = scope(&active.connection.credentials);
+    let catalog = smart_catalog(&account).await.unwrap();
+    assert_eq!((catalog[0].genres.clone(), catalog[0].year, catalog[0].added_at.is_some()), (vec!["MPB".to_string(), "Samba".to_string()], Some(1995), true));
+    assert_eq!((catalog[1].year, catalog[1].added_at), (None, None), "what the server does not say stays unknown");
+    let versions = discovery::edition_catalog("session", &account).await.unwrap();
+    assert_eq!((versions.len(), versions[0].song_count), (40, Some(12)));
+    let profile = edition_profile("session", &account, ALBUM).await.unwrap().unwrap();
+    assert_eq!(profile.sizes, Some(vec![1000, 2000]));
+    assert_eq!(profile.titles, Some(vec!["Faixa 1".to_string(), "Faixa 2".to_string()]));
+    let shown = serde_json::to_string(&profile).unwrap() + &serde_json::to_string(&versions).unwrap();
+    assert!(!shown.contains("/private") && !shown.contains(TOKEN));
+    let other = "0".repeat(64);
+    assert_eq!(smart_catalog(&other).await.err().unwrap(), CHANGED);
+    assert_eq!(discovery::edition_catalog("session", &other).await.err().unwrap(), CHANGED);
+    assert!(edition_profile("old", &account, ALBUM).await.is_err());
+    assert!(super::account(&account).is_ok() && super::account(&other).is_err());
+    assert!(server.seen().iter().all(|line| line.starts_with("GET ")), "nothing is written to the server");
+}
+
+#[tokio::test]
 async fn collection_reads_pages_filters_and_orders_from_the_server() {
     let server = Server::start(library);
     let active = Active::open(credentials(&server.url, USER, "session")).await;

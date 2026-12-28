@@ -2,11 +2,11 @@ import type { LocalAlbum } from '../types/local';
 import type { PlexAlbum } from '../types/plex';
 import type { NavidromeAlbum } from '../types/navidrome';
 
-export type EditionSource = 'local' | 'plex' | 'navidrome';
+export type EditionSource = 'local' | 'plex' | 'navidrome' | 'jellyfin';
 export type EditionEntry =
   | { key: string; source: 'local'; album: LocalAlbum; origin: string }
   | { key: string; source: 'plex'; album: PlexAlbum; origin: string; serverId: string; libraryId: string }
-  | { key: string; source: 'navidrome'; album: NavidromeAlbum; origin: string; accountId: string; connectionId: string };
+  | { key: string; source: 'navidrome' | 'jellyfin'; album: NavidromeAlbum; origin: string; accountId: string; connectionId: string };
 export interface EditionAnchor { title: string; artist: string; source?: EditionSource; album_id?: string }
 export interface EditionGroup { key: string; title: string; artist: string; entries: EditionEntry[] }
 export interface EditionLane { source: EditionSource; phase: 'loading' | 'ready' | 'unconfigured' | 'error'; entries: EditionEntry[]; partial?: boolean }
@@ -81,7 +81,7 @@ export const ALBUM_EDITIONS_EVENT = 'sonante:album-editions';
 export function validEditionAnchor(value: unknown): value is EditionAnchor {
   const album = value as EditionAnchor | null;
   return !!album && typeof album === 'object' && usable(album.title) && usable(album.artist)
-    && (album.source === undefined || ['local', 'plex', 'navidrome'].includes(album.source))
+    && (album.source === undefined || ['local', 'plex', 'navidrome', 'jellyfin'].includes(album.source))
     && (album.album_id === undefined || typeof album.album_id === 'string' && album.album_id.length > 0 && album.album_id.length <= 8192 && !/[\u0000-\u001f\u007f]/u.test(album.album_id));
 }
 const editionAnchor = (anchor: EditionAnchor): EditionAnchor => ({ title: anchor.title, artist: anchor.artist, ...(anchor.source ? { source: anchor.source } : {}), ...(anchor.album_id ? { album_id: anchor.album_id } : {}) });

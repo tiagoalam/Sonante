@@ -64,7 +64,7 @@ function serviceFixture(options = {}) {
     '../utils/sqliteExperimentalMode': { isSqliteCatalogEnabled: () => options.sqliteMode === true },
     './audio': { audioService: options.audio ?? { getLocalAlbums: async () => { calls.push('local'); return [local('one').album]; } } },
     './plex': { plexService: { getLibraries: async () => { calls.push('libraries'); return [{ key: '7', title: 'Jazz' }, { key: '8', title: 'Rock' }]; }, getAlbums: async key => { calls.push('plex:' + key); if (options.failLibrary === key) throw 'OFFLINE'; return [{ ...base, rating_key: key, year: 1959 }]; } } },
-    './navidrome': { navidromeService: { status: async () => { calls.push('nav-status'); return options.navStatus?.(++navReads) ?? { connection_id: 'proxy', account_id: 'account' }; } } },
+    './navidrome': { remoteLibraries: { navidrome: { status: async () => { calls.push('nav-status'); return options.navStatus?.(++navReads) ?? { connection_id: 'proxy', account_id: 'account' }; } }, jellyfin: { status: async () => ({ connection_id: null, account_id: null }) } } },
     './smartPlaylists': { smartPlaylistsService: { sources: async () => { calls.push('sources'); return options.sourceStatus?.(++sourceReads) ?? { plex_server_id: 'server' }; }, catalog: async (source, current) => { calls.push(['catalog', source]); if (options.navCatalog) return options.navCatalog(current); return [{ ...base, id: 'nav-one', year: 2010 }]; } } },
   };
   return { calls, ...compile('services/albumEditions.ts', deps) };

@@ -9,6 +9,7 @@ export const BACKUP_PREFERENCE_KEYS = [
   "sonante.appliance.queue-open.v1", "sonante.appliance.shortcuts",
   "sonante.nowPlaying.look.v1", "sonante.nowPlaying.lyrics.enabled.v1", "sonante.nowPlaying.psycho.v2",
   "sonante.nowPlaying.queuePanels.v1", "sonante.nowPlaying.visualizerMode", "sonante.listeningSessions.v1",
+  "sonante.listeningSessions.jellyfin.v1",
 ] as const;
 const LANGUAGE_KEY = "sonante_lang";
 type Store = Pick<Storage, "getItem" | "setItem" | "removeItem">;
@@ -41,7 +42,9 @@ export function writeBackupPreferences(preferences: BackupPreferences, storage: 
   if (!preferences.values) return;
   for (const key of BACKUP_PREFERENCE_KEYS) {
     const value = preferences.values[key];
-    if (typeof value === "string") storage.setItem(key, value); else storage.removeItem(key);
+    if (typeof value === "string") storage.setItem(key, value);
+    // A backup from before 0.9.5 does not know these, so it does not take them away.
+    else if (key !== "sonante.listeningSessions.jellyfin.v1") storage.removeItem(key);
   }
 }
 

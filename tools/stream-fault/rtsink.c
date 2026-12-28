@@ -3,10 +3,12 @@
  * no data in time). Everything written to it goes to a file. No device is ever opened. */
 #include <alsa/asoundlib.h>
 #include <alsa/pcm_external.h>
+#include <errno.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -47,6 +49,15 @@ static int sink_stop(snd_pcm_ioplug_t *io) {
     if (s->played > s->written) s->played = s->written;
     s->running = 0;
     fflush(s->out);
+    /* A drop discards what is still queued: a sound card never plays it, so it leaves the file.
+     * A drain waits for the queue first and discards nothing. */
+    if (s->written > s->played) {
+        struct stat st;
+        off_t lost = (off_t)(s->written - s->played) * 8; /* S32_LE stereo */
+        if (!fstat(fileno(s->out), &st) && st.st_size >= lost && ftruncate(fileno(s->out), st.st_size - lost))
+            return -errno;
+        s->written = s->played;
+    }
     return 0;
 }
 

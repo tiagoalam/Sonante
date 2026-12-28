@@ -63,6 +63,8 @@ pub(crate) enum ComponentId {
     JellyfinFavorites,
     Headphones,
     SmartPlaylists,
+    /// Only in a backup of a profile that has one: 0.9.4 refuses a backup with it.
+    JellyfinSmartPlaylists,
     RadioFavorites,
     LocalReferences,
 }
@@ -91,9 +93,9 @@ pub(crate) struct CreatedBackup {
 }
 
 impl ComponentId {
-    pub(crate) const ALL: [Self; 14] = [
+    pub(crate) const ALL: [Self; 15] = [
         Self::PortableSettings, Self::InterfacePreferences, Self::Favorites, Self::Playlists, Self::PersonalCollections, Self::RecentTracks, Self::ListeningEvents,
-        Self::EqualizerPresets, Self::NavidromeFavorites, Self::JellyfinFavorites, Self::Headphones, Self::SmartPlaylists, Self::RadioFavorites, Self::LocalReferences,
+        Self::EqualizerPresets, Self::NavidromeFavorites, Self::JellyfinFavorites, Self::Headphones, Self::SmartPlaylists, Self::JellyfinSmartPlaylists, Self::RadioFavorites, Self::LocalReferences,
     ];
     fn title(self) -> &'static str {
         match self {
@@ -109,6 +111,7 @@ impl ComponentId {
             Self::JellyfinFavorites => "Favoritos Jellyfin",
             Self::Headphones => "Meus fones",
             Self::SmartPlaylists => "Playlists inteligentes",
+            Self::JellyfinSmartPlaylists => "Playlists inteligentes do Jellyfin",
             Self::RadioFavorites => "Rádios favoritas",
             Self::LocalReferences => "Provas das músicas locais",
         }
@@ -118,7 +121,7 @@ impl ComponentId {
             Self::ListeningEvents => 2,
             Self::PersonalCollections => 1,
             Self::PortableSettings | Self::InterfacePreferences => 1,
-            Self::Favorites | Self::Playlists | Self::RecentTracks | Self::EqualizerPresets | Self::NavidromeFavorites | Self::JellyfinFavorites | Self::Headphones | Self::SmartPlaylists | Self::RadioFavorites | Self::LocalReferences => 1,
+            Self::Favorites | Self::Playlists | Self::RecentTracks | Self::EqualizerPresets | Self::NavidromeFavorites | Self::JellyfinFavorites | Self::Headphones | Self::SmartPlaylists | Self::JellyfinSmartPlaylists | Self::RadioFavorites | Self::LocalReferences => 1,
         }
     }
 }
@@ -336,13 +339,14 @@ pub(crate) struct InterfacePreferences {
 
 pub(crate) const LISTENING_SESSIONS: &str = "sonante.listeningSessions.v1";
 /// The same list as src/utils/backupPreferences.ts.
-const REMEMBERED: [&str; 16] = [
+const REMEMBERED: [&str; 17] = [
     "sonante.album-presentation.v1.local", "sonante.album-presentation.v1.plex", "sonante.album-presentation.v1.navidrome",
     "sonante.album-presentation.v1.jellyfin", "sonante.album-presentation.v1.collections",
     "sonante.appliance.immersive-view", "sonante.appliance.instrument.vu.v1", "sonante.appliance.instrument.spectrum.v1",
     "sonante.appliance.queue-open.v1", "sonante.appliance.shortcuts",
     "sonante.nowPlaying.look.v1", "sonante.nowPlaying.lyrics.enabled.v1", "sonante.nowPlaying.psycho.v2",
     "sonante.nowPlaying.queuePanels.v1", "sonante.nowPlaying.visualizerMode", "sonante.listeningSessions.v1",
+    "sonante.listeningSessions.jellyfin.v1",
 ];
 
 pub(crate) fn normalized_interface_preferences(raw:&str)->Result<Vec<u8>,String>{
@@ -350,7 +354,7 @@ pub(crate) fn normalized_interface_preferences(raw:&str)->Result<Vec<u8>,String>
     if value.appearance.as_deref().is_some_and(|v|!matches!(v,"dark"|"light"|"cyber"|"summer"|"zen"|"nocturne"))
         || value.language.as_deref().is_some_and(|v|!matches!(v,"en"|"pt-BR"))
         || value.interface_mode.as_deref().is_some_and(|v|!matches!(v,"desktop"|"appliance"))
-        || value.values.iter().flatten().any(|(key,text)|!REMEMBERED.contains(&key.as_str())||text.len()>if key==LISTENING_SESSIONS{6_000_000}else{16*1024}) { return Err("BACKUP_PREFERENCES_INVALID".into()); }
+        || value.values.iter().flatten().any(|(key,text)|!REMEMBERED.contains(&key.as_str())||text.len()>if key.starts_with("sonante.listeningSessions."){6_000_000}else{16*1024}) { return Err("BACKUP_PREFERENCES_INVALID".into()); }
     serde_json::to_vec(&value).map_err(|_|"BACKUP_PREFERENCES_INVALID".into())
 }
 
@@ -457,7 +461,7 @@ fn validate_component(id: ComponentId, bytes: &[u8]) -> Result<(), String> {
         // Same file format as the Subsonic favorites.
         ComponentId::JellyfinFavorites => { crate::navidrome::validate_portable_favorites(bytes).map_err(|_|"BACKUP_COMPONENT_INVALID")?; }
         ComponentId::Headphones => { crate::headphones::store::validate_portable(bytes).map_err(|_|"BACKUP_COMPONENT_INVALID")?; }
-        ComponentId::SmartPlaylists => { crate::smart_playlists::validate_portable(bytes)?; }
+        ComponentId::SmartPlaylists | ComponentId::JellyfinSmartPlaylists => { crate::smart_playlists::validate_portable(bytes)?; }
         ComponentId::RadioFavorites => { crate::radio::Store::validate_portable(bytes)?; }
         ComponentId::LocalReferences => { LocalReferences::read(bytes)?; }
         ComponentId::NavidromeFavorites => { crate::navidrome::validate_portable_favorites(bytes).map_err(|_|"BACKUP_COMPONENT_INVALID")?; }
@@ -580,6 +584,7 @@ fn apply_recovery_components(config_dir:&Path,catalog:&crate::sqlite_library::Sq
     if let Some(bytes)=component(parsed,EqualizerPresets){crate::equalizer::EqualizerStore::new(path("equalizer-shared-v1.json")).restore_portable_user_presets(bytes).map_err(|_|"BACKUP_EQ_RESTORE_FAILED")?;}
     if let Some(bytes)=component(parsed,NavidromeFavorites){write_private(&path("navidrome-favorites.json"),bytes,"navidrome favorites")?;}
     if let Some(bytes)=component(parsed,JellyfinFavorites){write_private(&path("jellyfin-favorites.json"),bytes,"jellyfin favorites")?;}
+    if let Some(bytes)=component(parsed,JellyfinSmartPlaylists){write_private(&path("smart-playlists-jellyfin.json"),bytes,"jellyfin smart playlists")?;}
     if let Some(bytes)=component(parsed,Headphones){crate::headphones::store::restore_portable(config_dir,bytes).map_err(|_|"BACKUP_HEADPHONES_RESTORE_FAILED")?;}
     if let Some(bytes)=component(parsed,PortableSettings){
         self::PortableSettings::read(bytes)?.apply(config);
@@ -756,6 +761,10 @@ pub(crate) fn create_components(config_dir:&Path,catalog:&crate::sqlite_library:
         add(ComponentId::NavidromeFavorites,crate::navidrome::portable_favorites_snapshot(config_dir));
         if config_dir.join("smart-playlists.json").symlink_metadata().is_ok() {
             add(ComponentId::SmartPlaylists,crate::smart_playlists::portable_snapshot(&config_dir.join("smart-playlists.json")));
+        }
+        let jellyfin_lists=config_dir.join("smart-playlists-jellyfin.json");
+        if jellyfin_lists.symlink_metadata().is_ok() && !matches!(crate::smart_playlists::portable_snapshot(&jellyfin_lists).and_then(|(bytes,omitted)|Ok((crate::smart_playlists::validate_portable(&bytes)?,omitted))),Ok((0,0))) {
+            add(ComponentId::JellyfinSmartPlaylists,crate::smart_playlists::portable_snapshot(&jellyfin_lists));
         }
         if config_dir.join("radio-favorites.json").symlink_metadata().is_ok() {
             add(ComponentId::RadioFavorites,crate::radio::Store::portable_snapshot(&config_dir.join("radio-favorites.json")));

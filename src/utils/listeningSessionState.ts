@@ -7,7 +7,7 @@ export function sameSessionSelection(a: ListeningSession | null, b: ListeningSes
   const source = a.source, other = b.source;
   const sameSource = source.kind === 'local' ? other.kind === 'local' : source.kind === 'plex'
     ? other.kind === 'plex' && source.server_id === other.server_id && source.library_id === other.library_id
-    : other.kind === 'navidrome' && source.account_id === other.account_id;
+    : other.kind === source.kind && source.account_id === other.account_id;
   return sameSource && a.id === b.id
     && a.albums.length === b.albums.length && a.albums.every((album, i) => album.id === b.albums[i].id
       && album.keys.length === b.albums[i].keys.length && album.keys.every((key, j) => key === b.albums[i].keys[j]));

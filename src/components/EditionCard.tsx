@@ -7,7 +7,7 @@ import { EditionArtwork } from './EditionArtwork';
 export function EditionCard({ entry, active, updating, onOpen, copies = [entry], profile, checked = false, onOpenCopy }: { entry: EditionEntry; active: boolean; updating: boolean; onOpen: (trigger: HTMLButtonElement) => void;
   copies?: readonly EditionEntry[]; profile?: EditionProfile | null; checked?: boolean; onOpenCopy?: (entry: EditionEntry, trigger: HTMLButtonElement) => void }) {
   const { t } = useTranslation();
-  const count = profile?.titles?.length ?? profile?.sizes?.length ?? (entry.source === 'local' ? entry.album.track_count : entry.source === 'navidrome' ? entry.album.song_count : null);
+  const count = profile?.titles?.length ?? profile?.sizes?.length ?? (entry.source === 'local' ? entry.album.track_count : entry.source === 'navidrome' || entry.source === 'jellyfin' ? entry.album.song_count : null);
   return <article className="flex min-w-0 flex-col overflow-hidden rounded-2xl border border-[color:var(--theme-border-soft,#333)] bg-[var(--theme-surface-panel,#181818)]">
     <div className="flex items-center gap-4 p-5"><div className="h-24 w-24 shrink-0 overflow-hidden rounded-xl"><EditionArtwork entry={entry} copies={copies} active={active} updating={updating} coverId={profile?.cover_id} /></div>
       <div className="min-w-0"><h3 className="break-words text-base font-bold">{editionDisplayTitle(entry, profile)}</h3><p className="mt-1 text-xs text-[color:var(--theme-fg-muted,#999)]">{entry.album.artist}</p><p className="mt-2 text-xs text-[color:var(--theme-fg-secondary,#aaa)]">{entry.album.year || t('editions.unknown')}{count != null ? ` · ${t('editions.trackCount', { count })}` : ''}</p></div>

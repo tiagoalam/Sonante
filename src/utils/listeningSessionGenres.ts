@@ -3,7 +3,7 @@ import { classifySmartLocalAlbumFamily, smartLocalGenreOptions } from './localGe
 import { smartOptions } from './smartPlaylists';
 type Genres = { genres: string[] };
 export function sessionUsesGenreFamilies(source: SmartSource | null): boolean {
-  return source?.kind === 'local' || source?.kind === 'navidrome';
+  return source?.kind === 'local' || source?.kind === 'navidrome' || source?.kind === 'jellyfin';
 }
 // A session-navigation grouping only. Source tags, catalogs, smart-playlist
 // exact rules and saved album/track references are never rewritten.

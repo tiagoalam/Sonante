@@ -34,8 +34,8 @@ const MARGIN: u64 = 16 * 1024 * 1024;
 
 /// Every file a restore may replace. The write-ahead log and the journal of the
 /// events are part of what the events are.
-const FILES: [&str; 12] = [
-    "favorites.json", "playlists.json", "smart-playlists.json", "listening-history.json", EVENTS, "listening-events.sqlite-wal", "listening-events.sqlite-journal",
+const FILES: [&str; 13] = [
+    "favorites.json", "playlists.json", "smart-playlists.json", "smart-playlists-jellyfin.json", "listening-history.json", EVENTS, "listening-events.sqlite-wal", "listening-events.sqlite-journal",
     "equalizer-shared-v1.json", "headphones-v1.json", "navidrome-favorites.json", "jellyfin-favorites.json", "radio-favorites.json",
 ];
 
@@ -273,7 +273,7 @@ fn plan_restore(profile: &Profile, config: &AppConfig, bytes: &[u8]) -> Result<P
         files.insert("listening-events.sqlite-wal", None);
         files.insert("listening-events.sqlite-journal", None);
     }
-    for (id, name) in [(ComponentId::SmartPlaylists, "smart-playlists.json"), (ComponentId::RadioFavorites, "radio-favorites.json"), (ComponentId::NavidromeFavorites, "navidrome-favorites.json"), (ComponentId::JellyfinFavorites, "jellyfin-favorites.json")] {
+    for (id, name) in [(ComponentId::SmartPlaylists, "smart-playlists.json"), (ComponentId::JellyfinSmartPlaylists, "smart-playlists-jellyfin.json"), (ComponentId::RadioFavorites, "radio-favorites.json"), (ComponentId::NavidromeFavorites, "navidrome-favorites.json"), (ComponentId::JellyfinFavorites, "jellyfin-favorites.json")] {
         if let Some(bytes) = part(id) { files.insert(name, Some(bytes.to_vec())); }
     }
     if let Some(bytes) = part(ComponentId::EqualizerPresets) {
@@ -478,6 +478,7 @@ fn verify(profile: &Profile, config: &AppConfig, plan: &Plan) -> Result<(), Stri
 fn verify_readable(profile: &Profile) -> Result<(), String> {
     if profile.dir.join(EVENTS).symlink_metadata().is_ok() { archive::verify_active(profile.dir, profile.catalog)?; }
     crate::smart_playlists::portable_snapshot(&profile.dir.join("smart-playlists.json"))?;
+    crate::smart_playlists::portable_snapshot(&profile.dir.join("smart-playlists-jellyfin.json"))?;
     crate::radio::Store::portable_snapshot(&profile.dir.join("radio-favorites.json"))?;
     crate::headphones::store::portable_snapshot(profile.dir).map(|_| ())
 }
@@ -655,7 +656,7 @@ fn count(id: ComponentId, bytes: &[u8]) -> Option<u64> {
     let length = |value: Option<&serde_json::Value>| value.and_then(|value| value.as_array()).map(|items| items.len() as u64);
     match id {
         ComponentId::Favorites | ComponentId::EqualizerPresets => length(Some(&value)),
-        ComponentId::Playlists | ComponentId::SmartPlaylists => length(value.get("playlists")),
+        ComponentId::Playlists | ComponentId::SmartPlaylists | ComponentId::JellyfinSmartPlaylists => length(value.get("playlists")),
         ComponentId::PersonalCollections => length(value.get("collections")),
         ComponentId::RecentTracks => length(value.get("entries")),
         ComponentId::Headphones => length(value.get("headphones")),

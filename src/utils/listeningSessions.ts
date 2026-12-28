@@ -2,6 +2,8 @@ import type { CurrentMedia, MediaLocator, TrackMetadata } from '../types/audio';
 import type { ListeningSession, SessionAlbum, SessionCandidate, SessionMode } from '../types/listeningSession';
 import type { SmartSource } from '../types/smartPlaylist';
 export const SESSION_KEY = 'sonante.listeningSessions.v1';
+/** Jellyfin sessions live apart: versions before 0.9.5 refuse a list with a source they do not know. */
+export const JELLYFIN_SESSION_KEY = 'sonante.listeningSessions.jellyfin.v1';
 export const SESSION_EVENT = 'sonante-listening-sessions-changed';
 export const MAX_SESSIONS = 24;
 export function sessionTrackKey(locator: MediaLocator | CurrentMedia | null | undefined): string | null {
@@ -9,6 +11,7 @@ export function sessionTrackKey(locator: MediaLocator | CurrentMedia | null | un
   if (locator.kind === 'local') return JSON.stringify(['local', locator.uri]);
   if (locator.kind === 'plex') return JSON.stringify(['plex', locator.server_id, locator.part_key]);
   if (locator.kind === 'navidrome') return JSON.stringify(['navidrome', 'account_id' in locator ? locator.account_id : null, locator.song_id]);
+  if (locator.kind === 'jellyfin') return JSON.stringify(['jellyfin', 'account_id' in locator ? locator.account_id : null, locator.song_id]);
   return null;
 }
 export const sessionKeys = (session: ListeningSession) => session.albums.flatMap(album => album.keys);
@@ -16,7 +19,7 @@ export function trackBelongsToSource(track: TrackMetadata, source: SmartSource):
   const l = track.media_locator;
   return !!l && (source.kind === 'local' ? l.kind === 'local' : source.kind === 'plex'
     ? l.kind === 'plex' && l.server_id === source.server_id
-    : l.kind === 'navidrome' && l.account_id === source.account_id);
+    : l.kind === source.kind && l.account_id === source.account_id);
 }
 export function sessionAlbum(album: SessionCandidate, tracks: TrackMetadata[], source: SmartSource, reason: SessionAlbum['reason']): SessionAlbum {
   if (!tracks.length || tracks.length > 500 || tracks.some(track => !trackBelongsToSource(track, source))) throw 'SESSION_READ';
@@ -82,13 +85,13 @@ export async function prepareSessionAlbums(candidates: SessionCandidate[], sourc
   return { albums: selected.map(index => pool[index].album), tracks: selected.map(index => pool[index].tracks) };
 }
 
-type SessionStorage = Pick<Storage, 'getItem' | 'setItem'>;
+type SessionStorage = Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'removeItem'>>;
 const text = (value: unknown, max = 512): value is string => typeof value === 'string' && value.length > 0 && value.length <= max && !/[\0\r\n]/.test(value);
 function validSource(value: unknown): value is SmartSource {
   if (!value || typeof value !== 'object') return false;
   const source = value as SmartSource;
   return source.kind === 'local' || source.kind === 'plex' && text(source.server_id) && /^\d{1,32}$/.test(source.library_id)
-    || source.kind === 'navidrome' && /^[a-f0-9]{64}$/.test(source.account_id);
+    || (source.kind === 'navidrome' || source.kind === 'jellyfin') && /^[a-f0-9]{64}$/.test(source.account_id);
 }
 export function validSession(value: unknown): value is ListeningSession {
   if (!value || typeof value !== 'object') return false;
@@ -103,8 +106,8 @@ export function validSession(value: unknown): value is ListeningSession {
       && a.keys.every(key => text(key, 16384)))
     && sessionKeys(s).length <= 1500 && Number.isInteger(s.cursor) && s.cursor >= 0 && s.cursor < sessionKeys(s).length;
 }
-export function readSessions(storage: SessionStorage): ListeningSession[] {
-  const raw = storage.getItem(SESSION_KEY);
+function readKey(storage: SessionStorage, key: string): ListeningSession[] {
+  const raw = storage.getItem(key);
   if (!raw) return [];
   if (raw.length > 1_500_000) throw 'SESSION_STORAGE';
   const value = JSON.parse(raw);
@@ -112,9 +115,26 @@ export function readSessions(storage: SessionStorage): ListeningSession[] {
     || !value.sessions.every(validSession) || new Set(value.sessions.map((s: ListeningSession) => s.id)).size !== value.sessions.length) throw 'SESSION_STORAGE';
   return value.sessions;
 }
+/** The newest saved first, as one list. Each store keeps its own limit. */
+export function readSessions(storage: SessionStorage): ListeningSession[] {
+  const others = readKey(storage, SESSION_KEY), jellyfin = readKey(storage, JELLYFIN_SESSION_KEY);
+  if (!jellyfin.length) return others;
+  return [...others, ...jellyfin.filter(item => !others.some(other => other.id === item.id))].sort((a, b) => b.created_at - a.created_at);
+}
 export function writeSessions(storage: SessionStorage, sessions: ListeningSession[]): void {
-  if (sessions.length > MAX_SESSIONS || !sessions.every(validSession) || new Set(sessions.map(s => s.id)).size !== sessions.length) throw 'SESSION_STORAGE';
-  const raw = JSON.stringify({ version: 1, sessions });
-  if (raw.length > 1_500_000) throw 'SESSION_STORAGE';
-  storage.setItem(SESSION_KEY, raw);
+  const jellyfin = sessions.filter(s => s?.source?.kind === 'jellyfin'), others = sessions.filter(s => s?.source?.kind !== 'jellyfin');
+  if (new Set(sessions.map(s => s.id)).size !== sessions.length) throw 'SESSION_STORAGE';
+  // Everything is checked before anything is written.
+  const writes = [[SESSION_KEY, others], [JELLYFIN_SESSION_KEY, jellyfin]] as const;
+  const changed = writes.map(([key, items]) => {
+    if (items.length > MAX_SESSIONS || !items.every(validSession)) throw 'SESSION_STORAGE';
+    const raw = JSON.stringify({ version: 1, sessions: items });
+    if (raw.length > 1_500_000) throw 'SESSION_STORAGE';
+    // Nothing is created for Jellyfin until there is a Jellyfin session.
+    return { key, raw, write: key === SESSION_KEY || !!items.length || storage.getItem(key) !== null, empty: !items.length };
+  });
+  for (const { key, raw, write, empty } of changed) {
+    if (!write) continue;
+    if (key === JELLYFIN_SESSION_KEY && empty && storage.removeItem) storage.removeItem(key); else storage.setItem(key, raw);
+  }
 }

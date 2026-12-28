@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 pub(crate) use crate::navidrome::valid_account;
 
-fn connection_for_account(id: &str) -> Result<Arc<Connection>, String> {
+pub(super) fn connection_for_account(id: &str) -> Result<Arc<Connection>, String> {
     if !valid_account(id) { return Err(CHANGED.into()); }
     state().current.lock().map_err(|_| UNAVAILABLE)?.as_ref()
         .filter(|c| c.active() && scope(&c.credentials) == id).cloned().ok_or(CHANGED.into())
@@ -58,6 +58,16 @@ async fn song(locator: &MediaLocator) -> Result<(Arc<Connection>, serde_json::Va
 pub(crate) async fn resolve_saved(locator: &MediaLocator) -> Result<(String, MediaLocator), String> {
     let (c, value) = song(locator).await?;
     Ok((c.stream(value["Id"].as_str().ok_or(PROTOCOL)?)?, bound(&c, locator)?))
+}
+/// Refuses a saved list or session of another server or person.
+pub(crate) fn account(id: &str) -> Result<(), String> { connection_for_account(id).map(|_| ()) }
+pub(crate) async fn smart_favorites(id: &str) -> Result<Vec<String>, String> {
+    let c = connection_for_account(id)?;
+    let own = id.to_owned();
+    let result = tauri::async_runtime::spawn_blocking(move || super::favorites::read(&super::path().with_file_name(super::FAVORITES), &own))
+        .await.map_err(|_| UNAVAILABLE)?.map_err(super::favorite_error)?;
+    api::still(c.active())?;
+    Ok(result.into_iter().map(|album| album.id).collect())
 }
 pub(crate) async fn available(locator: &MediaLocator) -> Result<bool, String> { song(locator).await.map(|_| true) }
 

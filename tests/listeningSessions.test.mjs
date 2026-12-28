@@ -115,7 +115,7 @@ function sourceFixture(options = {}) {
     './smartPlaylists': { smartPlaylistsService: { sources: async () => { calls.push('source'); return options.sources?.() ?? { local: true, plex_server_id: 'server-a', navidrome_account_id: nav.account_id }; }, catalog: async () => [album('a')] } },
     './audio': { audioService: { getLocalAlbums: async () => { calls.push('catalog'); return [ { ...album('a'), folder_path: 'Local/A', source_id: 'origin-a', source_label: 'Jazz', added_at: '2026-11-01T00:00:00Z' } ]; }, getLocalAlbumTracks: async () => { calls.push('local'); const first = options.sqliteMode ? 'sqlite-track://7/QQ' : 'Local/1.flac'; const second = options.sqliteMode ? 'sqlite-track://7/Qg' : 'Local/2.flac'; return [{ disc: { number: 2 }, tracks: [{ item_type: 'file', path: second, name: 'Second' }] }, { disc: { number: 1 }, tracks: [{ item_type: 'file', path: first, name: 'First' }] }]; } } },
     './plex': { plexService: { getAlbumTracks: async () => [{ title: 'Plex song', duration_ms: 123456, media_locator: { kind: 'plex', server_id: options.plexServer ?? 'server-a', part_key: '/library/parts/1/file.flac' } }] } },
-    './navidrome': { navidromeService: { status: async () => { calls.push('nav-status'); return options.navStatus?.() ?? { connection_id: 'ephemeral', account_id: nav.account_id }; }, album: async () => { calls.push('nav-album'); return { songs: [{ id: 'two', title: 'Two', artist: 'Artist', album: 'A', duration: 80, disc: 2, track: 1 }, { id: 'one', title: 'One', artist: 'Artist', album: 'A', duration: 90, disc: 1, track: 1 }] }; } } },
+    './navidrome': { remoteLibraries: { navidrome: { status: async () => { calls.push('nav-status'); return options.navStatus?.() ?? { connection_id: 'ephemeral', account_id: nav.account_id }; }, album: async () => { calls.push('nav-album'); return { songs: [{ id: 'two', title: 'Two', artist: 'Artist', album: 'A', duration: 80, disc: 2, track: 1 }, { id: 'one', title: 'One', artist: 'Artist', album: 'A', duration: 90, disc: 1, track: 1 }] }; } } } },
   }); return { service, queue, calls };
 }
 test('Local catalog keeps folder scope and source reads retain disc order', async () => {
@@ -187,4 +187,20 @@ test('duration search stops after eight eligible alternatives, still caps the re
 test('an unknown duration or a foreign source cannot be used as a fabricated time match',async()=>{
  const unknown=await helpers.prepareSessionAlbums([album('unknown'),album('later')],local,3600,'discovery',async a=>[{...track(a.id),duration:undefined}],()=>true);assert.equal(unknown.albums[0].duration,null);
  await assert.rejects(helpers.prepareSessionAlbums([album('foreign')],local,3600,'discovery',async()=>[track('wrong',3600,{kind:'plex',server_id:'server',part_key:'part'})],()=>true),e=>e==='SESSION_READ');
+});
+test('Jellyfin sessions are stored apart, so that an older version still reads the others', () => {
+  const memory = store(), jelly = { kind: 'jellyfin', account_id: 'c'.repeat(64) };
+  const track2 = track('j', 600, { ...jelly, connection_id: 'ephemeral', song_id: 'song-1' });
+  const server = { id: 'session-2', name: 'Server', created_at: 5000, target: 3600, source: jelly, albums: [helpers.sessionAlbum(album('j'), [track2], jelly, 'discovery')], cursor: 0, completed: false };
+  helpers.writeSessions(memory, [scene()]);
+  assert.equal(memory.values.has(helpers.JELLYFIN_SESSION_KEY), false, 'nothing is created before there is a Jellyfin session');
+  const before = memory.getItem(helpers.SESSION_KEY);
+  helpers.writeSessions(memory, [server, scene()]);
+  assert.equal(memory.getItem(helpers.SESSION_KEY), before);
+  assert.ok(!before.includes('jellyfin'));
+  assert.ok(!memory.getItem(helpers.JELLYFIN_SESSION_KEY).includes('ephemeral'));
+  assert.deepEqual(helpers.readSessions(memory).map(item => item.id), ['session-2', 'session-1']);
+  assert.throws(() => helpers.sessionAlbum(album('j'), [track2], { kind: 'navidrome', account_id: 'c'.repeat(64) }, 'recent'), 'a Jellyfin track is not a Subsonic one');
+  helpers.writeSessions(memory, [scene()]);
+  assert.deepEqual(helpers.readSessions(memory).map(item => item.id), ['session-1']);
 });

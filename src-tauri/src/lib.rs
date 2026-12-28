@@ -63,6 +63,7 @@ mod listening_history;
 mod local_changes;
 mod local_credits;
 mod local_diagnostics;
+mod diagnostic_environment;
 mod local_file_info;
 mod local_import_artwork;
 mod local_import_preview;
@@ -129,6 +130,7 @@ mod shared_mute;
 mod shared_volume;
 mod sleep_timer;
 mod smart_playlists;
+mod record_credits;
 mod source_availability;
 mod source_identity;
 mod source_quarantine;
@@ -6529,10 +6531,26 @@ async fn listening_history(app: AppHandle, enabled: Option<bool>, clear: Option<
         let clear = clear.unwrap_or(false);
         let _clearing = clear.then(|| state.activity_clear.lock().map_err(|_| "HISTORY_UNAVAILABLE")).transpose()?;
         let mut store = state.store.lock().map_err(|_| "HISTORY_UNAVAILABLE")?;
+        let resumed = enabled == Some(true) && !store.list()?.enabled;
         let result = if enabled.is_some() || clear { store.configure(enabled, clear) } else { store.list() }?;
         drop(store);
+        if resumed { listening_history::restart_activity(&app)?; }
         if clear { listening_history::clear_activity(&app)?; }
         Ok(result)
+    }).await.map_err(|_| "HISTORY_UNAVAILABLE".to_string())?
+}
+#[derive(serde::Serialize)]
+struct ForgottenHistory { enabled: bool, since: Option<u64>, albums: std::collections::BTreeMap<String, u64> }
+/// When each Local album was last played, for Explore. Reads the history only.
+#[tauri::command]
+async fn forgotten_history(app: AppHandle) -> Result<ForgottenHistory, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let enabled = app.state::<listening_history::HistoryState>().store.lock().map_err(|_| "HISTORY_UNAVAILABLE")?.list()?.enabled;
+        if !enabled { return Ok(ForgottenHistory { enabled, since: None, albums: Default::default() }); }
+        let plays = listening_history::local_plays(&app)?;
+        let library = app.state::<SqliteLibraryState>().inner().clone();
+        let albums = library.albums_last_played(plays.last)?;
+        Ok(ForgottenHistory { enabled, since: plays.since, albums })
     }).await.map_err(|_| "HISTORY_UNAVAILABLE".to_string())?
 }
 #[tauri::command]
@@ -7343,6 +7361,8 @@ async fn get_edition_profile(source: album_file_sizes::Request, app: AppHandle,
             client.edition_profile(&server_id,&library_id,&album_id).await
         }Request::Navidrome {connection_id,account_id,album_id,
         } => navidrome::edition_profile(&connection_id,&account_id,&album_id).await,
+        Request::Jellyfin {connection_id,account_id,album_id,
+        } => jellyfin::edition_profile(&connection_id,&account_id,&album_id).await,
         Request::Local {album_id} if album_id.starts_with("sqlite:") => {
             let state = app.state::<SqliteLibraryState>().inner().clone();
             tauri::async_runtime::spawn_blocking(move || state.local_edition_profile(&album_id)
@@ -11133,6 +11153,18 @@ pub fn initialize_process_diagnostics() {
     local_diagnostics::initialize_process_clock();
 }
 
+/// The window system does these two first, in this order (tao's event loop): connect to the
+/// display (with the accessibility bridge) and to the session bus. Doing them here, a moment
+/// earlier, tells the two waits apart; GTK and GIO then reuse both, and a failure is left
+/// for Tauri to meet and report as before.
+#[cfg(target_os = "linux")]
+fn time_window_system_parts(mark: &mut dyn FnMut(&'static str)) {
+    if gtk::init().is_ok() { mark("display_connected"); }
+    if gtk::gio::bus_get_sync(gtk::gio::BusType::Session, gtk::gio::Cancellable::NONE).is_ok() {
+        mark("session_bus_connected");
+    }
+}
+
 /// Says in the journal when the window system, the window, the web view and the page became
 /// ready. The first plugin starts right after the window system does.
 fn startup_moments<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
@@ -11462,6 +11494,8 @@ pub fn run() {
         MpdSupervisor::sonante_config_dir().join("update-check.json"),
     );
     local_diagnostics::startup_moment("window_system_begin");
+    #[cfg(target_os = "linux")]
+    time_window_system_parts(&mut |step| local_diagnostics::startup_moment(step));
     let tauri_build_span = local_diagnostics::begin_span(local_diagnostics::Stage::StartupTauriBuild);
     let app_result = tauri::Builder::default()
         .plugin(startup_moments())
@@ -11542,6 +11576,7 @@ pub fn run() {
         })
         .manage(scrobbling::State::default())
         .manage(smart_playlists::State::default())
+        .manage(record_credits::State::default())
         .manage(PlaylistState(Mutex::new(PlaylistStore::default())))
         .manage(mpris::MprisState::default())
         .manage(upnp::State::default())
@@ -11567,6 +11602,7 @@ pub fn run() {
             backup_restore::keep_interface_preferences,
             backup_restore::restored_preferences_done,
             local_diagnostics::get_local_diagnostics,
+            diagnostic_environment::get_diagnostic_environment,
             retry_audio_startup,
             analyze_library_recovery,
             cancel_library_recovery_analysis,
@@ -11589,6 +11625,7 @@ pub fn run() {
             remote_bridge::get_remote_control,
             remote_bridge::publish_appliance_screen,
             remote_bridge::publish_remote_interface,
+            remote_bridge::publish_remote_badge,
             #[cfg(target_os = "linux")]
             energy_inhibition::set_keep_screen_on,
             set_interface_mode,
@@ -11649,6 +11686,7 @@ pub fn run() {
             navidrome::navidrome_disconnect,
             navidrome::navidrome_albums,
             navidrome::navidrome_edition_catalog,
+            jellyfin::jellyfin_edition_catalog,
             navidrome::navidrome_album,
             navidrome::navidrome_cover,
             navidrome::navidrome_song_cover_id,
@@ -11820,6 +11858,8 @@ pub fn run() {
             sqlite_library::sqlite_library_local_album_tracks,
             sqlite_library::sqlite_library_search_tracks,
             sqlite_library::sqlite_library_track_composers,
+            record_credits::record_credits,
+            forgotten_history,
             network_folders::network_folders_missing,
             library_details::sqlite_library_details,
             library_details::sqlite_library_details_pause,

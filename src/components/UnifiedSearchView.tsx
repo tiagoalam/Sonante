@@ -217,6 +217,7 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
     {loading && <LoaderCircle size={13} className="animate-spin" aria-hidden="true" />}{name}: {t(failed ? "unifiedSearch.unavailable" : partial ? "unifiedSearch.partial" : loading ? "unifiedSearch.searching" : "unifiedSearch.ready")}
   </span>;
   const back = () => setDetail(null);
+  const [nameFromRecord, setNameFromRecord] = useState(false);
 
   return <div data-unified-search className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
     onKeyDown={event => {
@@ -309,10 +310,10 @@ export const UnifiedSearchView: React.FC<Props> = ({ config, navidromeConfigured
         </>}
       </div>
     </main>
-    {currentDetail && <div className="flex min-h-0 min-w-0 flex-1 flex-col">{currentDetail.source === "local" && <div className="shrink-0 border-b border-[color:var(--theme-border-soft,#262626)] px-6 py-3 sm:px-8"><button type="button" onClick={back} className="flex items-center gap-2 rounded-lg px-2 py-1 text-sm text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:text-[color:var(--theme-fg-accent,#E5A00D)]"><ArrowLeft size={17} />{t("unifiedSearch.back")}</button></div>}
+    {currentDetail && <div className="flex min-h-0 min-w-0 flex-1 flex-col">{currentDetail.source === "local" && !nameFromRecord && <div className="shrink-0 border-b border-[color:var(--theme-border-soft,#262626)] px-6 py-3 sm:px-8"><button type="button" onClick={back} className="flex items-center gap-2 rounded-lg px-2 py-1 text-sm text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:text-[color:var(--theme-fg-accent,#E5A00D)]"><ArrowLeft size={17} />{t("unifiedSearch.back")}</button></div>}
       {currentDetail.source === "local" ? <LocalBrowserEntry key={currentDetail.key} catalogContext={{
         sqliteBacked, sqliteIndexing, sqliteSources, sqliteTagEditorEarlyAccessEnabled,
-      }} externalBackNavigation
+      }} externalBackNavigation onNameFromRecordChange={setNameFromRecord}
         initialAlbumId={currentDetail.kind === "album" ? currentDetail.album.id : undefined}
         initialArtist={currentDetail.kind === "artist" ? currentDetail.artist.name : undefined}
         initialComposer={currentDetail.kind === "composer" ? currentDetail.artist.name : undefined} onClearInitialArtist={back}

@@ -4,13 +4,14 @@ import { plexService } from "../services/plex";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { MixChoiceCard } from "./MixChoiceCard";
 import { useTranslation } from "react-i18next";
-import { ArrowLeft, ArrowRight, Compass, RefreshCw, Server, Library, Disc3, Shuffle, Play } from "lucide-react";
+import { ArrowLeft, ArrowRight, Compass, RefreshCw, Server, Library, Disc3, Shuffle } from "lucide-react";
 import type { PlexAlbum, PlexDiscoverHub, PlexDiscoverItem, PlexLibrary, SelectedArtist, PlexMixTrack } from "../types/plex";
 import type { NewPlaylistItem } from "../types/playlist";
 import { PlexDiscoverSession, type DiscoverScope } from "../utils/plexDiscover";
 import { discoverHubTitle, discoverItemKey } from "../utils/plexDiscoverPresentation";
 import { PlexImage } from "./PlexImage";
 import { AlbumArtworkPlaceholder } from "./AlbumArtworkPlaceholder";
+import { CoverPlay } from "./source/CoverPlay";
 import { ApplianceExploreToolbar, type ApplianceExploreNavigation } from "./appliance/ApplianceExploreToolbar";
 
 const button = "rounded-lg px-3 py-2 text-xs text-[color:var(--theme-fg-secondary,#BBBBBB)] hover:bg-[var(--theme-surface-hover,#282828)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:opacity-40";
@@ -34,13 +35,8 @@ const DiscoverCard: React.FC<{ item: PlexDiscoverItem; active: boolean; identity
     {showOrigin && <span title={item.artist_members ? [...new Set(item.artist_members.map(member => member.library_title).filter(Boolean))].join(" · ") : item.library_title} className="mt-1 block truncate text-[10px] text-[color:var(--theme-fg-accent,#B7A47A)]">{item.artist_members ? [...new Set(item.artist_members.map(member => member.library_title).filter(Boolean))].join(" · ") : item.library_title}</span>}
     {item.kind === "track" && <span className="mt-1 block text-[10px] text-[color:var(--theme-fg-accent,#C6A85B)]">{t("discover.openAlbum")}</span>}
   </button>
-    {item.kind === "album" && item.album && onPlay && <div data-theme-surface="contrast" className="pointer-events-none absolute inset-x-2 top-2 aspect-square rounded-xl bg-[var(--theme-surface-subtle,rgb(0_0_0_/_0.4))] opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 flex items-center justify-center">
-      <button type="button" disabled={!active || playDisabled} onClick={event => { event.stopPropagation(); onPlay(item); }}
-        aria-label={t("common.playAlbum")} title={t("common.playAlbum")}
-        className="pointer-events-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#E5A00D] text-black shadow-lg hover:bg-[#F5B01D] active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--theme-border-soft,#ffffff)] disabled:opacity-50 disabled:cursor-not-allowed">
-        <Play size={20} className="ml-1" fill="black" aria-hidden="true" />
-      </button>
-    </div>}
+    {item.kind === "album" && item.album && onPlay && <CoverPlay area="inset-x-2 top-2 aspect-square rounded-xl" label={t("common.playAlbum")}
+      disabled={!active || playDisabled} onPlay={() => onPlay(item)} />}
   </div>;
 };
 const Shelf: React.FC<{ hub: PlexDiscoverHub; active: boolean; identity: object; session: PlexDiscoverSession; showOrigin?: boolean; onPlay?: (item: PlexDiscoverItem) => void; playDisabled?: boolean; onOpen: (item: PlexDiscoverItem, target: HTMLButtonElement) => void }> = ({ hub, active, identity, session, showOrigin, onPlay, playDisabled, onOpen }) => {

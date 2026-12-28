@@ -1,4 +1,5 @@
 import type { AppConfig, MusicSource } from "../types/config";
+import { CoverPlay } from "./source/CoverPlay";
 import { sourceEnabled, MUSIC_SOURCES } from "../utils/musicSources";
 import { useTrackSelection } from "./TrackSelection";
 import { useQueueInsertion } from "./QueueInsertionMenu";
@@ -487,18 +488,7 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
                       </div>
                     )}
 
-                    {!isMissing && (
-                      <div data-theme-surface="contrast" className="absolute inset-0 bg-[var(--theme-surface-subtle,rgb(0_0_0_/_0.4))] opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-                        <button
-                          onClick={(e) => handleQuickPlayCard(e, fav)}
-                          disabled={!isPlaybackAvailable}
-                          className="w-12 h-12 rounded-full bg-[#E5A00D] hover:bg-[#F5B01D] text-black flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                          title={t("favorites.playAlbum")}
-                        >
-                          <Play size={20} className="ml-1" fill="black" />
-                        </button>
-                      </div>
-                    )}
+                    {!isMissing && <CoverPlay label={t("favorites.playAlbum")} disabled={!isPlaybackAvailable} onPlay={e => handleQuickPlayCard(e, fav)} />}
                   </div>
 
                   <span className="text-sm font-semibold text-[color:var(--theme-fg-primary,#ffffff)] truncate" title={fav.title}>

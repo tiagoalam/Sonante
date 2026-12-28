@@ -26,7 +26,7 @@ export async function bindSessionProgress(session: ListeningSession, current: ()
 function observedMatches(status: PlaybackStatus, track: TrackMetadata | undefined): boolean {
   const media = status.current_media, locator = track?.media_locator;
   if (!media || !locator || media.kind !== locator.kind) return false;
-  return media.kind === 'navidrome' && locator.kind === 'navidrome'
+  return (media.kind === 'navidrome' || media.kind === 'jellyfin') && (locator.kind === 'navidrome' || locator.kind === 'jellyfin')
     ? media.connection_id === locator.connection_id && media.song_id === locator.song_id
     : sessionTrackKey(media) === sessionTrackKey(locator);
 }

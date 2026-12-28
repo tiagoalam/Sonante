@@ -35,7 +35,7 @@ function fixture(options = {}) {
     './audio': { audioService },
     './smartPlaylists': { smartPlaylistsService: { sources: async () => ({ local: true, plex_server_id: null }) } },
     './sqliteLibrary': { sqliteLibrary: { sources: async () => [] } }, '../utils/sqliteExperimentalMode': { isSqliteCatalogEnabled: () => options.sqliteMode === true },
-    './plex': { plexService: {} }, './navidrome': { navidromeService: {} },
+    './plex': { plexService: {} }, './navidrome': { remoteLibraries: {} },
     '../utils/localSourceReadQueue': { localSourceReadQueue: queue },
     '../utils/navidromeTracks': compile('utils/navidromeTracks.ts'),
     '../utils/listeningSessions': compile('utils/listeningSessions.ts'),

@@ -6,20 +6,24 @@ import { readFileSync } from "node:fs";
 import * as jsx from "react/jsx-runtime";
 import * as icons from "lucide-react";
 import ts from "typescript";
+import { coverPlay } from "./coverPlay.mjs";
 import * as search from "../../src/utils/sourceSearchFocus.ts";
 import * as navigation from "../../src/utils/localAlbumNavigation.ts";
 
 const read = path => readFileSync(new URL(`../../src/components/source/${path}`, import.meta.url), "utf8");
 
+const compile = name => ts.transpileModule(read(name), { fileName: name,
+  compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 } }).outputText;
+
 export function loadSourceBrowser({ t, ToolbarSelect = () => null }) {
   const deps = { "react/jsx-runtime": jsx, "lucide-react": icons, "react-i18next": { useTranslation: () => ({ t }) },
-    "../../utils/sourceSearchFocus": search, "../../utils/localAlbumNavigation": navigation, "../ToolbarSelect": { ToolbarSelect } };
+    "../../utils/sourceSearchFocus": search, "../../utils/localAlbumNavigation": navigation, "../ToolbarSelect": { ToolbarSelect }, "./CoverPlay": coverPlay };
   const exports = {};
-  new Function("require", "exports", ts.transpileModule(read("SourceBrowser.tsx"), { fileName: "SourceBrowser.tsx",
-    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 } }).outputText)(name => {
+  new Function("require", "exports", compile("SourceBrowser.tsx"))(name => {
     assert.ok(name in deps, name); return deps[name];
   }, exports);
-  return exports;
+  // Opened along with the cards that use it.
+  return Object.assign(exports, coverPlay);
 }
 
 /** Replaces every shared component in the tree by what it draws. */

@@ -1,4 +1,5 @@
 import { remoteSource } from "./support/remoteSource.mjs";
+import { coverPlay } from "./support/coverPlay.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
@@ -206,6 +207,7 @@ test("FavoritesView passes exact SQLite identity and keeps Plex artwork on its e
     "../utils/favoriteTracks": {},
     "../services/audio": { audioService: {} }, "../services/plex": { plexService: {} },
     "./source/RemoteSource": remoteSource(), "../services/navidrome": { remoteLibraries: {} }, "../services/favorites": { favoritesService: {} },
+    "./source/CoverPlay": coverPlay,
   };
   const js = ts.transpileModule(view, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2020 } }).outputText;
   new Function("require", "exports", js)(name => {

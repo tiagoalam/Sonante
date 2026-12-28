@@ -6,7 +6,7 @@ import { PlexImage } from './PlexImage';
 import { localArtworkResolver, localAlbumThumbnails } from '../utils/localArtworkSession';
 import { localAlbumCatalog } from '../utils/localAlbumCatalogSession';
 import { artworkReadBlocked } from '../utils/localArtwork';
-import { navidromeAlbumCover } from '../utils/navidromeArtwork';
+import { remoteAlbumCover } from '../utils/navidromeArtwork';
 import { isConnectionFailure } from '../utils/connectionRetry';
 import { useConnectionRetry } from '../utils/useConnectionRetry';
 
@@ -57,7 +57,7 @@ export function EditionArtwork({ entry, copies, active, updating, coverId }: { e
           if (thumbnail && valid()) { image = thumbnail; setResolved({ context, index, url: thumbnail }); }
           if (album && !blocked) image = await localArtworkResolver.resolve(album, false, () => !valid() || blocked, undefined, valid) ?? image;
         }
-      } else image = await navidromeAlbumCover(candidate.connectionId, candidate.coverId, valid);
+      } else image = await remoteAlbumCover[candidate.kind](candidate.connectionId, candidate.coverId, valid);
       if (!valid()) return;
       if (image) setResolved({ context, index, url: image }); else advance();
     })().catch(error => { if (valid()) advance(error); });

@@ -1542,3 +1542,10 @@ mod collection_reference_tests {
         );
     }
 }
+
+/// For the diagnostics: whether a server is connected, its kind and its version. Nothing else.
+pub(crate) fn diagnostic() -> Option<(Option<String>, Option<String>)> {
+    let status = status().ok()?;
+    status.connection_id?;
+    Some((status.server_type, status.server_version))
+}

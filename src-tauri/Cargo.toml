@@ -1,6 +1,6 @@
 [package]
 name = "sonante"
-version = "0.9.4"
+version = "0.9.5"
 description = "Linux audio player for Local, Plex and Subsonic/OpenSubsonic libraries"
 authors = ["Tiago Alam"]
 license = "GPL-3.0-only"
@@ -58,6 +58,8 @@ base64 = "0.22"
 gdk-pixbuf = "0.18.5"
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled", "backup"] }
 webkit2gtk = { version = "=2.0.2", features = ["v2_40"] }
+# Already in the tree through Tauri; used only to time what the window system does first.
+gtk = "0.18"
 reqwest = { version = "0.12", features = ["json"] }
 rfd = "0.17.2"
 alsa = "0.11"

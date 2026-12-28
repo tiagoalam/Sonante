@@ -12,8 +12,8 @@ import { sessionCatalog, sessionAlbumTracks, checkSessionSource, sessionLocalAlb
 import { plexService } from '../services/plex';
 import { historyService } from '../services/history';
 import { audioService } from '../services/audio';
-import { navidromeService } from '../services/navidrome';
-import { navidromeAlbumCover } from '../utils/navidromeArtwork';
+import { remoteLibraries } from '../services/navidrome';
+import { remoteAlbumCover } from '../utils/navidromeArtwork';
 import { localAlbumCatalog } from '../utils/localAlbumCatalogSession';
 import { localArtworkResolver } from '../utils/localArtworkSession';
 import { sessionUsesGenreFamilies, sessionGenreValues, sessionMatchesGenre } from '../utils/listeningSessionGenres';
@@ -41,11 +41,11 @@ function SessionCover({ album, candidate, source, localEnabled }: { album: Pick<
       if (source.kind === 'local') {
         const value = sessionLocalAlbum(album.id) ?? localAlbumCatalog.getSnapshot().albums.find(a => a.id === album.id);
         if (value) { const cover = await localArtworkResolver.resolveLocalOnly(value); if (live) setThumb(cover); }
-      } else if (source.kind === 'navidrome') {
-        const status = await navidromeService.status();
+      } else if (source.kind === 'navidrome' || source.kind === 'jellyfin') {
+        const status = await remoteLibraries[source.kind].status();
         if (!live || !status.connection_id || status.account_id !== source.account_id) return;
-        const value = await navidromeService.album(status.connection_id, album.id);
-        if (live && value.album.cover_id) { const cover = await navidromeAlbumCover(status.connection_id, value.album.cover_id, () => live); if (live) setThumb(cover); }
+        const value = await remoteLibraries[source.kind].album(status.connection_id, album.id);
+        if (live && value.album.cover_id) { const cover = await remoteAlbumCover[source.kind](status.connection_id, value.album.cover_id, () => live); if (live) setThumb(cover); }
       }
       if (live) retry.settled();
     })().catch(error => { if (live) retry.failed(error); });
@@ -80,7 +80,8 @@ export function ListeningSessionsView({ config, available, active, status }: { c
     void sessionSources(sourceEnabled(config, 'local')).then(async value => {
       if (!current) return; setSources(value);
       if (!source || !sourceEnabled(config, source.kind)) setSource(value.local ? { kind: 'local' } : value.plex_server_id
-        ? { kind: 'plex', server_id: value.plex_server_id, library_id: '' } : value.navidrome_account_id ? { kind: 'navidrome', account_id: value.navidrome_account_id } : null);
+        ? { kind: 'plex', server_id: value.plex_server_id, library_id: '' } : value.navidrome_account_id ? { kind: 'navidrome', account_id: value.navidrome_account_id }
+        : value.jellyfin_account_id ? { kind: 'jellyfin', account_id: value.jellyfin_account_id } : null);
       if (value.plex_server_id && sourceEnabled(config, 'plex')) { const libs = await plexService.getLibraries(); if (current) setLibraries(libs); }
     }).catch(() => { if (current) setError('source'); });
     return () => { current = false; };
@@ -97,7 +98,7 @@ export function ListeningSessionsView({ config, available, active, status }: { c
       .catch(() => { if (current()) setError('read'); }).finally(() => { if (own === life.current && alive.current) setLoading(false); });
     return () => { life.current++; };
   }, [sourceKey, preferenceKey, active, retry]);
-  const choices = (['local', 'plex', 'navidrome'] as const).filter(kind => sourceEnabled(config, kind) && (kind === 'local' ? sources?.local : kind === 'plex' ? sources?.plex_server_id : sources?.navidrome_account_id));
+  const choices = (['local', 'plex', 'navidrome', 'jellyfin'] as const).filter(kind => sourceEnabled(config, kind) && (kind === 'local' ? sources?.local : kind === 'plex' ? sources?.plex_server_id : kind === 'jellyfin' ? sources?.jellyfin_account_id : sources?.navidrome_account_id));
   const scopes = useMemo(() => [...new Map(catalog.filter(a => a.scope_id).map(a => [a.scope_id!, a.scope_label ?? a.scope_id!])).entries()], [catalog]);
   const genres = useMemo(() => sessionGenreValues(catalog, source).map(value => ({ value, label: sessionUsesGenreFamilies(source) ? t(`localGenreFamilies.${value}`) : value })), [source?.kind, catalog, t]);
   const pool = useMemo(() => catalog.filter(a => (!scope || a.scope_id === scope) && sessionMatchesGenre(a, source, genre)), [catalog, scope, genre, source?.kind]);
@@ -113,7 +114,8 @@ export function ListeningSessionsView({ config, available, active, status }: { c
   const changeSource = (kind: string) => {
     life.current++; setSession(null); setError(null);
     setSource(kind === 'local' ? { kind: 'local' } : kind === 'plex' && sources?.plex_server_id ? { kind: 'plex', server_id: sources.plex_server_id, library_id: libraries[0]?.key ?? '' }
-      : sources?.navidrome_account_id ? { kind: 'navidrome', account_id: sources.navidrome_account_id } : null);
+      : kind === 'jellyfin' && sources?.jellyfin_account_id ? { kind: 'jellyfin', account_id: sources.jellyfin_account_id }
+      : kind === 'navidrome' && sources?.navidrome_account_id ? { kind: 'navidrome', account_id: sources.navidrome_account_id } : null);
   };
   const run = async (work: (current: () => boolean) => Promise<void>) => {
     if (operation.current || !active) return;

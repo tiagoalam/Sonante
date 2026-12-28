@@ -58,6 +58,8 @@ impl Computer {
         ]).unwrap();
         self.write("smart-playlists.json", serde_json::json!({ "version": 1, "playlists": [{ "id": "smart-1", "name": "Rules", "created_at": 1, "updated_at": 1, "rules": {
             "source": { "kind": "local" }, "genre": null, "track_mode": "album", "artist": null, "year_from": 1990, "year_to": null, "added_days": null, "favorites_only": false, "sort": "album", "limit": 20 } }] }));
+        self.write("smart-playlists-jellyfin.json", serde_json::json!({ "version": 1, "playlists": [{ "id": "smart-2", "name": "Jelly rules", "created_at": 1, "updated_at": 1, "rules": {
+            "source": { "kind": "jellyfin", "account_id": account }, "genre": null, "track_mode": "album", "artist": null, "year_from": null, "year_to": null, "added_days": null, "favorites_only": false, "sort": "album", "limit": 20 } }] }));
         self.write("listening-history.json", serde_json::to_value(HistoryFile { version: 1, enabled: true, entries: vec![play(&self.uri(source, album, 2), 1_700_000_000_000)] }).unwrap());
         for at in [1, 2] { listening_history::record_event_for_test(&self.dir().join(EVENTS), &play(&self.uri(source, album, 3), 1_700_000_000_000 + at)); }
         self.write("navidrome-favorites.json", serde_json::json!({ "version": 1, "accounts": { account.clone(): [{ "id": "0123456789abcdef0123456789abcdef", "title": "Sub", "artist": "Artist", "year": 1999, "cover_id": null, "song_count": 9 }] } }));
@@ -119,7 +121,7 @@ impl Computer {
 fn changed(computer: &mut Computer) {
     let dir = computer.dir();
     PlaylistStore::new(dir.join("playlists.json")).create("Newer").unwrap();
-    for name in ["favorites.json", "radio-favorites.json", "smart-playlists.json"] { let _ = std::fs::remove_file(dir.join(name)); }
+    for name in ["favorites.json", "radio-favorites.json", "smart-playlists.json", "smart-playlists-jellyfin.json"] { let _ = std::fs::remove_file(dir.join(name)); }
     listening_history::record_event_for_test(&dir.join(EVENTS), &play("Other/x.flac", 1_800_000_000_000));
     Catalog::open(computer.catalog.database_path()).unwrap().collection_create("Newer").unwrap();
     computer.config.library_sort = serde_json::from_value(serde_json::json!({ "local": "album-asc" })).unwrap();
@@ -147,6 +149,7 @@ fn on_the_same_computer_everything_comes_back_as_it_was_and_can_be_undone() {
     assert_eq!((computer.config.library_sort.clone(), computer.config.interface_mode), (sort, Some(crate::config::InterfaceMode::Appliance)));
     assert_eq!(computer.config.plex_token, "PLEX_SECRET", "the connection is not part of a backup and stays");
     assert_eq!(computer.json("smart-playlists.json")["playlists"][0]["name"], "Rules");
+    assert_eq!(computer.json("smart-playlists-jellyfin.json")["playlists"][0]["name"], "Jelly rules");
     assert_eq!(computer.json("radio-favorites.json")["stations"][0]["name"], "Radio");
     assert_eq!(status(&computer.dir(), &computer.catalog).unwrap().waiting, 0);
     // A second backup says the same as the first.
@@ -390,17 +393,19 @@ fn a_backup_of_the_first_format_replaces_only_what_it_has() {
     let mut old = Computer::new();
     let source = old.add_music("music", "Album");
     old.fill(source, "Album");
-    for name in ["smart-playlists.json", "radio-favorites.json", "jellyfin-favorites.json", "headphones-v1.json"] { std::fs::remove_file(old.dir().join(name)).unwrap(); }
+    for name in ["smart-playlists.json", "smart-playlists-jellyfin.json", "radio-favorites.json", "jellyfin-favorites.json", "headphones-v1.json"] { std::fs::remove_file(old.dir().join(name)).unwrap(); }
     let choices = r#"{"appearance":"dark","language":"en","interface_mode":"appliance"}"#;
     let bytes = archive::first_format_for_tests(&old.dir(), &old.catalog, &old.config, choices);
     let mut computer = Computer::new();
     let mine = computer.add_music("mine", "Mine");
     computer.fill(mine, "Mine");
     let kept = computer.json("radio-favorites.json");
+    let kept_jellyfin = computer.json("smart-playlists-jellyfin.json");
     let inspection = computer.confirm(&bytes);
-    assert_eq!(inspection.absent, [ComponentId::JellyfinFavorites, ComponentId::Headphones, ComponentId::SmartPlaylists, ComponentId::RadioFavorites]);
+    assert_eq!(inspection.absent, [ComponentId::JellyfinFavorites, ComponentId::Headphones, ComponentId::SmartPlaylists, ComponentId::JellyfinSmartPlaylists, ComponentId::RadioFavorites]);
     assert_eq!(computer.start().unwrap().unwrap().phase, Phase::Committed);
     assert_eq!(computer.json("radio-favorites.json"), kept);
+    assert_eq!(computer.json("smart-playlists-jellyfin.json"), kept_jellyfin);
     assert_eq!(computer.config.interface_mode, Some(crate::config::InterfaceMode::Appliance));
     // It says nothing about the library that wrote it: nothing is assumed.
     assert!(computer.uris().iter().all(|uri| uri.starts_with(UNRESOLVED_LOCAL)));

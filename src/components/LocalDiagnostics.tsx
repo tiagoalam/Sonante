@@ -15,11 +15,13 @@ export function LocalDiagnostics() {
     async function copy() { if (pending.current)
         return; pending.current = true; setBusy(true); setFailed(false); setCopied(false); try {
         const native = await invoke('get_local_diagnostics');
+        // The computer and the setup; its absence never costs the rest of the report.
+        const environment = await invoke('get_diagnostic_environment').catch(() => null);
         if (!alive.current)
             return;
         const text = JSON.stringify({ application: 'Sonante',
             clock_domains: { native: 'native_monotonic_since_rust_process_entry', frontend_startup: 'performance.now_since_renderer_navigation' },
-            native, frontend_startup: frontendStartup.snapshot(), frontend: localDiagnosticErrors() }, null, 2);
+            environment, native, frontend_startup: frontendStartup.snapshot(), frontend: localDiagnosticErrors() }, null, 2);
         setReport(text);
         try {
             await navigator.clipboard.writeText(text);

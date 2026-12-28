@@ -9,7 +9,7 @@ import type { EditionEntry, EditionLane, EditionSource } from '../utils/albumEdi
 import { sourceEnabled } from '../utils/musicSources';
 import { localAlbumCatalog } from '../utils/localAlbumCatalogSession';
 import { plexService } from './plex';
-import { navidromeService } from './navidrome';
+import { remoteLibraries } from './navidrome';
 import { smartPlaylistsService } from './smartPlaylists';
 import { isSqliteCatalogEnabled } from '../utils/sqliteExperimentalMode';
 const check = (current: () => boolean) => { if (!current()) throw 'EDITIONS_CANCELLED'; };
@@ -47,12 +47,13 @@ export async function loadEditionSource(source: EditionSource, config: AppConfig
     if (confirmed.plex_server_id !== serverId) throw 'EDITIONS_SOURCE';
     return { source, phase: failed ? 'error' : 'ready', partial: failed && !!entries.length, entries };
   }
-  const nav = await navidromeService.status(); check(current);
+  const remote = remoteLibraries[source];
+  const nav = await remote.status(); check(current);
   if (!nav.connection_id || !nav.account_id) return { source, phase: 'unconfigured', entries: [] };
-  const albums = await invoke<NavidromeAlbum[]>('navidrome_edition_catalog', { connectionId: nav.connection_id, accountId: nav.account_id }); check(current);
-  const confirmed = await navidromeService.status(); check(current);
+  const albums = await invoke<NavidromeAlbum[]>(`${source}_edition_catalog`, { connectionId: nav.connection_id, accountId: nav.account_id }); check(current);
+  const confirmed = await remote.status(); check(current);
   if (confirmed.connection_id !== nav.connection_id || confirmed.account_id !== nav.account_id) throw 'EDITIONS_SOURCE';
-  return { source, phase: 'ready', entries: albums.map(album => ({ key: JSON.stringify(['navidrome', nav.account_id, album.id]), source,
+  return { source, phase: 'ready', entries: albums.map(album => ({ key: JSON.stringify([source, nav.account_id, album.id]), source,
     album, origin: '', accountId: nav.account_id!, connectionId: nav.connection_id! })) };
 }
 
@@ -74,8 +75,8 @@ const lastScopes = new Map<string, { identity: object | null; signature: string;
 export function editionReadScope(config: AppConfig, identity: object, navRevision: number, localRevision: number, source?: EditionSource): object {
   const signature = JSON.stringify(source === 'local' ? [sourceEnabled(config, source), config.local_folders, localRevision]
     : source === 'plex' ? [sourceEnabled(config, source), config.plex_server_id, config.plex_token]
-    : source === 'navidrome' ? [sourceEnabled(config, source), navRevision]
-    : [['local', 'plex', 'navidrome'].map(kind => sourceEnabled(config, kind as EditionSource)), config.local_folders, config.plex_server_id, config.plex_token, navRevision, localRevision]);
+    : source === 'navidrome' || source === 'jellyfin' ? [sourceEnabled(config, source), navRevision]
+    : [['local', 'plex', 'navidrome', 'jellyfin'].map(kind => sourceEnabled(config, kind as EditionSource)), config.local_folders, config.plex_server_id, config.plex_token, navRevision, localRevision]);
   const key = source ?? 'all', owner = !source || source === 'plex' ? identity : null;
   let previous = lastScopes.get(key);
   if (!previous || previous.identity !== owner || previous.signature !== signature) {
@@ -132,7 +133,7 @@ export async function readEditionProfile(entry: EditionEntry, scope: object, cur
   if (owner?.source && owner.source !== entry.source) throw 'EDITIONS_SOURCE';
   const source = entry.source === 'local' ? { kind: 'local', album_id: entry.album.id }
     : entry.source === 'plex' ? { kind: 'plex', server_id: entry.serverId, library_id: entry.libraryId, album_id: entry.album.rating_key }
-    : { kind: 'navidrome', account_id: entry.accountId, connection_id: entry.connectionId, album_id: entry.album.id };
+    : { kind: entry.source, account_id: entry.accountId, connection_id: entry.connectionId, album_id: entry.album.id };
   return profileCache.read(entry, scope, current, async () => {
     const state = archiveScopes.get(scope), generation = state?.generation;
     const valid = () => current() && generation === state?.generation;

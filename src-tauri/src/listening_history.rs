@@ -97,6 +97,17 @@ enum EventCommand {
         limit: usize,
         reply: mpsc::Sender<Result<Vec<HistoryEntry>, String>>,
     },
+    /// Recording was turned on again: nothing can be said about the time before.
+    Restart(u64),
+    LocalPlays {
+        reply: mpsc::Sender<Result<LocalPlays, String>>,
+    },
+}
+/// The last play of each Local track, and since when the absence of one means something.
+pub(crate) struct LocalPlays {
+    /// `None` with nothing recorded.
+    pub(crate) since: Option<u64>,
+    pub(crate) last: Vec<(TrackMetadata, u64)>,
 }
 #[derive(Clone)]
 struct EventWriter {
@@ -138,6 +149,21 @@ impl EventWriter {
                                 .as_mut()
                                 .ok_or_else(|| ERROR.to_string())
                                 .and_then(|db| db.summary(start, end, source.as_deref()));
+                            let _ = reply.send(result);
+                        }
+                        EventCommand::Restart(at) => {
+                            if let Some(db) = connection.as_mut() {
+                                if db.restart(at).is_err() {
+                                    connection = None;
+                                    eprintln!("[History] event_store=unavailable");
+                                }
+                            }
+                        }
+                        EventCommand::LocalPlays { reply } => {
+                            let result = connection
+                                .as_mut()
+                                .ok_or_else(|| ERROR.to_string())
+                                .and_then(|db| db.local_plays());
                             let _ = reply.send(result);
                         }
                         EventCommand::Recent { limit, reply } => {
@@ -190,6 +216,14 @@ impl EventWriter {
         receiver
             .recv_timeout(std::time::Duration::from_secs(30))
             .map_err(|_| ERROR.to_string())?
+    }
+    fn restart(&self, at: u64) -> Result<(), String> {
+        self.sender.send(EventCommand::Restart(at)).map_err(|_| ERROR.to_string())
+    }
+    fn local_plays(&self) -> Result<LocalPlays, String> {
+        let (reply, receiver) = mpsc::channel();
+        self.sender.try_send(EventCommand::LocalPlays { reply }).map_err(|_| ERROR.to_string())?;
+        receiver.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| ERROR.to_string())?
     }
     fn recent(&self, limit: usize) -> Result<Vec<HistoryEntry>, String> {
         let (reply, receiver) = mpsc::channel();
@@ -345,7 +379,27 @@ impl EventDatabase {
             .map_err(|_| ERROR)?;
         tx.execute("DELETE FROM track_snapshots", [])
             .map_err(|_| ERROR)?;
-        tx.commit().map_err(|_| ERROR.into())
+        tx.commit().map_err(|_| ERROR)?;
+        self.restart(now_ms())
+    }
+    fn restart(&mut self, at: u64) -> Result<(), String> {
+        self.connection.execute("INSERT OR REPLACE INTO event_meta(key,value) VALUES('complete_since',?1)", [at.to_string()])
+            .map(|_| ()).map_err(|_| ERROR.into())
+    }
+    fn local_plays(&mut self) -> Result<LocalPlays, String> {
+        let first: Option<i64> = self.connection.query_row("SELECT MIN(played_at) FROM play_events", [], |row| row.get(0)).map_err(|_| ERROR)?;
+        let restarted = self.connection.query_row("SELECT value FROM event_meta WHERE key='complete_since'", [], |row| row.get::<_, String>(0))
+            .optional().map_err(|_| ERROR)?.and_then(|value| value.parse::<u64>().ok());
+        // The first play recorded, too: a history cleared by an earlier version left no mark.
+        let since = first.and_then(|first| u64::try_from(first).ok()).map(|first| first.max(restarted.unwrap_or(0)).max(self.coverage_started_at));
+        let mut statement = self.connection.prepare("SELECT s.track_json,MAX(p.played_at) FROM play_events p JOIN track_snapshots s USING(track_id) WHERE s.source='local' GROUP BY p.track_id").map_err(|_| ERROR)?;
+        let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))).map_err(|_| ERROR)?;
+        let mut last = Vec::new();
+        for row in rows {
+            let (track, at) = row.map_err(|_| ERROR)?;
+            if let (Ok(track), Ok(at)) = (serde_json::from_str::<TrackMetadata>(&track), u64::try_from(at)) { last.push((track, at)); }
+        }
+        Ok(LocalPlays { since, last })
     }
     fn summary(
         &mut self,
@@ -939,6 +993,17 @@ pub(crate) fn recent_events(
     use tauri::Manager;
     app.state::<HistoryState>().events.recent(limit)
 }
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64)
+}
+pub(crate) fn restart_activity(app: &tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    app.state::<HistoryState>().events.restart(now_ms())
+}
+pub(crate) fn local_plays(app: &tauri::AppHandle) -> Result<LocalPlays, String> {
+    use tauri::Manager;
+    app.state::<HistoryState>().events.local_plays()
+}
 pub(crate) fn clear_activity(app: &tauri::AppHandle) -> Result<(), String> {
     use tauri::Manager;
     app.state::<HistoryState>().events.clear()
@@ -1205,6 +1270,23 @@ mod tests {
             played_at,
             track,
         }
+    }
+    #[test]
+    fn local_plays_keep_the_last_time_and_say_since_when_absence_counts() {
+        let (mut db, _path) = event_database();
+        assert_eq!(db.local_plays().unwrap().since, None, "nothing recorded, nothing to say");
+        let locator = MediaLocator::Local { uri: "sqlite-track://7/QWxidW0vMDEuZmxhYw".into() };
+        let later = now_ms() + 1_000;
+        db.record(&event_entry("First", later, locator.clone())).unwrap();
+        db.record(&event_entry("First", later + 5_000, locator.clone())).unwrap();
+        let plays = db.local_plays().unwrap();
+        assert_eq!((plays.since, plays.last.len(), plays.last[0].1), (Some(later), 1, later + 5_000));
+        // Turning the history on again moves the date forward, keeping what was played.
+        db.restart(later + 9_000).unwrap();
+        let plays = db.local_plays().unwrap();
+        assert_eq!((plays.since, plays.last.len()), (Some(later + 9_000), 1));
+        db.clear().unwrap();
+        assert_eq!(db.local_plays().unwrap().since, None);
     }
     #[test]
     fn event_store_is_additive_versioned_private_and_counts_repeated_plays() {

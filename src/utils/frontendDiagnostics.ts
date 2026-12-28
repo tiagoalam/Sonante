@@ -26,7 +26,7 @@ const operations = [
   "sqlite-library.initial-index-refresh", "sqlite-library.initial-index-status", "sqlite-library.initial-index-retry", "sqlite-library.migration-backups", "sqlite-library.details", "sqlite-library.track-composers",
   "sqlite-library.legacy-import", "sqlite-library.legacy-migration-status",
   "settings.pick-folder", "settings.reload", "settings.reload-confirmed",
-  "remote.screen-listener", "remote.screen-publish", "remote.interface-publish", "interface-mode.migrate", "interface-mode.change", "library-sort.save",
+  "remote.screen-listener", "remote.screen-publish", "remote.interface-publish", "remote.badge-publish", "interface-mode.migrate", "interface-mode.change", "library-sort.save",
   "settings.save", "settings.save-status", "sqlite-library.progress-listener", "sqlite-library.verify", "sqlite-library.shortcut-refresh", "sqlite-library.trash", "sqlite-library.purge-trash", "sqlite-library.trash-refresh",
   "sqlite-library.reindex", "sqlite-library.remove-source", "sqlite-library.missing-folders", "sqlite-library.locate", "sqlite-library.locate-refresh", "wizard.pick-folder", "wizard.save"
 ] as const;

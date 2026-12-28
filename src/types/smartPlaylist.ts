@@ -7,7 +7,7 @@ export type SmartSource = {
     kind: 'plex';
     server_id: string;
     library_id: string;
-} | { kind: 'navidrome'; account_id: string };
+} | { kind: 'navidrome' | 'jellyfin'; account_id: string };
 export type SmartSort = 'album' | 'artist' | 'added_newest' | 'added_oldest' | 'year_newest' | 'year_oldest';
 export interface SmartRules {
     source: SmartSource;
@@ -48,6 +48,7 @@ export interface SmartSources {
     local: boolean;
     plex_server_id: string | null;
     navidrome_account_id?: string | null;
+    jellyfin_account_id?: string | null;
 }
 
 export interface SmartSelection { albums: SmartAlbum[]; matched_albums: number; unknown_added_date_albums?: number }

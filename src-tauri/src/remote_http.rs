@@ -397,7 +397,9 @@ fn dispatch(
     shared.note_use(&token);
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/v1/state") => {
-            let mut snapshot = serde_json::to_value(shared.snapshot()).unwrap_or_default();
+            let frame = shared.snapshot();
+            let mut snapshot = serde_json::to_value(&frame).unwrap_or_default();
+            if let Some(badge) = backend.bit_perfect(&frame) { snapshot["bit_perfect"] = badge; }
             if let Some(screen) = backend.screen() {
                 snapshot["screen"] = serde_json::to_value(screen).unwrap_or_default();
             }
