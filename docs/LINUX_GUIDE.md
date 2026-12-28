@@ -50,6 +50,8 @@ These are compatibility targets, not a promise that every derivative or device h
 
 On Arch-family systems the installer does not refresh the package databases or upgrade the system. `pacman` installs missing dependencies from your repositories and asks you to confirm the list. If it cannot, bring the system up to date through the normal Arch maintenance process and retry.
 
+On Fedora, if `/etc/ssl/certs/ca-certificates.crt` is missing, as in a fresh Fedora 44 that has not been updated, the installer first asks DNF to update `ca-certificates`. The audio engine needs that file to play HTTPS sources such as Plex. For a manual installation, run `sudo dnf upgrade --refresh ca-certificates`.
+
 Sonante Remote advertises itself using an embedded mDNS/DNS-SD implementation when Remote is explicitly enabled. Avahi is not required by the installer, which does not enable Remote, install network services, or change firewall rules. Network multicast filtering may prevent automatic discovery; manual equipment entry remains available.
 
 Sonante offers Direct, Shared and Equalizer. The Equalizer converts native DSD input to PCM for processing. The optional Remote controls the player over a trusted local network while audio stays on the Sonante device. See the [changelog](../CHANGELOG.md).

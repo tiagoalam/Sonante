@@ -116,4 +116,40 @@ ok 'confirmed installation uses native APT and propagates its failure'
 )
 ok 'staging rechecks the bytes passed to the package manager'
 
+# Run the staging helper with a recording dnf and a movable certificate path.
+fedora_install() (
+  MANAGER=dnf
+  sudo() {
+    shift
+    local script="$4"
+    script="${script/exec <\/dev\/tty/PATH=$tmp/bin:\$PATH}"
+    script="${script//\/etc\/ssl\/certs\/ca-certificates.crt/$tmp/bundle.crt}"
+    "$1" "$2" "$3" "$script" "${@:5}"
+  }
+  export DNF_LOG="$tmp/dnf.log" DNF_BUNDLE="$tmp/bundle.crt"
+  : > "$DNF_LOG"
+  install_verified_package "$tmp/package" "$hash" sonante-99.4.2-7.x86_64.rpm "$(stat -c %s "$tmp/package")" >/dev/null 2>"$tmp/dnf.err"
+)
+mkdir -p "$tmp/bin"
+cat > "$tmp/bin/dnf" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >> "$DNF_LOG"
+[[ "$1" != upgrade ]] || { [[ "${DNF_UPGRADE_FAILS:-0}" == 0 ]] || exit 1; : > "$DNF_BUNDLE"; }
+STUB
+chmod +x "$tmp/bin/dnf"
+
+fedora_install || fail 'Fedora installation without the bundle failed'
+[[ "$(sed -n 1p "$tmp/dnf.log")" == 'upgrade --refresh ca-certificates' && "$(sed -n 2p "$tmp/dnf.log")" == install\ *sonante-99.4.2-7.x86_64.rpm ]] || fail 'missing bundle was not restored before installation'
+[[ ! -s "$tmp/dnf.err" ]] || fail 'unexpected certificate warning'
+ok 'Fedora without the certificate bundle updates ca-certificates first'
+
+fedora_install || fail 'Fedora installation with the bundle failed'
+[[ "$(wc -l < "$tmp/dnf.log")" == 1 ]] && ! grep -q upgrade "$tmp/dnf.log" || fail 'present bundle triggered an update'
+ok 'Fedora with the certificate bundle only installs the package'
+
+rm "$tmp/bundle.crt"
+DNF_UPGRADE_FAILS=1 fedora_install || fail 'refused certificate update blocked the installation'
+grep -q '^install ' "$tmp/dnf.log" && grep -q 'still missing' "$tmp/dnf.err" || fail 'refused certificate update was not reported'
+ok 'a refused certificate update warns and still installs'
+
 printf 'All %d installation-flow tests passed.\n' "$tests"
