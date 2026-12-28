@@ -377,7 +377,7 @@ def help_page():
                    (t("Closing the window", "Fechar a janela"), t("Closes Sonante and stops the music. It does not stay in the tray.", "Fecha o Sonante e para a música. Ele não fica na bandeja.")),
                    (t("Tag editing", "Edição de tags"), t("Local FLAC only, with no undo after saving. CUE and SACD tracks cannot be edited.", "Só FLAC local, sem desfazer depois de gravar. Faixas de CUE e SACD não são editadas.")),
                    (t("Equalizer and Direct", "Equalizador e Direct"), t("Do not work together. The equalizer needs PipeWire.", "Não funcionam juntos. O equalizador precisa do PipeWire.")),
-                   (t("Pause", "Pausa"), t("Pausing and resuming skips about 0.6 seconds of the music.", "Pausar e continuar pula cerca de 0,6 segundo da música.")),
+                   (t("Pause", "Pausa"), t("Pausing and resuming loses about 1 second in Direct and Shared, and about 0.14 second with the equalizer. Measured on a virtual output, not on a DAC.", "Pausar e continuar perde cerca de 1 segundo em Direct e Compartilhado, e cerca de 0,14 segundo com o equalizador. Medido em saída virtual, não em um DAC.")),
                    (t("Network folders", "Pastas de rede"), t("If only some folders answered when Sonante opened, the others enter when you open it again.", "Se só algumas pastas responderam quando o Sonante abriu, as outras entram quando você abrir de novo.")),
                    (t("Folders", "Pastas"), t("Browsing by folder is available on the phone, for local music. On the computer you browse by album, artist, year and genre.", "Navegar por pastas é possível no celular, para música local. No computador, a navegação é por álbum, artista, ano e gênero.")),
                ]), "blue")
