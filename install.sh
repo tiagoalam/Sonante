@@ -295,17 +295,6 @@ install_verified_package() {
         apt-get install "$package"
         ;;
       pacman)
-        metadata=$(bsdtar -xOf "$package" .PKGINFO)
-        dependencies=()
-        while IFS= read -r line; do
-          case "$line" in "depend = "*) dependencies+=("${line#depend = }") ;; esac
-        done <<< "$metadata"
-        if (( ${#dependencies[@]} )); then
-          pacman -T -- "${dependencies[@]}" || {
-            printf "%s\n" "Missing Arch dependencies. Update your system normally before retrying." >&2
-            exit 1
-          }
-        fi
         pacman -U "$package"
         ;;
       dnf) dnf install "$package" ;;
