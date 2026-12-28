@@ -48,7 +48,7 @@ The installer supports Ubuntu 22.04 or newer and Linux Mint on Ubuntu 22.04 or 2
 
 These are compatibility targets, not a promise that every derivative or device has been tested. Automated package installation/runtime checks and physical hardware homologation are separate evidence; the [0.9.1 public build and package provenance](releases/0.9.1/BUILD-PROVENANCE.md) describes the scope of the automated checks.
 
-On Arch-family systems the installer does not run a partial or global system upgrade. If a required Arch dependency is missing or too old, the installer stops before installing. Bring the system up to date through the normal Arch maintenance process and retry.
+On Arch-family systems the installer does not refresh the package databases or upgrade the system. `pacman` installs missing dependencies from your repositories and asks you to confirm the list. If it cannot, bring the system up to date through the normal Arch maintenance process and retry.
 
 Sonante Remote advertises itself using an embedded mDNS/DNS-SD implementation when Remote is explicitly enabled. Avahi is not required by the installer, which does not enable Remote, install network services, or change firewall rules. Network multicast filtering may prevent automatic discovery; manual equipment entry remains available.
 
