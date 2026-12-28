@@ -297,7 +297,17 @@ install_verified_package() {
       pacman)
         pacman -U "$package"
         ;;
-      dnf) dnf install "$package" ;;
+      dnf)
+        # The first Fedora 44 ca-certificates build lacks the bundle that the audio
+        # engine reads for HTTPS sources. The Fedora update of that package restores it.
+        certificates=/etc/ssl/certs/ca-certificates.crt
+        if [[ ! -r $certificates ]]; then
+          printf "Updating ca-certificates: Sonante needs it to play HTTPS sources.\n"
+          dnf upgrade --refresh ca-certificates || true
+          [[ -r $certificates ]] || printf "Warning: %s is still missing. HTTPS sources such as Plex may not play until ca-certificates is updated.\n" "$certificates" >&2
+        fi
+        dnf install "$package"
+        ;;
       *) exit 2 ;;
     esac
   ' sonante-install "$MANAGER" "$digest" "$name" "$size" < "$package"
