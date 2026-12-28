@@ -30,20 +30,9 @@ Changes since 0.9.4. The catalog keeps the same format: 0.9.4 still opens it.
 
 ## Known limitations
 
-- **Pausing and resuming loses about 1 second** in Direct and Shared, and about 0.14 seconds in Shared with the equalizer. Measured on a virtual output, not on a DAC. It was already so; the 0.9.4 notes said 0.6 seconds.
-- The record sleeve exists only in the local library. The first reading, started when an album is opened, is slow on a network folder; the album on screen is read first.
-- 0.9.4 opens the profile with the new Jellyfin data, without showing it, but **cannot restore a backup that contains it**.
-- The continuous A/B comparison does not include Jellyfin or Subsonic.
-- In the Appliance, some Explore shelves do not keep the play button on screen.
-- After opening the artist from the album screen, back does not return to the album.
-- In the Appliance, outside the player screen the computer does not draw the badge, but the phone keeps showing the same decision.
-- The server badge exists only at 16/44.1, 24/96 and 24/192. The Subsonic one was not measured on ARM64.
-- On the Orange Pi, opening Sonante from the icon has taken 6 to 15 seconds longer. The cause is not known yet.
-- On an ARM64 board, the first opening after a restart may take 5 to 7 seconds longer.
-- If only some of the music folders answered when Sonante opened, the others enter only when you open it again.
-- In Direct, the moment when the meters move is calculated from the sound card, not measured.
-- Meters and spectrum rest for about a second and a half near the end of a track in which you skipped.
-- Pausing in the last four seconds of such a track may resume up to one second ahead.
+- Pausing and resuming loses about 1 second in Direct and Shared (0.14 seconds in Shared with the equalizer).
+- The first reading of the record sleeves on a network folder takes long.
+- 0.9.4 does not restore a backup that contains the new Jellyfin data.
 
 The phone app does not need an update: the computer sends the new page.
 

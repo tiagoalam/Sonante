@@ -30,20 +30,9 @@ Mudanças desde a 0.9.4. O catálogo continua no mesmo formato: a 0.9.4 ainda o 
 
 ## Limitações conhecidas
 
-- **Pausar e retomar perde cerca de 1 segundo** em Direct e Compartilhado, e cerca de 0,14 segundo no Compartilhado com equalizador. Medido em saída virtual, não em um DAC. Já era assim; as notas da 0.9.4 diziam 0,6 segundo.
-- A ficha do disco existe só na biblioteca local. A primeira leitura, iniciada ao abrir um álbum, demora em pasta de rede; o álbum aberto é lido primeiro.
-- A 0.9.4 abre o perfil com os dados novos do Jellyfin, sem mostrá-los, mas **não restaura um backup que os contenha**.
-- A comparação contínua A/B não inclui Jellyfin nem Subsonic.
-- No Appliance, parte das prateleiras do Explorar não tem o botão de tocar sempre visível.
-- Depois de abrir o artista pela tela do álbum, voltar não retorna ao álbum.
-- No Appliance, fora da tela do player o computador não desenha o selo, mas o celular continua mostrando a mesma decisão.
-- O selo de servidor só existe em 16/44,1, 24/96 e 24/192. O de Subsonic não foi medido em ARM64.
-- Na Orange Pi, abrir o Sonante pelo ícone já levou de 6 a 15 segundos a mais. A causa ainda não é conhecida.
-- Em placa ARM64, a primeira abertura depois de reiniciar pode demorar de 5 a 7 segundos a mais.
-- Se só uma parte das pastas de música respondeu quando o Sonante abriu, as outras só entram ao abrir de novo.
-- Em Direct, o momento em que os medidores se movem é calculado pela placa de som, não medido.
-- Medidores e espectro param por cerca de um segundo e meio perto do fim de uma faixa em que você pulou.
-- Pausar nos últimos quatro segundos dessa faixa pode retomar até um segundo adiante.
+- Pausar e retomar perde cerca de 1 segundo em Direct e Compartilhado (0,14 segundo no Compartilhado com equalizador).
+- A primeira leitura das fichas de disco em pasta de rede é demorada.
+- A 0.9.4 não restaura um backup que contenha os dados novos do Jellyfin.
 
 Não é preciso atualizar o app do celular: o computador envia a página nova.
 
