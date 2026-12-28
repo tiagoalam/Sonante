@@ -49,7 +49,7 @@ interface Props {
     backLabel?: string;
     favoritesOnly?: boolean;
     embedded?: boolean;
-    onFavoritesChange?: (count: number) => void;
+    onFavoritesChange?: (count: number, connectionId: string) => void;
     appliance?: boolean;
     applianceSourceNavigation?: ReactNode;
     playbackStatus?: PlaybackStatus;
@@ -160,7 +160,7 @@ export function NavidromeView({ available, albumSort, onAlbumSortChange, active 
         if (!connectionId) return;
         void navidromeService.favorites(connectionId).then(albums => {
             if (!live) return;
-            setFavorites(albums); setFavoritesReady(true); favoriteChanged.current?.(albums.length);
+            setFavorites(albums); setFavoritesReady(true); favoriteChanged.current?.(albums.length, connectionId);
         }).catch(cause => { if (live) setFavoriteError(navidromeError(cause)); });
         return () => { live = false; };
     }, [connectionId, favoriteRevision]);
@@ -283,8 +283,10 @@ export function NavidromeView({ available, albumSort, onAlbumSortChange, active 
         favoritePending.current = true; setFavoriteBusy(true); setFavoriteError(null);
         try {
             const albums = await navidromeService.setFavorite(own, album.id, !favorites.some(item => item.id === album.id));
-            if (alive.current && connectionRef.current === own) {
-                setFavorites(albums); favoriteChanged.current?.(albums.length);
+            // The saved total is reported even if the person already left this tab.
+            if (connectionRef.current === own) {
+                favoriteChanged.current?.(albums.length, own);
+                if (alive.current) setFavorites(albums);
             }
         } catch (cause) { if (alive.current && connectionRef.current === own) setFavoriteError(navidromeError(cause)); }
         finally { favoritePending.current = false; if (alive.current) setFavoriteBusy(false); }

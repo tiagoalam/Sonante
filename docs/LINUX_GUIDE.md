@@ -68,10 +68,19 @@ The DEB, Arch and Fedora packages use target-specific runtime profiles. Use the 
 - **OpenSSL 3**, `xdg-open`, and an **XDG Desktop Portal** backend for integration with the desktop and folder selection.
 - **WirePlumber / `wpctl` is optional**, used when available for Shared-mode volume control through PipeWire.
 - **Shared EQ requires PipeWire** and an available stereo output. Native PulseAudio is not supported for EQ; activation is blocked when it is detected. Normal Shared playback remains available.
-- The native Arch/Manjaro package requires the glibc version declared in its package metadata; it does not share the Ubuntu x86_64 GLIBC baseline.
+- **glibc**, by package:
+
+  | Package | Distributions | glibc needed |
+  |---|---|---|
+  | `.deb` x86_64 | Ubuntu, Linux Mint, Debian 13 | 2.35 |
+  | `.deb` ARM64 | Debian 13 | 2.39 |
+  | `.rpm` x86_64 | Fedora 43 and 44 | the one of a supported Fedora is enough |
+  | Arch package | Arch, Manjaro, CachyOS | 2.43 |
+
+  2.43 applies only to the Arch package, because it is built on Arch. Update the system before installing it on an older installation.
 - Artwork decoding depends on the supported image loaders. Invalid images use the existing placeholder; decoder-specific validation is recorded separately.
 
-Exact native dependencies vary by distribution and are checked as part of packaging. The Ubuntu 22.04 build is additionally checked against a maximum required **GLIBC 2.35** symbol version; this does not guarantee compatibility with every distribution or device.
+Exact native dependencies vary by distribution and are checked as part of packaging. The glibc versions above do not guarantee compatibility with every distribution or device.
 
 The current DEB/RPM packaging requires WebKitGTK **2.40 or newer**: Tauri/Wry uses [`webkit_uri_scheme_request_get_http_body`, introduced in 2.40](https://webkitgtk.org/reference/webkit2gtk/2.42.1/method.URISchemeRequest.get_http_body.html). The **4.1** API/SONAME does not imply that library version. A Fedora 37 installation with WebKitGTK 2.38.2 accepted the older v0.4.9 RPM but failed at startup with this missing symbol. Versioned package requirements prevent that unsupported dependency combination; they do not establish full Fedora compatibility or replace installation/startup validation with suitable dependencies.
 
@@ -204,7 +213,7 @@ The displayed sample rate, bit depth, and channel information are **reported by 
 
 ### Bit-perfect badge
 
-In Direct mode Sonante shows **Bit-perfect** only when all of this is true for the playing track: a stereo FLAC file on this computer (16-bit at 44.1 or 48 kHz; 24-bit from 44.1 to 192 kHz) or a stereo FLAC served by Plex, Jellyfin or a Subsonic server (only 16/44.1, 24/96 and 24/192), a USB DAC on an xHCI controller, output in S32_LE at the file's rate, volume at 100 and not muted, and no ReplayGain, crossfade or MixRamp. For a server track the format is read from what the server actually delivered, and the badge stays off for the rest of the track if the transfer stalls, is cut or arrives in parts. It covers the path up to the USB output, not what the DAC does inside, nor the file on the server's disk. It is not shown on the phone. The rule was measured on one x86_64 PC and one Orange Pi 5 ([evidence](audio-digital-validation.md)). No badge does not mean the sound is altered.
+In Direct mode Sonante shows **Bit-perfect** only when all of this is true for the playing track: a stereo FLAC file, on this computer or served by Plex, Jellyfin or a Subsonic server (16-bit at 44.1 or 48 kHz; 24-bit at 44.1, 48, 88.2, 96, 176.4 or 192 kHz), a USB DAC on an xHCI controller, output at the file's rate in a format that was captured (S32_LE, or, on x86_64 only, S24_3LE), volume at 100 and not muted, and no ReplayGain, crossfade or MixRamp. For a server track the format is read from what the server actually delivered, and the badge stays off for the rest of the track if the transfer stalls, is cut or arrives in parts. It covers the path up to the USB output, not what the DAC does inside, nor the file on the server's disk. Since 0.9.5 the phone (Sonante Remote) repeats the badge of the computer's screen. The badge shows the output actually in use; S16_LE and S24_LE never show it. The rule was measured on two x86_64 PCs and one Orange Pi 5 ([evidence](audio-digital-validation.md)). For server tracks, only 16/44.1, 24/96 and 24/192 were captured with audio coming over HTTP; the other combinations are inferred from the captures of local files, since they go through the same local bridge and the same engine. That includes every server track sent in S24_3LE: over HTTP only S32_LE was captured. No badge does not mean the sound is altered.
 
 ### Which USB port to use for a DAC
 
@@ -280,7 +289,7 @@ cargo check --manifest-path src-tauri/Cargo.toml --locked
 python3 -m unittest discover -s tests -p '*packaging_test.py'
 ```
 
-The 0.9.5 package set contains DEB ARM64, DEB amd64, Arch x86_64 and Fedora/RPM x86_64 installers. Each target has an admitted source receipt, package record and independent installation check. These automated checks do not replace physical testing across devices and distributions. See [0.9.5 release provenance](releases/0.9.5/BUILD-PROVENANCE.md) and [complete-package assembly](../packaging/COMPLETE_PACKAGES.md). AppImage is not provided.
+The 0.9.6 package set contains DEB ARM64, DEB amd64, Arch x86_64 and Fedora/RPM x86_64 installers. Each target has an admitted source receipt, package record and independent installation check. These automated checks do not replace physical testing across devices and distributions. See [0.9.6 release provenance](releases/0.9.6/BUILD-PROVENANCE.md) and [complete-package assembly](../packaging/COMPLETE_PACKAGES.md). AppImage is not provided.
 
 ## Project status and scope
 

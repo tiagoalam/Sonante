@@ -16,7 +16,7 @@ import unittest
 
 SCRIPT = Path('install.sh').resolve()
 BASH = shutil.which('bash')
-VERSION, REVISION = '0.9.5', '1'
+VERSION, REVISION = '0.9.6', '1'
 PACKAGES = {
     'deb-amd64': f'sonante_{VERSION}-{REVISION}_amd64.deb',
     'deb-arm64': f'sonante_{VERSION}-{REVISION}_arm64.deb',
@@ -285,7 +285,7 @@ class InstallScriptTests(unittest.TestCase):
         same = self.main_run(arch, '--dry-run', installed=f'{VERSION}-{REVISION}')
         self.assertEqual(same.returncode, 0, same.stderr)
         self.assertIn('already current', same.stdout)
-        newer = self.main_run(arch, '--dry-run', installed='0.9.6-1')
+        newer = self.main_run(arch, '--dry-run', installed='0.9.7-1')
         self.assertEqual(newer.returncode, 2)
         self.assertIn('Downgrade refused', newer.stdout)
         older = self.main_run(arch, '--dry-run', installed='0.8.5-1')
@@ -306,6 +306,42 @@ class InstallScriptTests(unittest.TestCase):
         self.assertEqual(answered.returncode, 0, answered.stderr)
         self.assertIn('Installation cancelled; no changes were made.', answered.stdout)
         self.assertEqual([c for c in self.calls() if not c.startswith('curl ')], [], 'sudo and the package manager never ran')
+
+    # -- the privileged step, run as the test user with recording package managers ----------------
+
+    # sudo runs the staging helper directly: the confirmation terminal becomes the
+    # stub directory and the certificate bundle moves to a path the test controls.
+    STAGE = ('''source "$SCRIPT"; MANAGER=$1
+sudo() {
+  shift; local script="$4"
+  script="${script/exec <\\/dev\\/tty/PATH=$PATH}"  # keep the real package managers out
+  script="${script//\\/etc\\/ssl\\/certs\\/ca-certificates.crt/$FIX/bundle.crt}"
+  "$1" "$2" "$3" "$script" "${@:5}"
+}
+install_verified_package "$FIX/package" "$2" "$3" "$(stat -c %s "$FIX/package")"''')
+
+    def stage(self, manager, name):
+        self.log.write_text('')
+        result = subprocess.run([BASH, '-c', self.STAGE, '_', manager, DIGEST, name], env=self.env(), text=True,
+                                capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result, [line.split()[:2] for line in self.calls()]
+
+    def test_arch_leaves_missing_dependencies_to_pacman(self):
+        self.stub('pacman', LOGGER)
+        _, calls = self.stage('pacman', PACKAGES['arch-x86_64'])
+        self.assertEqual(calls, [['pacman', '-U']], 'no dependency pre-check, no refresh, no upgrade')
+
+    def test_fedora_restores_a_missing_certificate_bundle_before_installing(self):
+        result, calls = self.stage('dnf', PACKAGES['rpm-x86_64'])
+        self.assertEqual(calls[0], ['dnf', 'upgrade'])
+        self.assertIn('dnf upgrade --refresh ca-certificates', self.calls())
+        self.assertEqual(calls[-1], ['dnf', 'install'])
+        self.assertIn('is still missing', result.stderr)  # the stub restores nothing
+        (self.fix / 'bundle.crt').write_text('bundle\n')
+        result, calls = self.stage('dnf', PACKAGES['rpm-x86_64'])
+        self.assertEqual(calls, [['dnf', 'install']])
+        self.assertEqual(result.stderr, '')
 
     def test_the_script_refuses_root_and_unknown_options(self):
         unknown = self.main_run(os_release('ubuntu', '24.04'), '--install-now')

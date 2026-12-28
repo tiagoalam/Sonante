@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.6 — stable release
+
+Sonante 0.9.6 gives Plex, Jellyfin and Subsonic the bit-perfect badge at the same formats as local files; covers the S24_3LE output on x86_64; points the audio engine at the system's certificate file when the default one is missing (Fedora); replaces the Arch `gcc-libs` dependency with `libgcc`, `libstdc++` and `libgomp`; shows the Subsonic and Jellyfin favorite counts when the screen opens; and keeps the play button on the themed shelves of the Appliance Explore. Sonante is beta until version 1.0. See the [release notes](docs/releases/0.9.6/README.md).
+
 ## 0.9.5 — stable release
 
 Sonante 0.9.5 shows the record sleeve of local albums, from their tags, and the other records with the same name; adds forgotten records to Explore; brings smart playlists, listening sessions and Compare versions to Jellyfin; repeats the computer's bit-perfect badge on the phone; lets the Appliance seek from the bottom bar and keeps its two-row header whole; adds the system and the audio setup to Copy diagnostics, with no paths, names, addresses or passwords; gives the play button over a cover the same look in the Desktop; and returns to the record after a name opened from it. Sonante is beta until version 1.0. See the [release notes](docs/releases/0.9.5/README.md).

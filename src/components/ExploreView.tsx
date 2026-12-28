@@ -381,7 +381,7 @@ export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isC
           active={active && !slice} waiting={waiting} positions={shelfPositions.current} resetRevision={state.resets.albums ?? 0} onRenew={() => renewShelf("albums")} />,
         state.themes.map(theme => <ExploreAlbumShelf key={theme.id} id={`explore-${theme.id}-shelf`}
           title={theme.id === "genre" ? t("explore.genreTheme", { genre: theme.label }) : t(theme.current ? "explore.currentDecade" : "explore.pastDecade", { decade: theme.value })}
-          cards={theme.selected.map(entry => <ExploreAlbumCard key={entry.key} entry={entry} sqliteBacked={sqliteBacked} revision={state.revision} active={active} onPlay={onPlay} isPlaybackAvailable={isPlaybackAvailable}
+          cards={theme.selected.map(entry => <ExploreAlbumCard key={entry.key} appliance={Boolean(applianceNavigation)} entry={entry} sqliteBacked={sqliteBacked} revision={state.revision} active={active} onPlay={onPlay} isPlaybackAvailable={isPlaybackAvailable}
             onlineArtworkEnabled={onlineArtworkEnabled} artworkBlocked={artworkBlocked}
             current={() => session.canUseShelf(entry, state.revision, theme.id) && isCurrent(entry)}
             onOpen={() => { if (session.canUseShelf(entry, state.revision, theme.id) && isCurrent(entry)) onOpen(entry); }} />)}

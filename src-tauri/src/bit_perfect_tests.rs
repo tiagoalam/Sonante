@@ -94,9 +94,9 @@ fn route_engine_and_output_conditions() {
     refused(Reason::EngineUnverified, |c| c.engine = Some(ARM));
     refused(Reason::OutputUnobserved, |c| c.output = Observation::unverified(Unverified::Changed));
     refused(Reason::NotUsb, |c| c.output = output("S32_LE", 44_100, 2, false));
-    refused(Reason::OutputNotS32, |c| c.output = output("S16_LE", 44_100, 2, true));
-    refused(Reason::OutputNotS32, |c| c.output = output("S24_LE", 44_100, 2, true));
-    refused(Reason::OutputNotS32, |c| c.output = output("S24_3LE", 44_100, 2, true));
+    refused(Reason::OutputNotProven, |c| c.output = output("S16_LE", 44_100, 2, true));
+    refused(Reason::OutputNotProven, |c| c.output = output("S24_LE", 44_100, 2, true));
+    refused(Reason::OutputNotProven, |c| c.output = output("S24_3BE", 44_100, 2, true));
     refused(Reason::RateDiffers, |c| c.output = output("S32_LE", 48_000, 2, true));
     refused(Reason::ChannelsDiffer, |c| c.output = output("S32_LE", 44_100, 8, true));
 }
@@ -236,7 +236,7 @@ fn a_rate_without_capture_has_no_badge_and_each_row_is_per_architecture() {
 #[test]
 fn only_the_published_engines_are_proven() {
     let binary = |text: &str, name: &str| serde_json::from_str::<serde_json::Value>(text).unwrap()["binaries"][name].as_str().unwrap().to_owned();
-    let published = include_str!("../../packaging/distribution-0.9.5/aarch64.runtime.json");
+    let published = include_str!("../../packaging/distribution-0.9.6/aarch64.runtime.json");
     assert!(ENGINES.contains(&("aarch64", binary(published, "mpd-direct").as_str())));
     let digest = <sha2::Sha256 as sha2::Digest>::digest(published.as_bytes());
     assert_eq!(format!("{digest:x}"), "e3d8b23445256df6e46706987b62a25627f77f71faeb1b354bb4b729ecc2f3e0");
@@ -253,7 +253,7 @@ fn every_listed_row_names_an_approved_capture_in_the_validation_record() {
     for row in CAPTURED.iter().chain(CAPTURED_HTTP) {
         let line = record.lines().find(|line| line.starts_with(&format!("| {} |", row.source))).expect(row.source);
         assert!(line.contains(&format!("| {} |", row.arch)) && line.ends_with("| approved |"), "{line}");
-        assert!(line.contains(&format!("S32_LE {} |", row.rate)), "{line}");
+        assert!(line.contains(&format!("{} {} |", row.output, row.rate)), "{line}");
         // The captures from a server did not record the analyzer, and do not claim it.
         let analyzer = if CAPTURED_HTTP.iter().any(|http| http.source == row.source) { "| não registrado |" }
             else if row.analyzer_on { "| ligado |" } else { "| desligado |" };
@@ -416,23 +416,76 @@ fn served(arch: &'static str, bits: u8, rate: u32) -> Case {
 }
 
 #[test]
-fn a_server_track_is_covered_only_at_the_formats_captured_over_http() {
-    for arch in ["x86_64", "aarch64"] {
-        for (bits, rate) in [(16, 44_100), (24, 96_000), (24, 192_000)] {
+fn a_server_track_is_covered_at_the_formats_proven_with_a_local_file() {
+    for (arch, pc) in [("x86_64", "pc-"), ("aarch64", "orange-")] {
+        for (bits, rate) in [(16, 44_100), (16, 48_000), (24, 44_100), (24, 48_000), (24, 88_200), (24, 96_000),
+            (24, 176_400), (24, 192_000)] {
             let badge = run(&served(arch, bits, rate)).unwrap();
-            assert!(badge.capture.contains("jellyfin"), "{}", badge.capture);
+            // The capture over HTTP is cited where there is one, the local one elsewhere.
+            let over_http = matches!((bits, rate), (16, 44_100) | (24, 96_000) | (24, 192_000));
+            assert_eq!(badge.capture.contains("jellyfin"), over_http, "{arch} {}", badge.capture);
+            assert!(badge.capture.starts_with(pc) && badge.capture.ends_with(&format!("/{bits}-{rate}")), "{}", badge.capture);
         }
-        // Covered for a local file, not captured from a server.
-        for (bits, rate) in [(16, 48_000), (24, 44_100), (24, 48_000), (24, 88_200), (24, 176_400), (16, 96_000)] {
+        for (bits, rate) in [(24, 352_800), (16, 96_000), (16, 88_200), (24, 32_000)] {
             assert_eq!(run(&served(arch, bits, rate)), Err(Reason::NotCaptured), "{arch} {bits}/{rate}");
         }
     }
     for media in [CurrentMedia::Plex { server_id: "s".into(), part_key: "/p.flac".into(), queue_index: 0 },
         CurrentMedia::Navidrome { connection_id: "c".into(), song_id: "s".into(), queue_index: 0 }] {
-        let mut case = served("x86_64", 24, 96_000);
+        let mut case = served("x86_64", 24, 88_200);
         case.media = Some(media);
         assert!(run(&case).is_ok());
     }
+}
+
+#[test]
+fn server_captures_add_no_combination() {
+    for http in CAPTURED_HTTP {
+        assert_eq!(http.output, "S32_LE", "{}", http.source);
+        assert!(CAPTURED.iter().any(|row| (row.arch, row.bits, row.rate, row.output)
+            == (http.arch, http.bits, http.rate, http.output)), "{}", http.source);
+    }
+}
+
+const FORMATS: [(u8, u32); 8] = [(16, 44_100), (16, 48_000), (24, 44_100), (24, 48_000), (24, 88_200), (24, 96_000),
+    (24, 176_400), (24, 192_000)];
+
+/// S24_3LE is proven on x86_64 only, for the eight formats of the SK02 capture, for a local
+/// file and (by inference) for a server track. S16_LE and S24_LE are proven nowhere.
+#[test]
+fn s24_3le_is_proven_on_x86_64_only_and_s32_is_unchanged() {
+    for (bits, rate) in FORMATS {
+        for server in [false, true] {
+            let play = |arch: &'static str, format: &str, output_rate: u32| {
+                let mut case = served(arch, bits, rate);
+                if !server {
+                    case.media = Some(CurrentMedia::Local { uri: "Album/01.flac".into(), queue_index: 0 });
+                    case.state = parse_state(&lines(&STATUS.replace("audio: 44100:16:2", &format!("audio: {}", case.audio))));
+                    case.source = Some(Source { flac: true, bits, rate, channels: 2 });
+                    case.stream = Verdict::Unknown;
+                }
+                case.output = output_on(format, output_rate, 2, true, Some(measured(arch)));
+                run(&case)
+            };
+            let badge = play("x86_64", "S24_3LE", rate).unwrap();
+            assert_eq!(badge.output_format, "S24_3LE");
+            assert_eq!(badge.capture, format!("sk02-captura-20261228-153606/{bits}-{rate}"));
+            assert!(badge.capture_with_analyzer);
+            assert_eq!(play("aarch64", "S24_3LE", rate), Err(Reason::OutputNotProven), "{bits}/{rate}");
+            for arch in ["x86_64", "aarch64"] {
+                for format in ["S16_LE", "S24_LE"] {
+                    assert_eq!(play(arch, format, rate), Err(Reason::OutputNotProven), "{arch} {format} {bits}/{rate}");
+                }
+                assert!(!play(arch, "S32_LE", rate).unwrap().capture.starts_with("sk02"));
+            }
+            let other = if rate == 48_000 { 96_000 } else { 48_000 };
+            assert_eq!(play("x86_64", "S24_3LE", other), Err(Reason::RateDiffers), "{bits}/{rate}");
+        }
+    }
+    // A rate that nobody captured stays uncovered in this output too.
+    let mut case = served("x86_64", 24, 352_800);
+    case.output = output_on("S24_3LE", 352_800, 2, true, Some("xhci_hcd"));
+    assert_eq!(run(&case), Err(Reason::NotCaptured));
 }
 
 #[test]

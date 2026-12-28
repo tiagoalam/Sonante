@@ -1,6 +1,6 @@
 //! The Direct "bit-perfect" indication. It is shown only when every condition is
-//! read now, for the track playing now: the engine, bit depth and rate were captured
-//! over USB on this architecture, and the DAC is on an xHCI controller
+//! read now, for the track playing now: the engine, bit depth, rate and output format
+//! were captured over USB on this architecture, and the DAC is on an xHCI controller
 //! (docs/audio-digital-validation.md says what was measured and what is inferred). It never compares the current samples and
 //! says nothing about the inside of the DAC. Anything missing means no badge.
 //! A track of Plex, Jellyfin or Subsonic also needs the loopback bridge to have
@@ -29,6 +29,8 @@ pub(crate) struct Captured {
     arch: &'static str,
     bits: u8,
     rate: u32,
+    /// The ALSA format sent to the DAC. A row proves this format, not one DAC.
+    output: &'static str,
     /// Capture folder, the evidence of this row.
     source: &'static str,
     /// The app turns the analyzer on while a visualizer is shown, so every row
@@ -36,40 +38,50 @@ pub(crate) struct Captured {
     analyzer_on: bool,
 }
 
-const fn row(arch: &'static str, bits: u8, rate: u32, source: &'static str, analyzer_on: bool) -> Captured {
-    Captured { arch, bits, rate, source, analyzer_on }
+const fn row(arch: &'static str, bits: u8, rate: u32, output: &'static str, source: &'static str, analyzer_on: bool) -> Captured {
+    Captured { arch, bits, rate, output, source, analyzer_on }
 }
 
-/// The only list of covered combinations: stereo FLAC, S32_LE output. Add a row
-/// only with an approved capture.
+/// The only list of covered combinations: stereo FLAC, for local files and for the
+/// three servers. Each row says the output format of its capture. Add a row only with
+/// an approved capture.
 const CAPTURED: &[Captured] = &[
-    row("x86_64", 16, 44_100, "pc-Velvet-20261222-233704/16-44100", true),
-    row("x86_64", 16, 48_000, "pc-Velvet-20261222-233704/16-48000", true),
-    row("x86_64", 24, 44_100, "pc-Velvet-20261222-233704/24-44100", true),
-    row("x86_64", 24, 48_000, "pc-Velvet-20261222-233704/24-48000", true),
-    row("x86_64", 24, 88_200, "pc-Velvet-20261222-233704/24-88200", true),
-    row("x86_64", 24, 96_000, "pc-Velvet-20261222-233704/24-96000", true),
-    row("x86_64", 24, 176_400, "pc-Velvet-20261222-233704/24-176400", true),
-    row("x86_64", 24, 192_000, "pc-Velvet-20261222-233704/24-192000", true),
-    row("aarch64", 16, 44_100, "orange-E70-20261223-090621/16-44100", true),
-    row("aarch64", 16, 48_000, "orange-E70-20261223-090621/16-48000", true),
-    row("aarch64", 24, 44_100, "orange-E70-20261223-090621/24-44100", true),
-    row("aarch64", 24, 48_000, "orange-E70-20261223-090621/24-48000", true),
-    row("aarch64", 24, 88_200, "orange-E70-20261223-090621/24-88200", true),
-    row("aarch64", 24, 96_000, "orange-E70-20261223-090621/24-96000", true),
-    row("aarch64", 24, 176_400, "orange-E70-20261223-090621/24-176400", true),
-    row("aarch64", 24, 192_000, "orange-E70-20261223-090621/24-192000", true),
+    row("x86_64", 16, 44_100, "S32_LE", "pc-Velvet-20261222-233704/16-44100", true),
+    row("x86_64", 16, 48_000, "S32_LE", "pc-Velvet-20261222-233704/16-48000", true),
+    row("x86_64", 24, 44_100, "S32_LE", "pc-Velvet-20261222-233704/24-44100", true),
+    row("x86_64", 24, 48_000, "S32_LE", "pc-Velvet-20261222-233704/24-48000", true),
+    row("x86_64", 24, 88_200, "S32_LE", "pc-Velvet-20261222-233704/24-88200", true),
+    row("x86_64", 24, 96_000, "S32_LE", "pc-Velvet-20261222-233704/24-96000", true),
+    row("x86_64", 24, 176_400, "S32_LE", "pc-Velvet-20261222-233704/24-176400", true),
+    row("x86_64", 24, 192_000, "S32_LE", "pc-Velvet-20261222-233704/24-192000", true),
+    row("x86_64", 16, 44_100, "S24_3LE", "sk02-captura-20261228-153606/16-44100", true),
+    row("x86_64", 16, 48_000, "S24_3LE", "sk02-captura-20261228-153606/16-48000", true),
+    row("x86_64", 24, 44_100, "S24_3LE", "sk02-captura-20261228-153606/24-44100", true),
+    row("x86_64", 24, 48_000, "S24_3LE", "sk02-captura-20261228-153606/24-48000", true),
+    row("x86_64", 24, 88_200, "S24_3LE", "sk02-captura-20261228-153606/24-88200", true),
+    row("x86_64", 24, 96_000, "S24_3LE", "sk02-captura-20261228-153606/24-96000", true),
+    row("x86_64", 24, 176_400, "S24_3LE", "sk02-captura-20261228-153606/24-176400", true),
+    row("x86_64", 24, 192_000, "S24_3LE", "sk02-captura-20261228-153606/24-192000", true),
+    row("aarch64", 16, 44_100, "S32_LE", "orange-E70-20261223-090621/16-44100", true),
+    row("aarch64", 16, 48_000, "S32_LE", "orange-E70-20261223-090621/16-48000", true),
+    row("aarch64", 24, 44_100, "S32_LE", "orange-E70-20261223-090621/24-44100", true),
+    row("aarch64", 24, 48_000, "S32_LE", "orange-E70-20261223-090621/24-48000", true),
+    row("aarch64", 24, 88_200, "S32_LE", "orange-E70-20261223-090621/24-88200", true),
+    row("aarch64", 24, 96_000, "S32_LE", "orange-E70-20261223-090621/24-96000", true),
+    row("aarch64", 24, 176_400, "S32_LE", "orange-E70-20261223-090621/24-176400", true),
+    row("aarch64", 24, 192_000, "S32_LE", "orange-E70-20261223-090621/24-192000", true),
 ];
 
-/// What was captured from a server: the same bridge and engine, fed over HTTP,
-/// only the formats of the test tracks (stereo FLAC, S32_LE).
+/// What was also captured from a server: the same bridge and engine, fed over HTTP,
+/// only the formats of the test tracks. It adds no combination; a server track in one
+/// of these cites this capture, any other cites the local one (inference).
 const CAPTURED_HTTP: &[Captured] = &[
-    row("x86_64", 16, 44_100, "pc-jellyfin-K17-20261226-223624/16-44100", false),
-    row("x86_64", 24, 96_000, "pc-jellyfin-K17-20261226-223624/24-96000", false),
-    row("x86_64", 24, 192_000, "pc-jellyfin-K17-20261226-223835/24-192000", false),
-    row("aarch64", 16, 44_100, "orange-jellyfin-E70-20261226-224603/16-44100", false),
-    row("aarch64", 24, 96_000, "orange-jellyfin-E70-20261226-224603/24-96000", false),
-    row("aarch64", 24, 192_000, "orange-jellyfin-E70-20261226-224603/24-192000", false),
+    row("x86_64", 16, 44_100, "S32_LE", "pc-jellyfin-K17-20261226-223624/16-44100", false),
+    row("x86_64", 24, 96_000, "S32_LE", "pc-jellyfin-K17-20261226-223624/24-96000", false),
+    row("x86_64", 24, 192_000, "S32_LE", "pc-jellyfin-K17-20261226-223835/24-192000", false),
+    row("aarch64", 16, 44_100, "S32_LE", "orange-jellyfin-E70-20261226-224603/16-44100", false),
+    row("aarch64", 24, 96_000, "S32_LE", "orange-jellyfin-E70-20261226-224603/24-96000", false),
+    row("aarch64", 24, 192_000, "S32_LE", "orange-jellyfin-E70-20261226-224603/24-192000", false),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +89,7 @@ pub(crate) enum Reason {
     NotPlaying, NotDirect, EngineUnverified, OutputUnobserved, NotUsb, UsbControllerUnreadable,
     UsbControllerNotXhci, EngineStateUnavailable,
     TrackChanged, NotALocalFile, SourceNotRead, NotFlac, NotStereo, BitDepth, SourceFormatDiffers,
-    RateDiffers, ChannelsDiffer, OutputNotS32, VolumeNotUnity, ReplayGain, Crossfade, MixRamp,
+    RateDiffers, ChannelsDiffer, OutputNotProven, VolumeNotUnity, ReplayGain, Crossfade, MixRamp,
     NotCaptured, StreamUnproven, StreamDisturbed,
 }
 
@@ -224,7 +236,8 @@ pub(crate) fn evaluate(input: &Inputs) -> Result<Badge, Reason> {
     require(input.audio_format == format!("{}:{}:{}", source.rate, source.bits, source.channels), SourceFormatDiffers)?;
     require(*rate == source.rate, RateDiffers)?;
     require(*channels == u32::from(source.channels), ChannelsDiffer)?;
-    require(format == "S32_LE", OutputNotS32)?;
+    let proven = |row: &&Captured| row.arch == input.arch && row.output == format.as_str();
+    require(CAPTURED.iter().any(|row| proven(&row)), OutputNotProven)?;
     let volume = input.volume;
     require(volume.backend == VolumeBackend::DirectEquipment && volume.available && !volume.muted
         && volume.value == 100 && volume.direct_gain == Some(crate::direct_volume::Gain::Unity)
@@ -232,10 +245,11 @@ pub(crate) fn evaluate(input: &Inputs) -> Result<Badge, Reason> {
     require(state.replay_gain_off, ReplayGain)?;
     require(state.crossfade_off, Crossfade)?;
     require(state.mixramp_off, MixRamp)?;
-    // A server is covered only at the depth and rate of a capture over HTTP.
-    let captured = if served { CAPTURED_HTTP } else { CAPTURED }.iter()
-        .find(|row| row.arch == input.arch && row.bits == source.bits && row.rate == source.rate)
-        .ok_or(NotCaptured)?;
+    // A server is covered in the same combinations as a local file, and cites its
+    // capture over HTTP where there is one.
+    let same = |row: &&Captured| proven(row) && row.bits == source.bits && row.rate == source.rate;
+    let local = CAPTURED.iter().find(same).ok_or(NotCaptured)?;
+    let captured = served.then(|| CAPTURED_HTTP.iter().find(same)).flatten().unwrap_or(local);
     let controller = device.controller().ok_or(UsbControllerUnreadable)?;
     require(XHCI_DRIVERS.contains(&controller), UsbControllerNotXhci)?;
     Ok(Badge {

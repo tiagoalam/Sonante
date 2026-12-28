@@ -2,7 +2,10 @@
 set -Eeuo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-source "$ROOT/install.sh"
+# The public tree has the installer at its root; the development tree keeps it with the site.
+SCRIPT="$ROOT/install.sh"
+[[ -f "$SCRIPT" ]] || SCRIPT="$ROOT/release-preparation/site/install.sh"
+source "$SCRIPT"
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
 tests=0
@@ -26,6 +29,8 @@ test_profile ubuntu 22.04 '' x86_64 || fail 'Ubuntu 22.04 x86_64'
 test_profile ubuntu 26.04 '' x86_64 || fail 'newer Ubuntu x86_64'
 test_profile linuxmint 22.1 noble x86_64 || fail 'Mint with Noble base'
 test_profile linuxmint 21.3 jammy x86_64 || fail 'Mint with Jammy base'
+test_profile debian 13 '' x86_64 || fail 'Debian 13 x86_64'
+[[ "$TARGET:$MANAGER" == deb-amd64:apt ]] || fail 'Debian 13 x86_64 maps to DEB amd64'
 test_profile debian 13 '' aarch64 || fail 'Debian 13 ARM64'
 [[ "$TARGET:$MANAGER" == deb-arm64:apt ]] || fail 'Debian maps to DEB ARM64'
 for distro in arch manjaro cachyos; do
@@ -36,7 +41,7 @@ test_profile fedora 44 '' x86_64 || fail 'Fedora 44 x86_64'
 [[ "$TARGET:$MANAGER" == rpm-x86_64:dnf ]] || fail 'Fedora 44 maps to RPM'
 test_profile fedora 43 '' x86_64 || fail 'Fedora 43 x86_64'
 [[ "$TARGET:$MANAGER" == rpm-x86_64:dnf ]] || fail 'Fedora 43 maps to RPM'
-for spec in 'ubuntu 24.04 aarch64' 'debian 13 x86_64' 'debian 12 aarch64' 'fedora 42 x86_64' 'fedora 45 x86_64' 'fedora 43 aarch64' 'fedora 44 aarch64' 'manjaro rolling aarch64' 'linuxmint 22 unknown x86_64'; do
+for spec in 'ubuntu 24.04 aarch64' 'debian 12 x86_64' 'debian 12 aarch64' 'fedora 42 x86_64' 'fedora 45 x86_64' 'fedora 43 aarch64' 'fedora 44 aarch64' 'manjaro rolling aarch64' 'linuxmint 22 unknown x86_64'; do
   read -r id ver arch <<< "$spec"
   if [[ "$id" == linuxmint ]]; then test_profile "$id" "$ver" "$arch" x86_64 && fail "unsupported Mint base accepted"; else test_profile "$id" "$ver" '' "$arch" && fail "unsupported profile accepted: $spec"; fi
 done

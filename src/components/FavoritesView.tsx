@@ -62,6 +62,23 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
   const remoteLabel = (kind: RemoteKind) => remoteConfigured[kind] ? { [kind]: `${t(`sources.names.${kind}`)}${remoteCount[kind] === undefined ? "" : ` (${remoteCount[kind]})`}` } : {};
   const [loading, setLoading] = useState(true);
 
+  // Their numbers are read from the local favorites file as soon as the screen opens. A count is only
+  // taken for the connection on screen, and a read that started before a newer number is dropped.
+  const remoteConnection = useRef<Partial<Record<RemoteKind, string>>>({});
+  const remoteCountVersion = useRef<Record<RemoteKind, number>>({ navidrome: 0, jellyfin: 0 });
+  const publishRemoteCount = (kind: RemoteKind, count: number | undefined) => {
+    remoteCountVersion.current[kind]++;
+    setRemoteCount(previous => ({ ...previous, [kind]: count }));
+  };
+  const readRemoteCount = (kind: RemoteKind, connectionId: string, live: () => boolean) => {
+    const version = remoteCountVersion.current[kind];
+    const current = () => live() && remoteConnection.current[kind] === connectionId && remoteCountVersion.current[kind] === version;
+    // A failure leaves the tab without a number: never a zero that nobody read.
+    void remoteLibraries[kind].favorites(connectionId)
+      .then(albums => { if (current()) publishRemoteCount(kind, albums.length); })
+      .catch(error => { if (current()) { publishRemoteCount(kind, undefined); logRemoteError(kind, "catalog", error); } });
+  };
+
   const [selectedAlbum, setSelectedAlbum] = useState<FavoriteAlbum | null>(null);
   const [tracks, setTracks] = useState<{
     title: string;
@@ -108,12 +125,46 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
 
   useEffect(() => {
     let live=true;alive.current=true;setLoading(true);setRemoteConfigured({});setRemoteCount({});
+    remoteConnection.current={};
+    const stops: (() => void)[] = [];
+    const statusRequest = { navidrome: 0, jellyfin: 0 };
     void loadFavorites(() => live);
-    for (const kind of ["navidrome", "jellyfin"] as const) if (sourceEnabled(config, kind)) void remoteLibraries[kind].status()
-      .then(status => { if (live) setRemoteConfigured(previous => ({ ...previous, [kind]: !!status.connection_id })); })
-      .catch(error => { if (live) logRemoteError(kind, "catalog", error); });
-    return()=>{live=false;alive.current=false;albumGeneration.current++;};
+    for (const kind of ["navidrome", "jellyfin"] as const) {
+      if (!sourceEnabled(config, kind)) continue;
+      const connect = () => {
+        const own = ++statusRequest[kind];
+        const latest = () => live && own === statusRequest[kind];
+        void remoteLibraries[kind].status()
+          .then(status => {
+            if (!latest()) return;
+            remoteConnection.current[kind] = status.connection_id ?? undefined;
+            setRemoteConfigured(previous => ({ ...previous, [kind]: !!status.connection_id }));
+            if (status.connection_id) readRemoteCount(kind, status.connection_id, () => live);
+          })
+          .catch(error => { if (latest()) logRemoteError(kind, "catalog", error); });
+      };
+      // Another account may be connected while this screen is open: forget its predecessor's number.
+      void remoteLibraries[kind].subscribeConfiguration(() => {
+        if (!live) return;
+        remoteConnection.current[kind] = undefined;
+        publishRemoteCount(kind, undefined);
+        connect();
+      }).then(stop => { if (live) stops.push(stop); else stop(); })
+        .catch(error => { if (live) logRemoteError(kind, "catalog", error); });
+      connect();
+    }
+    return()=>{live=false;alive.current=false;albumGeneration.current++;stops.forEach(stop => stop());};
   }, [config.sources]);
+
+  // Leaving a tab while a favorite is still being saved: the file is read again for the tabs not open.
+  useEffect(() => {
+    let live = true;
+    for (const kind of ["navidrome", "jellyfin"] as const) {
+      const connectionId = remoteConnection.current[kind];
+      if (connectionId && kind !== activeTab) readRemoteCount(kind, connectionId, () => live && alive.current);
+    }
+    return () => { live = false; };
+  }, [activeTab]);
 
   useEffect(() => {
     if (!sourceEnabled(config, activeTab)) { closeAlbum(); setActiveTab(MUSIC_SOURCES.find(source => sourceEnabled(config, source)) ?? 'local'); }
@@ -283,7 +334,7 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
       <div id={!selectedAlbum ? "favorites-source-panel" : undefined} role={!selectedAlbum ? "tabpanel" : undefined}
         aria-labelledby={!selectedAlbum ? `favorites-source-${activeTab}` : undefined}
         className={remoteTab ? "min-h-0 flex-1 flex flex-col overflow-hidden" : "flex-1 overflow-y-auto p-8"}>
-        {remoteTab && remoteConfigured[remoteTab] ? <RemoteSource key={remoteTab} kind={remoteTab}><NavidromeView available={isPlaybackAvailable} favoritesOnly embedded onFavoritesChange={count => setRemoteCount(previous => ({ ...previous, [remoteTab]: count }))} /></RemoteSource> : selectedAlbum ? (
+        {remoteTab && remoteConfigured[remoteTab] ? <RemoteSource key={remoteTab} kind={remoteTab}><NavidromeView available={isPlaybackAvailable} favoritesOnly embedded onFavoritesChange={(count, connectionId) => { if (remoteConnection.current[remoteTab] === connectionId) publishRemoteCount(remoteTab, count); }} /></RemoteSource> : selectedAlbum ? (
           <div className="space-y-8 animate-in fade-in duration-100">
             <div className="flex items-end space-x-6">
               <div className="relative w-52 h-52 rounded-xl bg-[var(--theme-surface-raised,#202020)] border border-[color:var(--theme-border-soft,#2B2B2B)] overflow-hidden shrink-0 shadow-2xl flex items-center justify-center">

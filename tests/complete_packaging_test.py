@@ -526,6 +526,26 @@ class CompletePackagingTests(unittest.TestCase):
             with self.subTest(missing=missing), self.assertRaises(ValueError):
                 c.arch_info(original.replace(missing, ''), '0.5.6', '1', '2.43', 123, 10)
 
+    def test_arch_replaces_gcc_libs_with_the_split_runtime_packages(self):
+        # The .PKGINFO of the published sonante-0.9.5-1-x86_64.pkg.tar.zst, unchanged.
+        published = Path('tests/fixtures/arch-sonante-0.9.5-1.PKGINFO').read_text()
+        depends = lambda text: [line for line in text.splitlines() if line.startswith('depend = ')]
+        before = depends(published)
+        self.assertIn('depend = gcc-libs>=12', before)
+        after = depends(c.arch_info(published, '0.9.5', '1', '2.43', 1, 1))
+        self.assertEqual(after, [line for line in before if line != 'depend = gcc-libs>=12'])
+        # NEEDED names of every ELF file in that package that gcc-libs used to provide.
+        for library, package in {'libgcc_s.so.1': 'libgcc', 'libstdc++.so.6': 'libstdc++',
+                                 'libgomp.so.1': 'libgomp'}.items():
+            with self.subTest(library=library):
+                self.assertIn('depend = ' + package, after)
+        # A base without the split names gains each of them once; an unversioned gcc-libs goes too.
+        bare = ''.join(line + '\n' for line in published.splitlines()
+                       if line not in ('depend = libgcc', 'depend = libstdc++', 'depend = libgomp'))
+        rebuilt = depends(c.arch_info(bare.replace('gcc-libs>=12', 'gcc-libs'), '0.9.5', '1', '2.43', 1, 1))
+        self.assertEqual(sorted(rebuilt), sorted(after))
+        self.assertEqual(len(rebuilt), len(set(rebuilt)))
+
     def test_application_needed_gate_rejects_unreviewed_openssl4_sonames(self):
         baseline = {'libc.so.6', 'libssl.so.3', 'libcrypto.so.3', 'libwayland-client.so.0'}
         candidate = {'libc.so.6', 'libssl.so.4', 'libcrypto.so.4', 'libwayland-client.so.0'}

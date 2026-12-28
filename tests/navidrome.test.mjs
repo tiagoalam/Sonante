@@ -125,6 +125,12 @@ test('changing Navidrome view keeps catalog and playback untouched; details do n
   nodes(tree,n=>n.type==='button'&&n.props['aria-label']===f.t('albumViews.play',{title:'Album A'}))[0].props.onClick(click);await flush();assert.equal(f.calls.filter(c=>c[0]==='play').length,1);
  }finally{f.dispose();}
 });
+test('a favorite saved after leaving the Subsonic favorites tab still reports the new total, for its connection',async()=>{
+ const pending=deferred(),counts=[];const f=await fixture({props:{favoritesOnly:true,embedded:true,onFavoritesChange:(n,id)=>counts.push([n,id])},favorites:async()=>[album],setFavorite:()=>pending.promise});
+ let tree=await f.settle();assert.deepEqual(counts,[[1,'fixture-connection']]);
+ nodes(tree,n=>n.type==='button'&&n.props['aria-label']===f.t('favorites.removeFavorite'))[0].props.onClick(click);f.dispose();pending.resolve([]);await flush();
+ assert.deepEqual(counts,[[1,'fixture-connection'],[0,'fixture-connection']]);
+});
 test('favoriting a catalog album is explicit, rejects duplicate clicks and publishes the saved native result',async()=>{
  const pending=deferred();const f=await fixture({setFavorite:()=>pending.promise});try{let tree=await f.settle();
   const heart=nodes(tree,n=>n.type==='button'&&n.props['aria-label']===f.t('common.addFavorite'))[0];assert.equal(heart.props['aria-pressed'],false);

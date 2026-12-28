@@ -220,3 +220,33 @@ foi registrado nessas capturas.
 | orange-jellyfin-E70-20261226-224603/16-44100 | aarch64 | Topping E70 | PCM 16/44,1 | não registrado | S32_LE 44100 | xhci-hcd | approved |
 | orange-jellyfin-E70-20261226-224603/24-96000 | aarch64 | Topping E70 | PCM 24/96 | não registrado | S32_LE 96000 | xhci-hcd | approved |
 | orange-jellyfin-E70-20261226-224603/24-192000 | aarch64 | Topping E70 | PCM 24/192 | não registrado | S32_LE 192000 | xhci-hcd | approved |
+
+### Faixas de servidor: medido por HTTP e inferido (0.9.6)
+
+O selo vale para Plex, Jellyfin e Subsonic nas mesmas combinações do arquivo local, nas duas arquiteturas.
+
+| Combinação | Base para faixa de servidor |
+|---|---|
+| 16/44,1, 24/96, 24/192 | **Medido** por HTTP (tabela acima); o selo cita essa captura |
+| 16/48, 24/44,1, 24/48, 24/88,2, 24/176,4 | **Inferido**, sem captura por HTTP: mesma ponte local e mesmo motor, cujas amostras foram medidas com arquivo local; o selo cita a captura local |
+
+A ponte entrega ao motor os mesmos bytes que recebeu, e o selo continua lendo o formato no cabeçalho FLAC que ela
+viu passar; qualquer falha de rede o apaga. A inferência não foi medida: em particular, não há captura por HTTP
+em 88,2 ou 176,4 kHz.
+
+## Saída S24_3LE: Fosi Audio SK02 (28/12/2026, 0.9.6)
+
+Fosi Audio SK02 (`262a:0001`), Manjaro, kernel `6.12.117-1-MANJARO`, x86_64, controlador `xhci_hcd`, motor distribuído `63b99069`, arquivo local, analisador ligado durante a reprodução. O controlador foi informado por quem capturou; os demais campos estão nos `result.json`. As oito terminaram em `every_frame_exact`, sem URB falho, pendente ou lacuna.
+
+| Pasta da captura | Arquitetura | DAC | Fonte | Analisador | Negociado | Controlador | Veredito |
+|---|---|---|---|---|---|---|---|
+| sk02-captura-20261228-153606/16-44100 | x86_64 | Fosi Audio SK02 | PCM 16/44,1 | ligado | S24_3LE 44100 | xhci_hcd | approved |
+| sk02-captura-20261228-153606/16-48000 | x86_64 | Fosi Audio SK02 | PCM 16/48 | ligado | S24_3LE 48000 | xhci_hcd | approved |
+| sk02-captura-20261228-153606/24-44100 | x86_64 | Fosi Audio SK02 | PCM 24/44,1 | ligado | S24_3LE 44100 | xhci_hcd | approved |
+| sk02-captura-20261228-153606/24-48000 | x86_64 | Fosi Audio SK02 | PCM 24/48 | ligado | S24_3LE 48000 | xhci_hcd | approved |
+| sk02-captura-20261228-153606/24-88200 | x86_64 | Fosi Audio SK02 | PCM 24/88,2 | ligado | S24_3LE 88200 | xhci_hcd | approved |
+| sk02-captura-20261228-153606/24-96000 | x86_64 | Fosi Audio SK02 | PCM 24/96 | ligado | S24_3LE 96000 | xhci_hcd | approved |
+| sk02-captura-20261228-153606/24-176400 | x86_64 | Fosi Audio SK02 | PCM 24/176,4 | ligado | S24_3LE 176400 | xhci_hcd | approved |
+| sk02-captura-20261228-153606/24-192000 | x86_64 | Fosi Audio SK02 | PCM 24/192 | ligado | S24_3LE 192000 | xhci_hcd | approved |
+
+O selo passa a valer para S24_3LE **somente em x86_64**, nessas oito combinações. Em ARM64 não há captura e não há selo. S16_LE e S24_LE continuam sem selo nas duas arquiteturas. Faixas de Plex, Jellyfin e Subsonic seguem a mesma tabela também em S24_3LE: isso é **inferência**, porque por HTTP só há captura em S32_LE.

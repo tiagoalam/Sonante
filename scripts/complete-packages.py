@@ -885,6 +885,9 @@ def arch_info(previous, version, revision, glibc, size, epoch):
                 continue
             if key == 'depend' and value in {'libshout', 'libssh2', 'sndio'}:
                 continue
+            # Arch is removing gcc-libs; the split packages below replace it.
+            if key == 'depend' and re.split('[<>=]', value, maxsplit=1)[0] == 'gcc-libs':
+                continue
             if key == 'depend' and value.startswith('glibc>='):
                 value = 'glibc>=' + glibc
             if key == 'depend' and value == 'openssl':
@@ -892,7 +895,9 @@ def arch_info(previous, version, revision, glibc, size, epoch):
                 continue
             lines.append(key + ' = ' + value)
     # libxss is loaded while running, to keep the screen on.
-    required_system = {'alsa-lib', 'libbsd', 'cairo', 'libogg', 'libvorbis', 'libxss', 'speex', 'zlib'}
+    # libgomp stays for libvidstab; libgcc and libstdc++ for the application and the engines.
+    required_system = {'alsa-lib', 'libbsd', 'cairo', 'libgcc', 'libgomp', 'libogg', 'libstdc++', 'libvorbis',
+                       'libxss', 'speex', 'zlib'}
     lines.extend('depend = ' + package for package in sorted(required_system - {
         line.partition(' = ')[2] for line in lines if line.startswith('depend = ')
     }))

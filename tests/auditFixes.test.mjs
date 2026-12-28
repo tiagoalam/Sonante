@@ -8,9 +8,9 @@ const equal=(a,b)=>a&&b&&a.length===b.length&&a.every((v,i)=>Object.is(v,b[i]));
 const hooks={...React,useState(initial){const h=current,i=h.cursor++;h.slots[i]??={value:typeof initial==='function'?initial():initial};return[h.slots[i].value,v=>{h.writes++;h.slots[i].value=typeof v==='function'?v(h.slots[i].value):v}]},useRef(value){const h=current,i=h.cursor++;return h.slots[i]??={current:value}},useMemo(fn,deps){const h=current,i=h.cursor++,s=h.slots[i]??={};if(!equal(s.deps,deps)){s.value=fn();s.deps=deps}return s.value},useEffect(fn,deps){const h=current,i=h.cursor++,s=h.slots[i]??={};if(!equal(s.deps,deps))h.effects.push(()=>{s.cleanup?.();s.deps=deps;s.cleanup=fn()})}};
 class Host{slots=[];cursor=0;effects=[];writes=0;render(component,props){this.cursor=0;this.effects=[];current=this;const tree=component(props);current=null;this.effects.forEach(f=>f());return tree}unmount(){this.slots.forEach(s=>s.cleanup?.())}}
 const nodes=(tree,p)=>Array.isArray(tree)?tree.flatMap(n=>nodes(n,p)):!tree||typeof tree!=='object'?[]:[...(p(tree)?[tree]:[]),...nodes(tree.props?.children,p)];
-const calls=[],errors=[];let navidromeStatus={connection_id:null};let navidromeReads=0;let favorites=[],readTracks=async()=>[],readAlbums=async()=>[],readLocalTracks=async()=>[],readDirectory=async()=>[];
+const calls=[],errors=[];let navidromeStatus={connection_id:null},jellyfinStatus={connection_id:null},remoteFavorites=async()=>[];const remoteChanged={};let navidromeReads=0;let favorites=[],readTracks=async()=>[],readAlbums=async()=>[],readLocalTracks=async()=>[],readDirectory=async()=>[];
 const audio={playTracks:async(...args)=>calls.push(['play',...args]),setVolume:async n=>calls.push(['volume',n]),setSharedMute:async r=>calls.push(['mute',r]),getLocalAlbums:()=>readAlbums(),getLocalAlbumTracks:id=>readLocalTracks(id),listLocalDirectory:p=>readDirectory(p)};
-const deps={'./source/RemoteSource':remoteSource(),'../services/navidrome':{remoteLibraries:{navidrome:{status:async()=>{navidromeReads++;return navidromeStatus}}}},'./deferredViews':{NavidromeView:()=>null},'./SleepTimerControl':{SleepTimerControl:()=>null},'./playerBar.css':{},...passiveQueueInsertion,'react':{__esModule:true,...hooks,default:React},'react/jsx-runtime':jsx,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'lucide-react':icons,'../services/audio':{audioService:audio},'../services/plex':{plexService:{getAlbumTracks:key=>readTracks(key)}},'../services/favorites':{favoritesService:{getFavorites:async()=>favorites,toggleFavorite:async()=>true}},'../utils/frontendDiagnostics':{logError:(...args)=>errors.push(args)},'./FavoriteLocalArtwork':{FavoriteLocalArtwork:()=>null},'./PlaybackRequestNotice':{PlaybackRequestNotice:()=>null},'./PlaylistPickerModal':{PlaylistPickerModal:()=>null},'./PlexImage':{PlexImage:()=>null},'./SignalPath':{SignalPath:()=>null},'./SourceAudioBadges':{SourceAudioBadges:()=>null},'./PlaybackOptionsControls':{PlaybackOptionsControls:()=>null}};
+const deps={'./source/RemoteSource':remoteSource(),'../services/navidrome':{remoteLibraries:{navidrome:{status:async()=>{navidromeReads++;return navidromeStatus},favorites:async id=>remoteFavorites('navidrome',id),subscribeConfiguration:async changed=>{remoteChanged.navidrome=changed;return()=>{}}},jellyfin:{status:async()=>jellyfinStatus,favorites:async id=>remoteFavorites('jellyfin',id),subscribeConfiguration:async changed=>{remoteChanged.jellyfin=changed;return()=>{}}}}},'./deferredViews':{NavidromeView:()=>null},'./SleepTimerControl':{SleepTimerControl:()=>null},'./playerBar.css':{},...passiveQueueInsertion,'react':{__esModule:true,...hooks,default:React},'react/jsx-runtime':jsx,'react-i18next':{useTranslation:()=>({t:i18n.t.bind(i18n)})},'lucide-react':icons,'../services/audio':{audioService:audio},'../services/plex':{plexService:{getAlbumTracks:key=>readTracks(key)}},'../services/favorites':{favoritesService:{getFavorites:async()=>favorites,toggleFavorite:async()=>true}},'../utils/frontendDiagnostics':{logError:(...args)=>errors.push(args)},'./FavoriteLocalArtwork':{FavoriteLocalArtwork:()=>null},'./PlaybackRequestNotice':{PlaybackRequestNotice:()=>null},'./PlaylistPickerModal':{PlaylistPickerModal:()=>null},'./PlexImage':{PlexImage:()=>null},'./SignalPath':{SignalPath:()=>null},'./SourceAudioBadges':{SourceAudioBadges:()=>null},'./PlaybackOptionsControls':{PlaybackOptionsControls:()=>null}};
 const cache=new Map();function load(file){file=path.resolve(file);if(cache.has(file))return cache.get(file);const out={};cache.set(file,out);const code=ts.transpileModule(readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2020}}).outputText;new Function('require','exports',code)(name=>{if(name in deps)return deps[name];if(name.endsWith('/frontendDiagnostics'))return deps['../utils/frontendDiagnostics'];if(name.endsWith('/playbackIntent'))return intents;let resolved=path.resolve(path.dirname(file),name);if(name.startsWith('.')){if(!existsSync(resolved)){resolved+=existsSync(resolved+'.tsx')?'.tsx':'.ts'}return load(resolved)}throw Error(name)},out);return out}
 const Favorites=load(path.join(root,'src/components/FavoritesView.tsx')).FavoritesView;
 const SourceTabs=load(path.join(root,'src/components/LibrarySourceTabs.tsx')).LibrarySourceTabs;
@@ -105,11 +105,70 @@ test('Navidrome favorites tab exists only for a configured connection and leaves
  navidromeStatus={connection_id:'configured'};
  try{
   const h=new Host();let tree=h.render(Favorites,props);await flush();tree=h.render(Favorites,props);
-  const tabs=nodes(tree,n=>n.type===SourceTabs)[0];assert.deepEqual(tabs.props.sources,['local','plex','navidrome']);assert.equal(tabs.props.labels.navidrome,'Subsonic');
+  const tabs=nodes(tree,n=>n.type===SourceTabs)[0];assert.deepEqual(tabs.props.sources,['local','plex','navidrome']);assert.equal(tabs.props.labels.navidrome,'Subsonic (0)');
   tabs.props.onChange('navidrome');tree=h.render(Favorites,props);
-  const content=nodes(tree,n=>n.props.favoritesOnly&&n.props.embedded)[0];assert.ok(content);assert.equal(content.props.available,true);content.props.onFavoritesChange(3);tree=h.render(Favorites,props);assert.equal(nodes(tree,n=>n.type===SourceTabs)[0].props.labels.navidrome,'Subsonic (3)');
+  const content=nodes(tree,n=>n.props.favoritesOnly&&n.props.embedded)[0];assert.ok(content);assert.equal(content.props.available,true);content.props.onFavoritesChange(3,'configured');tree=h.render(Favorites,props);assert.equal(nodes(tree,n=>n.type===SourceTabs)[0].props.labels.navidrome,'Subsonic (3)');
   nodes(tree,n=>n.type===SourceTabs)[0].props.onChange('local');tree=h.render(Favorites,props);assert.equal(nodes(tree,n=>n.props.favoritesOnly).length,0);h.unmount();
  }finally{navidromeStatus={connection_id:null};}
+});
+
+const remoteProps={config:{sources:{local:true,plex:true,navidrome:true,jellyfin:true}},isPlaybackAvailable:true};
+const albumsOf=n=>Array.from({length:n},(_,i)=>({id:String(i)}));
+async function favoritesScreen(run){
+ const h=new Host();const render=async()=>{h.render(Favorites,remoteProps);await flush();await flush();return h.render(Favorites,remoteProps);};
+ const tabs=tree=>nodes(tree,n=>n.type===SourceTabs)[0].props;
+ navidromeStatus={connection_id:'sub-1'};jellyfinStatus={connection_id:'jelly-1'};
+ try{await run({h,render,tabs});}finally{h.unmount();navidromeStatus={connection_id:null};jellyfinStatus={connection_id:null};remoteFavorites=async()=>[];}
+}
+
+test('Favorites numbers all four sources on opening, without a tab being clicked, and keeps them across tabs and visits',async()=>{
+ favorites=[fa('L','local'),fa('P1'),fa('P2')];remoteFavorites=async(kind)=>albumsOf(kind==='navidrome'?3:4);
+ const reads=[];
+ await favoritesScreen(async({render,tabs})=>{
+  remoteFavorites=async(kind,id)=>{reads.push([kind,id]);return albumsOf(kind==='navidrome'?3:4);};
+  let tree=await render();
+  const numbers=()=>Object.fromEntries(Object.entries(tabs(tree).labels).map(([k,v])=>[k,v.match(/\((\d+)\)/)?.[1]]));
+  assert.deepEqual(numbers(),{navidrome:'3',jellyfin:'4',local:'1',plex:'2'});
+  assert.deepEqual(reads,[['navidrome','sub-1'],['jellyfin','jelly-1']]);
+  for(const tab of ['navidrome','plex','jellyfin','local']){tabs(tree).onChange(tab);tree=await render();assert.deepEqual(numbers(),{navidrome:'3',jellyfin:'4',local:'1',plex:'2'},tab);}
+ });
+ await favoritesScreen(async({render,tabs})=>{remoteFavorites=async()=>albumsOf(2);const tree=await render();assert.equal(tabs(tree).labels.jellyfin,'Jellyfin (2)');});
+});
+
+test('Favorites never lets a late or foreign reply replace a remote number, and shows none when it cannot know',async()=>{
+ favorites=[];const waiting=[];
+ await favoritesScreen(async({render,tabs})=>{
+  remoteFavorites=(kind,id)=>{const d=deferred();waiting.push({kind,id,...d});return d.promise;};
+  let tree=await render();
+  assert.equal(tabs(tree).labels.navidrome,'Subsonic');assert.equal(tabs(tree).labels.jellyfin,'Jellyfin');
+  tabs(tree).onChange('navidrome');tree=await render();
+  const content=()=>nodes(tree,n=>n.props.favoritesOnly&&n.props.embedded)[0].props;
+  content().onFavoritesChange(5,'sub-1');tree=await render();
+  for(const read of waiting.filter(r=>r.kind==='navidrome'))read.resolve(albumsOf(9));tree=await render();
+  assert.equal(tabs(tree).labels.navidrome,'Subsonic (5)','the open tab is newer');
+  content().onFavoritesChange(1,'sub-0');tree=await render();
+  assert.equal(tabs(tree).labels.navidrome,'Subsonic (5)','another connection is ignored');
+  content().onFavoritesChange(4,'sub-1');tree=await render();
+  assert.equal(tabs(tree).labels.navidrome,'Subsonic (4)','unfavoriting shows at once');
+
+  // Jellyfin fails: no number, not a zero.
+  for(const read of waiting.filter(r=>r.kind==='jellyfin'))read.reject(Error('offline'));tree=await render();
+  assert.equal(tabs(tree).labels.jellyfin,'Jellyfin');
+
+  // Another account: the old number goes, an old reply is dropped, the new one counts.
+  tabs(tree).onChange('local');tree=await render();
+  const old=waiting.filter(r=>r.kind==='navidrome').at(-1);
+  navidromeStatus={connection_id:'sub-2'};waiting.length=0;remoteChanged.navidrome();tree=await render();
+  assert.equal(tabs(tree).labels.navidrome,'Subsonic');
+  old.resolve(albumsOf(7));tree=await render();
+  assert.equal(tabs(tree).labels.navidrome,'Subsonic');
+  assert.deepEqual(waiting.map(r=>r.id),['sub-2']);waiting[0].resolve(albumsOf(2));tree=await render();
+  assert.equal(tabs(tree).labels.navidrome,'Subsonic (2)');
+
+  // Disconnected: the tab goes away with its number.
+  navidromeStatus={connection_id:null};remoteChanged.navidrome();tree=await render();
+  assert.ok(!tabs(tree).sources.includes('navidrome'));
+ });
 });
 
 test('Favorites follows enabled sources and discards an obsolete Navidrome status after disabling it',async()=>{

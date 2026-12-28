@@ -15,7 +15,7 @@ Use it at your computer, on a screen by the stereo or from your phone.
 
 </div>
 
-**Sonante 0.9.5 is available.** [What changed](CHANGELOG.md) · Sonante is in beta until version 1.0.
+**Sonante 0.9.6 is available.** [What changed](CHANGELOG.md) · Sonante is in beta until version 1.0.
 
 ## Install
 

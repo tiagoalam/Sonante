@@ -6,23 +6,42 @@ import { openBrowser, wait } from './harness.mjs';
 
 const SOURCES = ['local', 'plex', 'navidrome', 'jellyfin'];
 const tab = source => `document.getElementById('explore-source-${source}')`;
-// The themed shelves of Local never took the Appliance look; its other shelves are the ones compared there.
-const playOf = (source, mode) => `[...document.querySelectorAll('${source === 'local' && mode === 'appliance' ? '[data-appliance-explore-play="true"]' : '[data-cover-play]'} button')].find(e=>e.offsetParent)`;
-let play;
+const play = `[...document.querySelectorAll('[data-cover-play] button')].find(e=>e.offsetParent)`;
 let card, cover;
 const measure = () => `(()=>{const b=${play},o=b.parentElement,c=${cover};const B=b.getBoundingClientRect(),C=c.getBoundingClientRect();
   return{dx:Math.round(B.x+B.width/2-(C.x+C.width/2)),dy:Math.round(B.y+B.height/2-(C.y+C.height/2)),size:[Math.round(B.width),Math.round(B.height)],
   color:getComputedStyle(b).backgroundColor,shade:getComputedStyle(o).backgroundColor,shown:getComputedStyle(o).opacity}})()`;
 const page = await openBrowser();
 const open = async (source, mode, width, height) => {
-  play = playOf(source, mode); card = `(${play})?.closest('.group')`; cover = `(${card})?.querySelector('.aspect-square:not([data-cover-play])')`;
+  card = `(${play})?.closest('.group')`; cover = `(${card})?.querySelector('.aspect-square:not([data-cover-play])')`;
   await page.load(fourSources(mode), width, height);
   await page.click(`[...document.querySelectorAll('button')].find(e=>e.offsetParent&&e.textContent.trim().startsWith('Explorar'))`);
   if (source !== 'local') await page.click(tab(source));
   await page.until(play); await wait(1200);
 };
 const failures = [];
+// Every shelf of every source, the themed ones of Local included, keeps the button on screen for touch.
+const shelves = `[...document.querySelectorAll('[data-cover-play]')].filter(o=>o.offsetParent).map(o=>({shelf:o.closest('.explore-album-shelf,section')?.id||'',
+  shown:getComputedStyle(o).opacity==='1'}))`;
 try {
+  for (const [width, height] of [[1024, 600], [800, 480], [1920, 1080]]) for (const source of SOURCES) {
+    await open(source, 'appliance', width, height);
+    const found = await page.evaluate(shelves);
+    const name = `${width}x${height} ${source}`;
+    try {
+      assert.ok(found.length, 'cards on screen');
+      if (source === 'local') assert.ok(found.some(card => /explore-(genre|decade)-shelf/.test(card.shelf)), 'a themed shelf is on screen');
+      for (const card of found) assert.ok(card.shown, `${card.shelf} without the button`);
+      console.log('ok   every shelf', name, `(${found.length} cards, ${new Set(found.map(card => card.shelf)).size} shelves)`);
+    } catch (error) { failures.push(name); console.log('FAIL', name, '—', error.message.slice(0, 200)); }
+    if (process.env.SHOTS) {
+      await page.evaluate(`document.querySelector('[data-cover-play]').scrollIntoView({block:'start'})`);
+      const themed = `document.querySelector('#explore-genre-shelf,#explore-decade-shelf')`;
+      if (source === 'local') await page.evaluate(`${themed}.scrollIntoView({block:'start'})`);
+      await wait(400);
+      await page.screenshot(`${process.env.SHOTS}/explorar-${source}-${width}x${height}.png`);
+    }
+  }
   for (const [mode, width, height] of [['desktop', 1920, 1080], ['appliance', 1024, 600]]) {
     const found = {};
     for (const source of SOURCES) {

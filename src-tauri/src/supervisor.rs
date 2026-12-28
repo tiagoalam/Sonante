@@ -94,6 +94,18 @@ pub(crate) fn write_mpd_config_file(directory: &Path, content: &[u8]) -> Result<
 
 const MPD_LOG_MAX_BYTES: u64 = 1024 * 1024;
 
+/// The only certificate bundle that the libcurl shipped with both engines looks for.
+const ENGINE_CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+/// Tried in this order when the bundle above is missing, as on a fresh Fedora 44.
+const FALLBACK_CA_BUNDLES: [&str; 4] = [
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+/// A distribution bundle has a few hundred kilobytes.
+const CA_BUNDLE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
 fn prepare_private_mpd_log(directory: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::OpenOptionsExt;
     let directory_metadata = fs::symlink_metadata(directory)
@@ -877,6 +889,11 @@ impl MpdSupervisor {
             extra_options.to_string()
         };
 
+        // Chosen again at every engine start: a system update may bring the default bundle back.
+        let certificates = Self::curl_certificate_section(
+            Path::new(ENGINE_CA_BUNDLE), &FALLBACK_CA_BUNDLES.map(Path::new))?;
+        let extra_options = format!("{extra_options}{certificates}");
+
         // Sem state_file: o MPD inicia em modo neutro/stop sem tocar sozinho
         let audio_buffer_size = cfg.audio_buffer_size_kb.to_string();
         let conf_content = Self::render_config(
@@ -1159,6 +1176,30 @@ decoder {{
 }}"#,
             database_path
         ))
+    }
+
+    /// Empty while the default bundle can be read, so that the configuration stays as it
+    /// was. Otherwise points the curl input, and only it, at the first usable PEM bundle.
+    /// Peer and host verification are never touched and keep the engine defaults (on).
+    fn curl_certificate_section(default: &Path, fallbacks: &[&Path]) -> Result<String, String> {
+        if fs::File::open(default).is_ok_and(|file| file.metadata().is_ok_and(|m| m.is_file())) {
+            return Ok(String::new());
+        }
+        let is_pem = |path: &&&Path| {
+            // metadata follows links and keeps a FIFO or a device from blocking the open.
+            if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= CA_BUNDLE_MAX_BYTES) {
+                return false;
+            }
+            fs::read(path).is_ok_and(|bytes| {
+                bytes.windows(27).any(|window| window == b"-----BEGIN CERTIFICATE-----")
+            })
+        };
+        let Some(bundle) = fallbacks.iter().find(is_pem) else {
+            eprintln!("[Supervisor] No usable certificate bundle for the engine: HTTPS sources may not play.");
+            return Ok(String::new());
+        };
+        let bundle = Self::escape_config_value(bundle.to_str().ok_or("MPD_CA_BUNDLE_PATH_INVALID")?)?;
+        Ok(format!("\ninput {{\n    plugin \"curl\"\n    cacert \"{bundle}\"\n}}\n"))
     }
 
     fn mpd_log_settings(
@@ -3409,6 +3450,44 @@ mod tests {
         assert!(MpdSupervisor::escape_config_value("default\nlog_file bad").is_err());
         assert!(MpdSupervisor::escape_config_value("default\rkill").is_err());
         assert!(MpdSupervisor::escape_config_value("default\0kill").is_err());
+    }
+
+    #[test]
+    fn curl_certificate_block_appears_only_without_the_default_bundle() {
+        let root = tempfile::tempdir().unwrap();
+        let pem = "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n";
+        let at = |name: &str| root.path().join(name);
+        let (default, empty, text, directory) = (at("ca-certificates.crt"), at("empty.pem"), at("text.pem"), at("folder.pem"));
+        let (good, later) = (at("good \"quoted\\.pem"), at("later.pem"));
+        fs::write(&empty, "").unwrap();
+        fs::write(&text, "not a certificate").unwrap();
+        fs::create_dir(&directory).unwrap();
+        fs::write(&good, pem).unwrap();
+        fs::write(&later, pem).unwrap();
+        let missing = at("missing.pem");
+        let fallbacks = [missing.as_path(), &empty, &text, &directory, &good, &later];
+
+        // Default bundle present and readable, whatever it holds: nothing changes.
+        fs::write(&default, "anything").unwrap();
+        assert_eq!(MpdSupervisor::curl_certificate_section(&default, &fallbacks).unwrap(), "");
+
+        fs::remove_file(&default).unwrap();
+        let section = MpdSupervisor::curl_certificate_section(&default, &fallbacks).unwrap();
+        assert_eq!(section, format!(
+            "\ninput {{\n    plugin \"curl\"\n    cacert \"{}/good \\\"quoted\\\\.pem\"\n}}\n",
+            root.path().display()));
+        assert!(!section.contains("verify_"));
+
+        // Unreadable default counts as missing.
+        fs::write(&default, pem).unwrap();
+        fs::set_permissions(&default, fs::Permissions::from_mode(0o000)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(MpdSupervisor::curl_certificate_section(&default, &fallbacks).unwrap().contains("cacert"));
+        }
+        fs::remove_file(&default).unwrap();
+
+        // Nothing usable: as today.
+        assert_eq!(MpdSupervisor::curl_certificate_section(&default, &[missing.as_path(), &empty, &text]).unwrap(), "");
     }
 
     #[test]
