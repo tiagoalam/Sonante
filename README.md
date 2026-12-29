@@ -62,7 +62,7 @@ Run it as your normal user. It recognizes your system, downloads the official pa
 
 Sonante Remote opens in the browser of any device on your network. It controls playback, shows the lyrics and switches the audio output. The [Android app](https://play.google.com/store/apps/details?id=org.sonante.remote) finds Sonante by itself. Turn it on in **Preferences → Network & Services**. The connection is local and not encrypted, so use it on a network you trust.
 
-To build a dedicated player with an ARM64 board, read [Dedicated device](docs/APPLIANCE_SETUP.md).
+To build a dedicated player with a Raspberry Pi, an Orange Pi or another ARM64 board, see [Sonante as a device](https://tiagoalam.github.io/Sonante/device.html).
 
 <br clear="right" />
 
