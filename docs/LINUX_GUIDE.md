@@ -207,9 +207,23 @@ Normal library and radio playback uses Sonante's **own supervised MPD process** 
 | **Volume** | PipeWire sink via `wpctl` when available and verified; otherwise MPD software volume | Volume is controlled on the equipment; Sonante provides explicit software mute |
 | **Resampling / mixing** | May occur in the host audio stack | Depends on the effective MPD/ALSA/device configuration |
 
-The interface offers **ReplayGain** controls and can request **DoP** when configured for a compatible Direct output. DoP is not the same as native DSD, and enabling it does not prove that a DAC received DSD data.
+The interface offers **ReplayGain** controls and can request **DoP** for a compatible Direct output. See [DSD and SACD](#dsd-and-sacd).
 
 The displayed sample rate, bit depth, and channel information are **reported by MPD**, not measured at the DAC. Software volume, ReplayGain, resampling, and external mixing can change the actual signal. The Signal Path view explains the selected route and known status; it is **not an end-to-end audio measurement**.
+
+### DSD and SACD
+
+Sonante plays **DSF** and **DFF** files and the stereo area of **SACD ISO** images.
+
+| Output | What happens to DSD |
+| --- | --- |
+| **Direct** | With **DSD over PCM (DoP)** on in the audio preferences, which is the default, DoP is tried first and native DSD next. With it off, DSD is sent as **native DSD** (for example, ALSA `DSD_U32_BE`) when the DAC and its Linux driver accept it. If neither is accepted, it is converted to PCM |
+| **Shared** | Converted to PCM |
+| **Equalizer** | Converted to PCM for processing |
+
+The Signal Path shows which one is in use. DSD64, DSD128 and DSD256 played in our tests; what your DAC accepts depends on the device and its driver. Sonante does not convert PCM to DSD, and the Bit-perfect badge covers FLAC only, not DSD.
+
+A SACD ISO opens as an album in the local library, and its tracks play without being extracted to files. The multichannel area does not play. SACD tracks cannot be edited, added to playlists or added to the queue.
 
 ### Bit-perfect badge
 

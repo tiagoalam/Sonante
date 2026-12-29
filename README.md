@@ -40,6 +40,7 @@ Run it as your normal user. It recognizes your system, downloads the official pa
 - **Three ways to use it.** Desktop for mouse and keyboard, Appliance for a screen by the stereo, and Sonante Remote for the phone.
 - **Whole albums first.** Listening sessions, personal collections and a comparison between two editions of the same album.
 - **A visible path to your DAC.** Shared, Direct and Equalizer outputs. A Bit-perfect badge appears only under [measured conditions](docs/LINUX_GUIDE.md#bit-perfect-badge).
+- **Hi-res, DSD and SACD.** FLAC up to 24-bit/192 kHz, DSF and DFF files as native DSD or DoP on a compatible DAC, and SACD ISO images opened as albums. [How DSD is played](docs/LINUX_GUIDE.md#dsd-and-sacd).
 - **Headphone tuning.** Published measurements, your own taste and a blind test.
 - **Yours to keep.** No Sonante account, no ads, no usage tracking, and a backup of everything you build.
 
