@@ -149,8 +149,17 @@ export interface BitPerfectEvidence {
 /** Only the USB controller is missing for the badge. */
 export type BitPerfectPortNotice = Pick<BitPerfectEvidence, "media" | "audio_format" | "rate" | "output_format">;
 
+/** What one server kept out of a selection. */
+export interface ServerSkip { server: string; sign_in: boolean; count: number }
+export type PlaybackNotice = { id: number } & (
+  | { kind: "server_skipped" | "server_refused" | "queue_refused"; servers: ServerSkip[] }
+  | { kind: "tracks_failed"; title: string; count: number }
+);
+
 export interface PlaybackStatus {
   snapshot_consistent?: boolean;
+  /** How far `elapsed` runs ahead of the sound; used only by the lyrics. */
+  sound_delay_ms?: number;
   bit_perfect?: BitPerfectEvidence | null;
   bit_perfect_port?: BitPerfectPortNotice | null;
   processing?: SignalProcessing | null;
@@ -171,6 +180,10 @@ export interface PlaybackStatus {
   volume: VolumeStatus;
   is_updating: boolean; // <-- Necessário para o ícone de indexação/sincronização
   playback_error?: PlaybackDiagnostic | null;
+  /** The track is still opening and will play from `elapsed` when it does. */
+  opening?: boolean;
+  /** Something to tell once, set for a few seconds. */
+  notice?: PlaybackNotice | null;
   audio_route?: AudioRouteProjection | null;
 }
 

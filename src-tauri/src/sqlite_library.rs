@@ -66,9 +66,16 @@ struct Inner {
     legacy_source_migration: Mutex<()>,
     /// Counts folders that entered or left the library while the app is open.
     catalog_revision: AtomicU64,
+    /// Files played after being changed outside the application, waiting to be read again.
+    pending_refresh: Mutex<std::collections::HashMap<i64, std::collections::BTreeSet<PathBuf>>>,
+    on_track_refreshed: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 const LEGACY_SOURCE_LEDGER_VERSION: u8 = 1;
+#[cfg(not(test))]
+const REFRESH_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(test)]
+const REFRESH_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 const LEGACY_SOURCE_LEDGER_MAX_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -116,6 +123,8 @@ impl SqliteLibraryState {
                 next_selection: AtomicU64::new(1),
                 legacy_source_migration: Mutex::new(()),
                 catalog_revision: AtomicU64::new(0),
+                pending_refresh: Default::default(),
+                on_track_refreshed: Default::default(),
             }),
         })
     }
@@ -337,6 +346,10 @@ impl SqliteLibraryState {
         }
         if !catalog.is_source_library_view_current(&view)? {
             return Err("VIEW_STALE: verify the source and open its view again".into());
+        }
+        if !catalog.is_source_library_view_latest(&view)? {
+            drop(catalog);
+            return self.ensure_source_view(source_id);
         }
         Ok(view)
     }
@@ -563,15 +576,65 @@ impl SqliteLibraryState {
             // authority for whether this locator is still current.
             self.check_playback_source(source_id)?;
             let view = self.ensure_source_view(source_id)?;
-            let path = view
-                .verified_track_path(&relative)
-                .map_err(|_| "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED".to_owned())?
-                .ok_or_else(|| "SQLITE_TRACK_NOT_INDEXED".to_owned())?;
+            let path = match view.verified_track_path(&relative) {
+                Ok(path) => path,
+                // Tags edited in another program: play what is there and read it again after.
+                Err(_) => {
+                    let path = view.changed_track_path(&relative)
+                        .map_err(|_| "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED".to_owned())?;
+                    if path.is_some() { self.refresh_later(source_id, relative.clone()); }
+                    path
+                }
+            }.ok_or_else(|| "SQLITE_TRACK_NOT_INDEXED".to_owned())?;
             path.to_str()
                 .map(str::to_owned)
                 .filter(|path| Path::new(path).is_absolute() && !path.contains(['\0', '\r', '\n']))
                 .ok_or_else(|| "SQLITE_TRACK_PATH_NOT_MPD_COMPATIBLE".to_owned())
         }
+    }
+
+    /// Called after the tags of a file changed outside the application were read again.
+    pub(crate) fn on_track_refreshed(&self, notify: impl Fn() + Send + Sync + 'static) {
+        let _ = self.inner.on_track_refreshed.set(Box::new(notify));
+    }
+
+    /// Reads changed files again in the background, a few seconds on, so that the
+    /// request that found them finishes on the library it started with. What a
+    /// source gathers meanwhile (a whole album) is read in one pass, with one
+    /// new generation and one notice.
+    #[cfg(target_os = "linux")]
+    fn refresh_later(&self, source_id: i64, relative: PathBuf) {
+        let Ok(mut pending) = self.inner.pending_refresh.lock() else { return };
+        // A source that has an entry has a thread looking after it.
+        let waiting = pending.contains_key(&source_id);
+        pending.entry(source_id).or_default().insert(relative);
+        drop(pending);
+        if waiting { return; }
+        let library = self.clone();
+        std::thread::spawn(move || loop {
+            let mut gathered = 0;
+            // Wait until the source stops adding files, a few rounds at most.
+            for _ in 0..4 {
+                std::thread::sleep(REFRESH_DELAY);
+                let now = library.inner.pending_refresh.lock().ok().and_then(|pending| pending.get(&source_id).map(|files| files.len())).unwrap_or(0);
+                if now == gathered { break; }
+                gathered = now;
+            }
+            let files: Vec<PathBuf> = match library.inner.pending_refresh.lock() {
+                Ok(mut pending) => pending.get_mut(&source_id).map(|files| std::mem::take(files).into_iter().collect()).unwrap_or_default(),
+                Err(_) => return,
+            };
+            // A connection of its own: reading the files must not hold up browsing.
+            let refreshed = Catalog::open(&library.inner.database_path)
+                .and_then(|mut catalog| catalog.refresh_source_tracks(source_id, &files));
+            match refreshed {
+                Ok(0) => {}
+                Ok(_) => if let Some(notify) = library.inner.on_track_refreshed.get() { notify(); },
+                Err(error) => eprintln!("[Library] changed_file_not_read cause={}", crate::diagnostics::error_summary(&error.to_string())),
+            }
+            let Ok(mut pending) = library.inner.pending_refresh.lock() else { return };
+            if pending.get(&source_id).is_none_or(|files| files.is_empty()) { pending.remove(&source_id); return; }
+        });
     }
 
     /// Resolve a CUE locator to the MPD-native virtual URI under the verified
@@ -772,7 +835,7 @@ impl SqliteLibraryState {
         if let Some(view) = cached {
             let catalog = self.catalog()?;
             if !catalog.source_tag_edit_pending(source_id)?
-                && catalog.is_source_library_view_current(&view)?
+                && catalog.is_source_library_view_latest(&view)?
             {
                 return Ok(view);
             }
@@ -1768,7 +1831,7 @@ impl SqliteLibraryState {
                     });
                 }
             }
-            let query_terms = query.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
+            let query_terms = query.split_whitespace().map(sonante_sqlite_catalog::search_key).collect::<Vec<_>>();
             for group in cue_album_groups(view.cue_tracks()) {
                 let physical = view.albums().iter().find(|album| {
                     album.directory_hint == group.folder
@@ -1786,7 +1849,7 @@ impl SqliteLibraryState {
                     let title = track.title.as_deref().unwrap_or(&group.title);
                     let artist = track.performers.first().or(track.album_performers.first()).map(String::as_str).unwrap_or("");
                     let album = track.album.as_deref().unwrap_or(&group.title);
-                    let searchable = format!("{title} {artist} {album} {}", track.genre.as_deref().unwrap_or("")).to_lowercase();
+                    let searchable = sonante_sqlite_catalog::search_key(&format!("{title} {artist} {album} {}", track.genre.as_deref().unwrap_or("")));
                     if !query_terms.iter().all(|term| searchable.contains(term)) { continue; }
                     tracks.push(audio::LocalItem {
                         item_type: "file".into(),
@@ -4997,14 +5060,14 @@ mod tests {
         let cue_track = audio::TrackMetadata { title: "Part".into(), artist: "Artist".into(), album: "Album".into(),
             thumb: None, plex_image: None, media_locator: Some(MediaLocator::Local { uri: locator.clone() }), uri: String::new(), duration: None };
         let plex = crate::plex::PlexClient::from_config(&AppConfig::default());
-        let prepared = tauri::async_runtime::block_on(crate::resolve_playback_selection(vec![cue_track.clone()],0,false,&plex,&state,&[])).unwrap();
+        let prepared = tauri::async_runtime::block_on(crate::resolve_playback_selection(vec![cue_track.clone()],0,false,&plex,&state,&[],|| false)).unwrap();
         assert_eq!(prepared.tracks.len(),1,"valid CUE occurrences remain playable in smart selections");
         assert!(prepared.playback_uris[0].starts_with("sonante-cue-range://"));
         let edited_sheet = String::from_utf8(sheet.to_vec()).unwrap().replace("Part", "Edit");
         fs::write(root.join("album.cue"), edited_sheet).unwrap();
         assert!(state.resolve_playback_locator_with_roots(&locator, &[]).is_err(),
             "a saved CUE locator must not authorize a sheet changed after indexing");
-        assert_eq!(tauri::async_runtime::block_on(crate::resolve_playback_selection(vec![cue_track],0,false,&plex,&state,&[])).err().unwrap(),
+        assert_eq!(tauri::async_runtime::block_on(crate::resolve_playback_selection(vec![cue_track],0,false,&plex,&state,&[],|| false)).err().unwrap(),
             crate::NO_PLAYABLE_PLAYLIST_ITEMS,"a changed CUE sheet is omitted as an unavailable individual occurrence");
 
         let root = temp.path().join("replaced-audio");
@@ -5023,6 +5086,62 @@ mod tests {
             "fixture must prove replacement by a distinct filesystem object");
         assert!(replacement_state.resolve_playback_locator_with_roots(&locator, &[]).is_err(),
             "a same-path replacement must not inherit the old CUE audio identity");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_saved_track_that_is_no_longer_listed_is_unavailable_not_an_error_for_the_rest() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("music");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.flac"), synthetic_flac(&["TITLE=Stays", "ALBUM=A"])).unwrap();
+        fs::write(root.join("b.flac"), synthetic_flac(&["TITLE=Leaves", "ALBUM=A"])).unwrap();
+        let state = SqliteLibraryState::open(temp.path().join("catalog/catalog.sqlite3")).unwrap();
+        let source = state.add_and_index(&root).unwrap().source.id;
+        let saved = |title: &str| state.search_local_tracks(title).unwrap().tracks[0].path.clone();
+        let (stays, leaves) = (saved("stays"), saved("leaves"));
+        // As a `.wave` file an earlier version listed: after the next reading it is not there.
+        fs::rename(root.join("b.flac"), root.join("b.wave")).unwrap();
+        state.verify(source).unwrap();
+        assert!(state.resolve_playback_locator(&stays).is_ok(), "{stays}");
+        let error = state.resolve_playback_locator(&leaves).unwrap_err();
+        assert_eq!(error, "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED"); // kept in place, marked unavailable
+        assert_eq!(state.search_local_tracks("leaves").unwrap().tracks.len(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn search_ignores_accents_in_files_and_sheets() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("music");
+        fs::create_dir_all(root.join("sheet")).unwrap();
+        fs::write(root.join("a.flac"), synthetic_flac(&["TITLE=Anto\u{302}nio", "ALBUM=Um", "ARTIST=Jo\u{e3}o"])).unwrap();
+        fs::write(root.join("sheet/image.flac"), synthetic_flac(&["TITLE=Long", "ALBUM=Ac\u{fa}stico"])).unwrap();
+        fs::write(root.join("sheet/album.cue"), "TITLE \"Ac\u{fa}stico\"\nFILE \"image.flac\" WAVE\nTRACK 01 AUDIO\nTITLE \"Cora\u{e7}\u{e3}o\"\nINDEX 01 00:00:00\nTRACK 02 AUDIO\nTITLE \"Dois\"\nINDEX 01 00:00:02\n").unwrap();
+        let state = SqliteLibraryState::open(temp.path().join("catalog/catalog.sqlite3")).unwrap();
+        state.add_and_index(&root).unwrap();
+        let found = |query: &str| state.search_local_tracks(query).unwrap().tracks.into_iter().map(|track| track.title.unwrap()).collect::<Vec<_>>();
+        assert_eq!(found("antonio joao"), ["Anto\u{302}nio"]);
+        assert_eq!(found("coracao acustico"), ["Cora\u{e7}\u{e3}o"]);
+        assert_eq!(found("cora\u{e7}\u{e3}o"), ["Cora\u{e7}\u{e3}o"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_windows_sheet_naming_a_wav_splits_the_flac_album_once() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("music");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("Image.flac"), synthetic_flac(&["TITLE=Long image", "ALBUM=Canção", "ARTIST=João"])).unwrap();
+        // Windows-1252, naming the file the ripper wrote before it was compressed.
+        fs::write(root.join("album.cue"), b"TITLE \"Can\xe7\xe3o\"\nPERFORMER \"Jo\xe3o\"\nFILE \"image.wav\" WAVE\nTRACK 01 AUDIO\nTITLE \"Um\"\nINDEX 01 00:00:00\nTRACK 02 AUDIO\nTITLE \"Dois\"\nINDEX 01 00:00:02\n").unwrap();
+        let state = SqliteLibraryState::open(temp.path().join("catalog/catalog.sqlite3")).unwrap();
+        state.add_and_index(&root).unwrap();
+        let albums = state.local_browser_albums().unwrap();
+        assert_eq!(albums.iter().map(|album| (album.title.as_str(), album.track_count)).collect::<Vec<_>>(), [("Canção", 2)]);
+        let tracks = state.local_browser_album_tracks(&albums[0].id).unwrap().remove(0).tracks;
+        assert_eq!(tracks.iter().map(|track| track.title.clone().unwrap()).collect::<Vec<_>>(), ["Um", "Dois"]);
+        assert!(state.resolve_playback_locator_with_roots(&tracks[1].path, &[]).is_ok());
     }
 
     #[test]
@@ -5217,7 +5336,7 @@ mod tests {
         let sacd_track = audio::TrackMetadata { title: "SACD track".into(), artist: "Artist".into(), album: "Disc".into(),
             thumb: None, plex_image: None, media_locator: Some(MediaLocator::Local { uri: locator.clone() }), uri: String::new(), duration: None };
         let plex = crate::plex::PlexClient::from_config(&AppConfig::default());
-        let prepared = tauri::async_runtime::block_on(crate::resolve_playback_selection(vec![sacd_track.clone()],0,false,&plex,&state,&[])).unwrap();
+        let prepared = tauri::async_runtime::block_on(crate::resolve_playback_selection(vec![sacd_track.clone()],0,false,&plex,&state,&[],|| false)).unwrap();
         assert_eq!(prepared.tracks.len(),1,"a catalog-verified SACD occurrence remains playable");
         assert_eq!(prepared.playback_uris,[String::new()],"the session installer still supplies the transport URI later");
         let parsed = SacdTrackLocator::parse(&locator).unwrap();
@@ -5254,7 +5373,7 @@ mod tests {
         fs::remove_file(&image).unwrap();
         fs::remove_dir(&root).unwrap();
         assert!(state.verify_sacd_playback_locator(&locator).is_err(), "an unavailable registered source root must fail closed");
-        assert_eq!(tauri::async_runtime::block_on(crate::resolve_playback_selection(vec![sacd_track],0,false,&plex,&state,&[])).err().unwrap(),
+        assert_eq!(tauri::async_runtime::block_on(crate::resolve_playback_selection(vec![sacd_track],0,false,&plex,&state,&[],|| false)).err().unwrap(),
             crate::NO_PLAYABLE_PLAYLIST_ITEMS,"an unavailable SACD image is omitted without rewriting the locator");
 
         state.remove_source(indexed.source.id).unwrap();
@@ -5546,6 +5665,129 @@ mod tests {
         assert_eq!(format_added_at(0), Some("1970-01-01T00:00:00Z".into()));
         assert_eq!(format_added_at(1_798_761_600_000_000_000), Some("2027-01-01T00:00:00Z".into()));
         assert_eq!(format_added_at(-1), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_edited_elsewhere_plays_and_only_its_tags_are_read_again() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("music");
+        fs::create_dir_all(&root).unwrap();
+        let song = root.join("a.flac");
+        fs::write(&song, synthetic_flac(&["TITLE=Before", "ALBUM=Album"])).unwrap();
+        fs::write(root.join("b.flac"), synthetic_flac(&["TITLE=Other", "ALBUM=Album"])).unwrap();
+        let state = SqliteLibraryState::open(temp.path().join("catalog/catalog.sqlite3")).unwrap();
+        let source = state.add_and_index(&root).unwrap().source.id;
+        let locator = sqlite_track_locator(source, Path::new("a.flac")).unwrap();
+        let other = sqlite_track_locator(source, Path::new("b.flac")).unwrap();
+        let title = |path: &str| state.catalog().unwrap().metadata_for_track(source, path).unwrap().unwrap().last_success.unwrap().title.unwrap();
+        let notified = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = notified.clone();
+        state.on_track_refreshed(move || { count.fetch_add(1, std::sync::atomic::Ordering::SeqCst); });
+
+        // Written to a new file and renamed over the old one: another inode, same path.
+        let staged = root.join("staged.tmp");
+        fs::write(&staged, synthetic_flac(&["TITLE=After the edit", "ALBUM=Album"])).unwrap();
+        fs::rename(&staged, &song).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(state.resolve_playback_locator(&locator), Ok(song.to_str().unwrap().to_owned()));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(1500), "a file just saved is left to settle");
+        for _ in 0..100 {
+            if notified.load(std::sync::atomic::Ordering::SeqCst) > 0 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(notified.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(title("a.flac"), "After the edit");
+        assert_eq!(title("b.flac"), "Other");
+        // Same identity, and now strictly current again.
+        assert_eq!(state.resolve_playback_locator(&locator), Ok(song.to_str().unwrap().to_owned()));
+        assert!(state.resolve_playback_locator(&other).is_ok());
+        assert!(state.ensure_source_view(source).unwrap().verified_track_path(Path::new("a.flac")).unwrap().is_some());
+
+        // Still open by whoever is writing it.
+        let writer = fs::OpenOptions::new().append(true).open(&song).unwrap();
+        { use std::io::Write; (&writer).write_all(b"more").unwrap(); }
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        assert_eq!(state.resolve_playback_locator(&locator), Err("SQLITE_TRACK_UNAVAILABLE_OR_CHANGED".into()));
+        drop(writer);
+        // Changing while we wait for it to settle.
+        let growing = song.clone();
+        let writing = std::thread::spawn(move || for _ in 0..6 {
+            use std::io::Write;
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            fs::OpenOptions::new().append(true).open(&growing).unwrap().write_all(b"more").unwrap();
+        });
+        fs::OpenOptions::new().append(true).open(&song).unwrap();
+        { use std::io::Write; fs::OpenOptions::new().append(true).open(&song).unwrap().write_all(b"x").unwrap(); }
+        assert_eq!(state.resolve_playback_locator(&locator), Err("SQLITE_TRACK_UNAVAILABLE_OR_CHANGED".into()));
+        writing.join().unwrap();
+
+        // Not audio, a link, or gone: refused as before.
+        let refused = |what: &str| assert_eq!(state.resolve_playback_locator(&locator),
+            Err("SQLITE_TRACK_UNAVAILABLE_OR_CHANGED".into()), "{what}");
+        fs::write(&song, "this is a text file with an audio name").unwrap();
+        refused("text");
+        fs::remove_file(&song).unwrap();
+        refused("gone");
+        std::os::unix::fs::symlink(root.join("b.flac"), &song).unwrap();
+        refused("link");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_edited_album_is_read_again_once_and_nothing_in_flight_fails() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("music");
+        fs::create_dir_all(&root).unwrap();
+        let song = |at: usize| root.join(format!("{at:02}.flac"));
+        let write = |at: usize, title: &str| fs::write(song(at), synthetic_flac(&[&format!("TITLE={title} {at:02}"), "ALBUM=Album", &format!("TRACKNUMBER={}", at + 1)])).unwrap();
+        for at in 0..20 { write(at, "Before"); }
+        let state = SqliteLibraryState::open(temp.path().join("catalog/catalog.sqlite3")).unwrap();
+        let source = state.add_and_index(&root).unwrap().source.id;
+        let generation = || state.catalog().unwrap().sources().unwrap()[0].generation;
+        let album = state.local_browser_albums().unwrap()[0].id.clone();
+        let locators: Vec<_> = (0..20).map(|at| sqlite_track_locator(source, Path::new(&format!("{at:02}.flac"))).unwrap()).collect();
+        let tracks: Vec<audio::TrackMetadata> = state.local_browser_album_tracks(&album).unwrap().into_iter().flat_map(|disc| disc.tracks)
+            .map(|track| serde_json::from_value(serde_json::json!({"title": track.title, "artist": "", "album": "", "uri": track.path,
+                "duration": 1.0, "media_locator": {"kind": "local", "uri": track.path}})).unwrap()).collect();
+        let notified = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = notified.clone();
+        state.on_track_refreshed(move || { count.fetch_add(1, std::sync::atomic::Ordering::SeqCst); });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        for at in 0..20 { write(at, "After the edit"); }
+
+        let before = generation();
+        // What a play, or an addition to the queue, holds while it is being prepared.
+        let captured = state.playback_source_generations(&tracks).unwrap();
+        for locator in &locators { state.resolve_playback_locator(locator).unwrap(); }
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let failures = std::thread::scope(|scope| {
+            // Meanwhile: play, add to the queue and open the album, over and over.
+            let busy = scope.spawn(|| {
+                let mut failures = Vec::new();
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let step = state.playback_source_generations(&tracks).and_then(|held| {
+                        std::thread::sleep(std::time::Duration::from_millis(3));
+                        state.with_playback_generation_guard(&held, || state.resolve_playback_locator(&locators[7]).map(|_| ()))
+                    }).and_then(|()| state.local_browser_album_tracks(&album).map(|_| ()));
+                    if let Err(error) = step { failures.push(error); }
+                }
+                failures
+            });
+            for _ in 0..400 {
+                if notified.load(std::sync::atomic::Ordering::SeqCst) > 0 { break; }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            busy.join().unwrap()
+        });
+        assert_eq!(failures, Vec::<String>::new());
+        assert_eq!(generation(), before + 1, "one generation for the whole album");
+        assert_eq!(notified.load(std::sync::atomic::Ordering::SeqCst), 1, "one notice");
+        assert_eq!(state.with_playback_generation_guard(&captured, || Ok(())), Ok(()), "captured before the reading");
+        let titles: Vec<_> = state.local_browser_album_tracks(&album).unwrap().into_iter().flat_map(|disc| disc.tracks).map(|track| track.title.unwrap_or_default()).collect();
+        assert_eq!(titles, (0..20).map(|at| format!("After the edit {at:02}")).collect::<Vec<_>>());
     }
 
     fn synthetic_flac(comments: &[&str]) -> Vec<u8> {
@@ -6645,7 +6887,7 @@ mod tests {
         let album = vec![track("04-moved"), track("05-moved")];
         let plex = crate::plex::PlexClient::from_config(&crate::config::AppConfig::default());
         let select = |tracks: Vec<audio::TrackMetadata>, start: usize, explicit: bool|
-            tauri::async_runtime::block_on(crate::resolve_playback_selection(tracks, start, explicit, &plex, &state, &[]));
+            tauri::async_runtime::block_on(crate::resolve_playback_selection(tracks, start, explicit, &plex, &state, &[],|| false));
 
         // The folder is renamed in the file manager; the catalog still lists the album.
         fs::rename(root.join("moved-album"), root.join("moved-album-renamed")).unwrap();
@@ -6672,10 +6914,9 @@ mod tests {
         let reconnected = select(album.clone(), 0, false).unwrap();
         assert_eq!((reconnected.tracks.len(), reconnected.skipped_count), (2, 0), "nothing was rewritten while it was away");
 
-        // Present but changed since indexing is not "missing": the generic code stays.
+        // Present but no longer audio is not "missing": the generic code stays.
         for name in ["moved-album/04-moved.wav", "moved-album/05-moved.wav"] {
-            use std::io::Write;
-            fs::OpenOptions::new().append(true).open(root.join(name)).unwrap().write_all(b"changed").unwrap();
+            fs::write(root.join(name), b"changed").unwrap();
         }
         assert_eq!(select(album.clone(), 0, false).err().unwrap(), crate::NO_PLAYABLE_PLAYLIST_ITEMS);
         // A mix of one changed and one missing file is not reported as moved either.
@@ -6712,12 +6953,12 @@ mod tests {
         assert!(crate::is_individual_media_unavailable(crate::navidrome::DATA_NOT_FOUND));
         assert_eq!(tauri::async_runtime::block_on(crate::resolve_playback_uris(&tracks,&plex,Some(&state),&[])).unwrap_err(),
             "SQLITE_TRACK_UNAVAILABLE_OR_CHANGED");
-        let selection=tauri::async_runtime::block_on(crate::resolve_playback_selection(tracks.clone(),0,false,&plex,&state,&[])).unwrap();
+        let selection=tauri::async_runtime::block_on(crate::resolve_playback_selection(tracks.clone(),0,false,&plex,&state,&[],|| false)).unwrap();
         assert_eq!(selection.tracks.len(),99);
         assert_eq!(selection.skipped_count,1);
         assert_eq!(selection.start_index,0);
         assert!(selection.tracks.iter().all(|track| track.media_locator.as_ref()==Some(&audio::MediaLocator::Local{uri:good.path.clone()})));
-        let selected_missing=tauri::async_runtime::block_on(crate::resolve_playback_selection(tracks.clone(),99,true,&plex,&state,&[])).err().unwrap();
+        let selected_missing=tauri::async_runtime::block_on(crate::resolve_playback_selection(tracks.clone(),99,true,&plex,&state,&[],|| false)).err().unwrap();
         assert_eq!(selected_missing,"PLAYBACK_SELECTED_TRACK_UNAVAILABLE");
 
         for missing_position in [0usize, 49, 99] {
@@ -6725,7 +6966,7 @@ mod tests {
             ordered.insert(missing_position, tracks[99].clone());
             ordered.truncate(100);
             let start = if missing_position == 0 { 5 } else { missing_position - 1 };
-            let prepared = tauri::async_runtime::block_on(crate::resolve_playback_selection(ordered.clone(),start,false,&plex,&state,&[])).unwrap();
+            let prepared = tauri::async_runtime::block_on(crate::resolve_playback_selection(ordered.clone(),start,false,&plex,&state,&[],|| false)).unwrap();
             assert_eq!(prepared.tracks.len(),99);
             assert_eq!(prepared.skipped_count,1);
             let expected_start = if start > missing_position { start - 1 } else { start };
@@ -6734,13 +6975,13 @@ mod tests {
             assert_eq!(ordered.len(),100,"preparation must preserve its input occurrences");
         }
         let all_unavailable = vec![tracks[99].clone(); 3];
-        assert_eq!(tauri::async_runtime::block_on(crate::resolve_playback_selection(all_unavailable,0,false,&plex,&state,&[])).err().unwrap(),
+        assert_eq!(tauri::async_runtime::block_on(crate::resolve_playback_selection(all_unavailable,0,false,&plex,&state,&[],|| false)).err().unwrap(),
             crate::PLAYBACK_FILES_MISSING, "files gone from disk get their own code");
         let mut explicit_first = vec![tracks[99].clone(), tracks[0].clone()];
-        let selected_error=tauri::async_runtime::block_on(crate::resolve_playback_selection(explicit_first.clone(),0,true,&plex,&state,&[])).err().unwrap();
+        let selected_error=tauri::async_runtime::block_on(crate::resolve_playback_selection(explicit_first.clone(),0,true,&plex,&state,&[],|| false)).err().unwrap();
         assert_eq!(selected_error,"PLAYBACK_SELECTED_TRACK_UNAVAILABLE");
         explicit_first.swap(0,1);
-        let available_start=tauri::async_runtime::block_on(crate::resolve_playback_selection(explicit_first,0,true,&plex,&state,&[])).unwrap();
+        let available_start=tauri::async_runtime::block_on(crate::resolve_playback_selection(explicit_first,0,true,&plex,&state,&[],|| false)).unwrap();
         assert_eq!(available_start.start_index,0);
 
         let playlist = crate::playlists::Playlist { id: "p".into(), name: "synthetic".into(), created_at: 0, updated_at: 0,
@@ -6760,7 +7001,7 @@ mod tests {
             thumb:None,plex_image:None,media_locator:Some(audio::MediaLocator::Local{uri:item.path.clone()}),uri:String::new(),duration:item.duration,
         };
         let ordered=vec![to_track(third),to_track(missing),to_track(good),to_track(good)];
-        let ordered_prepared=tauri::async_runtime::block_on(crate::resolve_playback_selection(ordered,3,false,&plex,&state,&[])).unwrap();
+        let ordered_prepared=tauri::async_runtime::block_on(crate::resolve_playback_selection(ordered,3,false,&plex,&state,&[],|| false)).unwrap();
         assert_eq!(ordered_prepared.tracks.iter().map(|track|track.title.as_str()).collect::<Vec<_>>(),vec!["Third","First","First"]);
         assert_eq!(ordered_prepared.start_index,2,"the selected occurrence index follows the omitted item");
         assert_eq!(ordered_prepared.skipped_count,1);

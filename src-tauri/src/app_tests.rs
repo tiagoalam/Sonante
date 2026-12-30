@@ -1516,7 +1516,7 @@ mod tests {
     }
 
     fn playback_with_mpd_volume(value: i32) -> PlaybackStatus {
-        PlaybackStatus {
+        PlaybackStatus { sound_delay_ms: 0,
             snapshot_consistent: true,
             processing: None,
             options: None,
@@ -1540,7 +1540,7 @@ mod tests {
                 shared_token: None,
             },
             is_updating: false,
-            playback_error: None,
+            playback_error: None, opening: false, notice: None
         }
     }
 

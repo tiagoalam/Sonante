@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.9.7 — stable release
+
+Tested with synthetic files and the distributed engines writing to a virtual output; a candidate of this version was used on a PC and on an Orange Pi, and the official package was installed on the PC. Sonante is beta until version 1.0. See the [release notes](docs/releases/0.9.7/README.md).
+
+- SACD: a track is no longer cut after a long pause.
+- SACD: a disc without a seek index starts at once, and the index is built in the background for the next sessions.
+- SACD: what did not fill the last block of a track now opens the next one, so continuous tracks join without missing audio.
+- SACD: images on a network share still open when the share comes back with another device number.
+- Subsonic, Jellyfin and Plex FLAC: when the connection to the server drops, the track is resumed from the next byte if the file is the same; it then loses the bit-perfect badge.
+- Going back to a saved position now waits, paused, for a slow server track to open.
+- While that track opens, the app and the Remote show the saved position and "Preparing playback…", and closing keeps it.
+- MP3 files are read with libmad, which plays LAME-encoded files to their last sample.
+- Equalizer: resampling uses libsoxr and the engine hands the equalizer floating point, so treble of 44.1 kHz material is no longer attenuated and peaks above full scale are no longer clipped on the way in. With no attenuation in the preset, loud material can now reach full scale at the output.
+- A server that is off, silent or refusing the password leaves only its own tracks out of an album or playlist; one notice says which server. The track you clicked is never replaced by another.
+- Long server selections and playlists are looked up several at a time, and asking for something else stops the lookups.
+- The saved queue comes back whole while Plex is away, with its tracks marked unavailable until the server answers.
+- A file whose tags were edited in another program plays without "Refresh", and its tags are read again.
+- A notice says when a track could not be played.
+- "Add to queue" and "Play next" add what can play when a server is away, and say what was left out.
+- CUE sheets in UTF-16 or Windows-1252 are read, and a sheet that names its audio with other capitals or as .wav finds the file beside it.
+- Search and the list filters find names with and without accents; track search also looks at the genre.
+- One list of formats for the library and playback: `.ape`, `.wma` and `.mpc` (with tags) play; `.aifc` and `.wave` are no longer listed.
+- The first reading of a large library keeps its counts on screen with much less work.
+- A line break or a missing title in one server tag no longer hides the other albums.
+- The Plex and Subsonic catalogs are read again once when the library changes while they are being read.
+- The highlighted lyric line follows what is being heard, and the file's `[offset:]` is applied.
+- Remote: the menu no longer waits for a Plex server that does not answer; state and pause keep answering while a server is slow; network notices and covers that never arrive no longer make the phone lose the player.
+- Appliance on a low screen (800x480): the library and the album page get most of the height.
+
 ## 0.9.6 — stable release
 
 Sonante 0.9.6 gives Plex, Jellyfin and Subsonic the bit-perfect badge at the same formats as local files; covers the S24_3LE output on x86_64; points the audio engine at the system's certificate file when the default one is missing (Fedora); replaces the Arch `gcc-libs` dependency with `libgcc`, `libstdc++` and `libgomp`; shows the Subsonic and Jellyfin favorite counts when the screen opens; and keeps the play button on the themed shelves of the Appliance Explore. Sonante is beta until version 1.0. See the [release notes](docs/releases/0.9.6/README.md).

@@ -5,7 +5,7 @@ import ts from "typescript";
 import React from "react";
 import * as jsx from "react/jsx-runtime";
 import { parseLrc } from "../src/utils/lrcParser.ts";
-import { activeLrcEventIndex } from "../src/utils/lrcPlayback.ts";
+import { activeLrcEventIndex, lyricsPosition } from "../src/utils/lrcPlayback.ts";
 import { automaticLyricsMatches, hasSupportedLyricsIdentity, lyricsKey, lyricsQuery, LYRICS_ENABLED_KEY, readLyricsOnlinePreference } from "../src/utils/trackLyrics.ts";
 
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
@@ -25,7 +25,7 @@ function harness(audioService, lookup = async () => ({ kind: "not_found" })) {
     "react-i18next": { useTranslation: () => ({ t: key => key }) }, "../services/audio": { audioService: { getLyricsChoice: async () => null,
       setLyricsChoice: async () => {}, ...audioService, searchOnlineLyrics: (query, refresh) => lookup(query, undefined, refresh) } },
     "../utils/playerNavigation": { currentMediaKey: item => item ? JSON.stringify(item) : "none" },
-    "../utils/lrcParser": { parseLrc }, "../utils/lrcPlayback": { activeLrcEventIndex },
+    "../utils/lrcParser": { parseLrc }, "../utils/lrcPlayback": { activeLrcEventIndex, lyricsPosition },
     "../utils/trackLyrics": { automaticLyricsMatches, hasSupportedLyricsIdentity, lyricsKey, lyricsQuery, LYRICS_ENABLED_KEY, LYRICS_PREFERENCE_EVENT: "lyrics-pref", readLyricsOnlinePreference,
       writeLyricsOnlinePreference() {}, lyricsFailureReason: error => error.reason ?? "offline",
       LyricsClient: class { constructor(request) { this.request = request; } lookup(query, signal, refresh) { audioService.onLyricsLookup?.(signal); return this.request(query, signal, refresh); } } },
@@ -655,4 +655,38 @@ test("refreshing alternatives preserves the currently displayed valid result whe
     assert.match(text(tree), /Current saved lyric/, "the previous selected lyric remains the visible fallback during a successful refresh");
     assert.equal(calls, 2);
   } finally { ui.dispose(); globalThis.window = previousWindow; }
+});
+
+test("the active line is the one being heard, not the one the engine has reached", async () => {
+  const ui = harness({ getCurrentLocalLyrics: async () => ({ kind: "found", content: "[00:09.00]heard\n[00:10.00]still in the buffers" }) });
+  try {
+    const active = tree => text(nodes(tree, node => node.props?.["aria-current"] === "true"));
+    const track = { current_media: media("sqlite-track://source-a/delay"), elapsed: 10.5, state: "pause" };
+    ui.render({ track }); await flush();
+    assert.equal(active(ui.render({ track })), "still in the buffers", "without a delay, the engine's clock");
+    assert.equal(active(ui.render({ track: { ...track, sound_delay_ms: 1090 } })), "heard");
+  } finally { ui.dispose(); }
+});
+
+test("after a pause, the first reading with the same elapsed does not count the time paused", async () => {
+  const realNow = Date.now, previousWindow = globalThis.window;
+  let clock = 1_000_000, tick = () => {};
+  Date.now = () => clock;
+  globalThis.window = { setInterval: run => { tick = run; return 1; }, clearInterval() { tick = () => {}; },
+    addEventListener() {}, removeEventListener() {} };
+  const ui = harness({ getCurrentLocalLyrics: async () => ({ kind: "found", content: "[00:09.00]before\n[00:10.00]paused here\n[00:15.00]later" }) });
+  try {
+    const active = tree => text(nodes(tree, node => node.props?.["aria-current"] === "true"));
+    const track = { current_media: media("sqlite-track://source-a/resume"), elapsed: 10.5 };
+    const render = state => ui.render({ track: { ...track, state } });
+    render("play"); await flush();
+    render("play");
+    render("pause");
+    assert.equal(active(render("pause")), "paused here");
+    clock += 10_000;
+    render("play"); tick();
+    assert.equal(active(render("play")), "paused here");
+    clock += 4_600; tick();
+    assert.equal(active(render("play")), "later", "the clock still carries on between readings");
+  } finally { ui.dispose(); Date.now = realNow; globalThis.window = previousWindow; }
 });

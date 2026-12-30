@@ -256,6 +256,62 @@ impl MpdEngine {
         &self.program
     }
 
+    /// Whether this engine says it has the libmad decoder.
+    pub(crate) fn has_mad_decoder(&self) -> bool {
+        self.version_report().lines().any(|line| line.trim_start().starts_with("[mad] "))
+    }
+
+    /// Whether this engine says it can resample with libsoxr. A `resampler` block for
+    /// an engine without it would keep it from starting.
+    pub(crate) fn has_soxr_resampler(&self) -> bool {
+        let report = self.version_report();
+        let mut lines = report.lines();
+        lines.find(|line| line.trim_end() == "Filters:").is_some()
+            && lines.next().is_some_and(|filters| filters.split_whitespace().any(|name| name == "soxr"))
+    }
+
+    /// What `--version` prints: MPD answers it without reading a configuration or opening
+    /// anything. Asked once per executable; empty when the engine does not answer.
+    fn version_report(&self) -> String {
+        use std::{collections::HashMap, process::{Command, Stdio}, sync::Mutex, time::{Duration, Instant}};
+        type Key = (PathBuf, u64, Option<std::time::SystemTime>);
+        static REPORTS: Mutex<Option<HashMap<Key, String>>> = Mutex::new(None);
+        let Ok(metadata) = self.program.metadata() else { return String::new() };
+        let key = (self.program.clone(), metadata.len(), metadata.modified().ok());
+        let mut reports = REPORTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reports = reports.get_or_insert_with(HashMap::new);
+        if let Some(report) = reports.get(&key) {
+            return report.clone();
+        }
+        let ask = || -> Option<String> {
+            let mut command = Command::new(&self.program);
+            command.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+            let mut child = crate::supervisor::spawn_private_mpd(&mut command).ok()?;
+            let stdout = child.stdout.take()?;
+            let reader = std::thread::spawn(move || {
+                let mut text = String::new();
+                stdout.take(64 * 1024).read_to_string(&mut text).map(|_| text).ok()
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while child.try_wait().ok()?.is_none() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            reader.join().ok()?
+        };
+        match ask() {
+            Some(report) => {
+                reports.insert(key, report.clone());
+                report
+            }
+            None => String::new(),
+        }
+    }
+
     pub(crate) fn supports_coordinated_eq(&self) -> bool {
         #[cfg(feature = "homologation-package")]
         { self.private_sha256.as_deref() == Some(HOMOLOGATION_EQ_SHA256) }
@@ -715,13 +771,13 @@ mod tests {
     fn distribution_manifests_match_owned_engine_and_capability_pins() {
         #[cfg(target_arch = "x86_64")]
         let manifests = [
-            include_str!("../../packaging/distribution-0.9.6/x86_64.runtime.json"),
-            include_str!("../../packaging/distribution-0.9.6/x86_64-arch.runtime.json"),
-            include_str!("../../packaging/distribution-0.9.6/x86_64-fedora.runtime.json"),
+            include_str!("../../packaging/distribution-0.9.7/x86_64.runtime.json"),
+            include_str!("../../packaging/distribution-0.9.7/x86_64-arch.runtime.json"),
+            include_str!("../../packaging/distribution-0.9.7/x86_64-fedora.runtime.json"),
         ];
         #[cfg(target_arch = "aarch64")]
         let manifests = [
-            include_str!("../../packaging/distribution-0.9.6/aarch64.runtime.json"),
+            include_str!("../../packaging/distribution-0.9.7/aarch64.runtime.json"),
         ];
         for manifest in manifests {
             let value: serde_json::Value = serde_json::from_str(manifest).unwrap();

@@ -1,3 +1,4 @@
+import { normalizeLocalNavigationText } from "./localAlbumNavigation.ts";
 import type { LocalAlbum, LocalAlbumTagPresence } from "../types/local";
 
 export const mainMetadataFields = ["album", "artist", "album_artist", "date"] as const;
@@ -32,8 +33,8 @@ export function catalogPresenceCounts(albums: readonly LocalAlbum[]) {
 }
 
 export function filterCatalogPresence(albums: readonly LocalAlbum[], query: string, category: MetadataPresenceCategory, fields: readonly MetadataPresenceField[]): LocalAlbum[] {
-  const search = query.trim().toLocaleLowerCase();
+  const search = normalizeLocalNavigationText(query);
   return albums.filter(album => (category === "all" || catalogPresenceCategory(album) === category)
-    && `${album.title}\n${album.artist}\n${album.year ?? ""}`.toLocaleLowerCase().includes(search)
+    && normalizeLocalNavigationText(`${album.title}\n${album.artist}\n${album.year ?? ""}`).includes(search)
     && fields.every(field => (validCatalogTagPresence(album)?.missing[field] ?? 0) > 0));
 }

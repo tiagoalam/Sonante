@@ -461,6 +461,8 @@ impl State {
                                         Err(error)=>Err(error),
                                         Ok(())=>{
                                             let lease=fifo::Lease::new(s.id,transition,s.pipe.clone(),s.pipe_identity,s.root_identity);
+                                            // Read from the configuration CamillaDSP was started with.
+                                            if let Some(format)=s.capture_format(){let _=lease.capture_format.set(format);}
                                             s.marker.protect(lease.protected.clone());
                                             s.reservation=Some(lease.clone());
                                             *reservation.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=Some(lease.clone());
@@ -963,6 +965,36 @@ fn publish_level(status: &Mutex<Snapshot>, level: f64) {
 fn snapshot_of(status: &Mutex<Snapshot>) -> Snapshot {
     status.lock().map(|s| s.clone()).unwrap_or_default()
 }
+/// What the engine writes into the equalizer's pipe and what CamillaDSP reads from
+/// it. Floating point, so that a converter's peaks above full scale reach the
+/// equalizer. The two only ever change together: a crossed pair is loud noise.
+pub(crate) const ENGINE_FORMAT: &str = "48000:f:2";
+pub(crate) const CAPTURE_FORMAT: &str = "F32_LE";
+
+/// The only pair the route starts with.
+pub(crate) fn formats_match(engine: &str, capture: &str) -> bool {
+    (engine, capture) == (ENGINE_FORMAT, CAPTURE_FORMAT)
+}
+
+/// The configuration CamillaDSP is started with.
+fn runtime_config(title: &str, pipe: &std::path::Path, stream_name: &str, token: &str,
+    filters: &peq::CamillaPeqConfig) -> serde_json::Value {
+    json!({"title":title,"devices":{"samplerate":48000,"chunksize":1024,"target_level":4096,"volume_ramp_time":runtime::VOLUME_RAMP_MS,"capture":{"type":"RawFile","channels":2,"filename":pipe,"format":CAPTURE_FORMAT},"playback":{"type":"PipeWire","channels":2,"node_name":stream_name,"node_description":"Sonante Equalizer · Shared","node_group_name":format!("sonante_eq_{token}"),"autoconnect_to":null},"enable_rate_adjust":false},"filters":filters.filters,"pipeline":filters.pipeline})
+}
+
+/// The same configuration for tools/audio-check, with a file in the place of PipeWire.
+#[cfg(test)]
+pub(crate) fn audio_check_config(preset_id: &str, pipe: &std::path::Path, output: &str) -> serde_json::Value {
+    let preset = crate::equalizer::EqualizerConfig::default()
+        .preset(&crate::equalizer::PresetRef::BuiltIn { id: preset_id.into() })
+        .expect("built-in preset");
+    let filters = peq::convert_preset(&preset, pcm()).expect("preset conversion");
+    let mut config = runtime_config("audio-check", pipe, "audio-check", "audio-check", &filters);
+    config["devices"]["playback"] = serde_json::json!(
+        {"type":"File","channels":2,"filename":output,"format":CAPTURE_FORMAT});
+    config
+}
+
 fn pcm() -> peq::PcmFormat {
     peq::PcmFormat {
         sample_rate_hz: 48000,
@@ -1154,7 +1186,7 @@ impl SetupFiles {
         if !metadata.is_dir() || metadata.file_type().is_symlink()
             || Some((metadata.dev(), metadata.ino())) != self.root_id { return false; }
         let mut complete = true;
-        for (name, identity) in [("pcm.s32le", &mut self.pipe), ("camilla.json", &mut self.config)] {
+        for (name, identity) in [("pcm.f32le", &mut self.pipe), ("camilla.json", &mut self.config)] {
             if let Some(id) = *identity {
                 if remove_identified(&self.root.join(name), id) { *identity = None; }
                 else { complete = false; }
@@ -1272,7 +1304,7 @@ impl Session {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
             .map_err(|_| Error::RuntimeStartFailed)?;
         setup.marker = Some(continuity::Marker::create(&root)?);
-        let pipe = root.join("pcm.s32le");
+        let pipe = root.join("pcm.f32le");
         let fifo_started = Instant::now();
         diagnostics::event("fifo.camilla_prepare", "started", Some(0), json!({}));
         let c = std::ffi::CString::new(pipe.as_os_str().as_bytes())
@@ -1314,7 +1346,7 @@ impl Session {
             RuntimeEndpoint::reserve(id, pipe.to_string_lossy().into_owned(), stream_name.clone())
                 .map_err(|_| Error::RuntimeStartFailed)?;
         let filters = peq::convert_preset(&preset, pcm()).map_err(|_| Error::ApplyFailed)?;
-        let config = json!({"title":endpoint.title,"devices":{"samplerate":48000,"chunksize":1024,"target_level":4096,"volume_ramp_time":runtime::VOLUME_RAMP_MS,"capture":{"type":"RawFile","channels":2,"filename":pipe,"format":"S32_LE"},"playback":{"type":"PipeWire","channels":2,"node_name":stream_name,"node_description":"Sonante Equalizer · Shared","node_group_name":format!("sonante_eq_{token}"),"autoconnect_to":null},"enable_rate_adjust":false},"filters":filters.filters,"pipeline":filters.pipeline});
+        let config = runtime_config(&endpoint.title, &pipe, &stream_name, &token, &filters);
         let config_path = root.join("camilla.json");
         let mut file = OpenOptions::new()
             .write(true)
@@ -1549,6 +1581,11 @@ impl Session {
         })();
         finish_preparation(result, session_owner, setup_owner)
     }
+    fn capture_format(&self) -> Option<String> {
+        let config: serde_json::Value = serde_json::from_slice(&fs::read(self.root.join("camilla.json")).ok()?).ok()?;
+        Some(config.pointer("/devices/capture/format")?.as_str()?.to_owned())
+    }
+
     fn live(&mut self) -> Result<(), Error> {
         self.marker.verify()?;
         if self.current.load(Ordering::Acquire) != self.id {
@@ -1732,7 +1769,7 @@ fn graph_health_failure_uncommits_eq_and_reaps_only_the_owned_camilla_child() {
     let root_identity = (root_metadata.dev(), root_metadata.ino());
 
     let marker = continuity::Marker::create(&root).unwrap();
-    let pipe = root.join("pcm.s32le");
+    let pipe = root.join("pcm.f32le");
     let pipe_c = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(pipe_c.as_ptr(), 0o600) }, 0);
     let pipe_metadata = fs::symlink_metadata(&pipe).unwrap();

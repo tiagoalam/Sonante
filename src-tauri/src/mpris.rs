@@ -1397,7 +1397,7 @@ mod tests {
     }
 
     fn audio_status(state: &str, current_media: Option<CurrentMedia>) -> AudioPlaybackStatus {
-        AudioPlaybackStatus {
+        AudioPlaybackStatus { sound_delay_ms: 0,
             snapshot_consistent: true,
             processing: None,
             options: None,
@@ -1421,7 +1421,7 @@ mod tests {
                 shared_token: None,
             },
             is_updating: false,
-            playback_error: None,
+            playback_error: None, opening: false, notice: None
         }
     }
 

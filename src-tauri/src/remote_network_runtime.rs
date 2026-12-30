@@ -33,6 +33,104 @@ pub(crate) fn next_generation() -> u64 {
 pub(crate) struct BoundListener {
     pub(crate) listener: TcpListener,
     pub(crate) interface: InterfaceIdentity,
+    pub(crate) address: Ipv4Addr,
+}
+
+fn no_address() -> io::Error {
+    io::Error::new(io::ErrorKind::AddrNotAvailable, "no eligible private or loopback IPv4 address")
+}
+
+/// Owns the advertisement on its own thread: withdrawing one takes up to 2 s,
+/// which the listeners must not wait for.
+struct Discovery {
+    addresses: Vec<Ipv4Addr>,
+    equipment: crate::remote::Equipment,
+    sender: Option<mpsc::Sender<(Vec<Ipv4Addr>, crate::remote::Equipment)>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl Discovery {
+    fn start(port: u16, instance_id: String, equipment: crate::remote::Equipment) -> Option<Self> {
+        let (sender, wanted) = mpsc::channel::<(Vec<Ipv4Addr>, crate::remote::Equipment)>();
+        let join = thread::Builder::new()
+            .name("sonante-remote-advertise".into())
+            .spawn(move || {
+                use crate::remote_discovery::Advertiser;
+                let mut current: Option<(Advertiser, Vec<Ipv4Addr>)> = None;
+                while let Ok(mut next) = wanted.recv() {
+                    while let Ok(later) = wanted.try_recv() {
+                        next = later;
+                    }
+                    let (addresses, equipment) = next;
+                    match &current {
+                        Some((advertiser, shown)) if *shown == addresses => {
+                            if advertiser.update(port, &instance_id, &addresses, &equipment).is_err() {
+                                eprintln!("[Remote] discovery_identity=unavailable");
+                            }
+                        }
+                        _ => {
+                            if let Some((old, _)) = current.take() {
+                                old.shutdown();
+                            }
+                            if !addresses.is_empty() {
+                                current = Advertiser::start(port, &instance_id, addresses.clone(), &equipment)
+                                    .ok()
+                                    .map(|advertiser| (advertiser, addresses));
+                            }
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { addresses: Vec::new(), equipment, sender: Some(sender), join: Some(join) })
+    }
+
+    fn publish(&self) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.send((self.addresses.clone(), self.equipment.clone()));
+        }
+    }
+}
+
+impl Drop for Discovery {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// The network as just read, and where the Remote should listen in it.
+#[derive(Clone)]
+pub(crate) struct Reading {
+    pub(crate) snapshot: NetworkSnapshot,
+    pub(crate) targets: Vec<(InterfaceIdentity, Ipv4Addr)>,
+}
+
+/// What a new reading means for what is being served.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Change {
+    /// Nothing differs: the notification was about something else.
+    Same,
+    /// Something differs, but not where the Remote listens.
+    Access,
+    Listeners,
+}
+
+pub(crate) fn read_network(generation: u64) -> io::Result<Reading> {
+    let mut attempt = 0;
+    let snapshot = loop {
+        match linux_snapshot(generation) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && attempt < 2 => {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(30));
+            }
+            result => break result?,
+        }
+    };
+    let targets = eligible_bind_addresses(&snapshot);
+    Ok(Reading { snapshot, targets })
 }
 
 pub(crate) struct Bindings {
@@ -40,7 +138,8 @@ pub(crate) struct Bindings {
     pub(crate) generation: u64,
     pub(crate) listeners: Vec<BoundListener>,
     pub(crate) addresses: Vec<Ipv4Addr>,
-    discovery: Option<crate::remote_discovery::Advertiser>,
+    instance_id: String,
+    discovery: Option<Discovery>,
 }
 
 impl Bindings {
@@ -51,85 +150,137 @@ impl Bindings {
         equipment: &crate::remote::Equipment,
         generation: u64,
     ) -> io::Result<Self> {
-        for attempt in 0..3 {
-            match Self::build_once(port, instance_id, advertise, equipment, generation) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock && attempt < 2 => {
-                    thread::sleep(Duration::from_millis(30));
-                }
-                result => return result,
-            }
+        let Reading { snapshot, targets } = read_network(generation)?;
+        if targets.is_empty() {
+            return Err(no_address());
         }
-        unreachable!("bounded snapshot retries always return")
+        // Bind every selected address before publishing any listener. A port
+        // conflict or stale address fails this generation closed.
+        let mut listeners = Vec::with_capacity(targets.len());
+        for (interface, address) in targets {
+            let listener = bind_listener(SocketAddrV4::new(address, port))?;
+            listeners.push(BoundListener { listener, interface, address });
+        }
+        let mut bindings = Self {
+            snapshot,
+            generation,
+            addresses: listeners.iter().map(|binding| binding.address).collect(),
+            listeners,
+            instance_id: instance_id.to_owned(),
+            discovery: None,
+        };
+        bindings.advertise(port, advertise, equipment);
+        Ok(bindings)
     }
 
-    fn build_once(
+    fn lan_addresses(&self) -> Vec<Ipv4Addr> {
+        self.addresses.iter().copied().filter(|address| !address.is_loopback()).collect()
+    }
+
+    fn advertise(&mut self, port: u16, advertise: bool, equipment: &crate::remote::Equipment) {
+        let addresses = self.lan_addresses();
+        if self.discovery.is_none() && advertise && !addresses.is_empty() {
+            self.discovery = Discovery::start(port, self.instance_id.clone(), equipment.clone());
+        }
+        if let Some(discovery) = &mut self.discovery {
+            discovery.addresses = addresses;
+            discovery.equipment = equipment.clone();
+            discovery.publish();
+        }
+    }
+
+    pub(crate) fn refresh_equipment(&mut self, equipment: &crate::remote::Equipment) {
+        if let Some(discovery) = &mut self.discovery {
+            discovery.equipment = equipment.clone();
+            discovery.publish();
+        }
+    }
+
+    fn listens_on(&self, interface: &InterfaceIdentity, address: Ipv4Addr) -> bool {
+        self.listeners.iter().any(|b| &b.interface == interface && b.address == address)
+    }
+
+    pub(crate) fn compare(&self, reading: &Reading) -> Change {
+        if self.listeners.len() != reading.targets.len()
+            || !reading.targets.iter().all(|(i, a)| self.listens_on(i, *a))
+            || self.affects_listeners(reading)
+        {
+            Change::Listeners
+        } else if self.snapshot.interfaces() != reading.snapshot.interfaces() {
+            Change::Access
+        } else {
+            Change::Same
+        }
+    }
+
+    /// Whether a request admitted before this reading could be refused after it: a
+    /// listener goes away, an address in use changes its network, or a route starts
+    /// rejecting. Those requests must then be given up.
+    pub(crate) fn affects_listeners(&self, reading: &Reading) -> bool {
+        fn rejects(snapshot: &NetworkSnapshot) -> HashSet<policy::Ipv4Route> {
+            snapshot
+                .interfaces()
+                .iter()
+                .flat_map(|i| i.routes())
+                .filter(|r| r.kind() == policy::RouteKind::Reject)
+                .copied()
+                .collect()
+        }
+        self.listeners.iter().any(|binding| {
+            let find = |snapshot: &NetworkSnapshot| {
+                snapshot
+                    .interfaces()
+                    .iter()
+                    .find(|i| i.identity() == &binding.interface)
+                    .map(|i| (i.state(), i.addresses().to_vec()))
+            };
+            !reading.targets.iter().any(|(i, a)| i == &binding.interface && *a == binding.address)
+                || find(&self.snapshot) != find(&reading.snapshot)
+        }) || !rejects(&reading.snapshot).is_subset(&rejects(&self.snapshot))
+    }
+
+    /// Takes the new view for the access rule without touching the listeners.
+    pub(crate) fn adopt(&mut self, snapshot: &NetworkSnapshot) {
+        self.snapshot = snapshot.at_generation(self.generation);
+    }
+
+    /// Closes what is no longer wanted, keeps what still is and opens what is new.
+    /// An address that cannot be opened leaves the others served and is reported.
+    pub(crate) fn rebind(
+        &mut self,
+        reading: Reading,
         port: u16,
-        instance_id: &str,
         advertise: bool,
         equipment: &crate::remote::Equipment,
         generation: u64,
-    ) -> io::Result<Self> {
-        let snapshot = linux_snapshot(generation)?;
-        let candidates = eligible_bind_addresses(&snapshot);
-        if candidates.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "no eligible private or loopback IPv4 address",
-            ));
-        }
-
-        // Bind every selected address before publishing any listener. A port
-        // conflict or stale address fails this generation closed.
-        let mut listeners = Vec::with_capacity(candidates.len());
-        for (interface, address) in candidates {
-            let listener = bind_listener(SocketAddrV4::new(address, port))?;
-            listeners.push(BoundListener {
-                listener,
-                interface,
-            });
-        }
-        let addresses = listeners
-            .iter()
-            .filter_map(|binding| match binding.listener.local_addr().ok()?.ip() {
-                std::net::IpAddr::V4(address) => Some(address),
-                std::net::IpAddr::V6(_) => None,
-            })
-            .collect::<Vec<_>>();
-        if addresses.len() != listeners.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "non-IPv4 listener returned by IPv4 bind",
-            ));
-        }
-        let discovery = if advertise {
-            let lan_addresses: Vec<_> = addresses
-                .iter()
-                .copied()
-                .filter(|address| !address.is_loopback())
-                .collect();
-            if lan_addresses.is_empty() {
-                None
-            } else {
-                crate::remote_discovery::Advertiser::start(port, instance_id, lan_addresses, equipment).ok()
+    ) -> io::Result<()> {
+        self.generation = generation;
+        self.adopt(&reading.snapshot);
+        self.listeners.retain(|b| {
+            reading.targets.iter().any(|(i, a)| i == &b.interface && *a == b.address)
+        });
+        let mut problem = reading.targets.is_empty().then(no_address);
+        for (interface, address) in reading.targets {
+            if self.listens_on(&interface, address) {
+                continue;
             }
-        } else {
-            None
-        };
-        Ok(Self {
-            snapshot,
-            generation,
-            listeners,
-            addresses,
-            discovery: discovery,
-        })
+            match bind_listener(SocketAddrV4::new(address, port)) {
+                Ok(listener) => self.listeners.push(BoundListener { listener, interface, address }),
+                Err(error) => problem = Some(error),
+            }
+        }
+        self.addresses = self.listeners.iter().map(|binding| binding.address).collect();
+        self.advertise(port, advertise, equipment);
+        problem.map_or(Ok(()), Err)
     }
 
-    pub(crate) fn refresh_equipment(&self, port: u16, id: &str, equipment: &crate::remote::Equipment) {
-        if let Some(discovery) = &self.discovery {
-            let lan_addresses: Vec<_> = self.addresses.iter().copied().filter(|address| !address.is_loopback()).collect();
-            if discovery.update(port, id, &lan_addresses, equipment).is_err() {
-                eprintln!("[Remote] discovery_identity=unavailable");
-            }
+    /// Stops serving. The advertisement is withdrawn without being waited for.
+    pub(crate) fn close(&mut self) {
+        self.listeners.clear();
+        self.addresses.clear();
+        if let Some(discovery) = &mut self.discovery {
+            discovery.addresses.clear();
+            discovery.publish();
         }
     }
 
@@ -165,8 +316,10 @@ impl Bindings {
             listeners: vec![BoundListener {
                 listener,
                 interface,
+                address: bound_address,
             }],
             addresses: vec![bound_address],
+            instance_id: String::new(),
             discovery: None,
         })
     }
@@ -803,6 +956,43 @@ end0 000AA8C0 00000000 0001 0 0 100 00FFFFFF 0 0 0\n";
         assert!(receiver.try_recv().is_ok());
         drop(receiver);
         assert!(!queue_snapshot_refresh(&sender));
+    }
+
+    #[test]
+    fn only_what_touches_a_listener_closes_requests_or_listeners() {
+        let lo = || interface(1, "lo", InterfaceKind::Loopback, "127.0.0.1", 8);
+        let docker = |address| interface(7, "docker0", InterfaceKind::Virtual, address, 16);
+        let reading = |interfaces: Vec<InterfaceSnapshot>| {
+            let snapshot = snapshot(interfaces);
+            let targets = eligible_bind_addresses(&snapshot);
+            Reading { snapshot, targets }
+        };
+        let mut bindings = Bindings::loopback_fixture(0, 4).unwrap();
+        bindings.adopt(&snapshot(vec![lo()]));
+        assert_eq!(bindings.compare(&reading(vec![lo()])), Change::Same);
+        // Another interface that is not served comes, then changes.
+        let down = docker("172.17.0.1");
+        let down = InterfaceSnapshot::new(down.identity().clone(), InterfaceKind::Virtual, OperationalState::Down,
+            BridgeUplink::Absent, down.addresses().to_vec(), Vec::new()).unwrap();
+        let with_docker = reading(vec![lo(), down]);
+        assert_eq!(bindings.compare(&with_docker), Change::Access);
+        assert!(!bindings.affects_listeners(&with_docker));
+        bindings.adopt(&with_docker.snapshot);
+        assert_eq!((bindings.snapshot.generation(), bindings.compare(&with_docker)), (4, Change::Same));
+        // A second address to serve leaves the requests on the first one alone.
+        let both = reading(vec![lo(), interface(2, "eth0", InterfaceKind::Ethernet, "192.168.50.20", 24)]);
+        assert_eq!(bindings.compare(&both), Change::Listeners);
+        // Here loopback is only the fallback, so its listener goes away.
+        assert!(bindings.affects_listeners(&both));
+        // A route that starts rejecting gives up what was admitted before it.
+        let reject = Ipv4Route::reject(Ipv4Addr::new(10, 9, 0, 0), Ipv4Prefix::new(16).unwrap(), 0).unwrap();
+        let blocking = InterfaceSnapshot::new(InterfaceIdentity::new(8, "wg0").unwrap(), InterfaceKind::Virtual,
+            OperationalState::Down, BridgeUplink::Absent, Vec::new(), vec![reject]).unwrap();
+        assert!(bindings.affects_listeners(&reading(vec![lo(), blocking])));
+        // The served interface disappears.
+        let gone = reading(Vec::new());
+        assert_eq!(bindings.compare(&gone), Change::Listeners);
+        assert!(bindings.affects_listeners(&gone));
     }
 
     #[test]

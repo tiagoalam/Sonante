@@ -21,6 +21,10 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 4;
 const BODY_BLOCK_BYTES: usize = 64 * 1024;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a body write that the engine is not taking looks at the session again.
+const WRITE_POLL: Duration = Duration::from_millis(200);
+/// A block taken faster than this means the engine is still filling its buffer.
+const HUNGRY_SEND: Duration = Duration::from_millis(20);
 const ACCEPT_POLL: Duration = Duration::from_millis(10);
 
 type ReaderRoutes = Arc<BTreeMap<String, Arc<Mutex<SacdDsfReader>>>>;
@@ -140,7 +144,7 @@ impl SacdDsfServer {
                                 continue;
                             }
                             if stream.set_read_timeout(Some(SOCKET_TIMEOUT)).is_err()
-                                || stream.set_write_timeout(Some(SOCKET_TIMEOUT)).is_err()
+                                || stream.set_write_timeout(Some(WRITE_POLL)).is_err()
                             {
                                 continue;
                             }
@@ -490,20 +494,48 @@ fn serve_connection(
     let mut buffer = [0; BODY_BLOCK_BYTES];
     while remaining > 0 && !stopped.load(Ordering::Acquire) {
         let requested = remaining.min(buffer.len() as u64) as usize;
-        let read = reader
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .read_at(offset, &mut buffer[..requested]);
+        let read = {
+            let _reading = crate::sacd_background::ForegroundRead::begin();
+            reader
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .read_at(offset, &mut buffer[..requested])
+        };
         let count = match read {
             Ok(count) if count > 0 => count,
             _ => return,
         };
-        if stream.write_all(&buffer[..count]).is_err() {
+        let sending = std::time::Instant::now();
+        if !send_body(&mut stream, &buffer[..count], stopped) {
             return;
+        }
+        if sending.elapsed() < HUNGRY_SEND {
+            crate::sacd_background::engine_is_hungry();
         }
         offset = offset.saturating_add(count as u64);
         remaining = remaining.saturating_sub(count as u64);
     }
+}
+
+/// Sends a block of the body, carrying on from the byte where a partial write stopped.
+///
+/// A paused engine, or one with a full buffer, takes nothing for as long as it likes, so
+/// there is no deadline: only a socket the engine closed, or the end of the session, ends
+/// the wait. False means the response cannot go on.
+fn send_body(stream: &mut impl Write, mut bytes: &[u8], stopped: &AtomicBool) -> bool {
+    while !bytes.is_empty() {
+        if stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        match stream.write(bytes) {
+            Ok(0) => return false,
+            Ok(sent) => bytes = &bytes[sent..],
+            Err(error) if matches!(error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {}
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 fn parse_target(target: &str) -> Option<(&str, &str)> {
@@ -721,6 +753,110 @@ mod tests {
         let without_scheme = url.strip_prefix("http://").unwrap();
         format!("/{}", without_scheme.split_once('/').unwrap().1)
     }
+    /// Serves every stereo track of an image through the application's bridge, for
+    /// tools/audio-check/sacd.py. Writes each track's address and whole DSF into the
+    /// directory, then serves until standard input closes.
+    #[test]
+    #[ignore = "serves a SACD image for tools/audio-check"]
+    fn serve_sacd_image_for_audio_check() {
+        let root = std::path::PathBuf::from(std::env::var("SONANTE_AUDIO_CHECK_ROOT").unwrap());
+        let iso = std::path::PathBuf::from(std::env::var("SONANTE_AUDIO_CHECK_ISO").unwrap());
+        let (database, cache) = (root.join("catalog.sqlite3"), root.join("app-data"));
+        let mut catalog = Catalog::open(&database).unwrap();
+        let source = catalog.add_source(iso.parent().unwrap(), "audio-check").unwrap();
+        let locators: Vec<String> = catalog.sacd_albums_for_source(source.source_id).unwrap().into_iter()
+            .find(|album| album.area_slot == SacdAreaSlot::Stereo).unwrap()
+            .tracks.iter().map(|track| track.locator.encode().unwrap()).collect();
+        drop(catalog);
+        // "quick" plays without the index, as a first session does, while it is built
+        // behind; the reference files still come from exact readers, over a cache apart.
+        let quick = std::env::var("SONANTE_AUDIO_CHECK_MODE").is_ok_and(|mode| mode == "quick");
+        let playing_cache = cache.clone();
+        let cache = if quick { root.join("reference-data") } else { cache };
+        let mut entries = Vec::new();
+        for (number, locator) in locators.iter().enumerate() {
+            let mut worker = SacdIndexWorker::start(database.clone(), cache.clone(), locator.clone()).unwrap();
+            worker.join();
+            assert!(matches!(worker.status(), SacdWorkerStatus::Ready(_)), "{:?}", worker.status());
+            let mut reader = open_cached_dsf_reader(&database, &cache, locator, SacdIndexCancellation::default()).unwrap();
+            let mut file = fs::File::create(root.join(format!("track-{number}.dsf"))).unwrap();
+            std::io::copy(&mut reader, &mut file).unwrap();
+            let fresh = if quick {
+                let reader = crate::sacd_media::open_playback_reader(&database, &playing_cache, locator, number == 0)
+                    .unwrap().expect("starts without the index");
+                assert!(reader.is_provisional());
+                reader
+            } else {
+                open_cached_dsf_reader(&database, &cache, locator, SacdIndexCancellation::default()).unwrap()
+            };
+            entries.push((locator.clone(), fresh));
+        }
+        let session = SacdPlaybackSession::bind(entries).unwrap();
+        let urls: Vec<&str> = locators.iter().map(|locator| session.url_for(locator).unwrap()).collect();
+        fs::write(root.join("urls.tmp"), urls.join("\n")).unwrap();
+        fs::rename(root.join("urls.tmp"), root.join("urls")).unwrap();
+        if quick {
+            crate::sacd_background::schedule(database.clone(), playing_cache.clone(), locators[0].clone());
+        }
+        let mut line = String::new();
+        while std::io::stdin().read_line(&mut line).unwrap() != 0 { line.clear(); }
+    }
+
+    /// Takes a few bytes, then nothing for a while, as a socket does in front of a paused engine.
+    struct Stalling {
+        taken: Vec<u8>,
+        calls: usize,
+        stop_after: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    }
+
+    impl Write for Stalling {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if let Some((calls, stopped)) = &self.stop_after {
+                if self.calls > *calls { stopped.store(true, Ordering::Release); }
+            }
+            if self.calls % 40 != 0 { return Err(io::ErrorKind::WouldBlock.into()); }
+            let sent = bytes.len().min(7);
+            self.taken.extend_from_slice(&bytes[..sent]);
+            Ok(sent)
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn body_write_waits_without_a_deadline_and_resumes_at_the_right_byte() {
+        let body: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let running = std::sync::atomic::AtomicBool::new(false);
+        let mut socket = Stalling { taken: Vec::new(), calls: 0, stop_after: None };
+        assert!(send_body(&mut socket, &body, &running));
+        assert_eq!(socket.taken, body);
+    }
+
+    #[test]
+    fn ending_the_session_ends_a_stalled_body_write() {
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut socket = Stalling { taken: Vec::new(), calls: 0, stop_after: Some((100, stopped.clone())) };
+        assert!(!send_body(&mut socket, &[0; 1000], &stopped));
+    }
+
+    /// A real socket whose peer reads nothing: ending the session frees it and its thread.
+    #[test]
+    fn a_stalled_engine_connection_is_released_within_a_second() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut served, _) = listener.accept().unwrap();
+        served.set_write_timeout(Some(WRITE_POLL)).unwrap();
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stopped.clone();
+        let writer = thread::spawn(move || send_body(&mut served, &vec![0; 64 << 20], &flag));
+        thread::sleep(Duration::from_millis(500));
+        assert!(!writer.is_finished(), "the write must still be waiting for the engine");
+        let asked = Instant::now();
+        stopped.store(true, Ordering::Release);
+        assert!(!writer.join().unwrap());
+        assert!(asked.elapsed() < Duration::from_secs(1), "{:?}", asked.elapsed());
+    }
+
     #[test]
     fn loopback_server_serves_authenticated_ranges_and_shuts_down() {
         let _serial = SACD_TEST_LOCK

@@ -1,4 +1,17 @@
 {
+  "playbackNotice": {
+    "queueUnreachable": "Nothing was added to the queue: {{server}} did not answer.",
+    "queueSignIn": "Nothing was added to the queue: sign in to {{server}} again.",
+    "trackFailed": "“{{title}}” could not be played.",
+    "tracksFailed_one": "{{count}} track could not be played.",
+    "tracksFailed_other": "{{count}} tracks could not be played.",
+    "skippedUnreachable_one": "{{count}} track was left out: {{server}} did not answer.",
+    "skippedUnreachable_other": "{{count}} tracks were left out: {{server}} did not answer.",
+    "skippedSignIn_one": "{{count}} track was left out: sign in to {{server}} again.",
+    "skippedSignIn_other": "{{count}} tracks were left out: sign in to {{server}} again.",
+    "unreachable": "Nothing was played: {{server}} did not answer.",
+    "signIn": "Nothing was played: sign in to {{server}} again."
+  },
   "interfaceMode": {
     "title": "Presentation",
     "desktop": "Desktop",
@@ -171,7 +184,7 @@
       "error": "DSP unavailable · check status",
       "loading": "Loading…"
     },
-    "pcmFormat": "PCM 48 kHz / 32-bit",
+    "pcmFormat": "PCM 48 kHz / 32-bit float",
     "dbUnit": "dB",
     "hzUnit": "Hz",
     "flat": "Flat",

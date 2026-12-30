@@ -1,15 +1,18 @@
 import { useEffect, useRef, useState } from "react";
-import { activeLrcEventIndex } from "../../../src/utils/lrcPlayback.ts";
-import { lyricsPosition, lyricsView, type LyricsMessage, type LyricsView } from "./remoteLyrics.ts";
+import { activeLrcEventIndex, lyricsPosition } from "../../../src/utils/lrcPlayback.ts";
+import { lyricsView, type LyricsMessage, type LyricsView } from "./remoteLyrics.ts";
 
 export type LyricsCopy = Record<`lyrics_${LyricsMessage}`, string>
   & Record<"lyricsLoading" | "lyricsInstrumental" | "lyricsOnline" | "lyricsLocal" | "lyricsFollow" | "lyricsRetry", string>;
 
-export function RemoteLyrics({ load, track, elapsed, playing, t }: {
+export function RemoteLyrics({ load, track, elapsed, playing, soundDelayMs = 0, ageMs = 0, t }: {
   load: (signal: AbortSignal) => Promise<unknown>;
   /** Changes with the current track: the lyrics are read again. */
   track: string;
   elapsed: number;
+  /** How far `elapsed` runs ahead of the sound, and how old it was when it arrived. */
+  soundDelayMs?: number;
+  ageMs?: number;
   playing: boolean;
   t: LyricsCopy;
 }) {
@@ -17,8 +20,12 @@ export function RemoteLyrics({ load, track, elapsed, playing, t }: {
   const [attempt, setAttempt] = useState(0);
   const [following, setFollowing] = useState(true);
   const [now, setNow] = useState(() => Date.now());
-  const observed = useRef({ elapsed, at: Date.now() });
-  if (observed.current.elapsed !== elapsed) observed.current = { elapsed, at: Date.now() };
+  // The age counts while the music plays: the player has moved on since that observation.
+  const seen = () => ({ elapsed, at: Date.now() - (playing ? ageMs : 0) });
+  const observed = useRef({ ...seen(), playing });
+  // Resuming restarts the count too: the first reading may still carry the elapsed of the pause.
+  if (observed.current.elapsed !== elapsed || (playing && !observed.current.playing)) observed.current = { ...seen(), playing };
+  observed.current.playing = playing;
   const loader = useRef(load);
   loader.current = load;
   const container = useRef<HTMLDivElement>(null);
@@ -55,7 +62,7 @@ export function RemoteLyrics({ load, track, elapsed, playing, t }: {
     return () => window.clearInterval(timer);
   }, [synchronized, playing]);
   const active = synchronized
-    ? activeLrcEventIndex(synchronized, lyricsPosition(observed.current.elapsed, observed.current.at, now, playing)) : null;
+    ? activeLrcEventIndex(synchronized, lyricsPosition(observed.current.elapsed, observed.current.at, now, playing, soundDelayMs)) : null;
 
   useEffect(() => {
     const line = activeLine.current, box = container.current;

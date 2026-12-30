@@ -348,9 +348,9 @@ pub(crate) async fn jellyfin_albums(connection_id: String, query: String, sort: 
     params.extend(sort.params());
     let value = c.request("Items", &params).await?;
     let (rows, total) = api::page(&value, size)?;
-    let albums = rows.iter().map(api::album).collect::<Result<Vec<_>, _>>()?;
+    let albums = api::albums(rows)?;
     current(&connection_id)?;
-    Ok(Page { more: !albums.is_empty() && offset + albums.len() < total, total: Some(total), albums, offset })
+    Ok(Page { more: !rows.is_empty() && offset + rows.len() < total, total: Some(total), albums, offset })
 }
 #[tauri::command]
 pub(crate) async fn jellyfin_artists(connection_id: String) -> Result<Vec<discovery::Artist>, String> { discovery::artists(connection_id).await }

@@ -435,6 +435,11 @@ export const PlayerBar: React.FC<Props> = ({
               : t("player.engineTransitioning")}
           </span>
         )}
+        {isAvailable && status.opening && (
+          <span role="status" data-player-opening className="w-full truncate text-center text-[10px] leading-tight text-[color:var(--theme-fg-accent,#C9A45D)]">
+            {t("navidrome.preparing")}
+          </span>
+        )}
         <div data-player-controls className="grid w-full grid-cols-[minmax(0,1fr)_18px_40px_18px_minmax(0,1fr)] items-center gap-1.5">
           <button
             onClick={handlePrevious}
@@ -449,9 +454,9 @@ export const PlayerBar: React.FC<Props> = ({
             onClick={handlePlayToggle}
             disabled={interactionDisabled || !isAvailable}
             className="col-start-3 w-10 h-10 rounded-full bg-[#E5A00D] hover:bg-[#F5B01D] text-black flex items-center justify-center shadow-lg transition-transform active:scale-95 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
-            title={isAvailable && status.state === "play" ? t(isRadio ? "radio.stop" : "player.pause") : t("player.play")}
+            title={isAvailable && (status.state === "play" || status.opening) ? t(isRadio ? "radio.stop" : "player.pause") : t("player.play")}
           >
-            {isAvailable && status.state === "play" ? (
+            {isAvailable && (status.state === "play" || status.opening) ? (
               isRadio ? <Square size={15} fill="black" /> : <Pause size={17} fill="black" />
             ) : (
               <Play size={17} className="ml-0.5" fill="black" />

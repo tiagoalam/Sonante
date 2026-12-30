@@ -125,7 +125,7 @@ pub(super) async fn login(client: &Client, base: &Url, device: &str, username: &
         .map_err(|error| if error == SESSION { AUTH.into() } else { error })?;
     let user_id = value["User"]["Id"].as_str().filter(|v| id(v)).ok_or(PROTOCOL)?;
     let token = value["AccessToken"].as_str().filter(|v| word(v, 512)).ok_or(PROTOCOL)?;
-    let username = text(value["User"].get("Name"), true)?;
+    let username = value["User"]["Name"].as_str().filter(|v| !v.trim().is_empty() && v.len() <= 2048 && !v.chars().any(char::is_control)).ok_or(PROTOCOL)?.to_owned();
     Ok(Login { user_id: user_id.into(), username, token: token.into() })
 }
 /// Ends this session on the server. The local copy is already gone by then.
@@ -136,14 +136,30 @@ pub(super) async fn logout(client: &Client, c: &Credentials) -> Result<(), Strin
     http(response.status())
 }
 
-fn text(value: Option<&Value>, required: bool) -> Result<String, String> {
+/// A text of the server as it is shown: a control character is a space. The size is limited.
+fn text(value: Option<&Value>) -> Result<String, String> {
     let value = value.and_then(Value::as_str).unwrap_or("");
-    if (required && value.trim().is_empty()) || value.len() > 2048 || value.chars().any(char::is_control) { return Err(PROTOCOL.into()); }
-    Ok(value.to_owned())
+    if value.len() > 2048 { return Err(PROTOCOL.into()); }
+    Ok(crate::navidrome::api::shown(value))
+}
+fn title(value: Option<&Value>, absent: &str) -> Result<String, String> {
+    let title = text(value)?;
+    Ok(if title.trim().is_empty() { absent.to_owned() } else { title })
+}
+/// Whether an item can be opened. One that cannot is left out of its list; the others stay.
+pub(super) fn identified(value: &Value) -> bool {
+    value["Id"].as_str().is_some_and(id)
+}
+/// The albums of a list that have an identity. A list with entries and not one identity is
+/// an unusable answer, not an empty library.
+pub(super) fn albums(rows: &[Value]) -> Result<Vec<Album>, String> {
+    let albums = rows.iter().filter(|row| identified(row)).map(album).collect::<Result<Vec<_>, String>>()?;
+    if albums.is_empty() && !rows.is_empty() { return Err(PROTOCOL.into()); }
+    Ok(albums)
 }
 fn people(value: &Value, key: &str) -> Result<String, String> {
     let Some(rows) = value[key].as_array() else { return Ok(String::new()); };
-    let names = rows.iter().take(32).map(|row| text(Some(row.get("Name").unwrap_or(row)), false)).collect::<Result<Vec<_>, _>>()?;
+    let names = rows.iter().take(32).map(|row| text(Some(row.get("Name").unwrap_or(row)))).collect::<Result<Vec<_>, _>>()?;
     let mut joined = names.into_iter().filter(|name| !name.trim().is_empty()).collect::<Vec<_>>().join(", ");
     if joined.len() > 2048 { let mut end = 2048; while !joined.is_char_boundary(end) { end -= 1; } joined.truncate(end); }
     Ok(joined)
@@ -168,7 +184,7 @@ pub(super) fn album(value: &Value) -> Result<Album, String> {
     if artist.is_empty() { artist = people(value, "ArtistItems")?; }
     Ok(Album {
         id: album_id.into(),
-        title: text(value.get("Name"), true)?,
+        title: title(value.get("Name"), crate::navidrome::api::NO_ALBUM_TITLE)?,
         artist,
         artist_id: album_artist_id(value),
         year: value["ProductionYear"].as_u64().filter(|n| (1..=9999).contains(n)).map(|n| n as u32),
@@ -187,9 +203,9 @@ pub(super) fn song(value: &Value) -> Result<Song, String> {
     Ok(Song {
         starred: false,
         id: song_id.into(),
-        title: text(value.get("Name"), true)?,
+        title: title(value.get("Name"), crate::navidrome::api::NO_SONG_TITLE)?,
         artist,
-        album: text(value.get("Album"), false)?,
+        album: text(value.get("Album"))?,
         duration: seconds(value),
         disc: value["ParentIndexNumber"].as_u64().filter(|n| *n < 1000).unwrap_or(1).max(1) as u32,
         track: value["IndexNumber"].as_u64().filter(|n| *n < 100_000).unwrap_or(0) as u32,
@@ -197,7 +213,7 @@ pub(super) fn song(value: &Value) -> Result<Song, String> {
 }
 /// Disc and track order. Tracks without a number go last, as the server listed them.
 pub(super) fn songs(rows: &[Value]) -> Result<Vec<Song>, String> {
-    let mut songs = rows.iter().map(song).collect::<Result<Vec<_>, _>>()?;
+    let mut songs = rows.iter().filter(|row| identified(row)).map(song).collect::<Result<Vec<_>, _>>()?;
     songs.sort_by_key(|song| (song.disc, if song.track == 0 { u32::MAX } else { song.track }));
     Ok(songs)
 }

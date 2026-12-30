@@ -1,3 +1,4 @@
+import { normalizeLocalNavigationText } from "./localAlbumNavigation.ts";
 import type { ImportArtworkCache } from "./importArtworkCache.ts";
 import type { ConfigSaveOperation } from "../types/config.ts";
 import type { LocalImportPreview, PreviewAlbum } from "../types/localImportPreview.ts";
@@ -19,9 +20,9 @@ export function safeImportPreviewImage(value: unknown): string | null {
 }
 
 export function filterImportPreview(albums: readonly PreviewAlbum[], source: string | null, search = ""): PreviewAlbum[] {
-  const query = search.toLowerCase();
+  const query = normalizeLocalNavigationText(search);
   return albums.filter(album => (source === null || album.source_id === source)
-    && `${album.album ?? ""}\n${album.artist ?? ""}`.toLowerCase().includes(query));
+    && normalizeLocalNavigationText(`${album.album ?? ""}\n${album.artist ?? ""}`).includes(query));
 }
 
 /** Confirmed data and its revision publish together; cleanup may follow later. */

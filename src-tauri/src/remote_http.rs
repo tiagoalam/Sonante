@@ -41,8 +41,73 @@ fn response(status: u16, value: serde_json::Value) -> Response {
 /// 37 requests and state polling about 40 a minute; the listener itself accepts
 /// at most 40 a second. Wrong pairing codes are limited separately.
 const REQUESTS_PER_MINUTE: u32 = 1_800;
-/// Requests served at once. Further connections wait in the listen queue.
-const REQUEST_SLOTS: usize = 4;
+/// Connections open at once; further ones wait in the listen queue. What may wait on a
+/// source takes only part of them, so state and commands always find room: a connection
+/// that says nothing is dropped in 0.6 s.
+const REQUEST_SLOTS: usize = 64;
+/// Covers may wait 12 s on their source.
+const COVER_SLOTS: usize = 4;
+const COVER_WAITING: usize = 8;
+/// Lists and everything else read from a library, which may be a server that keeps silent.
+const LIST_SLOTS: usize = 6;
+const LIST_WAITING: usize = 8;
+const GATE_PATIENCE: Duration = Duration::from_secs(10);
+/// Notifications this close together are read as one; a stream of them is still read.
+const NOTICE_QUIET: Duration = Duration::from_millis(250);
+const NOTICE_PATIENCE: Duration = Duration::from_secs(1);
+/// Failed network readings in a row (about 3 s) before the listeners are closed.
+const READ_FAILURES: u32 = 3;
+
+/// So many requests of one kind are answered at once, and so many more wait for their turn.
+struct Gate { slots: usize, waiting: usize, busy: std::sync::Mutex<(usize, usize)>, freed: std::sync::Condvar }
+struct Slot(Arc<Gate>);
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.0.busy.lock() { busy.0 -= 1; }
+        self.0.freed.notify_one();
+    }
+}
+impl Gate {
+    fn new(slots: usize, waiting: usize) -> Arc<Self> {
+        Arc::new(Self { slots, waiting, busy: Default::default(), freed: Default::default() })
+    }
+    /// A place for one request, or `None` when too many already wait or the wait is over.
+    fn enter(self: &Arc<Self>, current: &dyn Fn() -> bool) -> Option<Slot> {
+        let mut busy = self.busy.lock().ok()?;
+        if busy.0 >= self.slots {
+            if busy.1 >= self.waiting { return None; }
+            busy.1 += 1;
+            let until = Instant::now() + GATE_PATIENCE;
+            while busy.0 >= self.slots && Instant::now() < until && current() {
+                busy = self.freed.wait_timeout(busy, Duration::from_millis(100)).ok()?.0;
+            }
+            busy.1 -= 1;
+            if busy.0 >= self.slots { return None; }
+        }
+        busy.0 += 1;
+        Some(Slot(self.clone()))
+    }
+}
+
+struct Gates { covers: Arc<Gate>, lists: Arc<Gate> }
+impl Default for Gates {
+    fn default() -> Self { Self { covers: Gate::new(COVER_SLOTS, COVER_WAITING), lists: Gate::new(LIST_SLOTS, LIST_WAITING) } }
+}
+impl Gates {
+    fn of(&self, path: &str) -> Option<&Arc<Gate>> {
+        if is_cover(path) { return Some(&self.covers); }
+        // The menu, the sources and the audio page answer with what the player already knows.
+        let listed = path == "/api/v1/lyrics" || path.strip_prefix("/api/v1/library/")
+            .is_some_and(|rest| !matches!(rest, "capabilities" | "sources" | "audio"));
+        listed.then_some(&self.lists)
+    }
+}
+
+fn is_cover(path: &str) -> bool {
+    ["/api/v1/artwork/", "/api/v1/queue-artwork/", "/api/v1/library/album-artwork/"]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
 
 fn error(status: u16, code: &str) -> Response {
     response(status, serde_json::json!({"error":code}))
@@ -770,6 +835,7 @@ fn connection_on_binding(
     snapshot: Arc<crate::remote_network_policy::NetworkSnapshot>,
     expected_generation: u64,
     current_generation: Arc<AtomicU64>,
+    gates: Arc<Gates>,
 ) {
     let network_current: Guard = Arc::new(move || {
         current_generation.load(Ordering::Acquire) == expected_generation
@@ -802,7 +868,12 @@ fn connection_on_binding(
         Ok(mut request) if !stop.load(Ordering::Acquire) && network_current() => {
             request.peer = Some(peer.ip());
             let path = request.path.clone();
-            let reply = route(request, local, stop.clone(), shared, backend, network_current.clone());
+            let waiting = || network_current() && !stop.load(Ordering::Acquire);
+            let slot = gates.of(&path).map(|gate| gate.enter(&waiting));
+            let reply = match slot {
+                Some(None) => error(503, "unavailable"),
+                _ => route(request, local, stop.clone(), shared, backend, network_current.clone()),
+            };
             if let Some(line) = refusal_line(&path, &reply) { eprintln!("{line}"); }
             reply
         }
@@ -894,7 +965,6 @@ pub(crate) fn serve_network(
     initial: crate::remote_network_runtime::Bindings,
     monitor: crate::remote_network_runtime::NetworkMonitor,
     port: u16,
-    instance_id: String,
     stop: Arc<AtomicBool>,
     shared: Arc<Shared>,
     backend: Arc<dyn Backend>,
@@ -903,22 +973,18 @@ pub(crate) fn serve_network(
     serving: Arc<AtomicBool>,
     effective_enabled: Arc<AtomicBool>,
 ) {
-    let (id, equipment) = (instance_id.clone(), backend.clone());
-    let build = move |next| crate::remote_network_runtime::Bindings::build(
-        port, &id, equipment.active(), &equipment.equipment(), next,
-    );
-    serve_bindings(initial, monitor, port, instance_id, stop, shared, backend, generation,
-        active_addresses, serving, effective_enabled, build);
+    serve_bindings(initial, monitor, port, stop, shared, backend, generation,
+        active_addresses, serving, effective_enabled, crate::remote_network_runtime::read_network);
 }
 
 /// A network problem closes the listeners and tries again; only `stop` ends the service.
+/// A notification that changes nothing leaves listeners, requests and advertisement alone.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn serve_bindings(
-    initial: crate::remote_network_runtime::Bindings,
+    mut bindings: crate::remote_network_runtime::Bindings,
     mut monitor: crate::remote_network_runtime::NetworkMonitor,
     port: u16,
-    instance_id: String,
     stop: Arc<AtomicBool>,
     shared: Arc<Shared>,
     backend: Arc<dyn Backend>,
@@ -926,13 +992,29 @@ fn serve_bindings(
     active_addresses: Arc<RwLock<Vec<std::net::Ipv4Addr>>>,
     serving: Arc<AtomicBool>,
     effective_enabled: Arc<AtomicBool>,
-    build: impl Fn(u64) -> std::io::Result<crate::remote_network_runtime::Bindings>,
+    read: impl Fn(u64) -> std::io::Result<crate::remote_network_runtime::Reading>,
 ) {
+    use crate::remote_network_runtime::Change;
+    let publish = |bindings: &crate::remote_network_runtime::Bindings| {
+        let active = !bindings.listeners.is_empty();
+        if let Ok(mut addresses) = active_addresses.write() {
+            *addresses = bindings.addresses.clone();
+        }
+        serving.store(active, Ordering::Release);
+        effective_enabled.store(active, Ordering::Release);
+    };
+    // Make accepted requests stale before dropping the listeners they came from.
+    let give_up = || {
+        let next = crate::remote_network_runtime::next_generation();
+        generation.store(next, Ordering::Release);
+        next
+    };
     let mut rebuild = Retry::default();
     let mut watch = Retry::default();
-    let mut bindings = Some(initial);
+    let mut noticed: Option<(Instant, Instant)> = None;
     let mut advertised_equipment = None;
     let mut identity_checked = Instant::now();
+    let gates = Arc::new(Gates::default());
     let mut tasks: Vec<thread::JoinHandle<()>> = Vec::new();
     let mut budgets: BTreeMap<IpAddr, (Instant, u32)> = BTreeMap::new();
     while !stop.load(Ordering::Acquire) {
@@ -960,128 +1042,142 @@ fn serve_bindings(
             },
             None => false,
         };
-        match changed || rebuild.due() {
-            true => {
-                // Make all accepted requests from the previous topology stale
-                // before unregistering mDNS or dropping their listeners.
-                let next = crate::remote_network_runtime::next_generation();
-                generation.store(next, Ordering::Release);
-                serving.store(false, Ordering::Release);
-                if let Ok(mut addresses) = active_addresses.write() {
-                    addresses.clear();
-                }
-                effective_enabled.store(false, Ordering::Release);
-                drop(bindings.take());
-                match build(next) {
-                    Ok(new_bindings) => {
-                        rebuild = Retry::default();
-                        if let Ok(mut addresses) = active_addresses.write() {
-                            *addresses = new_bindings.addresses.clone();
+        if changed {
+            let now = Instant::now();
+            noticed = Some((noticed.map_or(now, |(first, _)| first), now));
+        }
+        let settled = noticed.is_some_and(|(first, last)| {
+            last.elapsed() >= NOTICE_QUIET || first.elapsed() >= NOTICE_PATIENCE
+        });
+        if settled || rebuild.due() {
+            noticed = None;
+            match read(bindings.generation) {
+                Ok(reading) => {
+                    let differs = bindings.snapshot.interfaces() != reading.snapshot.interfaces();
+                    match bindings.compare(&reading) {
+                        Change::Same => rebuild = Retry::default(),
+                        Change::Access => {
+                            rebuild = Retry::default();
+                            bindings.adopt(&reading.snapshot);
+                            eprintln!("[Remote] network=changed listeners=kept");
                         }
-                        let active = !new_bindings.listeners.is_empty();
-                        serving.store(active, Ordering::Release);
-                        effective_enabled.store(active, Ordering::Release);
-                        bindings = Some(new_bindings);
+                        Change::Listeners => {
+                            // After a closure the listeners start under the generation that
+                            // closing them published.
+                            let next = if bindings.affects_listeners(&reading) {
+                                give_up()
+                            } else {
+                                generation.load(Ordering::Acquire)
+                            };
+                            let result = bindings.rebind(reading, port, backend.active(), &backend.equipment(), next);
+                            publish(&bindings);
+                            if differs {
+                                eprintln!("[Remote] network=changed listeners={}", bindings.listeners.len());
+                            }
+                            match result {
+                                Ok(()) => rebuild = Retry::default(),
+                                Err(problem) => {
+                                    rebuild.failed();
+                                    eprintln!("[Remote] network_refresh=unavailable kind={:?}", problem.kind());
+                                }
+                            }
+                        }
                     }
-                    Err(problem) => {
-                        rebuild.failed();
-                        effective_enabled.store(false, Ordering::Release);
+                }
+                Err(problem) => {
+                    // A passing failure leaves what works; a lasting one closes it.
+                    rebuild.failed();
+                    if rebuild.failures >= READ_FAILURES && !bindings.listeners.is_empty() {
+                        give_up();
+                        bindings.close();
+                        publish(&bindings);
                         eprintln!("[Remote] network_refresh=unavailable kind={:?}", problem.kind());
                     }
                 }
             }
-            false => {}
         }
 
-        let Some(active) = bindings.as_ref() else {
-            thread::sleep(Duration::from_millis(25));
-            continue;
-        };
         if advertised_equipment.is_none() || identity_checked.elapsed() >= Duration::from_secs(1) {
             identity_checked = Instant::now();
             let current = backend.equipment();
             if advertised_equipment.as_ref() != Some(&current) {
-                active.refresh_equipment(port, &instance_id, &current);
+                bindings.refresh_equipment(&current);
                 advertised_equipment = Some(current);
             }
         }
-        let snapshot = Arc::new(active.snapshot.clone());
-        let active_generation = active.generation;
+        let snapshot = Arc::new(bindings.snapshot.clone());
+        let active_generation = bindings.generation;
         debug_assert_eq!(snapshot.generation(), active_generation);
         let mut listener_failed = false;
-        for binding in &active.listeners {
-            if tasks.len() >= REQUEST_SLOTS { break; }
-            match binding.listener.accept() {
-                Ok((stream, peer)) => {
-                    if !network_peer_prefilter(peer.ip()) {
-                        continue;
-                    }
-                    let now = Instant::now();
-                    budgets.retain(|_, value| now.duration_since(value.0) < Duration::from_secs(60));
-                    if !budgets.contains_key(&peer.ip()) && budgets.len() >= 32 {
-                        continue;
-                    }
-                    let budget = budgets.entry(peer.ip()).or_insert((now, 0));
-                    if budget.1 >= REQUESTS_PER_MINUTE {
-                        if budget.1 == REQUESTS_PER_MINUTE {
-                            eprintln!("[Remote] request_refused reason=per_minute_limit");
-                            budget.1 += 1;
+        for binding in &bindings.listeners {
+            while tasks.len() < REQUEST_SLOTS {
+                match binding.listener.accept() {
+                    Ok((stream, peer)) => {
+                        if !network_peer_prefilter(peer.ip()) {
+                            continue;
                         }
-                        continue;
+                        let now = Instant::now();
+                        budgets.retain(|_, value| now.duration_since(value.0) < Duration::from_secs(60));
+                        if !budgets.contains_key(&peer.ip()) && budgets.len() >= 32 {
+                            continue;
+                        }
+                        let budget = budgets.entry(peer.ip()).or_insert((now, 0));
+                        if budget.1 >= REQUESTS_PER_MINUTE {
+                            if budget.1 == REQUESTS_PER_MINUTE {
+                                eprintln!("[Remote] request_refused reason=per_minute_limit");
+                                budget.1 += 1;
+                            }
+                            continue;
+                        }
+                        budget.1 += 1;
+                        let stop = stop.clone();
+                        let shared = shared.clone();
+                        let backend = backend.clone();
+                        let interface = binding.interface.clone();
+                        let snapshot = snapshot.clone();
+                        let generation = generation.clone();
+                        let gates = gates.clone();
+                        if let Ok(task) = thread::Builder::new()
+                            .name("sonante-remote-request".into())
+                            .spawn(move || {
+                                connection_on_binding(
+                                    stream,
+                                    stop,
+                                    shared,
+                                    backend,
+                                    interface,
+                                    snapshot,
+                                    active_generation,
+                                    generation,
+                                    gates,
+                                )
+                            })
+                        {
+                            tasks.push(task);
+                        }
                     }
-                    budget.1 += 1;
-                    let stop = stop.clone();
-                    let shared = shared.clone();
-                    let backend = backend.clone();
-                    let interface = binding.interface.clone();
-                    let snapshot = snapshot.clone();
-                    let generation = generation.clone();
-                    if let Ok(task) = thread::Builder::new()
-                        .name("sonante-remote-request".into())
-                        .spawn(move || {
-                            connection_on_binding(
-                                stream,
-                                stop,
-                                shared,
-                                backend,
-                                interface,
-                                snapshot,
-                                active_generation,
-                                generation,
-                            )
-                        })
-                    {
-                        tasks.push(task);
+                    // The other side gave up before being answered; the listener is fine.
+                    Err(error) if matches!(error.kind(), std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::Interrupted) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        listener_failed = true;
+                        break;
                     }
-                }
-                // The other side gave up before being answered; the listener is fine.
-                Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock
-                    | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted) => {}
-                Err(_) => {
-                    listener_failed = true;
-                    break;
                 }
             }
         }
         if listener_failed {
             eprintln!("[Remote] listener=unavailable");
-            generation.fetch_add(1, Ordering::AcqRel);
-            serving.store(false, Ordering::Release);
-            effective_enabled.store(false, Ordering::Release);
-            if let Ok(mut addresses) = active_addresses.write() {
-                addresses.clear();
-            }
-            drop(bindings.take());
+            give_up();
+            bindings.close();
+            publish(&bindings);
             rebuild.failed();
             continue;
         }
-        if active.listeners.is_empty() {
-            thread::sleep(Duration::from_millis(25));
-        } else {
-            // Listener sockets are nonblocking; the kernel netlink monitor is
-            // event-driven and this short wait only bounds accept shutdown.
-            thread::sleep(Duration::from_millis(25));
-        }
+        // Listener sockets are nonblocking; the kernel netlink monitor is
+        // event-driven and this short wait only bounds accept shutdown.
+        thread::sleep(Duration::from_millis(25));
     }
     stop.store(true, Ordering::Release);
     serving.store(false, Ordering::Release);
@@ -1429,7 +1525,7 @@ mod tests {
         let (shared, backend, _) = scene();
         let server_stop = stop.clone();
         let server = thread::spawn(move || serve_network(
-            bindings, monitor, address.port(), "0123456789abcdef0123456789abcdef".into(), server_stop, shared, backend,
+            bindings, monitor, address.port(), server_stop, shared, backend,
             Arc::new(AtomicU64::new(generation_value)), Arc::new(RwLock::new(vec![std::net::Ipv4Addr::LOCALHOST])),
             Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)),
         ));
@@ -1457,11 +1553,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_network_problem_closes_the_listeners_only_until_the_next_attempt() {
-        // Simulated layer: loopback listeners, a fake network change and a port that is
-        // refused once. Also covers a watcher that ended and a malformed request.
+        // Simulated layer: loopback listeners, a fake network change and a network that
+        // cannot be read for a while. Also covers a watcher that ended and a malformed request.
         use std::{io::{Read, Write}, net::TcpStream};
         assert_eq!([1, 2, 3, 4, 5, 6, 60].map(|failures| Retry::delay(failures).as_secs()), [1, 2, 4, 8, 16, 30, 30]);
         for watcher_ends in [false, true] {
+            let closed = Arc::new(AtomicBool::new(false));
             let first = crate::remote_network_runtime::next_generation();
             let bindings = crate::remote_network_runtime::Bindings::loopback_fixture(0, first).unwrap();
             let address = bindings.listeners[0].listener.local_addr().unwrap();
@@ -1475,14 +1572,21 @@ mod tests {
             let (shared, backend, _) = scene();
             let builds = Arc::new(AtomicUsize::new(0));
             let (server_stop, server_builds) = (stop.clone(), builds.clone());
+            let serving = Arc::new(AtomicBool::new(true));
+            let (server_serving, server_closed) = (serving.clone(), closed.clone());
             let server = thread::spawn(move || serve_bindings(
-                bindings, monitor, address.port(), "0123456789abcdef0123456789abcdef".into(), server_stop, shared, backend,
+                bindings, monitor, address.port(), server_stop, shared, backend,
                 Arc::new(AtomicU64::new(first)), Arc::new(RwLock::new(vec![std::net::Ipv4Addr::LOCALHOST])),
-                Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)),
-                move |next| if server_builds.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Err(std::io::ErrorKind::AddrInUse.into())
-                } else {
-                    crate::remote_network_runtime::Bindings::loopback_fixture(address.port(), next)
+                server_serving, Arc::new(AtomicBool::new(true)),
+                move |next| {
+                    let attempt = server_builds.fetch_add(1, Ordering::SeqCst);
+                    if attempt < READ_FAILURES as usize {
+                        // One failure leaves the listeners; only the third closes them.
+                        assert!(!server_closed.load(Ordering::SeqCst));
+                        Err(std::io::ErrorKind::InvalidData.into())
+                    } else {
+                        Ok(loopback_reading(next, &[1]))
+                    }
                 },
             ));
             if let Some(change) = &change { change.send(()).unwrap(); }
@@ -1495,7 +1599,10 @@ mod tests {
                 Some(String::from_utf8_lossy(&head).into_owned())
             };
             let deadline = Instant::now() + Duration::from_secs(8);
-            while builds.load(Ordering::SeqCst) < 2 && Instant::now() < deadline { thread::sleep(Duration::from_millis(20)); }
+            while serving.load(Ordering::SeqCst) && Instant::now() < deadline { thread::sleep(Duration::from_millis(20)); }
+            assert!(!serving.load(Ordering::SeqCst), "a lasting failure closes the listeners");
+            assert!(TcpStream::connect(address).is_err());
+            while !serving.load(Ordering::SeqCst) && Instant::now() < deadline { thread::sleep(Duration::from_millis(20)); }
             let mut answer = None;
             while answer.is_none() && Instant::now() < deadline {
                 answer = ask(format!("GET /style.css HTTP/1.1\r\nHost: {address}\r\n\r\n"));
@@ -1543,6 +1650,319 @@ mod tests {
         assert_eq!(pair(&code, "192.168.1.78").status, 200);
     }
     #[cfg(target_os = "linux")]
+    /// The loopback interface carrying 127.0.0.`last` for each value, all to be served.
+    #[cfg(target_os = "linux")]
+    fn loopback_reading(generation: u64, last: &[u8]) -> crate::remote_network_runtime::Reading {
+        use crate::remote_network_policy::*;
+        let identity = InterfaceIdentity::new(1, "lo").unwrap();
+        let prefix = Ipv4Prefix::new(8).unwrap();
+        let addresses: Vec<_> = last.iter().map(|n| std::net::Ipv4Addr::new(127, 0, 0, *n)).collect();
+        let route = Ipv4Route::directly_connected(std::net::Ipv4Addr::new(127, 0, 0, 0), prefix, 0).unwrap();
+        let lo = InterfaceSnapshot::new(identity.clone(), InterfaceKind::Loopback, OperationalState::Up,
+            BridgeUplink::Absent, addresses.iter().map(|a| Ipv4Assignment::new(*a, prefix)).collect(), vec![route]).unwrap();
+        crate::remote_network_runtime::Reading {
+            snapshot: NetworkSnapshot::new(generation, vec![lo]).unwrap(),
+            targets: addresses.into_iter().map(|a| (identity.clone(), a)).collect(),
+        }
+    }
+
+    /// One request as the phone makes it: a new connection, given up after 3 s.
+    #[cfg(target_os = "linux")]
+    fn phone_asks(address: SocketAddr, path: &str, token: &str) -> Option<u16> {
+        use std::{io::{Read, Write}, net::TcpStream};
+        let mut client = TcpStream::connect_timeout(&address, Duration::from_secs(3)).ok()?;
+        client.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+        client.write_all(format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n\r\n").as_bytes()).ok()?;
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).ok()?;
+        String::from_utf8_lossy(&answer).split(' ').nth(1)?.parse().ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_paired_phone_keeps_the_state_for_a_minute_of_network_and_source_trouble() {
+        // Release check of the Remote. Simulated layer: loopback listeners, injected network
+        // readings and a source whose covers never come back in time. Takes about 70 s.
+        use crate::remote_network_policy::*;
+        use std::sync::atomic::AtomicU8;
+        struct Hung(Arc<Fake>);
+        impl Backend for Hung {
+            fn active(&self) -> bool { true }
+            fn queue(&self, offset: usize) -> Result<crate::remote::QueuePage, String> { self.0.queue(offset) }
+            fn control(&self, command: crate::remote::Command, current: Guard) -> Result<(), String> { self.0.control(command, current) }
+            fn artwork(&self, key: &str, current: Guard) -> Result<Option<(String, Vec<u8>)>, String> { self.0.artwork(key, current) }
+            fn queue_artwork(&self, _key: &str, _current: Guard) -> Result<Option<(String, Vec<u8>)>, String> {
+                thread::sleep(Duration::from_secs(12));
+                Err("NAVIDROME_OFFLINE".into())
+            }
+        }
+        // Which addresses the network offers, and whether an unrelated bridge is there.
+        const ONE: u8 = 0;
+        const BOTH: u8 = 1;
+        const OTHER: u8 = 2;
+        let offered = Arc::new(AtomicU8::new(ONE));
+        let unrelated = Arc::new(AtomicBool::new(false));
+        let first = crate::remote_network_runtime::next_generation();
+        let bindings = crate::remote_network_runtime::Bindings::loopback_fixture(0, first).unwrap();
+        let address = bindings.listeners[0].listener.local_addr().unwrap();
+        let moved: SocketAddr = format!("127.0.0.2:{}", address.port()).parse().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (monitor, change) = crate::remote_network_runtime::NetworkMonitor::with_sender_for_test(stop.clone());
+        let (shared, backend, token) = scene();
+        let generation = Arc::new(AtomicU64::new(first));
+        let (server_stop, server_generation) = (stop.clone(), generation.clone());
+        let (wanted, bridge) = (offered.clone(), unrelated.clone());
+        let server = thread::spawn(move || serve_bindings(
+            bindings, monitor, address.port(), server_stop, shared, Arc::new(Hung(backend)), server_generation,
+            Arc::new(RwLock::new(vec![std::net::Ipv4Addr::LOCALHOST])),
+            Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)),
+            move |next| {
+                let mut reading = loopback_reading(next, match wanted.load(Ordering::SeqCst) {
+                    ONE => &[1],
+                    BOTH => &[1, 2],
+                    _ => &[2],
+                });
+                if bridge.load(Ordering::SeqCst) {
+                    let docker = InterfaceSnapshot::new(InterfaceIdentity::new(7, "docker0").unwrap(),
+                        InterfaceKind::Virtual, OperationalState::Down, BridgeUplink::Absent,
+                        vec![Ipv4Assignment::new(std::net::Ipv4Addr::new(172, 17, 0, 1), Ipv4Prefix::new(16).unwrap())],
+                        Vec::new()).unwrap();
+                    let mut all = reading.snapshot.interfaces().to_vec();
+                    all.push(docker);
+                    reading.snapshot = NetworkSnapshot::new(next, all).unwrap();
+                }
+                Ok(reading)
+            },
+        ));
+        let started = Instant::now();
+        let done = Arc::new(AtomicBool::new(false));
+        // Six covers asked for all the time, as a phone scrolling a list does.
+        let covers: Vec<_> = (0..6).map(|_| {
+            let (token, done) = (token.clone(), done.clone());
+            thread::spawn(move || {
+                let mut refused = 0;
+                while !done.load(Ordering::SeqCst) {
+                    if phone_asks(address, &format!("/api/v1/queue-artwork/{}", "a".repeat(64)), &token) == Some(401) { refused += 1; }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                refused
+            })
+        }).collect();
+        let notices = {
+            let (done, unrelated, change) = (done.clone(), unrelated.clone(), change.clone());
+            thread::spawn(move || {
+                let mut turn = 0;
+                while !done.load(Ordering::SeqCst) {
+                    // Every other notice finds an unrelated interface come or gone.
+                    if turn % 4 == 2 { unrelated.fetch_xor(true, Ordering::SeqCst); }
+                    let _ = change.try_send(());
+                    turn += 1;
+                    thread::sleep(Duration::from_secs(2));
+                }
+            })
+        };
+        let mut lost = Vec::new();
+        let states = |at: SocketAddr, until: u64, lost: &mut Vec<(u64, Option<u16>)>| {
+            while started.elapsed() < Duration::from_secs(until) {
+                let status = phone_asks(at, "/api/v1/state", &token);
+                if status != Some(200) { lost.push((started.elapsed().as_secs(), status)); }
+                thread::sleep(Duration::from_millis(1500));
+            }
+        };
+        states(address, 40, &mut lost);
+        // A second address appears: the first one goes on.
+        let before = generation.load(Ordering::SeqCst);
+        offered.store(BOTH, Ordering::SeqCst);
+        let _ = change.try_send(());
+        states(address, 50, &mut lost);
+        states(moved, 53, &mut lost);
+        // The first address goes away: the phone finds the other one, still paired.
+        offered.store(OTHER, Ordering::SeqCst);
+        let _ = change.try_send(());
+        thread::sleep(Duration::from_millis(1500));
+        let gone = std::net::TcpStream::connect(address).is_err();
+        states(moved, 62, &mut lost);
+        // And it comes back, without anything being restarted.
+        offered.store(ONE, Ordering::SeqCst);
+        let _ = change.try_send(());
+        thread::sleep(Duration::from_millis(1500));
+        states(address, 70, &mut lost);
+        done.store(true, Ordering::SeqCst);
+        let refused: u32 = covers.into_iter().map(|c| c.join().unwrap()).sum();
+        notices.join().unwrap();
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert!(gone, "an address the network lost stops being served");
+        assert_ne!(before, generation.load(Ordering::SeqCst));
+        assert_eq!((lost, refused), (Vec::new(), 0));
+    }
+
+    /// The real network code with a fake player, for a measurement on this machine:
+    /// `SONANTE_REMOTE_MEASURE_PORT=8797 cargo test measure_the_listeners -- --ignored --nocapture`.
+    /// No profile, no advertisement, no audio. Serves for 140 s.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "opens a port on the local network; run by hand"]
+    fn measure_the_listeners_on_this_network() {
+        let Some(port) = std::env::var("SONANTE_REMOTE_MEASURE_PORT").ok().and_then(|p| p.parse().ok()) else { return };
+        let stop = Arc::new(AtomicBool::new(false));
+        let monitor = crate::remote_network_runtime::NetworkMonitor::start(stop.clone()).unwrap();
+        let first = crate::remote_network_runtime::next_generation();
+        let bindings = crate::remote_network_runtime::Bindings::build(port, "0123456789abcdef0123456789abcdef",
+            false, &crate::remote::Equipment::default(), first).unwrap();
+        let (shared, backend, _) = scene();
+        let generation = Arc::new(AtomicU64::new(first));
+        let (server_stop, server_generation) = (stop.clone(), generation.clone());
+        let server = thread::spawn(move || serve_network(bindings, monitor, port, server_stop, shared, backend,
+            server_generation, Arc::new(RwLock::new(Vec::new())), Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true))));
+        thread::sleep(Duration::from_secs(140));
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        // The loop's own last step accounts for one.
+        println!("generation changes while serving: {}", generation.load(Ordering::SeqCst) - first - 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn network_notices_without_a_real_change_lose_no_state() {
+        // Simulated layer: a loopback listener, notices every 2 s that change nothing and
+        // network work that takes 700 ms, as stopping and starting the advertisement does.
+        let first = crate::remote_network_runtime::next_generation();
+        let bindings = crate::remote_network_runtime::Bindings::loopback_fixture(0, first).unwrap();
+        let address = bindings.listeners[0].listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (monitor, change) = crate::remote_network_runtime::NetworkMonitor::with_sender_for_test(stop.clone());
+        let (shared, backend, token) = scene();
+        let server_stop = stop.clone();
+        let server = thread::spawn(move || serve_bindings(
+            bindings, monitor, address.port(), server_stop, shared, backend,
+            Arc::new(AtomicU64::new(first)), Arc::new(RwLock::new(vec![std::net::Ipv4Addr::LOCALHOST])),
+            Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)),
+            move |next| {
+                thread::sleep(Duration::from_millis(700));
+                Ok(loopback_reading(next, &[1]))
+            },
+        ));
+        let started = Instant::now();
+        let notices = thread::spawn(move || while started.elapsed() < Duration::from_secs(10) {
+            let _ = change.try_send(());
+            thread::sleep(Duration::from_secs(2));
+        });
+        // Every 1.5 s, and 4 more times in between so the closed window is not missed by luck.
+        let mut lost = Vec::new();
+        while started.elapsed() < Duration::from_secs(10) {
+            let status = phone_asks(address, "/api/v1/state", &token);
+            if status != Some(200) { lost.push((started.elapsed().as_millis(), status)); }
+            thread::sleep(Duration::from_millis(300));
+        }
+        notices.join().unwrap();
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert!(lost.is_empty(), "lost states: {lost:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn phones_browsing_a_silent_server_and_silent_connections_leave_room_for_state_and_pause() {
+        // Simulated layer: every library read hangs for 0.7 s, as a server that keeps silent.
+        use std::{io::{Read, Write}, net::TcpStream};
+        struct Silent(Arc<Fake>);
+        impl Backend for Silent {
+            fn active(&self) -> bool { true }
+            fn queue(&self, offset: usize) -> Result<crate::remote::QueuePage, String> { self.0.queue(offset) }
+            fn control(&self, command: crate::remote::Command, current: Guard) -> Result<(), String> { self.0.control(command, current) }
+            fn artwork(&self, key: &str, current: Guard) -> Result<Option<(String, Vec<u8>)>, String> { self.0.artwork(key, current) }
+            fn queue_artwork(&self, key: &str, current: Guard) -> Result<Option<(String, Vec<u8>)>, String> { self.0.queue_artwork(key, current) }
+            fn library(&self, _path: &str, _current: Guard) -> Result<serde_json::Value, String> {
+                thread::sleep(Duration::from_millis(700));
+                Err("REMOTE_UNAVAILABLE".into())
+            }
+        }
+        let first = crate::remote_network_runtime::next_generation();
+        let bindings = crate::remote_network_runtime::Bindings::loopback_fixture(0, first).unwrap();
+        let address = bindings.listeners[0].listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let monitor = crate::remote_network_runtime::NetworkMonitor::idle_for_test(stop.clone());
+        let (shared, backend, token) = scene();
+        let server_stop = stop.clone();
+        let server = thread::spawn(move || serve_network(
+            bindings, monitor, address.port(), server_stop, shared,
+            Arc::new(Silent(backend)),
+            Arc::new(AtomicU64::new(first)), Arc::new(RwLock::new(vec![std::net::Ipv4Addr::LOCALHOST])),
+            Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)),
+        ));
+        // Three phones, each with the six requests a browser keeps open, all lists.
+        let lists: Vec<_> = (0..18).map(|_| {
+            let token = token.clone();
+            thread::spawn(move || phone_asks(address, "/api/v1/library/albums?source=navidrome&offset=0&limit=36", &token))
+        }).collect();
+        thread::sleep(Duration::from_millis(400));
+        let quiet: Vec<_> = (0..30).map(|_| TcpStream::connect(address).unwrap()).collect();
+        let started = Instant::now();
+        let state = phone_asks(address, "/api/v1/state", &token);
+        let state_took = started.elapsed();
+        let body = serde_json::json!({"request_id": "pause-test-001", "command": {"action": "pause", "media": "a".repeat(64)}}).to_string();
+        let started = Instant::now();
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        client.write_all(format!("POST /api/v1/control HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+        let mut head = [0; 12];
+        client.read_exact(&mut head).unwrap();
+        let pause_took = started.elapsed();
+        drop(quiet);
+        let lists: Vec<_> = lists.into_iter().map(|list| list.join().unwrap()).collect();
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert_eq!((state, std::str::from_utf8(&head).unwrap()), (Some(200), "HTTP/1.1 200"));
+        let limit = Duration::from_millis(500);
+        assert!(state_took < limit && pause_took < limit, "state {state_took:?}, pause {pause_took:?}");
+        // Those that did not fit were told so at once; none is left without an answer.
+        assert!(lists.iter().all(Option::is_some), "{lists:?}");
+        eprintln!("state {state_took:?}, pause {pause_took:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn covers_of_a_source_that_does_not_answer_do_not_hold_the_state() {
+        // Simulated layer: covers that hang for 6 s, as an unanswering source does.
+        struct Hung(Arc<Fake>);
+        impl Backend for Hung {
+            fn active(&self) -> bool { true }
+            fn queue(&self, offset: usize) -> Result<crate::remote::QueuePage, String> { self.0.queue(offset) }
+            fn control(&self, command: crate::remote::Command, current: Guard) -> Result<(), String> { self.0.control(command, current) }
+            fn artwork(&self, key: &str, current: Guard) -> Result<Option<(String, Vec<u8>)>, String> { self.0.artwork(key, current) }
+            fn queue_artwork(&self, _key: &str, _current: Guard) -> Result<Option<(String, Vec<u8>)>, String> {
+                thread::sleep(Duration::from_secs(6));
+                Ok(None)
+            }
+        }
+        let first = crate::remote_network_runtime::next_generation();
+        let bindings = crate::remote_network_runtime::Bindings::loopback_fixture(0, first).unwrap();
+        let address = bindings.listeners[0].listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let monitor = crate::remote_network_runtime::NetworkMonitor::idle_for_test(stop.clone());
+        let (shared, backend, token) = scene();
+        let server_stop = stop.clone();
+        let server = thread::spawn(move || serve_network(
+            bindings, monitor, address.port(), server_stop, shared,
+            Arc::new(Hung(backend)),
+            Arc::new(AtomicU64::new(first)), Arc::new(RwLock::new(vec![std::net::Ipv4Addr::LOCALHOST])),
+            Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)),
+        ));
+        // A phone keeps at most six requests of a kind open: these are its covers.
+        let covers: Vec<_> = (0..6).map(|_| {
+            let token = token.clone();
+            thread::spawn(move || phone_asks(address, &format!("/api/v1/queue-artwork/{}", "a".repeat(64)), &token))
+        }).collect();
+        thread::sleep(Duration::from_millis(300));
+        let states: Vec<_> = (0..3).map(|_| phone_asks(address, "/api/v1/state", &token)).collect();
+        for cover in covers { let _ = cover.join(); }
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert_eq!(states, vec![Some(200); 3]);
+    }
+
     #[test]
     #[ignore = "sandbox denies loopback sockets; run this isolated listener case in Konsole"]
     fn loopback_remote_listener_serves_and_shuts_down_with_its_network_generation() {
@@ -1574,7 +1994,6 @@ mod tests {
                 bindings,
                 monitor,
                 address.port(),
-                "0123456789abcdef0123456789abcdef".into(),
                 server_stop,
                 shared,
                 backend,

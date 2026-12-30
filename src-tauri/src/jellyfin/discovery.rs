@@ -33,7 +33,7 @@ fn count(value: &Value) -> Option<u32> { value["AlbumCount"].as_u64().filter(|n|
 /// An entry without an identity or a name cannot be opened, so it is left out
 /// instead of hiding all the others.
 fn artist(value: &Value) -> Option<Artist> {
-    Some(Artist { id: value["Id"].as_str().filter(|v| api::id(v))?.to_owned(), name: name(value, 2048)?, album_count: count(value) })
+    Some(Artist { id: value["Id"].as_str().filter(|v| api::id(v))?.to_owned(), name: value["Name"].as_str().filter(|v| !v.trim().is_empty() && v.len() <= 2048).map(crate::navidrome::api::shown)?, album_count: count(value) })
 }
 fn user(c: &Connection) -> (&'static str, String) { ("userId", c.credentials.user_id.clone()) }
 
@@ -96,7 +96,8 @@ pub(super) async fn years(connection_id: String, decade: Option<u32>) -> Result<
 fn smart_album(row: &Value) -> Result<crate::smart_playlists::Album, String> {
     let album = api::album(row)?;
     let mut genres: Vec<String> = row["Genres"].as_array().into_iter().flatten().take(64).filter_map(|v| v.as_str().map(str::to_owned)).collect();
-    if genres.iter().any(|v| v.len() > 256 || v.chars().any(char::is_control)) { return Err(PROTOCOL.into()); }
+    if genres.iter().any(|v| v.len() > 256) { return Err(PROTOCOL.into()); }
+    genres = genres.iter().map(|genre| crate::navidrome::api::shown(genre)).collect();
     genres.sort();
     genres.dedup();
     // The server writes fractions of a second; only UTC is taken.
@@ -114,14 +115,14 @@ pub(crate) async fn smart_catalog(account_id: &str) -> Result<Vec<crate::smart_p
     let c = super::library::connection_for_account(account_id)?;
     let rows = every_album(&c, "Genres,DateCreated").await?;
     api::still(c.active())?;
-    rows.iter().map(smart_album).collect()
+    rows.iter().filter(|row| api::identified(row)).map(smart_album).collect()
 }
 pub(super) async fn edition_catalog(connection_id: &str, account_id: &str) -> Result<Vec<Album>, String> {
     let c = current(connection_id)?;
     if super::scope(&c.credentials) != account_id { return Err(CHANGED.into()); }
     let rows = every_album(&c, "RecursiveItemCount").await?;
     current(connection_id)?;
-    rows.iter().map(api::album).collect()
+    api::albums(&rows)
 }
 /// Titles and sizes of one album, for Compare versions. The path the server also
 /// sends is not read.
@@ -135,7 +136,7 @@ pub(crate) async fn edition_profile(connection_id: &str, account_id: &str, id: &
     let (rows, total) = api::page(&value, super::ALBUM_TRACKS)?;
     Ok((total == rows.len()).then(|| crate::album_file_sizes::jellyfin_profile(rows)).flatten())
 }
-fn albums(value: &Value, max: usize) -> Result<Vec<Album>, String> { api::page(value, max)?.0.iter().map(api::album).collect() }
+fn albums(value: &Value, max: usize) -> Result<Vec<Album>, String> { api::albums(api::page(value, max)?.0) }
 
 pub(super) async fn search(connection_id: String, query: String) -> Result<SearchResults, String> {
     let query = query.trim();
@@ -146,6 +147,7 @@ pub(super) async fn search(connection_id: String, query: String) -> Result<Searc
     let (by_artist, by_album, by_song) = (params("MusicArtist"), params("MusicAlbum"), params("Audio"));
     let (artists, found, songs) = tokio::try_join!(c.request("Items", &by_artist), c.request("Items", &by_album), c.request("Items", &by_song))?;
     let songs = api::page(&songs, LIMIT)?.0.iter()
+        .filter(|row| api::identified(row))
         .map(|row| Ok(SearchSong { song: api::song(row)?, album_id: row["AlbumId"].as_str().filter(|v| api::id(v)).map(str::to_owned) }))
         .collect::<Result<_, String>>()?;
     current(&connection_id)?;
@@ -167,7 +169,7 @@ pub(super) async fn artist_detail(connection_id: String, id: String) -> Result<A
     let item = c.item(&id).await?;
     if item["Type"] != "MusicArtist" { return Err(PROTOCOL.into()); }
     let mut artist = artist(&item).ok_or(PROTOCOL)?;
-    let albums = all(&c, "Items", &artist_albums(&c, &id)).await?.iter().map(api::album).collect::<Result<Vec<_>, _>>()?;
+    let albums = api::albums(&all(&c, "Items", &artist_albums(&c, &id)).await?)?;
     current(&connection_id)?;
     artist.album_count = Some(albums.len() as u32);
     Ok(ArtistDetail { artist, albums })
@@ -208,7 +210,7 @@ pub(crate) async fn remote_artist_albums(connection_id: &str, id: &str, offset: 
     let value = c.request("Items", &params).await?;
     current(connection_id)?;
     let (rows, total) = api::page(&value, limit)?;
-    Ok((rows.iter().map(api::album).collect::<Result<_, _>>()?, total))
+    Ok((api::albums(rows)?, total))
 }
 pub(super) async fn explore(connection_id: String) -> Result<Explore, String> {
     let c = current(&connection_id)?;
@@ -218,4 +220,25 @@ pub(super) async fn explore(connection_id: String) -> Result<Explore, String> {
     let (suggested, added) = tokio::try_join!(c.request("Items", &random), c.request("Items", &newest))?;
     current(&connection_id)?;
     Ok(Explore { suggested: albums(&suggested, 18)?, added: albums(&added, 18)? })
+}
+#[cfg(test)]
+mod messy_tags_tests {
+    use super::*;
+
+    #[test]
+    fn a_control_character_or_a_missing_title_does_not_hide_the_others() {
+        let rows = [serde_json::json!({"Id":"0123456789abcdef0123456789abcde0","Type":"MusicAlbum","Name":"Line\nbreak","AlbumArtists":[{"Name":"Tab\there"}],"Genres":["Ro\nck"]}),
+            serde_json::json!({"Id":"0123456789abcdef0123456789abcde1","Type":"MusicAlbum"}), serde_json::json!({"Type":"MusicAlbum","Name":"No identity"})];
+        let shown = api::albums(&rows).unwrap();
+        assert_eq!(shown.iter().map(|a| (a.title.as_str(), a.artist.as_str())).collect::<Vec<_>>(),
+            [("Line break", "Tab here"), (crate::navidrome::api::NO_ALBUM_TITLE, "")]);
+        assert_eq!(smart_album(&rows[0]).unwrap().genres, ["Ro ck"]);
+        let songs = api::songs(&[serde_json::json!({"Id":"0123456789abcdef0123456789abcde4","Type":"Audio","Name":"One\u{0}two","Album":"Al\rbum"}),
+            serde_json::json!({"Id":"0123456789abcdef0123456789abcde5","Type":"Audio"}), serde_json::json!({"Type":"Audio","Name":"gone"})]).unwrap();
+        assert_eq!(songs.iter().map(|s| (s.title.as_str(), s.album.as_str())).collect::<Vec<_>>(),
+            [("One two", "Al bum"), (crate::navidrome::api::NO_SONG_TITLE, "")]);
+        assert_eq!(artist(&serde_json::json!({"Id":"0123456789abcdef0123456789abcde3","Name":"Ar\ntist"})).unwrap().name, "Ar tist");
+        assert!(artist(&serde_json::json!({"Id":"0123456789abcdef0123456789abcde2"})).is_none());
+        assert!(api::album(&serde_json::json!({"Id":"0123456789abcdef0123456789abcde0","Type":"MusicAlbum","Name":"x".repeat(2049)})).is_err(), "the size is still limited");
+    }
 }

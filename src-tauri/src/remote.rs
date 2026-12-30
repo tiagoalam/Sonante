@@ -115,7 +115,19 @@ pub(crate) struct Snapshot {
     pub playback_options: Option<crate::playback_options::PlaybackOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_transport: Option<crate::signal_processing::OutputTransport>,
+    /// The track is still opening; `elapsed` is where it will play from.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub opening: bool,
+    /// How far `elapsed` runs ahead of the sound, and how old this observation of it is.
+    /// The phone takes both into account for the lyric line only.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub sound_delay_ms: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub age_ms: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<crate::playback_notice::PlaybackNotice>,
 }
+fn is_zero(value: &u32) -> bool { *value == 0 }
 /// An older observation of the player is no longer taken as its state.
 const SNAPSHOT_LIFE: Duration = Duration::from_secs(6);
 #[derive(Serialize)]
@@ -975,6 +987,7 @@ impl Shared {
             .and_then(|s| {
                 s.as_ref().map(|s| {
                     let mut v = s.snapshot.clone();
+                    v.age_ms = s.at.elapsed().as_millis().min(SNAPSHOT_LIFE.as_millis()) as u32;
                     if s.at.elapsed() > SNAPSHOT_LIFE {
                         v.available = false;
                         v.volume_writable = false;
@@ -1182,7 +1195,6 @@ impl State {
             let worker_addresses = active_addresses.clone();
             let worker_serving = serving.clone();
             let effective_enabled = self.enabled.clone();
-            let id = instance_id.to_owned();
             self.enabled.store(true, Ordering::Release);
             let join = thread::Builder::new()
                 .name("sonante-remote".into())
@@ -1191,7 +1203,6 @@ impl State {
                         bindings,
                         monitor,
                         prefs.port,
-                        id,
                         shutdown,
                         data,
                         worker_backend,

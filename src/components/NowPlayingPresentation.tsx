@@ -187,7 +187,7 @@ export const NowPlayingPresentation: React.FC<NowPlayingPresentationProps> = pro
               <div className="np-controls">
                 <button type="button" disabled={!interactive} onClick={props.onPrevious} aria-label={t("player.previous")} title={t("player.previous")}><SkipBack size={25} /></button>
                 <button type="button" disabled={!interactive} onClick={props.onTogglePlay} className="np-play" aria-label={t(status.state === "play" ? isRadio ? "radio.stop" : "player.pause" : "player.play")} title={t(status.state === "play" ? isRadio ? "radio.stop" : "player.pause" : "player.play")}>
-                  {status.state === "play" ? isRadio ? <Square size={22} fill="currentColor" /> : <Pause size={25} fill="currentColor" /> : <Play size={25} fill="currentColor" className="ml-1" />}
+                  {status.state === "play" || status.opening ? isRadio ? <Square size={22} fill="currentColor" /> : <Pause size={25} fill="currentColor" /> : <Play size={25} fill="currentColor" className="ml-1" />}
                 </button>
                 <button type="button" disabled={!interactive} onClick={props.onNext} aria-label={t("player.next")} title={t("player.next")}><SkipForward size={25} /></button>
                 {props.optionsControls}

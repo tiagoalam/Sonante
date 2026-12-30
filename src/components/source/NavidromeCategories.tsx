@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { navidromeError } from "../../services/navidrome";
 import type { NavidromeAlbumFilter } from "../../types/navidrome";
-import { compareLocalNavigationText } from "../../utils/localAlbumNavigation";
+import { compareLocalNavigationText, normalizeLocalNavigationText } from "../../utils/localAlbumNavigation";
 import { VirtualList } from "../VirtualList";
 import { SourceArtistRow, SourceState, SourceTiles, SourceYears } from "./SourceBrowser";
 import { logRemoteError, useRemoteSource } from "./RemoteSource";
@@ -53,8 +53,8 @@ export function NavidromeCategories({ connectionId, category, place, search, rev
   const rows = cache.get(key)?.rows ?? null;
   const named = useMemo(() => {
     if (!rows || category === "years") return [];
-    const query = search.trim().toLocaleLowerCase();
-    return (rows as Exclude<Rows, number[]>).filter(row => row.name.toLocaleLowerCase().includes(query))
+    const query = normalizeLocalNavigationText(search);
+    return (rows as Exclude<Rows, number[]>).filter(row => normalizeLocalNavigationText(row.name).includes(query))
       .sort((a, b) => compareLocalNavigationText(a.name, b.name));
   }, [rows, category, search]);
   useEffect(() => { onCount(rows && category === "artists" ? named.length : null); }, [rows, category, named.length]);

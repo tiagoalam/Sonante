@@ -7,6 +7,7 @@ mod album_sort;
 mod collection_suggestions;
 mod personal_collections;
 mod servers;
+mod menu;
 pub(crate) use edits::{PlaylistEdit,TrackFavorite};
 pub(crate) use personal_collections::CollectionEdit;
 #[cfg(test)]
@@ -68,6 +69,25 @@ pub(crate) struct MediaState {
     radio_stations: Mutex<HashMap<String, String>>,
     rediscovery: Mutex<()>,
     local_albums: Mutex<Option<(Instant, Arc<Vec<sqlite_library::LocalBrowserAlbumDto>>)>>,
+    menu: MenuSources,
+}
+#[derive(Default)]
+struct MenuSources {
+    local: menu::Source<Vec<(i64, String, usize)>>,
+    servers: [menu::Source<bool>; 2],
+    /// Key and title of each music library.
+    plex: menu::Source<Vec<(String, String)>>,
+}
+/// Asks Plex for its libraries, when there is a Plex to ask.
+fn ask_plex(app: &AppHandle, retry: std::time::Duration) -> Option<(plex::PlexClient, String)> {
+    let client = app.state::<PlexState>().0.lock().ok()?.clone();
+    let server_id = client.selected_server_id()?;
+    let asked = client.clone();
+    app.state::<MediaState>().menu.plex.ask(&client.owner_mark()?, retry, move || {
+        Ok(tauri::async_runtime::block_on(asked.get_music_libraries())?.into_iter()
+            .map(|library| (library.key, library.title)).collect())
+    });
+    Some((client, server_id))
 }
 #[derive(Clone)]
 enum RemoteAlbumRef {
@@ -224,6 +244,8 @@ fn public(status: &PlaybackStatus) -> Snapshot {
         } else {
             0.
         },
+        sound_delay_ms: status.sound_delay_ms,
+        age_ms: 0,
         media: key(&status.current_media),
         title: clean(&status.title, 512),
         artist: clean(&status.artist, 512),
@@ -253,6 +275,8 @@ fn public(status: &PlaybackStatus) -> Snapshot {
             .then(|| status.volume.shared_token.as_deref().map(shared_mute_context))
             .flatten(),
         playback_error: status.playback_error,
+        opening: status.opening,
+        notice: status.notice.clone(),
         playback_options: status.options,
         output_transport: status.processing.as_ref().and_then(|processing| processing.transport.clone()),
     }
@@ -452,11 +476,12 @@ fn network_services_enabled(null_output_test: bool) -> Result<(), String> {
         Ok(())
     }
 }
-/// The action was done and only saving the queue failed: the phone is told by its state, not by an
-/// error that would read as if nothing had happened.
+/// The action was done and only saving the queue failed, or nothing played because of a server
+/// that the notice in the snapshot names: the phone is told by its state, not by an error that
+/// would read as something else.
 fn done_unsaved<T>(result: Result<T, String>) -> Result<Option<T>, String> {
     match result {
-        Err(error) if error == "PLAYBACK_PERSISTENCE_FAILED" => Ok(None),
+        Err(error) if error == "PLAYBACK_PERSISTENCE_FAILED" || error.starts_with(crate::server_lookup::REFUSED) => Ok(None),
         result => result.map(Some),
     }
 }
@@ -1169,6 +1194,12 @@ fn expected_sacd_media_key(track: &audio::TrackMetadata, queue_index: usize) -> 
     }
 }
 
+/// An album found by its title, an artist or a genre; `q` is already a search key.
+fn album_matches(album: &sqlite_library::LocalBrowserAlbumDto, q: &str) -> bool {
+    std::iter::once(&album.title).chain(&album.artist_names).chain(&album.genres)
+        .any(|text| sonante_sqlite_catalog::search_key(text).contains(q))
+}
+
 fn remote_local_album_playable(album: &sqlite_library::LocalBrowserAlbumDto) -> bool {
     album.playback_available || remote_sacd_stereo_playable(album)
 }
@@ -1529,7 +1560,7 @@ impl Adapter {
             MediaLocator::Local { .. } => {} // Playback verifies the catalog binding and configured roots.
             _ => return Err("REMOTE_UNAVAILABLE".into()),
         }
-        crate::remote_play_tracks(self.0.clone(), vec![track], 0, true, current).await
+        done_unsaved(crate::remote_play_tracks(self.0.clone(), vec![track], 0, true, current).await).map(|_| ())
     }
 }
 
@@ -1571,7 +1602,12 @@ impl Backend for Adapter {
         let plex = music_sources::plex()
             .then(|| self.0.state::<PlexState>().0.lock().ok().and_then(|client| client.selected_server_id()))
             .flatten();
-        Some(self.equipment().revision((catalog, music_sources::enabled_mask(), music_sources::servers_revision(), plex)))
+        // A source that answered late, or came back, is one more reason to read the menu again.
+        let answers = self.0.try_state::<MediaState>().map(|media| {
+            if plex.is_some() && media.menu.plex.failed() { ask_plex(&self.0, menu::RETRY_UNASKED); }
+            media.menu.local.changes() + media.menu.servers.iter().map(menu::Source::changes).sum::<u64>() + media.menu.plex.changes()
+        });
+        Some(self.equipment().revision((catalog, music_sources::enabled_mask(), music_sources::servers_revision(), plex, answers)))
     }
     fn lyrics(&self) -> Result<serde_json::Value, String> { crate::remote_lyrics::current(&self.0) }
     fn output(&self) -> Result<serde_json::Value, String> {
@@ -1983,45 +2019,55 @@ impl Backend for Adapter {
             return Ok(remote_year_page(&albums, source, offset, limit));
         }
         if path == "/api/v1/library/sources" {
-            let mut items = if music_sources::local() {
-                tauri::async_runtime::block_on(tauri::async_runtime::spawn_blocking(move || library.list_sources()))
-                    .map_err(|_| "REMOTE_UNAVAILABLE".to_string())??
-                    .into_iter().take(48).map(|source| serde_json::json!({
-                "id": format!("sqlite-{}", source.id),
-                "name": clean(&source.display_name, 128),
-                "trackCount": source.track_count,
-                "capabilities": ["albums", "artists", "genres", "folders", "years", "sort", "search", "favorites", "playlists", "explore", "rediscovery"],
-                })).collect::<Vec<_>>()
-            } else { Vec::new() };
+            // Every source is read at once and on its own: see `menu`.
+            let until = Instant::now() + menu::WAIT;
+            let menu = &media.menu;
+            let local = music_sources::local();
+            if local {
+                menu.local.ask("local", std::time::Duration::ZERO, move || Ok(library.list_sources()?.into_iter().take(48)
+                    .map(|source| (source.id, source.display_name, source.track_count)).collect()));
+            }
+            let configuration = format!("{}:{}", music_sources::servers_revision(), music_sources::enabled_mask());
+            for (server, asked) in MusicServer::ALL.into_iter().zip(&menu.servers) {
+                let app = self.0.clone();
+                asked.ask(&configuration, std::time::Duration::ZERO, move || Ok(server.context(&app)?.is_some()));
+            }
+            let plex = music_sources::plex().then(|| ask_plex(&self.0, menu::RETRY)).flatten();
+
+            let mut items = Vec::new();
             // A configured source that does not answer is named, so it does not look removed.
             let mut unavailable = Vec::new();
-            for server in MusicServer::ALL {
-                match server.context(&self.0) {
-                    Ok(Some(_)) => items.push(serde_json::json!({"id": server.id(), "name": server.label(), "trackCount": null,
-                        "capabilities": ["albums", "artists", "genres", "sort", "search", "favorites", "explore", "playlists"]})),
-                    Ok(None) => {}
-                    Err(_) => unavailable.push(server.label()),
-                }
+            if local {
+                let known = menu.local.read(until, false);
+                if known.unanswered { unavailable.push("Local"); }
+                items.extend(known.value.into_iter().flatten().map(|(id, name, count)| serde_json::json!({
+                    "id": format!("sqlite-{id}"),
+                    "name": clean(&name, 128),
+                    "trackCount": count,
+                    "capabilities": ["albums", "artists", "genres", "folders", "years", "sort", "search", "favorites", "playlists", "explore", "rediscovery"],
+                })));
             }
-            if music_sources::plex() {
-                let client = self.0.state::<PlexState>().0.lock().ok().map(|client| client.clone());
-                if let Some(client) = client {
-                    if let Some(server_id) = client.selected_server_id() {
-                        let libraries = tauri::async_runtime::block_on(client.get_music_libraries());
-                        if libraries.is_err() { unavailable.push("Plex"); }
-                        if let Ok(libraries) = libraries {
-                            for library in libraries.into_iter().take(15) {
-                                if client.validate_remote_metadata(&server_id,&library.title).is_err() { continue; }
-                                if let Ok(source_id) = remember_plex_source(media.inner(), &server_id, &library) {
-                                    items.push(serde_json::json!({
-                                        "id": source_id,
-                                        "name": format!("Plex · {}", clean(&library.title, 112)),
-                                        "trackCount": null,
-                                        "capabilities": ["albums", "artists", "genres", "sort", "search", "favorites", "playlists", "explore"],
-                                    }));
-                                }
-                            }
-                        }
+            for (server, asked) in MusicServer::ALL.into_iter().zip(&menu.servers) {
+                let known = asked.read(until, false);
+                if known.value == Some(true) {
+                    items.push(serde_json::json!({"id": server.id(), "name": server.label(), "trackCount": null,
+                        "capabilities": ["albums", "artists", "genres", "sort", "search", "favorites", "explore", "playlists"]}));
+                }
+                if known.unanswered { unavailable.push(server.label()); }
+            }
+            if let Some((client, server_id)) = plex {
+                let known = menu.plex.read(until, true);
+                if known.unanswered { unavailable.push("Plex"); }
+                for (key, title) in known.value.into_iter().flatten().take(15) {
+                    let library = plex::PlexLibrary { key, title };
+                    if client.validate_remote_metadata(&server_id,&library.title).is_err() { continue; }
+                    if let Ok(source_id) = remember_plex_source(media.inner(), &server_id, &library) {
+                        items.push(serde_json::json!({
+                            "id": source_id,
+                            "name": format!("Plex · {}", clean(&library.title, 112)),
+                            "trackCount": null,
+                            "capabilities": ["albums", "artists", "genres", "sort", "search", "favorites", "playlists", "explore"],
+                        }));
                     }
                 }
             }
@@ -2253,7 +2299,7 @@ impl Backend for Adapter {
                 }
                 if !music_sources::local() { return Err("REMOTE_SOURCE_DISABLED".into()); }
                 let albums = local_album_snapshot(&self.0, media.inner())?;
-                let q = query.to_lowercase();
+                let q = sonante_sqlite_catalog::search_key(query.trim());
                 let mut artist_hits = std::collections::BTreeMap::<(String, String), (String, usize)>::new();
                 for album in albums.iter() {
                     if source_key.as_ref().is_some_and(|source| album.source_id.as_ref() != Some(source)) { continue; }
@@ -2261,7 +2307,7 @@ impl Backend for Adapter {
                     let mut album_artists = std::collections::HashSet::new();
                     for artist in crate::local_credits::listed(album) {
                         let normalized = browse::local_artist_identity(artist);
-                        if !normalized.is_empty() && album_artists.insert(normalized.clone()) && normalized.contains(&browse::local_artist_identity(&q)) {
+                        if !normalized.is_empty() && album_artists.insert(normalized.clone()) && normalized.contains(&q) {
                             let entry = artist_hits.entry((source.clone(), normalized)).or_insert_with(|| (artist.to_owned(), 0));
                             entry.1 = entry.1.saturating_add(1);
                         }
@@ -2272,9 +2318,7 @@ impl Backend for Adapter {
                 }).collect::<Result<Vec<_>, _>>()?;
                 let mut album_hits = albums.iter().filter(|album| {
                     source_key.as_ref().is_none_or(|source| album.source_id.as_ref() == Some(source))
-                        && (album.title.to_lowercase().contains(&q)
-                            || album.artist_names.iter().any(|artist| artist.to_lowercase().contains(&q))
-                            || album.genres.iter().any(|genre| genre.to_lowercase().contains(&q)))
+                        && album_matches(album, &q)
                 }).take(24).map(|album| project_album(media.inner(), album)).collect::<Result<Vec<_>, _>>()?;
                 mark_remote_favorites(&self.0, media.inner(), &mut album_hits);
                 let search_state = self.0.state::<SqliteLibraryState>().inner().clone();

@@ -80,7 +80,8 @@ fn metadata(value: &serde_json::Value) -> Result<crate::smart_playlists::Album, 
     if let Some(values) = value["genres"].as_array() { for v in values.iter().take(64) {
         if let Some(genre) = v["name"].as_str().or_else(|| v.as_str()) { genres.push(genre.to_string()); }
     } }
-    if genres.iter().any(|v| v.len()>256 || v.chars().any(char::is_control)) { return Err(PROTOCOL.into()); }
+    if genres.iter().any(|v| v.len()>256) { return Err(PROTOCOL.into()); }
+    let mut genres: Vec<String> = genres.iter().map(|genre| api::shown(genre)).collect();
     genres.sort(); genres.dedup();
     let created = value["created"].as_str().filter(|v| v.ends_with('Z') || v.ends_with("+00:00"))
         .and_then(|v| v.get(..19)).map(|v| format!("{v}Z"));
@@ -94,28 +95,43 @@ pub(super) struct CatalogSnapshot {
 }
 // Both projections come from the same complete, account-bound response pages.
 // No per-album request is needed for cover IDs or known track counts.
-async fn populate_catalog(c: &Connection, cache: &mut Option<CatalogSnapshot>) -> Result<(), String> {
+pub(super) async fn populate_catalog(c: &Connection, cache: &mut Option<CatalogSnapshot>) -> Result<(), String> {
     if !c.active() { return Err(CHANGED.into()); }
     if cache.as_ref().is_some_and(|cache|cache.at.elapsed()<Duration::from_secs(30)) { return Ok(()); }
-    let mut albums=Vec::new(); let mut presentation=Vec::new(); let mut ids=HashSet::new(); let mut offset=0; let mut expected=None;
+    let (albums,presentation)=match read_catalog(c).await {
+        // The library changed between two pages: read it again, once.
+        Err(CatalogRead::Changed) => read_catalog(c).await,
+        read => read,
+    }.map_err(|error|match error { CatalogRead::Changed=>PROTOCOL.to_owned(), CatalogRead::Failed(error)=>error })?;
+    if !c.active() { return Err(CHANGED.into()); }
+    *cache=Some(CatalogSnapshot {at:Instant::now(),smart:albums,presentation}); Ok(())
+}
+#[cfg(test)]
+pub(super) fn catalog_size(cache: &CatalogSnapshot) -> usize { cache.presentation.len() }
+enum CatalogRead { Changed, Failed(String) }
+impl From<String> for CatalogRead { fn from(error:String)->Self { Self::Failed(error) } }
+impl From<&str> for CatalogRead { fn from(error:&str)->Self { Self::Failed(error.into()) } }
+async fn read_catalog(c: &Connection) -> Result<(Vec<crate::smart_playlists::Album>,Vec<api::Album>), CatalogRead> {
+    let mut albums=Vec::new(); let mut presentation=Vec::new(); let mut ids=HashSet::new(); let mut offset=0; let mut expected=None; let mut left_out=0;
     loop {
         if !c.active() { return Err(CHANGED.into()); }
         let (root,total)=api::request_counted(&c.client,&c.credentials,"getAlbumList2",&[("type","alphabeticalByName".into()),("size","72".into()),("offset",offset.to_string())]).await?;
         if !c.active() { return Err(CHANGED.into()); }
-        if expected.is_some() && total.is_some() && total != expected { return Err(PROTOCOL.into()); }
+        if expected.is_some() && total.is_some() && total != expected { return Err(CatalogRead::Changed); }
         if expected.is_none() { expected=total; }
         let rows=root.get("albumList2").filter(|v|v.is_object()).ok_or(PROTOCOL)?.get("album");
         let rows=match rows {None=>&[][..],Some(serde_json::Value::Array(rows)) if rows.len()<=72=>rows.as_slice(),_=>return Err(PROTOCOL.into())};
         let before=albums.len();
-        for row in rows { let a=metadata(row)?; if ids.insert(a.id.clone()) { presentation.push(api::album(row)?); albums.push(a); } }
+        left_out+=rows.iter().filter(|row|!api::identified(row)).count();
+        for row in rows.iter().filter(|row|api::identified(row)) { let a=metadata(row)?; if ids.insert(a.id.clone()) { presentation.push(api::album(row)?); albums.push(a); } }
         offset+=rows.len();
         if albums.len()>100_000 { return Err(PROTOCOL.into()); }
         if rows.len()<72 || expected.is_some_and(|n|offset>=n) { break; }
-        if albums.len()==before { return Err(PROTOCOL.into()); }
+        if albums.len()==before && rows.iter().any(api::identified) { return Err(CatalogRead::Changed); }
+        if offset>200_000 { return Err(PROTOCOL.into()); }
     }
-    if expected.is_some_and(|n|n!=albums.len()) { return Err(PROTOCOL.into()); }
-    if !c.active() { return Err(CHANGED.into()); }
-    *cache=Some(CatalogSnapshot {at:Instant::now(),smart:albums,presentation}); Ok(())
+    if expected.is_some_and(|n|n!=albums.len()+left_out) { return Err(CatalogRead::Changed); }
+    Ok((albums,presentation))
 }
 pub(crate) async fn smart_catalog(id: &str) -> Result<Vec<crate::smart_playlists::Album>, String> {
     let c=connection_for_account(id)?;

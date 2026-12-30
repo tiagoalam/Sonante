@@ -1,4 +1,5 @@
 import type { LocalAlbum } from "../types/local";
+import { normalizeLocalNavigationText } from "./localAlbumNavigation.ts";
 
 export interface LocalLibrarySourceOption {
   id: string;
@@ -57,13 +58,13 @@ export function filterLocalAlbumsByScope(
   selectedSourceId: string | null,
   searchQuery: string,
 ): LocalAlbum[] {
-  const query = searchQuery.toLowerCase();
+  const query = normalizeLocalNavigationText(searchQuery);
   return albums.filter((album) => (
     (selectedSourceId === null || album.source_id === selectedSourceId)
     && (
-      album.title.toLowerCase().includes(query)
-      || album.artist.toLowerCase().includes(query)
-      || (album.artist_names ?? []).some(artist => artist.toLowerCase().includes(query))
+      normalizeLocalNavigationText(album.title).includes(query)
+      || normalizeLocalNavigationText(album.artist).includes(query)
+      || (album.artist_names ?? []).some(artist => normalizeLocalNavigationText(artist).includes(query))
     )
   ));
 }

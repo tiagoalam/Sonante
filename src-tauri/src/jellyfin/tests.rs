@@ -118,6 +118,8 @@ pub(crate) struct Active { _lock: tokio::sync::MutexGuard<'static, ()>, connecti
 impl Active {
     /// The connection "session" to this server, as the Remote finds it.
     pub(crate) async fn session(server: &Server) -> Self { Self::open(credentials(&server.url, USER, "session")).await }
+    /// The account the saved references of this session carry.
+    pub(crate) fn account(&self) -> String { super::scope(&self.connection.credentials) }
     pub(crate) async fn at(url: &str) -> Self { Self::open(credentials(url, USER, "session")).await }
     async fn open(c: Credentials) -> Self {
         let lock = LIVE.lock().await;
@@ -357,7 +359,7 @@ fn sparse_items_are_shown_and_impossible_ones_refused() {
     assert_eq!((album.artist.as_str(), album.artist_id, album.year, album.cover_id, album.song_count), ("", None, None, None, None));
     let song = api::song(&serde_json::json!({"Id": ALBUM, "Name": "Faixa", "Type": "Audio"})).unwrap();
     assert_eq!((song.disc, song.track, song.duration), (1, 0, None));
-    for bad in [serde_json::json!({"Id": "x", "Name": "A", "Type": "MusicAlbum"}), serde_json::json!({"Id": ALBUM, "Name": "", "Type": "MusicAlbum"}), serde_json::json!({"Id": ALBUM, "Name": "A", "Type": "Movie"})] {
+    for bad in [serde_json::json!({"Id": "x", "Name": "A", "Type": "MusicAlbum"}), serde_json::json!({"Id": ALBUM, "Name": "A", "Type": "Movie"})] {
         assert!(api::album(&bad).is_err());
     }
     assert!(api::page(&serde_json::json!({}), 10).is_err() && api::page(&serde_json::json!({"Items": null, "TotalRecordCount": 0}), 10).is_err());

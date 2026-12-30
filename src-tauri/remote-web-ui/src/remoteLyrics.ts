@@ -46,9 +46,3 @@ export function lyricsView(raw: unknown): LyricsView | null {
   }
   return MESSAGES.includes(reply.kind) ? message(reply.kind) : null;
 }
-
-/** Position between two observations of the player, in milliseconds. */
-export function lyricsPosition(elapsed: number, observedAt: number, now: number, playing: boolean): number {
-  const seconds = elapsed + (playing ? Math.max(0, Math.min(now - observedAt, 6_000)) / 1000 : 0);
-  return Number.isFinite(seconds) && seconds >= 0 ? Math.floor(seconds * 1000) : 0;
-}

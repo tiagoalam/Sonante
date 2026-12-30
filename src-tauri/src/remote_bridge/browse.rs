@@ -69,10 +69,7 @@ impl CategoryIndex {
 /// decomposition, drop combining marks, lowercase. "Antônio" and "Antonio" are one artist.
 /// Credits joined by "/" are separated only by `local_credits`, never here.
 pub(crate) fn local_artist_identity(name: &str) -> String {
-    use icu_normalizer::DecomposingNormalizerBorrowed;
-    let decomposed = DecomposingNormalizerBorrowed::new_nfd().normalize(name.trim());
-    decomposed.chars().filter(|c| !matches!(*c as u32,
-        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)).collect::<String>().to_lowercase()
+    sonante_sqlite_catalog::search_key(name.trim())
 }
 
 /// The provider's own id of a genre. What was listed is only kept while Sonante is open and for one connection,

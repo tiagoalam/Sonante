@@ -134,41 +134,8 @@ impl SacdIndexManager {
             return Err("another SACD index job is active for this data directory".into());
         }
         let lease = JobLease(self.active.clone());
-        if !verified_file_matches_track(verified_file, &track) || !path_identity_matches(&track) {
-            return Err("SACD image changed before index construction".into());
-        }
-        let reader_file = verified_file
-            .try_clone_file()
-            .map_err(|error| format!("duplicate verified SACD image handle: {error}"))?;
-        let bytes_read = Arc::new(AtomicU64::new(0));
-        let reader = CountedFile {
-            file: reader_file,
-            bytes_read: bytes_read.clone(),
-        };
-        let image = Image::options()
-            .with_log(Log::none())
-            .open(reader)
-            .map_err(|error| format!("open SACD image for indexing: {error}"))?;
-        let mut disc = Disc::from_image(image)
-            .map_err(|error| format!("read SACD TOC for indexing: {error}"))?;
-        if super::sacd::toc_fingerprint(&disc) != track.locator.toc_fingerprint {
-            return Err("SACD TOC changed before index construction".into());
-        }
+        let CheckedDisc { mut disc, area, bytes_read, .. } = open_checked_disc(&track, verified_file)?;
         let slot = Slot::TwoChannel;
-        let area = disc
-            .toc()
-            .area(slot)
-            .ok_or("cataloged SACD stereo area is absent from current TOC")?
-            .clone();
-        let current_track = area
-            .track(track.locator.track_number)
-            .ok_or("cataloged SACD track is absent from current TOC")?;
-        if area.channel_count != 2
-            || current_track.start_frame != track.start_frame
-            || current_track.duration_frames != track.duration_frames
-        {
-            return Err("cataloged SACD track does not match the current TOC".into());
-        }
         let area_start = u64::from(area.audio_start_lsn);
         let area_end = u64::from(area.audio_end_lsn)
             .checked_add(1)
@@ -176,7 +143,8 @@ impl SacdIndexManager {
         let sectors_total = area_end
             .checked_sub(area_start)
             .ok_or("SACD area sector range is invalid")?;
-        let identity = CacheIdentity::new(&track, &disc)?;
+        let mut identity = CacheIdentity::new(&track, &disc)?;
+        identity.device_is_unstable = verified_file.device_number_is_unstable();
         let cache_path = self.cache_path(&track)?;
         let mut rejected_cache = false;
         let mut restored_from_cache = false;
@@ -231,6 +199,31 @@ impl SacdIndexManager {
         })
     }
 
+    /// The exactly indexed area of a track, when the saved index is complete. It takes no
+    /// job lease, so an index being built in the background does not stand in the way.
+    pub fn open_complete(
+        &self,
+        track: SacdResolvedTrack,
+        verified_file: &VerifiedTrackFile,
+        cancellation: SacdIndexCancellation,
+    ) -> Result<Option<SacdIndexedArea>> {
+        let CheckedDisc { mut disc, area, bytes_read, .. } = open_checked_disc(&track, verified_file)?;
+        let mut identity = CacheIdentity::new(&track, &disc)?;
+        identity.device_is_unstable = verified_file.device_number_is_unstable();
+        let cached = read_cached_index(&self.cache_path(&track)?, &identity, &area, disc.toc().sectors);
+        // A missing, partial or rejected cache is not an error here: the job rebuilds it.
+        let Ok(Some(index)) = cached else { return Ok(None) };
+        if !index.is_complete() {
+            return Ok(None);
+        }
+        disc.set_seek_index(Slot::TwoChannel, index)
+            .map_err(|error| format!("bind cached SACD index: {error}"))?;
+        disc.set_seek_policy(Slot::TwoChannel, SeekPolicy::Exact)
+            .map_err(|error| format!("set exact SACD seek policy: {error}"))?;
+        let cancel_token = disc.cancel_token();
+        Ok(Some(SacdIndexedArea { disc, track, cancellation, cancel_token, bytes_read }))
+    }
+
     fn cache_path(&self, track: &SacdResolvedTrack) -> Result<PathBuf> {
         let key = cache_key(track)?;
         Ok(self.root.join(format!("{key:016x}.idx")))
@@ -248,10 +241,15 @@ impl Drop for JobLease {
 pub(crate) struct CountedFile {
     file: File,
     bytes_read: Arc<AtomicU64>,
+    /// Reads fail once `bytes_read` reaches this; `u64::MAX` for no limit.
+    pub(crate) limit: Arc<AtomicU64>,
 }
 
 impl Read for CountedFile {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.bytes_read.load(Ordering::Relaxed) >= self.limit.load(Ordering::Relaxed) {
+            return Err(io::Error::other("SACD read budget exceeded"));
+        }
         let count = self.file.read(out)?;
         self.bytes_read.fetch_add(count as u64, Ordering::Relaxed);
         Ok(count)
@@ -264,7 +262,63 @@ impl Seek for CountedFile {
     }
 }
 
+/// A disc opened on the verified image, checked against the catalogued track.
+pub(crate) struct CheckedDisc {
+    pub(crate) disc: Disc<CountedFile>,
+    pub(crate) area: scarletbook::Area,
+    pub(crate) bytes_read: Arc<AtomicU64>,
+    pub(crate) limit: Arc<AtomicU64>,
+}
+
+pub(crate) fn open_checked_disc(
+    track: &SacdResolvedTrack,
+    verified_file: &VerifiedTrackFile,
+) -> Result<CheckedDisc> {
+    if track.locator.area_slot != SacdAreaSlot::Stereo || track.channel_count != 2 {
+        return Err("only a two-channel SACD area can be indexed for playback".into());
+    }
+    if !verified_file_matches_track(verified_file, track) || !path_identity_matches(track) {
+        return Err("SACD image changed before index construction".into());
+    }
+    let reader_file = verified_file
+        .try_clone_file()
+        .map_err(|error| format!("duplicate verified SACD image handle: {error}"))?;
+    let bytes_read = Arc::new(AtomicU64::new(0));
+    let limit = Arc::new(AtomicU64::new(u64::MAX));
+    let reader = CountedFile {
+        file: reader_file,
+        bytes_read: bytes_read.clone(),
+        limit: limit.clone(),
+    };
+    let image = Image::options()
+        .with_log(Log::none())
+        .open(reader)
+        .map_err(|error| format!("open SACD image for indexing: {error}"))?;
+    let disc = Disc::from_image(image)
+        .map_err(|error| format!("read SACD TOC for indexing: {error}"))?;
+    if super::sacd::toc_fingerprint(&disc) != track.locator.toc_fingerprint {
+        return Err("SACD TOC changed before index construction".into());
+    }
+    let area = disc
+        .toc()
+        .area(Slot::TwoChannel)
+        .ok_or("cataloged SACD stereo area is absent from current TOC")?
+        .clone();
+    let current_track = area
+        .track(track.locator.track_number)
+        .ok_or("cataloged SACD track is absent from current TOC")?;
+    if area.channel_count != 2
+        || current_track.start_frame != track.start_frame
+        || current_track.duration_frames != track.duration_frames
+    {
+        return Err("cataloged SACD track does not match the current TOC".into());
+    }
+    Ok(CheckedDisc { disc, area, bytes_read, limit })
+}
+
 struct CacheIdentity {
+    /// Of the file as opened now; never saved.
+    device_is_unstable: bool,
     source_id: i64,
     root: Vec<u8>,
     relative: Vec<u8>,
@@ -289,6 +343,7 @@ impl CacheIdentity {
             .area(Slot::TwoChannel)
             .ok_or("cataloged SACD stereo area is absent from current TOC")?;
         Ok(Self {
+            device_is_unstable: false,
             source_id: track.locator.source_id,
             root: path_codec::encode_root(&track.source_root)?,
             relative: path_codec::encode_relative(&track.locator.relative_path)?,
@@ -356,6 +411,25 @@ impl SacdIndexJob {
     }
 
     pub fn advance(&mut self, max_sectors: u64) -> Result<SacdIndexProgress> {
+        self.step(max_sectors, true)
+    }
+
+    /// Like `advance`, without rewriting the saved index; `save` (or the step that
+    /// completes the index) does. For small steps, which would each cost a disk sync.
+    pub fn advance_unsaved(&mut self, max_sectors: u64) -> Result<SacdIndexProgress> {
+        self.step(max_sectors, false)
+    }
+
+    /// Writes what has been indexed so far, so that a later job resumes from it.
+    pub fn save(&self) -> Result<()> {
+        let index = self
+            .disc
+            .seek_index(Slot::TwoChannel)
+            .ok_or("SACD seek index was not initialized")?;
+        persist_cache(&self.cache_path, &self.identity, &index.to_bytes())
+    }
+
+    fn step(&mut self, max_sectors: u64, save: bool) -> Result<SacdIndexProgress> {
         if max_sectors == 0 {
             return Err("SACD index step must cover at least one sector".into());
         }
@@ -420,9 +494,11 @@ impl SacdIndexJob {
                 .load(Ordering::Relaxed)
                 .saturating_sub(before),
         );
-        if let Err(error) = persist_cache(&self.cache_path, &self.identity, &bytes) {
-            self.state = SacdIndexState::Failed;
-            return Err(error);
+        if save || index.is_complete() {
+            if let Err(error) = persist_cache(&self.cache_path, &self.identity, &bytes) {
+                self.state = SacdIndexState::Failed;
+                return Err(error);
+            }
         }
         self.state = if index.is_complete() {
             SacdIndexState::Ready
@@ -466,15 +542,12 @@ fn path_identity_matches(track: &SacdResolvedTrack) -> bool {
         track.size,
         track.mtime_ns,
     )
-    .is_ok_and(|(_, identity)| {
-        identity
-            == (
-                track.device,
-                track.inode,
-                track.size,
-                track.mtime_ns,
-                track.ctime_ns,
-            )
+    .is_ok_and(|(file, identity)| {
+        super::sacd::identity_still_matches(
+            (track.device, track.inode, track.size, track.mtime_ns, track.ctime_ns),
+            identity,
+            super::scanner::device_number_is_unstable(&file),
+        )
     })
 }
 
@@ -669,6 +742,7 @@ fn read_cached_index(
         area_start: cursor.u32()?,
         area_end_exclusive: cursor.u32()?,
         channels: cursor.u8()?,
+        device_is_unstable: false,
     };
     let index_len = cursor.u64()?;
     let index_fingerprint = cursor.u64()?;
@@ -697,7 +771,9 @@ fn identity_matches(left: &CacheIdentity, right: &CacheIdentity) -> bool {
         && left.relative == right.relative
         && left.size == right.size
         && left.mtime_ns == right.mtime_ns
-        && left.device == right.device
+        // The saved index of a network share outlives its device number. `right` is
+        // the identity expected now.
+        && (right.device_is_unstable || left.device == right.device)
         && left.inode == right.inode
         && left.ctime_ns == right.ctime_ns
         && left.toc_fingerprint == right.toc_fingerprint

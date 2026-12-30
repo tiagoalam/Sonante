@@ -1509,3 +1509,43 @@
 @media (max-width: 1100px) {
   .appliance-player-immersive[data-appliance-view="lyrics"] .appliance-view-selector button > span { display: none; }
 }
+
+/* A low screen (800x480): the bars take one row each, so the records keep more than half
+   of the height. Anything taller is left as it was. */
+@media (max-height: 520px) {
+  .appliance-header { grid-template-columns: auto minmax(0, 1fr) auto; min-height: 0; gap: 8px; padding: 4px 12px; }
+  .appliance-brand { grid-column: 1; grid-row: 1; }
+  .appliance-brand span, .appliance-brand small { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .appliance-navigation { grid-column: 2; grid-row: 1; width: auto; justify-content: center; gap: 2px; padding: 0; }
+  .appliance-header-actions { grid-column: 3; grid-row: 1; gap: 2px; }
+  .appliance-nav-button { min-height: 44px; padding: 0 10px; font-size: 14px; }
+
+  .appliance-mini-player { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; min-height: 0; gap: 0 12px; padding: 6px 14px; }
+  .appliance-mini-track { grid-column: 1; grid-row: 1; }
+  .appliance-mini-progress { grid-column: 2; grid-row: 1; min-height: 0; gap: 9px; }
+  .appliance-mini-actions { grid-column: 3; grid-row: 1; }
+  .appliance-mini-art { width: 48px; height: 48px; }
+  .appliance-mini-copy { gap: 2px; }
+
+  .appliance-library-toolbar { display: flex; align-items: center; gap: 8px; padding: 4px 12px; }
+  .appliance-library-heading { flex: 0 0 auto; flex-wrap: nowrap; gap: 8px; }
+  .appliance-library-title-group { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .appliance-library-context { flex-wrap: nowrap; justify-content: flex-start; gap: 8px; }
+  .appliance-library-selection-label { display: none; }
+  .appliance-library-selection:has(> .appliance-library-selection-value:empty) { display: none; }
+  .appliance-library-selection-value { max-width: 96px; }
+  .appliance-library-selection-select { width: 112px; min-width: 0; }
+  .appliance-library-controls { flex: 1 1 0; flex-wrap: nowrap; justify-content: space-between; gap: 6px; }
+  .appliance-library-categories { gap: 0; }
+  .appliance-library-category { padding-right: 8px; padding-left: 8px; font-size: 14px; }
+  .appliance-library-category svg, .appliance-library-category span span { display: none; }
+  .appliance-library-sort { gap: 0; font-size: 0; }
+  .appliance-library-sort select { max-width: 130px; font-size: 13px; }
+  .appliance-library-filter-disclosure > summary span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .appliance-library-content { padding: 8px 16px 16px; }
+
+  [data-interface-mode="appliance"] [data-appliance-detail-header] { min-height: 0; padding: 4px 16px; }
+  [data-interface-mode="appliance"] [data-appliance-detail-header] [data-appliance-detail-info] h2 { font-size: 20px; }
+  [data-interface-mode="appliance"] [data-appliance-detail-back]:has(> button) { padding-top: 4px; padding-bottom: 4px; }
+  [data-interface-mode="appliance"] [data-appliance-detail-scroll] { padding: 12px 16px; }
+}

@@ -64,6 +64,8 @@ pub(crate) fn set_engine_log(path: Option<PathBuf>) {
     with(|r| r.engine_log = path);
 }
 
+pub(crate) fn engine_log() -> Option<PathBuf> { with(|r| r.engine_log.clone()) }
+
 /// Where the log stands now, and whether a warning just written could hide the next.
 fn log_mark(path: &Path) -> Option<(u64, bool)> {
     let mut file = fs::File::open(path).ok()?;
@@ -160,6 +162,14 @@ impl Stream {
                 let missing = HEADER.saturating_sub(entry.header.len());
                 entry.header.extend_from_slice(&chunk[..chunk.len().min(missing)]);
             }
+        });
+    }
+
+    /// The connection to the server failed. The stream may be resumed, but the fault
+    /// stays.
+    pub(crate) fn interrupted(&self) {
+        with(|r| if let Some(entry) = r.entries.get_mut(&self.key) {
+            entry.fault = entry.fault.or(Some(Fault::Cut));
         });
     }
 

@@ -44,6 +44,8 @@ export function beginPlaybackIntent(): PlaybackIntent {
   return intent;
 }
 export const isPlaybackSuperseded = (error: unknown): boolean => error === "PLAYBACK_SUPERSEDED";
+/** A selection nothing could play because of a server: the application's notice says which. */
+export const isServerRefusal = (error: unknown): boolean => typeof error === "string" && error.startsWith("PLAYBACK_SERVER:");
 export async function playbackIntentToken(intent: PlaybackIntent): Promise<string | null> {
   const token = await intent.token;
   if (!intent.current()) throw "PLAYBACK_SUPERSEDED";

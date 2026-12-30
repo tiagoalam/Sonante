@@ -1,0 +1,101 @@
+{
+ "cases": {
+  "aiff-24-96": {
+   "format": "96000:S32_LE",
+   "lead_frames": 0,
+   "payload_sha256": "7adb3c039e0b3b044fed2e4332737177d9d8af82fb8776470408187fbd217111",
+   "trail_frames": 23863
+  },
+  "alac-24-96": {
+   "format": "96000:S32_LE",
+   "lead_frames": 0,
+   "payload_sha256": "fc834f973f61cf5ecf954ae08f38bd5597dc4f31da7a464a5d99d55abe80cb1f",
+   "trail_frames": 23863
+  },
+  "dff-dsd64-dop": {
+   "format": "176400:S24_LE:dop",
+   "lead_bytes_0": 0,
+   "lead_bytes_1": 0,
+   "payload_sha256_0": "0d98fa7b5afb78ebe80dfb73c86e47fbda6d428a870e42b220f2beb42d4a542a",
+   "payload_sha256_1": "c686f8a3a77e619b3609b56fccbdbdffea73772395b5bfca61558a3eeaf46b50",
+   "trail_bytes_0": 6140,
+   "trail_bytes_1": 6140
+  },
+  "dff-dsd64-native": {
+   "format": "352800:DSD_U8:native",
+   "lead_bytes_0": 0,
+   "lead_bytes_1": 0,
+   "payload_sha256_0": "0d98fa7b5afb78ebe80dfb73c86e47fbda6d428a870e42b220f2beb42d4a542a",
+   "payload_sha256_1": "c686f8a3a77e619b3609b56fccbdbdffea73772395b5bfca61558a3eeaf46b50",
+   "trail_bytes_0": 6140,
+   "trail_bytes_1": 6140
+  },
+  "dsf-dsd64-dop": {
+   "format": "176400:S24_LE:dop",
+   "lead_bytes_0": 0,
+   "lead_bytes_1": 0,
+   "payload_sha256_0": "3615a6826057758d85a62ff80961f242cb2fbbbb90f3c01b3cdecd2bd18f4f20",
+   "payload_sha256_1": "01f8a3a3676040b5b68fed6c104977417498066b882193cf7ce8a8d4a345b81d",
+   "trail_bytes_0": 6140,
+   "trail_bytes_1": 6140
+  },
+  "dsf-dsd64-native": {
+   "format": "352800:DSD_U8:native",
+   "lead_bytes_0": 0,
+   "lead_bytes_1": 0,
+   "payload_sha256_0": "3615a6826057758d85a62ff80961f242cb2fbbbb90f3c01b3cdecd2bd18f4f20",
+   "payload_sha256_1": "01f8a3a3676040b5b68fed6c104977417498066b882193cf7ce8a8d4a345b81d",
+   "trail_bytes_0": 6140,
+   "trail_bytes_1": 6140
+  },
+  "flac-16-44": {
+   "format": "44100:S24_LE",
+   "lead_frames": 0,
+   "payload_sha256": "40b260ce290c77f4df5cf5e6613d33cd0adcf95f43cedba0144762f90098a3c8",
+   "trail_frames": 10879
+  },
+  "flac-24-192": {
+   "format": "192000:S24_LE",
+   "lead_frames": 0,
+   "payload_sha256": "9be08a9b9cbe593d903553efb83f3ad638e80c2bce14ac83b3d96cc39e44cf6d",
+   "trail_frames": 47863
+  },
+  "flac-24-48": {
+   "format": "48000:S24_LE",
+   "lead_frames": 0,
+   "payload_sha256": "3685626bf0c676cd40baebc851ca3a307dcbf846060dfcce444445a7eada6b82",
+   "trail_frames": 11863
+  },
+  "flac-24-96": {
+   "format": "96000:S24_LE",
+   "lead_frames": 0,
+   "payload_sha256": "aed6f6ce681f872d371bc07de26d8e7e101c9404a247e85236c560f698678a21",
+   "trail_frames": 23863
+  },
+  "gapless-flac": {
+   "format": "44100:S24_LE",
+   "lead_frames": 0,
+   "payload_sha256": "50f954faffc76183743bc55ba7cb38b13bfc1404dc932329a1b1ba89aeef0ec1",
+   "trail_frames": 9822
+  },
+  "wav-16-44": {
+   "format": "44100:S24_LE",
+   "lead_frames": 0,
+   "payload_sha256": "9a9f8596ceffe90f29d318ec5962f7cde60bded2e773df537ae157f5d576e185",
+   "trail_frames": 10879
+  },
+  "wav-24-96": {
+   "format": "96000:S32_LE",
+   "lead_frames": 0,
+   "payload_sha256": "6b86a36d3d91c65f4ed55bfcf59a86795f4245c2bbedc1616c18fde95814358f",
+   "trail_frames": 23863
+  },
+  "wavpack-24-96": {
+   "format": "96000:S24_LE",
+   "lead_frames": 0,
+   "payload_sha256": "20476145fa609add7a42bff4cd92a88845df1b87386dbd694a9e62ba752508e2",
+   "trail_frames": 23863
+  }
+ },
+ "engine_sha256": "63b9906909ee2781860c2f8acbe29b527351a28d22bed89065ba942447efdacc"
+}

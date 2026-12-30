@@ -164,6 +164,9 @@ small, .muted { color: var(--muted); }
     max(var(--gutter), var(--safe-right), calc((100% - var(--content)) / 2));
   border-top: 1px solid var(--line);
 }
+.remote-notice { position: fixed; inset-inline: 0; bottom: 9rem; z-index: 60; display: flex; justify-content: center; padding-inline: var(--gutter); pointer-events: none; }
+.remote-notice > div { max-width: var(--content); border: 1px solid var(--line); border-radius: 12px; background: #202020; color: #fff; padding: 0.5rem 1rem; font-size: 0.875rem; text-align: center; }
+.remote-notice p { margin: 0; }
 .bottom-nav { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .bottom-nav button {
   display: grid;

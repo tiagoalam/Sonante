@@ -1,4 +1,5 @@
 import { bitPerfectLines } from "./remoteBitPerfect";
+import { RemoteNoticeToast } from "./RemoteNotice";
 import { reconcileScreen, type ScreenSelection } from "./screenSelection";
 import { SPECTRUM_MODEL_IDS, VU_MODEL_IDS } from "../../../src/utils/instrumentModels.ts";
 import {
@@ -502,6 +503,7 @@ const copy = {
     unavailable: "The player is busy or unavailable. Controls will return when it is ready.",
     emptyTitle: "Your next song",
     preparingSacd: "Preparing SACD…",
+    openingTrack: "Preparing playback…",
     sacdPreparationFailed: "Could not prepare SACD playback.",
     sacdPreparationCancelled: "SACD preparation was cancelled.",
     folderTitle: "A music folder cannot be used",
@@ -991,6 +993,7 @@ const copy = {
     unavailable: "O player está ocupado ou indisponível. Os controles voltarão quando estiver pronto.",
     emptyTitle: "Sua próxima música",
     preparingSacd: "Preparando SACD…",
+    openingTrack: "Preparando reprodução…",
     sacdPreparationFailed: "Não foi possível preparar a reprodução do SACD.",
     sacdPreparationCancelled: "A preparação do SACD foi cancelada.",
     folderTitle: "Uma pasta de música não pode ser usada",
@@ -1602,7 +1605,7 @@ function NowPlaying({
   const repeatLabel = options?.single === "oneshot" ? t.singleOnce
     : [t.repeat, options?.repeat ? options.single === "on" ? t.singleMode : t.modeOn : t.modeOff].join(" · ");
   const volumeAllowed = volumeEnabled(snapshot, connected, busy);
-  const playing = snapshot?.state === "play";
+  const playing = snapshot?.state === "play" || snapshot?.opening === true;
   const [lyricsOpen, setLyricsOpen] = useState(false);
 
   useEffect(() => {
@@ -1657,6 +1660,7 @@ function NowPlaying({
       </div>
 
       <div className="track-info">
+        {snapshot?.opening ? <p className="mini-status" role="status" aria-live="polite">{t.openingTrack}</p> : null}
         <div className="track-title-row"><h2>{snapshot?.title || t.emptyTitle}</h2>
         </div>
         {artist ? <p className="artist-name">{snapshot?.media && ["Local", "Plex", "Subsonic", "Jellyfin"].includes(snapshot.source)
@@ -1753,7 +1757,8 @@ function NowPlaying({
       </div>
       {lyricsOpen ? <RemoteDialog title={t.lyrics} onClose={() => setLyricsOpen(false)}>
         <RemoteLyrics load={loadLyrics} track={[snapshot?.media, snapshot?.title, snapshot?.artist].join("\u0000")}
-          elapsed={snapshot?.elapsed ?? 0} playing={playing} t={t} />
+          elapsed={snapshot?.elapsed ?? 0} playing={playing}
+          soundDelayMs={snapshot?.sound_delay_ms} ageMs={snapshot?.age_ms} t={t} />
         <button type="button" onClick={() => setLyricsOpen(false)}>{t.closeDialog}</button>
       </RemoteDialog> : null}
     </section>
@@ -5003,12 +5008,12 @@ function MiniPlayer({
   onOpenNow: () => void;
 }) {
   const t = copy[locale];
-  const playing = snapshot?.state === "play";
+  const playing = snapshot?.state === "play" || snapshot?.opening === true;
   const artist = formatNowPlayingArtist(snapshot?.artist || "", snapshot?.title || "", "");
   const preparationText = preparation?.visible
     ? preparation.phase === "preparing" || preparation.phase === "confirming" ? t.preparingSacd
       : preparation.phase === "cancelled" ? t.sacdPreparationCancelled : t.sacdPreparationFailed
-    : null;
+    : snapshot?.opening ? t.openingTrack : null;
   return (
     <aside className="mini-player" aria-label={t.currentTrack}>
       <button className="mini-track" type="button" onClick={onOpenNow}>
@@ -6232,6 +6237,7 @@ export default function App() {
           </div>
         )}
       </main>
+      {paired ? <RemoteNoticeToast notice={snapshot?.notice} locale={locale} /> : null}
       {paired ? <footer className="remote-dock">
         {view !== "now" && (snapshot?.media || sacdFeedback?.visible) ? <MiniPlayer
           snapshot={snapshot}
@@ -6239,7 +6245,7 @@ export default function App() {
           artwork={currentArtworkURL}
           locale={locale}
           enabled={enabled}
-          onToggle={() => nowCommand(snapshot?.state === "play" ? "pause" : "play")}
+          onToggle={() => nowCommand(snapshot?.state === "play" || snapshot?.opening ? "pause" : "play")}
           onNext={() => nowCommand("next")}
           onOpenNow={() => setViewMode("now")}
         /> : null}

@@ -4,6 +4,7 @@
 use lofty::{
     aac::AacFile,
     ape::ApeFile,
+    musepack::MpcFile,
     config::{ParseOptions, ParsingMode},
     file::{AudioFile, FileType, TaggedFile, TaggedFileExt},
     flac::FlacFile,
@@ -31,12 +32,10 @@ pub(crate) const DFF_PARSER_VERSION: i64 = 3;
 // parser families whose persisted metadata can change.
 pub(crate) const AAC_PARSER_VERSION: i64 = 4;
 pub(crate) const APE_PARSER_VERSION: i64 = 4;
-pub(crate) const AIFC_PARSER_VERSION: i64 = 4;
 pub(crate) const WAVPACK_PARSER_VERSION: i64 = 3;
 
 const MAX_ID3_BYTES: usize = 4 * 1024 * 1024;
 const MAX_APE_TAG_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_AIFF_TEXT_BYTES: u32 = 64 * 1024;
 const MAX_AIFF_CHUNKS: usize = 4096;
 const MAX_AAC_LEADING_PADDING: u64 = 1024;
 const MAX_DFF_CHUNKS: usize = 4096;
@@ -64,8 +63,6 @@ pub(crate) fn parser_version_for_extension(extension: &str) -> i64 {
         AAC_PARSER_VERSION
     } else if extension.eq_ignore_ascii_case("ape") {
         APE_PARSER_VERSION
-    } else if extension.eq_ignore_ascii_case("aifc") {
-        AIFC_PARSER_VERSION
     } else if extension.eq_ignore_ascii_case("wv") {
         WAVPACK_PARSER_VERSION
     } else {
@@ -1320,96 +1317,6 @@ pub(crate) fn parse_aiff<R: Read + Seek>(mut reader: R) -> Attempt {
     }
 }
 
-fn validate_aifc_bounds<R: Read + Seek>(reader: &mut R) -> Result<bool, String> {
-    let file_len = reader
-        .seek(SeekFrom::End(0))
-        .map_err(|_| "aifc_size_unavailable".to_owned())?;
-    reader
-        .seek(SeekFrom::Start(0))
-        .map_err(|_| "aifc_header_unavailable".to_owned())?;
-    let mut form = [0u8; 12];
-    reader
-        .read_exact(&mut form)
-        .map_err(|_| "aifc_header_truncated".to_owned())?;
-    if &form[..4] != b"FORM" || &form[8..12] != b"AIFC" {
-        return Ok(false);
-    }
-    let form_size = u32::from_be_bytes(form[4..8].try_into().unwrap()) as u64;
-    let form_end = 8u64
-        .checked_add(form_size)
-        .filter(|end| *end == file_len && form_size >= 4)
-        .ok_or_else(|| "aifc_form_bounds".to_owned())?;
-
-    let mut position = 12u64;
-    let mut chunks = 0usize;
-    let mut saw_comm = false;
-    let mut saw_sound = false;
-    let mut id3_bytes = 0u64;
-    let mut text_bytes = 0u64;
-    while position < form_end {
-        chunks += 1;
-        if chunks > MAX_AIFF_CHUNKS {
-            return Err("aifc_chunk_count_limit".to_owned());
-        }
-        reader
-            .seek(SeekFrom::Start(position))
-            .map_err(|_| "aifc_chunk_seek_failed".to_owned())?;
-        let mut header = [0u8; 8];
-        reader
-            .read_exact(&mut header)
-            .map_err(|_| "aifc_chunk_header_truncated".to_owned())?;
-        let id = &header[..4];
-        let size = u32::from_be_bytes(header[4..8].try_into().unwrap());
-        let data_start = position
-            .checked_add(8)
-            .ok_or_else(|| "aifc_chunk_bounds".to_owned())?;
-        let data_end = data_start
-            .checked_add(u64::from(size))
-            .filter(|end| *end <= form_end)
-            .ok_or_else(|| "aifc_chunk_bounds".to_owned())?;
-        let next = data_end
-            .checked_add(u64::from(size & 1))
-            .filter(|end| *end <= form_end)
-            .ok_or_else(|| "aifc_chunk_padding_bounds".to_owned())?;
-
-        match id {
-            b"COMM" => {
-                if saw_comm || size < 22 {
-                    return Err("aifc_common_chunk_invalid".to_owned());
-                }
-                saw_comm = true;
-            }
-            b"SSND" => {
-                if saw_sound || size < 8 {
-                    return Err("aifc_sound_chunk_invalid".to_owned());
-                }
-                saw_sound = true;
-            }
-            b"ID3 " | b"id3 " => {
-                id3_bytes = id3_bytes
-                    .checked_add(u64::from(size))
-                    .filter(|total| *total <= MAX_ID3_BYTES as u64)
-                    .ok_or_else(|| "aifc_id3_size_limit".to_owned())?;
-            }
-            b"NAME" | b"AUTH" | b"ANNO" | b"(c) " | b"COMT" => {
-                if size > MAX_AIFF_TEXT_BYTES {
-                    return Err("aifc_text_chunk_size_limit".to_owned());
-                }
-                text_bytes = text_bytes
-                    .checked_add(u64::from(size))
-                    .filter(|total| *total <= u64::from(MAX_AIFF_TEXT_BYTES))
-                    .ok_or_else(|| "aifc_text_total_size_limit".to_owned())?;
-            }
-            _ => {}
-        }
-        position = next;
-    }
-    if !saw_comm || !saw_sound {
-        return Err("aifc_required_chunks_missing".to_owned());
-    }
-    Ok(true)
-}
-
 fn id3v2_total_size_at<R: Read + Seek>(
     reader: &mut R,
     offset: u64,
@@ -1569,72 +1476,6 @@ fn validate_ape_tag_bounds<R: Read + Seek>(reader: &mut R) -> Result<(), String>
     Ok(())
 }
 
-/// Read metadata from AIFC containers without claiming codec support. The
-/// container and metadata chunks are bounded before Lofty parses them; audio
-/// properties are disabled so SSND payloads are skipped.
-pub(crate) fn parse_aifc<R: Read + Seek>(mut reader: R) -> Attempt {
-    let started = Instant::now();
-    match validate_aifc_bounds(&mut reader) {
-        Ok(true) => {}
-        Ok(false) => {
-            return Attempt {
-                status: AttemptStatus::Unsupported,
-                format: "aifc_content_mismatch".to_owned(),
-                values: None,
-                error: None,
-                duration_us: started.elapsed().as_micros(),
-            };
-        }
-        Err(error) => {
-            return Attempt {
-                duration_us: started.elapsed().as_micros(),
-                ..parse_failure("aifc", error)
-            };
-        }
-    }
-    let raw_date = raw_id3v2_date_in_iff(&mut reader, b"AIFC");
-
-    let options = ParseOptions::new()
-        .read_cover_art(false)
-        .read_properties(false)
-        .max_junk_bytes(MAX_AAC_LEADING_PADDING as usize)
-        .parsing_mode(ParsingMode::BestAttempt);
-    if let Err(error) = reader.seek(SeekFrom::Start(0)) {
-        return Attempt {
-            duration_us: started.elapsed().as_micros(),
-            ..parse_failure("aifc", error.to_string())
-        };
-    }
-    let parsed = AiffFile::read_from(&mut std::io::BufReader::new(reader), options);
-    let attempt = match parsed {
-        Err(error) => parse_failure("aifc", error.to_string()),
-        Ok(aifc) => {
-            let tagged: TaggedFile = aifc.into();
-            let mut values = Values::default();
-            merge_aiff_tags(&mut values, &tagged);
-            if let Some(date) = raw_date {
-                values.date_text = Some(date);
-            }
-            let has_tags = has_text_metadata(&values);
-            Attempt {
-                status: if has_tags {
-                    AttemptStatus::ParsedWithTags
-                } else {
-                    AttemptStatus::ParsedWithoutTags
-                },
-                format: "aifc_metadata".to_owned(),
-                values: Some(values),
-                error: None,
-                duration_us: 0,
-            }
-        }
-    };
-    Attempt {
-        duration_us: started.elapsed().as_micros(),
-        ..attempt
-    }
-}
-
 /// Parse AAC in ADTS containers. Lofty reads ID3v2/ID3v1 and only probes the
 /// first two ADTS frame headers when audio properties are disabled.
 pub(crate) fn parse_aac<R: Read + Seek>(mut reader: R) -> Attempt {
@@ -1758,6 +1599,37 @@ pub(crate) fn parse_ape<R: Read + Seek>(mut reader: R) -> Attempt {
     Attempt {
         duration_us: started.elapsed().as_micros(),
         ..attempt
+    }
+}
+
+/// Musepack: the APE tag (or the older ID3 ones) and the duration.
+pub(crate) fn parse_mpc<R: Read + Seek>(mut reader: R) -> Attempt {
+    let started = Instant::now();
+    let failed = |error: String| Attempt { duration_us: started.elapsed().as_micros(), ..parse_failure("mpc", error) };
+    if let Err(error) = validate_ape_tag_bounds(&mut reader) { return failed(error); }
+    if let Err(error) = reader.seek(SeekFrom::Start(0)) { return failed(error.to_string()); }
+    let options = ParseOptions::new()
+        .read_cover_art(false)
+        .read_properties(true)
+        .max_junk_bytes(MAX_AAC_LEADING_PADDING as usize)
+        .parsing_mode(ParsingMode::BestAttempt);
+    let mpc = match MpcFile::read_from(&mut std::io::BufReader::new(reader), options) {
+        Ok(mpc) => mpc,
+        Err(error) => return failed(error.to_string()),
+    };
+    let tagged: TaggedFile = mpc.into();
+    let tag = tagged.tag(TagType::Ape).or_else(|| tagged.tag(TagType::Id3v2)).or_else(|| tagged.tag(TagType::Id3v1));
+    let mut values = tag.map(values_from_tag).unwrap_or_default();
+    let properties = tagged.properties();
+    values.duration_ms = positive_i64(properties.duration().as_millis());
+    values.sample_rate = properties.sample_rate().and_then(|rate| positive_i64(u128::from(rate)));
+    values.channels = properties.channels().and_then(|count| positive_i64(u128::from(count)));
+    Attempt {
+        status: if has_text_metadata(&values) { AttemptStatus::ParsedWithTags } else { AttemptStatus::ParsedWithoutTags },
+        format: "mpc".to_owned(),
+        values: Some(values),
+        error: None,
+        duration_us: started.elapsed().as_micros(),
     }
 }
 
@@ -3606,7 +3478,7 @@ mod tests {
     }
 
     #[test]
-    fn aiff_and_aifc_legacy_id3_dates_keep_year_and_validate_complete_dates() {
+    fn aiff_legacy_id3_dates_keep_the_year() {
         fn with_id3_chunk(mut form: Vec<u8>, id3: &[u8]) -> Vec<u8> {
             form.extend_from_slice(b"ID3 ");
             form.extend_from_slice(&(id3.len() as u32).to_be_bytes());
@@ -3625,16 +3497,6 @@ mod tests {
             &invalid,
         )));
         assert_eq!(aiff.values.unwrap().date_text.as_deref(), Some("2025"));
-
-        let valid = synthetic_legacy_id3_date(3, Some("2024"), Some("2902"));
-        let aifc = parse_aifc(Cursor::new(with_id3_chunk(
-            synthetic_aiff(&[], &[], true),
-            &valid,
-        )));
-        assert_eq!(
-            aifc.values.unwrap().date_text.as_deref(),
-            Some("2024-02-29")
-        );
     }
 
     #[test]
@@ -3686,85 +3548,6 @@ mod tests {
         assert_eq!(
             id3_fallback.values.unwrap().date_text.as_deref(),
             Some("2025")
-        );
-    }
-
-    #[test]
-    fn aifc_reads_tags_only_with_container_bounds_and_keeps_codec_separate() {
-        let id3 = synthetic_aiff(
-            &[
-                (ItemKey::TrackTitle, "タイトル"),
-                (ItemKey::TrackArtist, "Track artist"),
-                (ItemKey::AlbumArtist, "Album artist"),
-                (ItemKey::AlbumTitle, "Album"),
-                (ItemKey::Genre, "Classical"),
-                (ItemKey::RecordingDate, "1984"),
-                (ItemKey::TrackNumber, "4"),
-                (ItemKey::DiscNumber, "1"),
-            ],
-            &[],
-            true,
-        );
-        let parsed = parse_aifc(Cursor::new(id3));
-        assert_eq!(parsed.status, AttemptStatus::ParsedWithTags);
-        assert_eq!(parsed.format, "aifc_metadata");
-        let values = parsed.values.unwrap();
-        assert_eq!(values.title.as_deref(), Some("タイトル"));
-        assert_eq!(values.track_artists, ["Track artist"]);
-        assert_eq!(values.album_artists, ["Album artist"]);
-        assert_eq!(values.album.as_deref(), Some("Album"));
-        assert_eq!(values.genre.as_deref(), Some("Classical"));
-        assert_eq!(values.date_text.as_deref(), Some("1984"));
-        assert_eq!(values.track_number, Some(4));
-        assert_eq!(values.disc_number, Some(1));
-        assert!(values.duration_ms.is_none());
-
-        let mut unknown_codec = synthetic_aiff(
-            &[(ItemKey::TrackTitle, "Metadata independent from codec")],
-            &[],
-            true,
-        );
-        let codec = unknown_codec
-            .windows(4)
-            .position(|window| window == b"NONE")
-            .unwrap();
-        unknown_codec[codec..codec + 4].copy_from_slice(b"ZZZZ");
-        assert_eq!(
-            parse_aifc(Cursor::new(unknown_codec)).status,
-            AttemptStatus::ParsedWithTags
-        );
-
-        let text_only = parse_aifc(Cursor::new(synthetic_aiff(
-            &[],
-            &[(b"NAME", "Piece"), (b"AUTH", "Composer")],
-            true,
-        )));
-        assert_eq!(text_only.status, AttemptStatus::ParsedWithTags);
-        let values = text_only.values.unwrap();
-        assert_eq!(values.title.as_deref(), Some("Piece"));
-        assert_eq!(values.track_artists, ["Composer"]);
-        assert!(values.album.is_none());
-
-        assert_eq!(
-            parse_aifc(Cursor::new(synthetic_aiff(&[], &[], true))).status,
-            AttemptStatus::ParsedWithoutTags
-        );
-        assert_eq!(
-            parse_aifc(Cursor::new(synthetic_aiff(&[], &[], false))).status,
-            AttemptStatus::Unsupported
-        );
-        let mut malformed = synthetic_aiff(&[], &[], true);
-        malformed[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert_eq!(
-            parse_aifc(Cursor::new(malformed)).status,
-            AttemptStatus::Failed
-        );
-
-        let too_long = "x".repeat(MAX_AIFF_TEXT_BYTES as usize + 1);
-        let excessive_text = synthetic_aiff(&[], &[(b"NAME", &too_long)], true);
-        assert_eq!(
-            parse_aifc(Cursor::new(excessive_text)).status,
-            AttemptStatus::Failed
         );
     }
 
@@ -3828,7 +3611,6 @@ mod tests {
         assert_eq!(parser_version_for_extension("OPUS"), OGG_PARSER_VERSION);
         assert_eq!(parser_version_for_extension("aif"), AIFF_PARSER_VERSION);
         assert_eq!(parser_version_for_extension("AIFF"), AIFF_PARSER_VERSION);
-        assert_eq!(parser_version_for_extension("aifc"), AIFC_PARSER_VERSION);
         assert_eq!(parser_version_for_extension("aac"), AAC_PARSER_VERSION);
         assert_eq!(parser_version_for_extension("ape"), APE_PARSER_VERSION);
         assert_eq!(parser_version_for_extension("wv"), WAVPACK_PARSER_VERSION);
@@ -3838,7 +3620,6 @@ mod tests {
         assert!(AIFF_PARSER_VERSION > 1);
         assert!(DSF_PARSER_VERSION > PARSER_VERSION);
         assert!(DFF_PARSER_VERSION > PARSER_VERSION);
-        assert!(AIFC_PARSER_VERSION > 3);
         assert!(AAC_PARSER_VERSION > 3);
         assert!(APE_PARSER_VERSION > 3);
         assert!(WAVPACK_PARSER_VERSION > PARSER_VERSION);

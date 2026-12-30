@@ -130,7 +130,6 @@ fn parse_directly(ext: &str, bytes: Vec<u8>) {
     let _ = match ext {
         "wav" => metadata::parse_wav(reader),
         "aif" | "aiff" => metadata::parse_aiff(reader),
-        "aifc" => metadata::parse_aifc(reader),
         "aac" => metadata::parse_aac(reader),
         "ape" => metadata::parse_ape(reader),
         "flac" => metadata::parse_flac(reader),

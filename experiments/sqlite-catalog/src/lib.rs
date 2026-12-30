@@ -208,8 +208,12 @@ impl VerifiedTrackFile {
     pub fn try_clone_file(&self) -> std::io::Result<File> { self.file.try_clone() }
     pub fn identity_is_current(&self) -> bool { scanner::identity_matches(&self.file, self.identity) }
     pub fn same_object(&self, other: &Self) -> bool { self.identity == other.identity }
-    pub(crate) fn matches_identity(&self, identity: (u64, u64, i64, i64, i64)) -> bool {
-        self.identity == identity
+    pub(crate) fn device_number_is_unstable(&self) -> bool {
+        scanner::device_number_is_unstable(&self.file)
+    }
+    /// Against what the catalog holds of a SACD image.
+    pub(crate) fn matches_identity(&self, stored: (u64, u64, i64, i64, i64)) -> bool {
+        sacd::identity_still_matches(stored, self.identity, self.device_number_is_unstable())
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -461,6 +465,21 @@ impl FromSql for Value {
 
 struct Db {
     connection: Connection,
+    path: PathBuf,
+}
+
+/// Generations that only read the tags of some files again: the same files and
+/// the same identities, so what was prepared on the older one still holds. Kept
+/// while the process runs, per catalog and source.
+static TAG_ONLY: std::sync::Mutex<BTreeMap<(PathBuf, i64), BTreeMap<i64, i64>>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn tag_only_since(path: &Path, source_id: i64, mut observed: i64, current: i64) -> bool {
+    let Ok(steps) = TAG_ONLY.lock() else { return false };
+    let Some(steps) = steps.get(&(path.to_path_buf(), source_id)) else { return observed == current };
+    while observed < current {
+        match steps.get(&observed) { Some(next) => observed = *next, None => return false }
+    }
+    observed == current
 }
 impl Db {
     fn open(path: &Path) -> Result<Self> {
@@ -500,7 +519,7 @@ impl Db {
         connection
             .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(|error| format!("sqlite persistent pragmas: {error}"))?;
-        Ok(Self { connection })
+        Ok(Self { connection, path: path.to_path_buf() })
     }
 
     fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Vec<Value>>> {
@@ -2550,32 +2569,19 @@ fn is_sacd_candidate(p: &Path) -> bool {
         .and_then(|value| value.to_str())
         .is_some_and(|value| value.eq_ignore_ascii_case("iso"))
 }
+/// Every extension the library lists and the engines are given: the one list, proved by
+/// `tools/audio-check/formats.py` with the distributed engines.
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "flac", "mp3", "wav", "aif", "aiff", "ogg", "oga", "opus", "aac", "m4a", "mp4",
+    "wv", "mpc", "ape", "wma", "dsf", "dff",
+];
+
+pub fn is_audio_extension(extension: &str) -> bool {
+    AUDIO_EXTENSIONS.iter().any(|known| extension.eq_ignore_ascii_case(known))
+}
+
 fn is_audio(p: &Path) -> bool {
-    matches!(
-        p.extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str(),
-        "aac"
-            | "aif"
-            | "aiff"
-            | "aifc"
-            | "ape"
-            | "dsf"
-            | "dff"
-            | "flac"
-            | "m4a"
-            | "mp3"
-            | "mp4"
-            | "oga"
-            | "ogg"
-            | "opus"
-            | "wav"
-            | "wave"
-            | "wv"
-            | "wma"
-    )
+    p.extension().and_then(|extension| extension.to_str()).is_some_and(is_audio_extension)
 }
 fn canonical_dir(p: &Path) -> Result<PathBuf> {
     if !mounts::admit(p) { return Err("cannot resolve source: it is not mounted".into()); }
@@ -2749,7 +2755,53 @@ struct MetadataWork {
 // Version 4 rebinds sheets whose FILE references became cataloged audio when
 // WavPack support was added. Version 5 accepts unknown valueless REM flags.
 // Previously rejected sheets are refreshed when this parser version changes.
-const CUE_PARSER_VERSION: i64 = 5;
+const CUE_PARSER_VERSION: i64 = 6;
+/// What two texts are compared by, here and in navigation (`normalizeLocalNavigationText`):
+/// canonical decomposition, without the combining marks, in lowercase. "Antônio" composed,
+/// decomposed as a Mac writes it, and "antonio" are the same.
+pub fn search_key(text: &str) -> String {
+    if text.is_ascii() { return text.to_ascii_lowercase(); }
+    let decomposed = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize(text);
+    decomposed.chars().filter(|c| !matches!(*c as u32,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)).collect::<String>().to_lowercase()
+}
+
+/// The title and everything a track is found by, as search keys.
+fn track_search_keys(track: &AlbumTrack) -> (String, String) {
+    let values = track
+        .metadata
+        .as_ref()
+        .filter(|metadata| metadata.current_for_file)
+        .and_then(|metadata| metadata.last_success.as_ref());
+    let title = values
+        .and_then(|values| values.title.as_deref())
+        .or_else(|| {
+            track
+                .track
+                .relative_path
+                .file_name()
+                .and_then(|name| name.to_str())
+        })
+        .unwrap_or("");
+    let title_key = search_key(title);
+    let mut searchable = title_key.clone();
+    if let Some(values) = values {
+        for value in values
+            .track_artists
+            .iter()
+            .chain(values.album_artists.iter())
+            .chain(values.album.iter())
+            .chain(values.genre.iter())
+        {
+            searchable.push(' ');
+            searchable.push_str(&search_key(value));
+        }
+    }
+    searchable.push(' ');
+    searchable.push_str(&search_key(&track.track.relative_path.to_string_lossy()));
+    (title_key, searchable)
+}
+const CUE_WOULD_DUPLICATE: &str = "cue_would_duplicate_album";
 
 #[derive(Clone)]
 struct ExistingCueSheet {
@@ -2906,7 +2958,9 @@ fn prepare_cue_work(
                     unchanged = false;
                     break;
                 }
-            } else if old.error_code.as_deref() == Some("cue_file_reference_unavailable") && audio_membership_changed {
+            } else if matches!(old.error_code.as_deref(), Some("cue_file_reference_unavailable" | CUE_WOULD_DUPLICATE))
+                && audio_membership_changed
+            {
                 unchanged = false;
                 break;
             }
@@ -2917,6 +2971,7 @@ fn prepare_cue_work(
     }
 
     let mut work = CueWork { changed: true, sheets: Vec::with_capacity(cue_files.len()) };
+    let mut readings = Vec::with_capacity(cue_files.len());
     for file in cue_files {
         let parsed = if file.size < 0 || file.size as u64 > cue::MAX_CUE_BYTES as u64 {
             Err("CUE sheet exceeds the configured size limit".to_owned())
@@ -2931,46 +2986,85 @@ fn prepare_cue_work(
                 cue::parse(&bytes)
             })?
         };
-        let mut tracks = Vec::new();
-        let status = match parsed {
-            Err(error) => CueSheetStatus::Rejected {
-                error_code: if error == "CUE REM known directive is missing a value" {
-                    "cue_rem_value_missing"
-                } else {
-                    "cue_parse_rejected"
-                }
-                .into(),
-            },
+        let reading = match parsed {
+            Err(error) => Err(if error == "CUE REM known directive is missing a value" {
+                "cue_rem_value_missing"
+            } else {
+                "cue_parse_rejected"
+            }),
             Ok(mut sheet) => {
-                for track in &mut sheet.tracks {
-                    track.file = cue::resolve_file_from_sheet(&file.relative, &track.file)?;
-                }
-                let resolved_sheet_files = sheet.files.iter()
-                    .map(|path| cue::resolve_file_from_sheet(&file.relative, path))
-                    .collect::<Result<Vec<_>>>()?;
-                let all_references_present = resolved_sheet_files.iter().all(|path| audio_by_path.contains_key(path));
-                if !all_references_present {
-                    CueSheetStatus::Rejected { error_code: "cue_file_reference_unavailable".into() }
-                } else {
-                    let mut verified = BTreeSet::new();
-                    for path in &resolved_sheet_files {
-                        if verified.insert(path.clone()) {
-                            let audio = audio_by_path.get(path).ok_or("CUE audio reference disappeared")?;
-                            scanner::with_open_file(root, audio, |_| ())?;
-                        }
+                let mut renamed = false;
+                let mut missing = false;
+                let mut bind = |path: &Path| -> Result<PathBuf> {
+                    let exact = cue::resolve_file_from_sheet(&file.relative, path)?;
+                    if audio_by_path.contains_key(&exact) { return Ok(exact); }
+                    Ok(match only_alternative(&exact, audio_files) {
+                        Some(other) => { renamed = true; other }
+                        None => { missing = true; exact }
+                    })
+                };
+                for track in &mut sheet.tracks { track.file = bind(&track.file)?; }
+                sheet.files = sheet.files.iter().map(|path| bind(path)).collect::<Result<Vec<_>>>()?;
+                if missing { Err("cue_file_reference_unavailable") } else { Ok((renamed || sheet.recoded, sheet)) }
+            }
+        };
+        readings.push((file, reading));
+    }
+
+    // A sheet read only thanks to another encoding or another file name must divide its
+    // folder's album and nothing else: two or more tracks, every audio file of the folder
+    // and no other sheet there. Otherwise the album would appear twice.
+    let folder = |path: &Path| path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    let mut taken: BTreeSet<PathBuf> = readings.iter()
+        .filter_map(|(file, reading)| matches!(reading, Ok((false, _))).then(|| folder(&file.relative))).collect();
+    readings.sort_by(|left, right| left.0.relative.cmp(&right.0.relative));
+    for (file, reading) in &mut readings {
+        let Ok((true, sheet)) = reading else { continue };
+        let here = folder(&file.relative);
+        let whole = sheet.tracks.len() >= 2
+            && sheet.files.iter().all(|path| folder(path) == here)
+            && audio_files.iter().filter(|audio| folder(&audio.relative) == here)
+                .all(|audio| sheet.tracks.iter().any(|track| track.file == audio.relative));
+        if !whole || !taken.insert(here) { *reading = Err(CUE_WOULD_DUPLICATE); }
+    }
+
+    for (file, reading) in readings {
+        let mut tracks = Vec::new();
+        let status = match reading {
+            Err(error_code) => CueSheetStatus::Rejected { error_code: error_code.into() },
+            Ok((_, sheet)) => {
+                let mut verified = BTreeSet::new();
+                for path in &sheet.files {
+                    if verified.insert(path.clone()) {
+                        let audio = audio_by_path.get(path).ok_or("CUE audio reference disappeared")?;
+                        scanner::with_open_file(root, audio, |_| ())?;
                     }
-                    tracks = sheet.tracks.into_iter().map(|parsed| {
-                        let audio = (*audio_by_path.get(&parsed.file)
-                            .ok_or("CUE audio reference disappeared")?).clone();
-                        Ok(CueCatalogTrack { parsed, audio })
-                    }).collect::<Result<Vec<_>>>()?;
-                    CueSheetStatus::Indexed
                 }
+                tracks = sheet.tracks.into_iter().map(|parsed| {
+                    let audio = (*audio_by_path.get(&parsed.file)
+                        .ok_or("CUE audio reference disappeared")?).clone();
+                    Ok(CueCatalogTrack { parsed, audio })
+                }).collect::<Result<Vec<_>>>()?;
+                CueSheetStatus::Indexed
             }
         };
         work.sheets.push(CueSheetUpdate { file: file.clone(), status, tracks });
     }
     Ok(work)
+}
+
+/// The one file of the same folder that a sheet may have meant: the same name in other
+/// letters, or, for a `.wav` it names, the same album in a lossless format. Two or more
+/// are a guess, so none.
+fn only_alternative(wanted: &Path, audio_files: &[DiskFile]) -> Option<PathBuf> {
+    let lower = |name: Option<&std::ffi::OsStr>| name.and_then(|name| name.to_str()).map(str::to_lowercase);
+    let (name, stem, extension) = (lower(wanted.file_name())?, lower(wanted.file_stem())?, lower(wanted.extension()));
+    let mut found = audio_files.iter().filter(|audio| audio.relative.parent() == wanted.parent() && (
+        lower(audio.relative.file_name()) == Some(name.clone())
+            || extension.as_deref() == Some("wav") && lower(audio.relative.file_stem()) == Some(stem.clone())
+                && matches!(lower(audio.relative.extension()).as_deref(), Some("flac" | "wv" | "ape" | "m4a"))));
+    let first = found.next()?;
+    found.next().is_none().then(|| first.relative.clone())
 }
 
 fn replace_cue_catalog(tx: &Tx<'_>, source_id: i64, work: &CueWork) -> Result<()> {
@@ -3027,45 +3121,59 @@ struct IndexPreviewSummary {
     artist_count: usize,
 }
 
-fn build_index_preview(updates: &[MetadataUpdate]) -> Result<IndexPreviewSummary> {
-    let candidate_tracks = updates
-        .iter()
-        .map(|update| {
+/// The counts shown while a folder is read for the first time: the albums `group_albums`
+/// and the artists `grouped_artists` would find in the tracks read so far. Only what is
+/// new is added, and only the folders it touches are grouped again.
+#[derive(Default)]
+struct IndexPreview {
+    read: usize,
+    /// Tracks by folder and title, apart for each folder that is not a disc of another:
+    /// no grouping rule reaches from one of these to another. With each, its album count.
+    folders: HashMap<PathBuf, (BTreeMap<AlbumGroupKey, usize>, usize)>,
+    albums: usize,
+    artists: std::collections::HashSet<String>,
+}
+
+impl IndexPreview {
+    /// `updates` is everything read so far; it only grows.
+    fn extend(&mut self, updates: &[MetadataUpdate]) -> IndexPreviewSummary {
+        let mut touched = std::collections::HashSet::new();
+        for update in &updates[self.read..] {
             let successful = matches!(
                 update.attempt.status,
                 MetadataStatus::ParsedWithTags | MetadataStatus::ParsedWithoutTags
             );
-            AlbumTrack {
-                track: Track {
-                    source_id: 0,
-                    relative_path: update.relative.clone(),
-                    size: update.size,
-                    mtime_ns: update.mtime_ns,
-                    generation: 1,
-                    first_seen_ns: None,
-                },
-                metadata: Some(TrackMetadata {
-                    status: update.attempt.status,
-                    file_format: update.attempt.format.clone(),
-                    parser_version: update.parser_version,
-                    attempted_size: update.size,
-                    attempted_mtime_ns: update.mtime_ns,
-                    error: update.attempt.error.clone(),
-                    last_success_size: successful.then_some(update.size),
-                    last_success_mtime_ns: successful.then_some(update.mtime_ns),
-                    last_success: successful.then(|| update.attempt.values.clone()).flatten(),
-                    current_for_file: successful,
-                }),
-                metadata_stale: false,
+            let values = update.attempt.values.as_ref().filter(|_| successful);
+            let directory = update.relative.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+            let mut outer = directory.as_path();
+            while outer.file_name().and_then(|name| name.to_str()).and_then(disc_folder_number).is_some() {
+                let Some(parent) = outer.parent() else { break };
+                outer = parent;
             }
-        })
-        .collect::<Vec<_>>();
-    let albums = group_albums(&candidate_tracks)?;
-    let artists = grouped_artists(0, &candidate_tracks, &albums);
-    Ok(IndexPreviewSummary {
-        album_count: albums.len(),
-        artist_count: artists.len(),
-    })
+            let outer = outer.to_path_buf();
+            let key = AlbumGroupKey { base: album_base_key(&update.relative, values), directory };
+            *self.folders.entry(outer.clone()).or_default().0.entry(key).or_default() += 1;
+            touched.insert(outer);
+            for name in values.iter().flat_map(|values| values.track_artists.iter().chain(&values.album_artists)) {
+                let key = artist_key(name);
+                if !key.is_empty() && !name.trim().is_empty() {
+                    self.artists.insert(key);
+                }
+            }
+        }
+        self.read = updates.len();
+        for outer in touched {
+            let Some((groups, count)) = self.folders.get_mut(&outer) else { continue };
+            let mut merged = groups.clone();
+            merge_album_groups(&mut merged);
+            self.albums = self.albums + merged.len() - *count;
+            *count = merged.len();
+        }
+        IndexPreviewSummary {
+            album_count: self.albums,
+            artist_count: self.artists.len(),
+        }
+    }
 }
 
 fn is_wav(p: &Path) -> bool {
@@ -3080,12 +3188,6 @@ fn is_aiff(p: &Path) -> bool {
     p.extension()
         .and_then(|value| value.to_str())
         .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "aif" | "aiff"))
-}
-
-fn is_aifc(p: &Path) -> bool {
-    p.extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|value| value.eq_ignore_ascii_case("aifc"))
 }
 
 fn is_aac(p: &Path) -> bool {
@@ -3169,8 +3271,6 @@ fn parser_for(relative: &Path) -> Option<MetadataParser> {
         Some(metadata::parse_wav)
     } else if is_aiff(relative) {
         Some(metadata::parse_aiff)
-    } else if is_aifc(relative) {
-        Some(metadata::parse_aifc)
     } else if is_aac(relative) {
         Some(metadata::parse_aac)
     } else if is_ape(relative) {
@@ -3189,6 +3289,8 @@ fn parser_for(relative: &Path) -> Option<MetadataParser> {
         Some(metadata::parse_dff)
     } else if is_wavpack(relative) {
         Some(metadata::parse_wavpack)
+    } else if relative.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("mpc")) {
+        Some(metadata::parse_mpc)
     } else {
         None
     }
@@ -3587,50 +3689,44 @@ fn album_id(source_id: i64, key: &AlbumGroupKey) -> Result<AlbumId> {
     })
 }
 
-fn group_albums(tracks: &[AlbumTrack]) -> Result<Vec<GroupedAlbum>> {
-    let mut groups = BTreeMap::<AlbumGroupKey, Vec<usize>>::new();
-    let mut directories_by_base = BTreeMap::<AlbumBaseKey, BTreeSet<PathBuf>>::new();
-    for (index, track) in tracks.iter().enumerate() {
-        let values = track
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.last_success.as_ref());
-        let directory = track
-            .track
-            .relative_path
-            .parent()
-            .unwrap_or_else(|| Path::new(""))
-            .to_path_buf();
-        // The previous Local implementation displayed folder-only releases
-        // under their physical folder name. Keep that useful behavior while
-        // leaving tracks with no successful metadata out of inferred groups.
-        let title = values
-            .and_then(|values| values.album.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                track
-                    .track
-                    .relative_path
-                    .parent()
-                    .and_then(Path::file_name)
-                    .and_then(|name| name.to_str())
-                    .filter(|name| !name.trim().is_empty())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| "Álbum Desconhecido".to_owned());
-        let base = AlbumBaseKey {
-            title: grouping_text(&title),
-        };
-        directories_by_base
-            .entry(base.clone())
-            .or_default()
-            .insert(directory.clone());
-        let key = AlbumGroupKey { base, directory };
-        groups.entry(key).or_default().push(index);
-    }
+fn album_base_key(relative_path: &Path, values: Option<&TrackMetadataValues>) -> AlbumBaseKey {
+    // The previous Local implementation displayed folder-only releases
+    // under their physical folder name. Keep that useful behavior while
+    // leaving tracks with no successful metadata out of inferred groups.
+    let title = values
+        .and_then(|values| values.album.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            relative_path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "Álbum Desconhecido".to_owned());
+    AlbumBaseKey { title: grouping_text(&title) }
+}
 
+/// The tracks of a group, or only how many they are.
+trait GroupMembers: Default {
+    fn members(&self) -> usize;
+    fn absorb(&mut self, other: Self);
+}
+
+impl GroupMembers for Vec<usize> {
+    fn members(&self) -> usize { self.len() }
+    fn absorb(&mut self, mut other: Self) { self.append(&mut other); }
+}
+
+impl GroupMembers for usize {
+    fn members(&self) -> usize { *self }
+    fn absorb(&mut self, other: Self) { *self += other; }
+}
+
+fn merge_album_groups<G: GroupMembers>(groups: &mut BTreeMap<AlbumGroupKey, G>) {
     // Historical Local rule: inside one exact folder, absorb title-tag
     // outliers only when one spelling accounts for at least 80% of its tracks.
     // This is conservative: it never joins separate directories or editions.
@@ -3646,18 +3742,18 @@ fn group_albums(tracks: &[AlbumTrack]) -> Result<Vec<GroupedAlbum>> {
             continue;
         }
         keys.sort();
-        let total = keys.iter().map(|key| groups[key].len()).sum::<usize>();
+        let total = keys.iter().map(|key| groups[key].members()).sum::<usize>();
         let Some(dominant) = keys
             .iter()
-            .find(|key| groups[*key].len() >= total - total / 5)
+            .find(|key| groups[*key].members() >= total - total / 5)
             .cloned()
         else {
             continue;
         };
         let mut merged = groups.remove(&dominant).expect("dominant album exists");
         for key in keys.iter().filter(|key| **key != dominant) {
-            if let Some(mut variant) = groups.remove(key) {
-                merged.append(&mut variant);
+            if let Some(variant) = groups.remove(key) {
+                merged.absorb(variant);
             }
         }
         groups.insert(dominant, merged);
@@ -3708,16 +3804,42 @@ fn group_albums(tracks: &[AlbumTrack]) -> Result<Vec<GroupedAlbum>> {
         if groups.contains_key(&merged_key) {
             continue;
         }
-        let mut merged = Vec::new();
+        let mut merged = G::default();
         for (_, key, _) in candidates {
-            if let Some(mut indexes) = groups.remove(&key) {
-                merged.append(&mut indexes);
+            if let Some(members) = groups.remove(&key) {
+                merged.absorb(members);
             }
         }
-        if !merged.is_empty() {
+        if merged.members() > 0 {
             groups.insert(merged_key, merged);
         }
     }
+}
+
+fn group_albums(tracks: &[AlbumTrack]) -> Result<Vec<GroupedAlbum>> {
+    let mut groups = BTreeMap::<AlbumGroupKey, Vec<usize>>::new();
+    let mut directories_by_base = BTreeMap::<AlbumBaseKey, BTreeSet<PathBuf>>::new();
+    for (index, track) in tracks.iter().enumerate() {
+        let values = track
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.last_success.as_ref());
+        let directory = track
+            .track
+            .relative_path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_path_buf();
+        let base = album_base_key(&track.track.relative_path, values);
+        directories_by_base
+            .entry(base.clone())
+            .or_default()
+            .insert(directory.clone());
+        let key = AlbumGroupKey { base, directory };
+        groups.entry(key).or_default().push(index);
+    }
+
+    merge_album_groups(&mut groups);
 
     // Re-evaluate ambiguity after the conservative disc merge so a confirmed
     // CD1/CD2 set does not look like multiple same-name editions merely because
@@ -4097,6 +4219,8 @@ pub struct SourceLibraryView {
     root_device: Option<u64>,
     unavailable: BTreeSet<PathBuf>,
     tracks: Vec<AlbumTrack>,
+    /// What `search_tracks` compares, in the order of `tracks`; made on the first search.
+    search_keys: std::sync::OnceLock<Vec<(String, String)>>,
     albums: Vec<Album>,
     artists: Vec<Artist>,
     cue_tracks: Vec<CueVirtualTrack>,
@@ -4198,6 +4322,28 @@ impl SourceLibraryView {
             track.track.mtime_ns,
         )
         .map(Some)
+    }
+
+    /// For playback only: an indexed file whose tags or audio were rewritten in
+    /// place or by replacing it. It must still be a whole, regular, readable
+    /// audio file at the same path of an available source. Cleanup, the recycle
+    /// bin, backups and personal data keep requiring `verified_track_path`.
+    pub fn changed_track_path(&self, relative_path: &Path) -> Result<Option<PathBuf>> {
+        if !self.file_available(relative_path) || self.source_root_unavailable() {
+            return Err("catalog file unavailable".into());
+        }
+        if !self.tracks.iter().any(|track| track.track.relative_path == relative_path) {
+            return Ok(None);
+        }
+        let Some(parser) = parser_for(relative_path).filter(|_| is_audio(relative_path)) else {
+            return Err("not an accepted audio file".into());
+        };
+        let file = scanner::settled_file(&self.source_root, relative_path)?;
+        let attempt = scanner::with_open_file(&self.source_root, &file, parser)?;
+        if !matches!(attempt.status, MetadataStatus::ParsedWithTags | MetadataStatus::ParsedWithoutTags) {
+            return Err("file does not open as audio".into());
+        }
+        Ok(Some(self.source_root.join(relative_path)))
     }
 
     /// True when the source root itself cannot vouch for its files: it is gone,
@@ -4583,55 +4729,28 @@ impl SourceLibraryView {
     pub fn search_tracks(&self, query: &str, limit: usize) -> Vec<&AlbumTrack> {
         let terms = query
             .split_whitespace()
-            .map(str::to_lowercase)
+            .map(search_key)
             .filter(|term| !term.is_empty())
             .collect::<Vec<_>>();
         if terms.is_empty() || limit == 0 {
             return Vec::new();
         }
 
+        // The keys are made once for a view and not on every letter typed.
+        let keys = self.search_keys.get_or_init(|| self.tracks.iter().map(track_search_keys).collect());
+        let query_key = search_key(query.trim());
         let mut matches = self
             .tracks
             .iter()
-            .filter(|track| self.file_available(&track.track.relative_path))
-            .filter_map(|track| {
-                let values = track
-                    .metadata
-                    .as_ref()
-                    .filter(|metadata| metadata.current_for_file)
-                    .and_then(|metadata| metadata.last_success.as_ref());
-                let title = values
-                    .and_then(|values| values.title.as_deref())
-                    .or_else(|| {
-                        track
-                            .track
-                            .relative_path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                    })
-                    .unwrap_or("");
-                let title_key = title.to_lowercase();
-                let mut searchable = title_key.clone();
-                if let Some(values) = values {
-                    for value in values
-                        .track_artists
-                        .iter()
-                        .chain(values.album_artists.iter())
-                        .chain(values.album.iter())
-                    {
-                        searchable.push(' ');
-                        searchable.push_str(&value.to_lowercase());
-                    }
-                }
-                searchable.push(' ');
-                searchable.push_str(&track.track.relative_path.to_string_lossy().to_lowercase());
+            .zip(keys)
+            .filter(|(track, _)| self.file_available(&track.track.relative_path))
+            .filter_map(|(track, (title_key, searchable))| {
                 terms.iter().all(|term| searchable.contains(term)).then(|| {
-                    let query_key = query.trim().to_lowercase();
-                    let rank = if title_key == query_key {
+                    let rank = if *title_key == query_key {
                         0
-                    } else if title_key.starts_with(&query_key) {
+                    } else if title_key.starts_with(query_key.as_str()) {
                         1
-                    } else if title_key.contains(&query_key) {
+                    } else if title_key.contains(query_key.as_str()) {
                         2
                     } else {
                         3
@@ -4722,8 +4841,11 @@ impl Catalog {
         }
         ordered.dedup_by_key(|(source_id, _)| *source_id);
 
+        let path = self.db.path.clone();
         let transaction = Tx::begin(&mut self.db)?;
         for (source_id, generation) in ordered {
+            let current = source_row(&transaction.transaction, source_id).map(|source| source.generation);
+            if current.is_ok_and(|current| tag_only_since(&path, source_id, generation, current)) { continue; }
             validate_observed_generation(&transaction.transaction, source_id, generation)?;
         }
         let value = operation()?;
@@ -4808,6 +4930,7 @@ impl Catalog {
             &self.db.connection,
             true,
         )?;
+        let mut preview_counts = IndexPreview::default();
         let mut latest_preview = IndexPreviewSummary::default();
         let metadata_work = prepare_metadata_with_progress(
             &root,
@@ -4815,7 +4938,7 @@ impl Catalog {
             &HashMap::new(),
             false,
             |processed, total, updates| {
-                let preview = build_index_preview(updates)?;
+                let preview = preview_counts.extend(updates);
                 latest_preview = preview;
                 progress(IndexProgress {
                     phase: IndexPhase::ReadingMetadata,
@@ -4842,7 +4965,7 @@ impl Catalog {
             identified_artists: latest_preview.artist_count,
             counts_provisional: true,
         });
-        let final_preview = build_index_preview(&metadata_work.updates)?;
+        let final_preview = preview_counts.extend(&metadata_work.updates);
         let generation = 1;
         let display = display_name.into();
         let path_format = path_codec::native_format()?;
@@ -5133,6 +5256,58 @@ impl Catalog {
         }
         Ok(result)
     }
+    /// Reads the tags of indexed files again, keeping their identity (the source
+    /// and relative path that favorites, playlists, the queue and the history
+    /// refer to), all in one generation. A file that cannot be read now is left
+    /// for later. Returns how many were recorded.
+    pub fn refresh_source_tracks(&mut self, id: i64, relatives: &[PathBuf]) -> Result<usize> {
+        let source = source_row(&self.db.connection, id)?;
+        if self.source_tag_edit_pending(id)? { return Ok(0); }
+        let root = canonical_dir(&source.canonical_path)?;
+        if root != source.canonical_path {
+            return Err("source identity changed; explicit repair required".into());
+        }
+        let mut old = existing_tracks(&self.db.connection, id)?;
+        old.retain(|path, _| relatives.contains(path));
+        let mut files = Vec::with_capacity(relatives.len());
+        for relative in relatives {
+            let Ok(file) = scanner::settled_file(&root, relative) else { continue };
+            if old.get(relative).is_some_and(|previous| previous.size != file.size || previous.mtime_ns != file.mtime_ns) {
+                files.push(file);
+            }
+        }
+        if files.is_empty() { return Ok(0); }
+        old.retain(|path, _| files.iter().any(|file| &file.relative == path));
+        let work = prepare_metadata_with_progress(&root, &files, &old, false, |_, _, _| Ok(()))?;
+        let generation = source.generation.checked_add(1).ok_or("generation overflow")?;
+        let path = self.db.path.clone();
+        let tx = Tx::begin(&mut self.db)?;
+        validate_observed_generation(&tx.transaction, id, source.generation)?;
+        validate_tag_edit_pending(&tx.transaction, id, false)?;
+        for file in &files {
+            tx.execute("UPDATE tracks SET size=?,mtime_ns=?,generation=? WHERE source_id=? AND relative_path=?",
+                &[val_i(file.size), val_i(file.mtime_ns), val_i(generation), val_i(id), val_b(path_codec::encode_relative(&file.relative)?)])?;
+        }
+        for update in &work.updates {
+            write_metadata_update(&tx, id, update)?;
+        }
+        if !has_no_observations(&tx.transaction, id) {
+            write_file_observations(&tx, id, generation,
+                ObservationWrite::Changes { files: files.iter().collect(), vanished: Vec::new() });
+        }
+        tx.execute("UPDATE sources SET generation=? WHERE id=? AND generation=?",
+            &[val_i(generation), val_i(id), val_i(source.generation)])?;
+        // Recorded before the commit, so that nobody sees the new number without knowing what it is.
+        let key = (path, id);
+        TAG_ONLY.lock().map_err(|_| "tag generations unavailable")?.entry(key.clone()).or_default()
+            .insert(source.generation, generation);
+        if let Err(error) = tx.commit() {
+            if let Ok(mut steps) = TAG_ONLY.lock() { steps.entry(key).or_default().remove(&source.generation); }
+            return Err(error);
+        }
+        Ok(files.len())
+    }
+
     /// Force-refresh metadata for one source; the previous committed rows remain until commit.
     pub fn rebuild_source(&mut self, id: i64) -> Result<ScanReport> {
         self.verify_inner(id, true, false, || {}, || {}, scanner::walk)
@@ -6206,6 +6381,7 @@ impl Catalog {
             source_root: source.canonical_path,
             unavailable: unavailable_files(&self.db.connection, source_id)?,
             tracks: batch.tracks,
+            search_keys: Default::default(),
             albums,
             artists,
             cue_tracks,
@@ -6228,7 +6404,13 @@ impl Catalog {
         )?;
         Ok(rows
             .first()
-            .is_some_and(|row| int(row, 0) == view.generation))
+            .is_some_and(|row| tag_only_since(&self.db.path, view.source_id, view.generation, int(row, 0))))
+    }
+
+    /// Whether the view also has the latest tags of every file.
+    pub fn is_source_library_view_latest(&self, view: &SourceLibraryView) -> Result<bool> {
+        let rows = self.db.query("SELECT generation FROM sources WHERE id=?", &[val_i(view.source_id)])?;
+        Ok(rows.first().is_some_and(|row| int(row, 0) == view.generation))
     }
 
     /// Dynamically group albums from committed v4 metadata. No catalog schema
@@ -7145,6 +7327,159 @@ mod tests {
         assert_eq!(reopened.cue_tracks_for_source(source_id).unwrap().len(), 2);
         assert_eq!(reopened.track_count_for(source_id).unwrap(), 1);
         assert_database_integrity(&database);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn search_finds_names_with_and_without_accents_however_they_are_written() {
+        let fixture = Fixture::new();
+        let root = fixture.dir("accents");
+        let names = ["Ant\u{f4}nio", "Anto\u{302}nio", "antonio", "Jo\u{e3}o"];
+        for (index, name) in names.iter().enumerate() {
+            Fixture::file(&root.join(format!("{index}.flac")), &metadata::synthetic_flac(&[
+                ("TITLE", name), ("ARTIST", "Vin\u{ed}cius"), ("ALBUM", "Can\u{e7}\u{f5}es"), ("GENRE", "Bossa Nova \u{e9}")]));
+        }
+        let mut catalog = Catalog::open(fixture.db()).unwrap();
+        let source = catalog.add_source(&root, "accents").unwrap().source_id;
+        let view = catalog.source_library_view(source).unwrap();
+        let found = |query: &str| view.search_tracks(query, 20).len();
+        for query in ["antonio", "Ant\u{f4}nio", "Anto\u{302}nio", "ANT\u{d4}NIO"] { assert_eq!(found(query), 3, "{query}"); }
+        for query in ["vinicius", "cancoes", "Can\u{e7}\u{f5}es", "bossa e", "joao can\u{e7}oes"] { assert!(found(query) >= 1, "{query}"); }
+        assert_eq!(found("antonia"), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn musepack_is_listed_with_its_tags_and_duration_and_what_no_engine_plays_is_not() {
+        // The header packets of a Musepack SV8 stream (44.1 kHz stereo, 2,245,572 samples), an
+        // audio and an end packet, and an APE tag.
+        let mut mpc = vec![0x4d, 0x50, 0x43, 0x4b, 0x53, 0x48, 0x0f, 0x95, 0xfa, 0xc1, 0x14, 0x08, 0x81, 0x89, 0x87, 0x44, 0x00, 0x1b, 0x1b, 0x52, 0x47, 0x0c, 0x01, 0x46, 0xc8, 0x5a, 0x41, 0x46, 0xc8, 0x5a, 0x41, 0x45, 0x49, 0x07, 0x10, 0x01, 0x0f, 0x00, 0x53, 0x4f, 0x08, 0xc1, 0xe8, 0x2b, 0x00, 0x00];
+        mpc.extend_from_slice(b"AP\x07\0\0\0\0SE\x03");
+        mpc.extend_from_slice(&catalog_ape_fixture(&[("Title", "Musepack title"), ("Artist", "Band"), ("Album", "Record")])[36..]);
+        let fixture = Fixture::new();
+        let root = fixture.dir("formats");
+        Fixture::file(&root.join("song.mpc"), &mpc);
+        for name in ["old.aifc", "old.wave", "cover.txt"] { Fixture::file(&root.join(name), &pcm_wav(Some("x"))); }
+        Fixture::file(&root.join("song.wav"), &pcm_wav(Some("Wave title")));
+        let mut catalog = Catalog::open(fixture.db()).unwrap();
+        let source = catalog.add_source(&root, "formats").unwrap().source_id;
+        let view = catalog.source_library_view(source).unwrap();
+        let mut names = view.tracks.iter().map(|track| track.track.relative_path.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["song.mpc", "song.wav"]);
+        let values = catalog.metadata_for_track(source, "song.mpc").unwrap().unwrap().last_success.unwrap();
+        assert_eq!((values.title.as_deref(), values.album.as_deref()), (Some("Musepack title"), Some("Record")));
+        assert_eq!((values.duration_ms, values.sample_rate, values.channels), (Some(50920), Some(44100), Some(2)));
+    }
+
+    #[test]
+    fn the_counts_on_screen_are_those_of_grouping_everything_read_so_far() {
+        let folders = ["A/X", "A/X/CD1", "A/X/CD2", "A/X/CD1/CD1", "A/X/CD1/CD2", "B", "B/Disc 1", "B/Disc 2", "B/Disc 3", "", "C/Y", "C/Y/CD1", "D/CD1", "D/CD2"];
+        let titles = ["", "Album", "album", "Album CD1", "Album CD2", "Other", "Album (Disc 2)"];
+        let artists = ["", " ", "Band", "band", "Guest", "Ant\u{f4}nio"];
+        let mut state = 7u64;
+        let mut pick = move |n: usize| { state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (state >> 33) as usize % n };
+        for round in 0..300 {
+            let updates = (0..40).map(|i| {
+                let mut values = TrackMetadataValues::default();
+                // Few choices in a round, so that folders repeat titles and merge.
+                let title = titles[(round + pick(2 + round % 3)) % titles.len()];
+                if !title.is_empty() { values.album = Some(title.into()); }
+                values.track_artists = vec![artists[pick(artists.len())].into()];
+                values.album_artists = vec![artists[pick(artists.len())].into()];
+                let failed = pick(10) == 0;
+                MetadataUpdate {
+                    relative: Path::new(folders[(round / 3 + pick(4)) % folders.len()]).join(format!("{i}.flac")),
+                    size: 1, mtime_ns: 1, parser_version: 1,
+                    attempt: metadata::Attempt {
+                        status: if failed { MetadataStatus::Failed } else { MetadataStatus::ParsedWithTags },
+                        format: "flac".into(), values: (!failed).then_some(values), error: None, duration_us: 0,
+                    },
+                }
+            }).collect::<Vec<_>>();
+            let mut counts = IndexPreview::default();
+            let mut read = 0;
+            while read < updates.len() {
+                read = (read + 1 + pick(7)).min(updates.len());
+                let tracks = updates[..read].iter().map(|update| AlbumTrack {
+                    track: Track { source_id: 0, relative_path: update.relative.clone(), size: 1, mtime_ns: 1, generation: 1, first_seen_ns: None },
+                    metadata: Some(TrackMetadata {
+                        status: update.attempt.status, file_format: "flac".into(), parser_version: 1, attempted_size: 1,
+                        attempted_mtime_ns: 1, error: None, last_success_size: Some(1), last_success_mtime_ns: Some(1),
+                        last_success: update.attempt.values.clone(), current_for_file: true,
+                    }),
+                    metadata_stale: false,
+                }).collect::<Vec<_>>();
+                let albums = group_albums(&tracks).unwrap();
+                let expected = (albums.len(), grouped_artists(0, &tracks, &albums).len());
+                let shown = counts.extend(&updates[..read]);
+                assert_eq!((shown.album_count, shown.artist_count), expected, "round {round}, {read} read");
+            }
+        }
+    }
+
+    /// The first reading and the search of a large library, timed:
+    /// `SONANTE_CHECK_LIBRARY=dir SONANTE_CHECK_DB=file cargo test --release -- --ignored --nocapture large_library`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn large_library_measurement() {
+        let (Ok(root), Ok(db)) = (std::env::var("SONANTE_CHECK_LIBRARY"), std::env::var("SONANTE_CHECK_DB")) else { return };
+        let mut catalog = Catalog::open(&db).unwrap();
+        let mut last = IndexPreviewSummary::default();
+        let started = std::time::Instant::now();
+        let report = catalog.add_source_with_progress(Path::new(&root), "large", |event| {
+            last = IndexPreviewSummary { album_count: event.identified_albums, artist_count: event.identified_artists };
+        }).unwrap();
+        println!("first reading: {:?}; last counts on screen: {} albums, {} artists", started.elapsed(), last.album_count, last.artist_count);
+        let view = catalog.source_library_view(report.source_id).unwrap();
+        let started = std::time::Instant::now();
+        view.search_tracks("first", 21);
+        println!("search, the first after opening: {:?}", started.elapsed());
+        println!("view: {} albums, {} artists, {} CUE tracks", view.albums().len(), view.artists().len(), view.cue_tracks().len());
+        for query in ["antonio", "Antônio song", "cancao azul", "nothing at all"] {
+            let started = std::time::Instant::now();
+            let found = view.search_tracks(query, 21).len();
+            println!("search {query:?}: {found} in {:?}", started.elapsed());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cue_from_windows_finds_its_file_and_never_splits_an_album_twice() {
+        let fixture = Fixture::new();
+        let root = fixture.dir("windows cue");
+        let sheet = |file: &str| format!("TITLE \"Disc\"\nFILE \"{file}\" WAVE\nTRACK 01 AUDIO\nTITLE \"One\"\nINDEX 01 00:00:00\nTRACK 02 AUDIO\nTITLE \"Two\"\nINDEX 01 00:00:02\n");
+        let windows = |text: String| text.chars().map(|c| u8::try_from(u32::from(c)).unwrap()).collect::<Vec<_>>();
+        let audio = metadata::synthetic_wavpack();
+        let folder = |name: &str, files: &[&str], sheets: &[(&str, Vec<u8>)]| {
+            fs::create_dir_all(root.join(name)).unwrap();
+            for file in files { Fixture::file(&root.join(name).join(file), &audio); }
+            for (file, bytes) in sheets { Fixture::file(&root.join(name).join(file), bytes); }
+        };
+        folder("latin", &["Canção.wv"], &[("a.cue", windows(sheet("Canção.wav")))]);
+        folder("case", &["Image.WV"], &[("a.cue", sheet("image.wv").into_bytes())]);
+        folder("exact", &["image.wav", "other.wv"], &[("a.cue", sheet("image.wav").into_bytes())]);
+        folder("two candidates", &["image.wv", "image.flac"], &[("a.cue", sheet("image.wav").into_bytes())]);
+        folder("another name", &["something.wv"], &[("a.cue", sheet("image.wav").into_bytes())]);
+        folder("strict and copy", &["image.wv"], &[("a.cue", sheet("image.wav").into_bytes()), ("b.cue", sheet("image.wv").into_bytes())]);
+        folder("two copies", &["image.wv"], &[("a.cue", windows(sheet("image.wav"))), ("b.cue", sheet("image.wav").into_bytes())]);
+        folder("extra audio", &["image.wv", "bonus.wv"], &[("a.cue", sheet("image.wav").into_bytes())]);
+        let mut catalog = Catalog::open(fixture.db()).unwrap();
+        let source = catalog.add_source(&root, "windows cue").unwrap().source_id;
+        let bound = || {
+            let mut bound: Vec<_> = Catalog::open(fixture.db()).unwrap().cue_tracks_for_source(source).unwrap().into_iter()
+                .map(|track| (track.cue_path.to_str().unwrap().to_owned(), track.audio_path.to_str().unwrap().to_owned())).collect();
+            bound.dedup();
+            bound
+        };
+        let pair = |cue: &str, audio: &str| (cue.to_owned(), audio.to_owned());
+        // A sheet naming its file exactly is accepted as before, extra audio or not.
+        assert_eq!(bound(), [pair("case/a.cue", "case/Image.WV"), pair("exact/a.cue", "exact/image.wav"),
+            pair("latin/a.cue", "latin/Canção.wv"), pair("strict and copy/b.cue", "strict and copy/image.wv"),
+            pair("two copies/a.cue", "two copies/image.wv")]);
+        assert_eq!(catalog.cue_tracks_for_source(source).unwrap().iter().find(|track| track.cue_path.starts_with("latin")).unwrap().title.as_deref(), Some("One"));
+        catalog.rebuild_source(source).unwrap();
+        assert_eq!(bound().len(), 5);
     }
 
     #[cfg(target_os = "linux")]
@@ -8927,7 +9262,7 @@ mod tests {
     }
 
     #[test]
-    fn aac_ape_and_aifc_metadata_persist_and_retry_previous_unsupported_only() {
+    fn aac_and_ape_metadata_persist_and_retry_previous_unsupported_only() {
         use lofty::tag::ItemKey;
 
         let fixture = Fixture::new();
@@ -8953,20 +9288,6 @@ mod tests {
             ]),
         );
         Fixture::file(
-            &root.join("piece.aifc"),
-            &metadata::synthetic_aiff(
-                &[
-                    (ItemKey::TrackTitle, "AIFC title"),
-                    (ItemKey::TrackArtist, "AIFC artist"),
-                    (ItemKey::AlbumArtist, "AIFC album artist"),
-                    (ItemKey::AlbumTitle, "AIFC album"),
-                    (ItemKey::TrackNumber, "4"),
-                ],
-                &[],
-                true,
-            ),
-        );
-        Fixture::file(
             &root.join("unsupported.wma"),
             b"ASF/WMA fixture without a parser",
         );
@@ -8980,7 +9301,6 @@ mod tests {
         for (path, format, parser_version) in [
             ("stream.aac", "aac_adts", metadata::AAC_PARSER_VERSION),
             ("record.ape", "ape", metadata::APE_PARSER_VERSION),
-            ("piece.aifc", "aifc_metadata", metadata::AIFC_PARSER_VERSION),
         ] {
             let record = catalog
                 .metadata_for_track(source_id, path)
@@ -9000,7 +9320,6 @@ mod tests {
         for (path, extension) in [
             ("stream.aac", "aac"),
             ("record.ape", "ape"),
-            ("piece.aifc", "aifc"),
         ] {
             catalog
                 .db
@@ -9020,10 +9339,10 @@ mod tests {
                 .unwrap();
         }
         let report = catalog.verify_source(source_id).unwrap();
-        assert_eq!(report.metrics.files_examined, 5);
-        assert_eq!(report.metrics.files_opened_for_extraction, 3);
-        assert_eq!(report.metrics.files_processed_by_parser, 3);
-        assert_eq!(report.metrics.metadata_records_written, 3);
+        assert_eq!(report.metrics.files_examined, 4);
+        assert_eq!(report.metrics.files_opened_for_extraction, 2);
+        assert_eq!(report.metrics.files_processed_by_parser, 2);
+        assert_eq!(report.metrics.metadata_records_written, 2);
 
         let aac = catalog
             .metadata_for_track(source_id, "stream.aac")
@@ -9043,16 +9362,6 @@ mod tests {
         assert_eq!(ape.track_artists, ["APE artist"]);
         assert_eq!(ape.album_artists, ["APE album artist"]);
         assert_eq!(ape.track_number, Some(3));
-        let aifc = catalog
-            .metadata_for_track(source_id, "piece.aifc")
-            .unwrap()
-            .unwrap()
-            .last_success
-            .unwrap();
-        assert_eq!(aifc.track_artists, ["AIFC artist"]);
-        assert_eq!(aifc.album_artists, ["AIFC album artist"]);
-        assert_eq!(aifc.track_number, Some(4));
-
         let wav = catalog
             .metadata_for_track(source_id, "stable.wav")
             .unwrap()

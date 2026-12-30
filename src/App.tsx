@@ -35,6 +35,7 @@ import { requestDirectDevice } from "./utils/directDevicePrompt";
 import { usePlaybackAttempt } from "./utils/usePlaybackAttempt";
 import { playbackNoticePresentation } from "./utils/playbackNoticePresentation";
 import { PlaybackRequestNotice } from "./components/PlaybackRequestNotice";
+import { PlaybackNoticeToast } from "./components/PlaybackNoticeToast";
 import { usePlayerSourceInfo } from "./utils/usePlayerSourceInfo";
 import { localPlaybackThumbnail } from "./utils/localPlaybackThumbnail";
 import { useNavidromePlaybackArtwork } from "./utils/useNavidromePlaybackArtwork";
@@ -3892,6 +3893,7 @@ export function App() {
           {audioModeError && <button type="button" onClick={() => setAudioModeError(null)} aria-label={t("player.dismissNavigationError")}><X size={14} /></button>}
         </div>}
       {!nowPlayingEmbedded && hosting.error && <p role="alert" className="px-6 py-2 text-xs text-[color:var(--theme-fg-error,var(--color-red-200))]">{t("nowPlaying.transitionFailed")}</p>}
+      <PlaybackNoticeToast notice={playbackStatus.notice} />
       <div hidden={nowPlayingEmbedded} className={interfaceMode === "appliance" ? "hidden" : ""} data-now-playing-player-bar>
       {playerNavigationError && (
         <div role="alert" className="flex items-center justify-between gap-4 border-t border-[color:var(--theme-border-soft,#383838)] bg-[var(--theme-surface-panel,#211D14)] px-6 py-2 text-xs text-[color:var(--theme-fg-accent,#D7AD52)]">

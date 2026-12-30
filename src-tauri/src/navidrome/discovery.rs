@@ -38,9 +38,9 @@ fn artist(value: &Value) -> Result<Artist, String> {
         .to_owned();
     let name = value["name"]
         .as_str()
-        .filter(|v| !v.trim().is_empty() && v.len() <= 2048 && !v.chars().any(char::is_control))
-        .ok_or(PROTOCOL)?
-        .to_owned();
+        .filter(|v| !v.trim().is_empty() && v.len() <= 2048)
+        .map(api::shown)
+        .ok_or(PROTOCOL)?;
     Ok(Artist {
         id,
         name,
@@ -61,14 +61,13 @@ fn search_results(
         .ok_or(PROTOCOL)?;
     let artists = rows(value, "artist", LIMIT + 1)?
         .iter()
+        .filter(|row| api::identified(row) && row["name"].as_str().is_some_and(|name| !name.trim().is_empty()))
         .map(artist)
         .collect::<Result<_, _>>()?;
-    let albums = rows(value, "album", LIMIT + 1)?
-        .iter()
-        .map(api::album)
-        .collect::<Result<_, _>>()?;
+    let albums = api::albums(rows(value, "album", LIMIT + 1)?)?;
     let songs = rows(value, "song", LIMIT + 1)?
         .iter()
+        .filter(|row| api::identified(row))
         .map(|v| {
             let song = api::songs(
                 &serde_json::json!({"name":v["album"],"artist":v["artist"],"song":[v]}),
@@ -135,10 +134,7 @@ pub(super) async fn artist_detail(
         .filter(|v| v["id"].as_str() == Some(&id))
         .ok_or(PROTOCOL)?;
     let artist = artist(value)?;
-    let albums = rows(value, "album", 5000)?
-        .iter()
-        .map(api::album)
-        .collect::<Result<_, _>>()?;
+    let albums = api::albums(rows(value, "album", 5000)?)?;
     current(&connection_id)?;
     Ok(ArtistDetail { artist, albums })
 }
@@ -198,7 +194,7 @@ pub(super) async fn years_until(c: &std::sync::Arc<super::Connection>, decade: O
             questions.spawn(async move {
                 let params = [("type", "byYear".into()), ("fromYear", from.to_string()), ("toYear", (from + span).to_string()), ("size", "1".into())];
                 let root = c.request("getAlbumList2", &params).await?;
-                Ok::<_, String>((!super::album_rows(&root, "albumList2")?.is_empty()).then_some(from))
+                Ok::<_, String>((!super::album_rows(&root, "albumList2")?.0.is_empty()).then_some(from))
             });
         }
         while let Some(answer) = questions.join_next().await {
@@ -221,8 +217,8 @@ pub(super) async fn explore(connection_id: String) -> Result<Explore, String> {
         c.request("getAlbumList2", &random_params),
         c.request("getAlbumList2", &newest_params)
     )?;
-    let suggested = super::album_rows(&random, "albumList2")?;
-    let added = super::album_rows(&newest, "albumList2")?;
+    let (suggested, _) = super::album_rows(&random, "albumList2")?;
+    let (added, _) = super::album_rows(&newest, "albumList2")?;
     if suggested.len() > 18 || added.len() > 18 {
         return Err(PROTOCOL.into());
     }
@@ -362,7 +358,7 @@ async fn snapshot(connection_id: &str, endpoint: &'static str, artist_id: Option
         "getStarred2" => SnapshotRows::Starred(starred_ids(&root)?),
         "getArtist" => {
             let object = root.get("artist").filter(|a| a["id"].as_str() == artist_id).ok_or(PROTOCOL)?;
-            SnapshotRows::Albums(rows(object,"album",5000)?.iter().map(api::album).collect::<Result<_,_>>()?)
+            SnapshotRows::Albums(api::albums(rows(object,"album",5000)?)?)
         }
         _ => return Err(INVALID.into()),
     };
@@ -399,7 +395,7 @@ fn category_page(root: &Value, artists: bool, offset: usize, limit: usize)
                 let item = artist(value)?;
                 page.push((item.id, item.name, item.album_count));
             } else {
-                let name = value["value"].as_str().filter(|name| !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)).ok_or(PROTOCOL)?;
+                let name = value["value"].as_str().ok_or(PROTOCOL)?;
                 page.push((name.into(), name.into(), None));
             }
         }
@@ -409,11 +405,13 @@ fn category_page(root: &Value, artists: bool, offset: usize, limit: usize)
     if artists {
         let index = root.get("artists").filter(|v| v.is_object()).ok_or(PROTOCOL)?;
         for group in rows(index, "index", 2048)? {
-            for row in rows(group, "artist", 50_000)? { visit(row)?; }
+            for row in rows(group, "artist", 50_000)?.iter()
+                .filter(|row| api::identified(row) && row["name"].as_str().is_some_and(|name| !name.trim().is_empty())) { visit(row)?; }
         }
     } else {
         let groups = root.get("genres").filter(|v| v.is_object()).ok_or(PROTOCOL)?;
-        for row in rows(groups, "genre", 8192)? { visit(row)?; }
+        for row in rows(groups, "genre", 8192)?.iter().filter(|row| row["value"].as_str()
+            .is_some_and(|name| !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control))) { visit(row)?; }
     }
     Ok((page, total))
 }
@@ -430,9 +428,9 @@ pub(crate) async fn remote_filtered_albums(connection_id: &str, id: &str, artist
     let params = [("type", "byGenre".into()), ("genre", id.to_owned()), ("offset", offset.to_string()), ("size", (limit+1).to_string())];
     let root = c.request("getAlbumList2", &params).await?;
     current(connection_id)?;
-    let mut albums = super::album_rows(&root, "albumList2")?;
-    if albums.len() > limit+1 { return Err(PROTOCOL.into()); }
-    let end = offset + albums.len();
+    let (mut albums, sent) = super::album_rows(&root, "albumList2")?;
+    if sent > limit+1 { return Err(PROTOCOL.into()); }
+    let end = offset + sent;
     albums.truncate(limit);
     Ok((albums, end))
 }
@@ -447,9 +445,38 @@ fn starred_ids(root: &Value) -> Result<Vec<(String,String)>,String> {
     let starred = root.get("starred2").filter(|v| v.is_object()).ok_or(PROTOCOL)?;
     let mut playable = Vec::new();
     for row in rows(starred, "song", 50_000)? {
-        if row.get("albumId").is_none_or(Value::is_null) { continue; }
+        if row.get("albumId").is_none_or(Value::is_null) || !api::identified(row) { continue; }
         let id = |key: &str| row[key].as_str().filter(|id| api::id(id)).map(str::to_owned).ok_or(PROTOCOL.to_owned());
         playable.push((id("albumId")?, id("id")?));
     }
     Ok(playable)
+}
+#[cfg(test)]
+mod messy_tags_tests {
+    use super::*;
+
+    #[test]
+    fn a_control_character_or_a_missing_title_does_not_hide_the_others() {
+        let albums = serde_json::json!({"albumList2":{"album":[
+            {"id":"a","name":"Line\nbreak","artist":"Tab\there"}, {"id":"b"}, {"name":"No identity"}, {"id":"c","name":"Fine"}]}});
+        let (shown, sent) = super::super::album_rows(&albums, "albumList2").unwrap();
+        assert_eq!(sent, 4);
+        assert_eq!(shown.iter().map(|a| (a.title.as_str(), a.artist.as_str())).collect::<Vec<_>>(),
+            [("Line break", "Tab here"), (api::NO_ALBUM_TITLE, ""), ("Fine", "")]);
+        let songs = api::songs(&serde_json::json!({"name":"Al\rbum","artist":"A","song":[
+            {"id":"1","title":"One\u{0}two","track":1}, {"id":"2","track":2}, {"title":"gone"}, {"id":"bad\nid","title":"gone"}]})).unwrap();
+        assert_eq!(songs.iter().map(|s| (s.title.as_str(), s.album.as_str())).collect::<Vec<_>>(),
+            [("One two", "Al bum"), (api::NO_SONG_TITLE, "Al bum")]);
+        let found = search_results("c", "s".into(), &serde_json::json!({"searchResult3":{
+            "artist":[{"id":"x","name":"Ar\ntist"},{"id":"y"},{"name":"gone"}],
+            "album":[{"id":"a","name":"A\tB"},{"name":"gone"}],
+            "song":[{"id":"1","title":"T\n","album":"Al","artist":"Ar"},{"title":"gone"}]}})).unwrap();
+        assert_eq!((found.artists.len(), found.albums.len(), found.songs.len()), (1, 1, 1));
+        assert_eq!(found.artists[0].name, "Ar tist");
+        // The Remote pages the same lists.
+        let (page, total) = category_page(&serde_json::json!({"genres":{"genre":[{"value":"Ro\nck"},{"value":"Jazz"}]}}), false, 0, 50).unwrap();
+        assert_eq!((page.len(), total, page[0].0.as_str()), (1, 1, "Jazz"));
+        let long = "x".repeat(2049);
+        assert!(api::album(&serde_json::json!({"id":"a","name":long})).is_err(), "the size is still limited");
+    }
 }

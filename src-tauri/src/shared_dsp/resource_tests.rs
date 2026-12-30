@@ -6,7 +6,7 @@ fn setup_fixture() -> (tempfile::TempDir, SetupFiles) {
     fs::create_dir(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     let meta = fs::symlink_metadata(&root).unwrap();
-    let pipe = root.join("pcm.s32le");
+    let pipe = root.join("pcm.f32le");
     let path = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     let pipe_meta = fs::symlink_metadata(&pipe).unwrap();
@@ -63,7 +63,7 @@ pub(super) fn session_fixture() -> (tempfile::TempDir, Session) {
         ),
         root: setup.root.clone(),
         marker: setup.marker.take().unwrap(),
-        pipe: setup.root.join("pcm.s32le"),
+        pipe: setup.root.join("pcm.f32le"),
         anchor: None,
         root_identity: setup.root_id.unwrap(),
         pipe_identity: setup.pipe.unwrap(),
@@ -93,7 +93,7 @@ fn successful_preparation_transfers_the_session_without_cleaning_it() {
     let (_parent, session) = session_fixture();
     let root = session.root.clone();
     let mut prepared = finish_preparation(Ok(()), Some(session), None).unwrap();
-    assert!(root.join("pcm.s32le").exists());
+    assert!(root.join("pcm.f32le").exists());
     assert_eq!(prepared.id, 23);
     assert!(prepared.cleanup().complete());
     assert!(!root.exists());
@@ -221,10 +221,10 @@ fn setup_rejects_replaced_root_and_retains_original_ownership() {
     let saved = parent.path().join("saved");
     fs::rename(&setup.root, &saved).unwrap();
     fs::create_dir(&setup.root).unwrap();
-    fs::write(setup.root.join("pcm.s32le"), b"other").unwrap();
+    fs::write(setup.root.join("pcm.f32le"), b"other").unwrap();
     assert!(!setup.cleanup());
-    assert_eq!(fs::read(setup.root.join("pcm.s32le")).unwrap(), b"other");
-    fs::remove_file(setup.root.join("pcm.s32le")).unwrap();
+    assert_eq!(fs::read(setup.root.join("pcm.f32le")).unwrap(), b"other");
+    fs::remove_file(setup.root.join("pcm.f32le")).unwrap();
     fs::remove_dir(&setup.root).unwrap();
     fs::rename(saved, &setup.root).unwrap();
     assert!(setup.cleanup());
@@ -406,7 +406,7 @@ fn setup_with_unconfirmed_root_identity_remains_owned_and_does_not_delete() {
     let (_parent, mut setup) = setup_fixture();
     let identity = setup.root_id.take();
     assert!(!setup.cleanup());
-    assert!(setup.root.join("pcm.s32le").exists());
+    assert!(setup.root.join("pcm.f32le").exists());
     assert!(setup.root.join("camilla.json").exists());
     setup.root_id = identity;
     assert!(setup.cleanup());

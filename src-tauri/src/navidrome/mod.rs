@@ -157,6 +157,7 @@ fn current(id: &str) -> Result<Arc<Connection>, String> {
         .cloned()
         .ok_or(CHANGED.into())
 }
+/// A test that also opens a Jellyfin session opens that one first, or the two wait on each other.
 #[cfg(test)]
 static CONNECTION_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// The connection "session" to a server of a test, as the Remote finds it. Undone at the end.
@@ -164,6 +165,8 @@ static CONNECTION_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 pub(crate) struct TestSession(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 #[cfg(test)]
 impl TestSession {
+    /// The account the saved references of this session carry.
+    pub(crate) fn account(&self) -> String { favorites::scope(&state().current.lock().unwrap().as_ref().unwrap().credentials) }
     pub(crate) fn open(server: &str) -> Self {
         let lock = CONNECTION_STATE_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let credentials = Credentials { connection_id: "session".into(), server: server.into(), username: "pessoa".into(), password: "PRIVATE_PASSWORD".into(),
@@ -388,12 +391,13 @@ pub(crate) struct Page {
     more: bool,
     total: Option<usize>,
 }
-fn album_rows(root: &Value, key: &str) -> Result<Vec<Album>, String> {
+/// The albums of a list and how many entries the server sent, which is what pages count.
+fn album_rows(root: &Value, key: &str) -> Result<(Vec<Album>, usize), String> {
     let parent = root.get(key).filter(|v| v.is_object()).ok_or(PROTOCOL)?;
     match parent.get("album") {
-        None => Ok(vec![]),
+        None => Ok((vec![], 0)),
         Some(Value::Array(values)) if values.len() <= api::PAGE_SIZE => {
-            values.iter().map(api::album).collect()
+            Ok((api::albums(values)?, values.len()))
         }
         _ => Err(PROTOCOL.into()),
     }
@@ -433,11 +437,11 @@ pub(crate) async fn navidrome_albums(
             ).await?, "searchResult3", None,
         )
     };
-    let albums = album_rows(&root, key)?;
-    if albums.len() > size { return Err(PROTOCOL.into()); }
+    let (albums, sent) = album_rows(&root, key)?;
+    if sent > size { return Err(PROTOCOL.into()); }
     current(&connection_id)?;
     Ok(Page {
-        more: total.map_or(albums.len() == size, |total| offset + albums.len() < total),
+        more: total.map_or(sent == size, |total| offset + sent < total),
         total,
         albums,
         offset,
@@ -800,6 +804,7 @@ mod tests {
         assert!(
             album_rows(&serde_json::json!({"albumList2":{}}), "albumList2")
                 .unwrap()
+                .0
                 .is_empty()
         );
         assert!(album_rows(
@@ -917,7 +922,7 @@ mod protocol_tests {
             )
             .await
             .unwrap();
-        assert_eq!(album_rows(&root, "albumList2").unwrap()[0].id, "album-a");
+        assert_eq!(album_rows(&root, "albumList2").unwrap().0[0].id, "album-a");
         let album = detail(&c, "album-a").await.unwrap();
         assert_eq!(album.songs[0].id, "song-a");
         let response = c
@@ -1059,6 +1064,46 @@ mod lifetime_tests {
         }
     }
     include!("player_navigation_tests.rs");
+
+    /// A server that answers one catalog page per request, with the total it declares.
+    fn catalog_server(pages: Vec<(usize, Vec<String>)>) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            for (total, ids) in pages {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (mut request, mut byte) = (Vec::new(), [0]);
+                while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 { request.push(byte[0]); }
+                let albums: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id, "name": id, "artist": "A"})).collect();
+                let body = serde_json::json!({"subsonic-response":{"status":"ok","albumList2":{"album":albums}}}).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nx-total-count: {total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        (address, peer)
+    }
+
+    #[tokio::test]
+    async fn an_album_added_while_the_catalog_is_read_starts_it_again_once() {
+        let ids = |from: usize, to: usize| (from..to).map(|n| format!("album-{n:03}")).collect::<Vec<_>>();
+        let changed = vec![(100, ids(0, 72)), (101, ids(72, 101))];
+        let whole = vec![(101, ids(0, 72)), (101, ids(72, 101))];
+        let (address, peer) = catalog_server([changed.clone(), whole].concat());
+        let c = Connection::open(credentials("catalog-changes", format!("http://{address}/"))).unwrap();
+        let mut cache = None;
+        library::populate_catalog(&c, &mut cache).await.unwrap();
+        assert_eq!(library::catalog_size(cache.as_ref().unwrap()), 101);
+        peer.join().unwrap();
+        c.retire();
+        // Changed again: today's error, and no catalog.
+        let (address, peer) = catalog_server([changed.clone(), changed].concat());
+        let c = Connection::open(credentials("catalog-keeps-changing", format!("http://{address}/"))).unwrap();
+        let mut cache = None;
+        assert_eq!(library::populate_catalog(&c, &mut cache).await.unwrap_err(), PROTOCOL);
+        assert!(cache.is_none());
+        peer.join().unwrap();
+        c.retire();
+    }
     fn fixture_album(id: &str) -> Detail {
         Detail {
             artist_id: Some("artist".into()),

@@ -1721,23 +1721,36 @@ mod tests {
     }
 
     #[test]
+    fn album_catalog_starts_again_once_when_the_library_changes_under_it() {
+        let changes = [
+            // An album was added: another total.
+            vec![album_catalog_page(0, Some(2), &["1"]), album_catalog_page(1, Some(3), &["2"])],
+            // The order moved: an album comes twice.
+            vec![album_catalog_page(0, Some(2), &["1"]), album_catalog_page(1, Some(2), &["1"])],
+            // An album was removed: nothing where one was promised.
+            vec![album_catalog_page(0, Some(2), &["1"]), album_catalog_page(1, Some(2), &[])],
+        ];
+        for first in changes {
+            let again = [album_catalog_page(0, Some(3), &["1", "2"]), album_catalog_page(2, Some(3), &["3"])];
+            let pages = first.iter().cloned().chain(again).map(|page| MockResponse::json("200 OK", page)).collect();
+            let (result, paths) = fixture_album_catalog(pages, None);
+            assert_eq!(result.unwrap().total, 3);
+            assert_eq!(paths.len(), 4);
+            assert!(paths[2].contains("X-Plex-Container-Start=0&"));
+            // Changed again: today's error.
+            let pages = first.iter().cloned().chain(first.iter().cloned()).map(|page| MockResponse::json("200 OK", page)).collect();
+            let (result, paths) = fixture_album_catalog(pages, None);
+            assert!(result.unwrap_err().message.contains("inválida"));
+            assert_eq!(paths.len(), 4);
+        }
+    }
+
+    #[test]
     fn album_catalog_rejects_repetition_no_progress_duplicate_ids_and_inconsistent_totals() {
         for pages in [
             vec![
                 album_catalog_page(0, Some(2), &["1"]),
                 album_catalog_page(0, Some(2), &["1"]),
-            ],
-            vec![
-                album_catalog_page(0, Some(2), &["1"]),
-                album_catalog_page(1, Some(2), &[]),
-            ],
-            vec![
-                album_catalog_page(0, Some(2), &["1"]),
-                album_catalog_page(1, Some(2), &["1"]),
-            ],
-            vec![
-                album_catalog_page(0, Some(2), &["1"]),
-                album_catalog_page(1, Some(3), &["2"]),
             ],
             vec![album_catalog_page(0, Some(2), &["1", "1"])],
             vec![album_catalog_page(0, Some(1), &["1", "2"])],
@@ -3685,6 +3698,8 @@ struct AlbumCatalogPages {
     albums: Vec<PlexAlbum>,
     ids: HashSet<String>,
     total: Option<usize>,
+    /// The library changed between two pages: another total, or an album seen already.
+    changed: bool,
 }
 
 impl AlbumCatalogPages {
@@ -3723,6 +3738,7 @@ impl AlbumCatalogPages {
             .zip(reported_total)
             .is_some_and(|(old, new)| old != new)
         {
+            self.changed = true;
             return Err(invalid());
         }
         let total = reported_total.or(self.total);
@@ -3731,6 +3747,7 @@ impl AlbumCatalogPages {
         }
         let end = offset.checked_add(size).ok_or_else(&invalid)?;
         if total.is_some_and(|total| end > total || (size == 0 && end != total)) {
+            self.changed = offset > 0;
             return Err(invalid());
         }
         let metadata = match container.get("Metadata") {
@@ -3748,7 +3765,11 @@ impl AlbumCatalogPages {
                 .as_str()
                 .filter(|id| navigation_rating_key(id))
                 .ok_or_else(&invalid)?;
-            if self.ids.contains(id) || !page_ids.insert(id.to_string()) {
+            if self.ids.contains(id) {
+                self.changed = true;
+                return Err(invalid());
+            }
+            if !page_ids.insert(id.to_string()) {
                 return Err(invalid());
             }
             page.push(PlexAlbum {
@@ -3803,14 +3824,17 @@ where
             PlexError::invalid_response("consultar a biblioteca").public_message(),
         ));
     }
-    let started = Instant::now();
+    let mut started = Instant::now();
+    let mut restarted = false;
     let mut server_id: Option<String> = None;
     let sort = match sort_by {
         "title" => "titleSort:asc",
         "year" => "originallyAvailableAt:desc",
         _ => "addedAt:desc",
     };
-    for _ in 0..MAX_ALBUM_PAGES {
+    let mut requests = 0;
+    while requests < MAX_ALBUM_PAGES * if restarted { 2 } else { 1 } {
+        requests += 1;
         let current = snapshot().map_err(|e| fail(pages.albums.len(), e.public_message()))?;
         if current.generation != initial.generation {
             return Err(fail(
@@ -3853,9 +3877,17 @@ where
             break;
         }
         server_id = Some(connection.server_id.clone());
-        let complete = pages
-            .accept(&json, &connection)
-            .map_err(|message| fail(pages.albums.len(), message))?;
+        let complete = match pages.accept(&json, &connection) {
+            Ok(complete) => complete,
+            // Read the whole library again, once: what is on screen meanwhile stays.
+            Err(_) if pages.changed && !restarted => {
+                restarted = true;
+                pages = AlbumCatalogPages::default();
+                started = Instant::now();
+                continue;
+            }
+            Err(message) => return Err(fail(pages.albums.len(), message)),
+        };
         if complete {
             for album in &mut pages.albums { album.library_id = Some(section_key.to_string()); }
             return Ok(PlexAlbumCatalog {
@@ -4458,14 +4490,33 @@ impl PlexClient {
         locator: &MediaLocator,
     ) -> (PlexMediaAvailability, Option<PlexImageRef>) {
         let mut artwork = None;
-        let availability = self.media_availability_inner(locator, &mut artwork).await;
+        let availability = self.media_availability_inner(locator, &mut artwork, &mut None).await;
         (availability, artwork)
+    }
+
+    /// The same question for a selection, telling a server that is away or wants a new
+    /// sign-in (`Err`) from an answer about the track.
+    pub(crate) async fn selection_availability(
+        &self,
+        locator: &MediaLocator,
+    ) -> Result<(PlexMediaAvailability, Option<PlexImageRef>), String> {
+        let (mut artwork, mut failure) = (None, None);
+        let availability = self.media_availability_inner(locator, &mut artwork, &mut failure).await;
+        match failure {
+            Some(PlexErrorKind::Timeout | PlexErrorKind::Transport | PlexErrorKind::ServerError(_)
+                | PlexErrorKind::ServerNotFound | PlexErrorKind::ServerSelectionRequired
+                | PlexErrorKind::InvalidResponse) =>
+                Err(crate::server_lookup::PLEX_NO_ANSWER.into()),
+            Some(PlexErrorKind::Unauthorized) => Err(crate::server_lookup::PLEX_SIGN_IN.into()),
+            _ => Ok((availability, artwork)),
+        }
     }
 
     async fn media_availability_inner(
         &self,
         locator: &MediaLocator,
         artwork: &mut Option<PlexImageRef>,
+        failure: &mut Option<PlexErrorKind>,
     ) -> PlexMediaAvailability {
         let MediaLocator::Plex {
             server_id,
@@ -4529,7 +4580,13 @@ impl PlexClient {
                     return PlexMediaAvailability::Missing;
                 }
                 Err(error) => {
-                    return PlexMediaAvailability::Unavailable(error.public_message());
+                    let message = error.public_message();
+                    // A strange answer about one track is that track's problem; a strange answer
+                    // while finding the server means that something else holds its address.
+                    if !(error.kind == PlexErrorKind::InvalidResponse && error.operation == operation) {
+                        *failure = Some(error.kind);
+                    }
+                    return PlexMediaAvailability::Unavailable(message);
                 }
             };
         if connection.server_id != *server_id {
@@ -4687,6 +4744,18 @@ impl PlexClient {
         }
     }
 
+    /// As `from_config`, with plex.tv replaced by a closed port.
+    #[cfg(test)]
+    pub(crate) fn for_test_server(cfg: &AppConfig) -> Self {
+        let probe = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(PLEX_PROBE_TIMEOUT).build().unwrap();
+        Self {
+            connection_manager: Arc::new(PlexConnectionManager::with_clients(cfg, http_client().clone(), probe,
+                "http://127.0.0.1:9/api/v2/resources".to_string())),
+            playback_mode: "http".to_string(),
+            path_mappings: HashMap::new(),
+        }
+    }
+
     pub fn update_config(&mut self, cfg: &AppConfig) {
         self.connection_manager.update_config(cfg);
         self.playback_mode = cfg.playback_mode.clone();
@@ -4711,9 +4780,37 @@ impl PlexClient {
             if server_id == &identity.machine_identifier && is_valid_plex_path(part_key)))
     }
 
+    /// The address of a saved Plex track, telling a server that is away, or that wants a new
+    /// sign-in, apart from every other failure. Used where one server being away must not
+    /// take the rest of the queue with it.
+    pub(crate) async fn saved_track_address(&self, locator: &MediaLocator) -> Result<String, String> {
+        let mut failure = None;
+        match tokio::time::timeout(crate::server_lookup::SILENCE_LIMIT, self.media_address(locator, &mut failure)).await {
+            Err(_) => Err(crate::server_lookup::PLEX_NO_ANSWER.into()),
+            Ok(Ok(uri)) => Ok(uri),
+            Ok(Err(error)) => Err(match failure {
+                Some(PlexErrorKind::Unauthorized) => crate::server_lookup::PLEX_SIGN_IN.into(),
+                Some(PlexErrorKind::Timeout | PlexErrorKind::Transport | PlexErrorKind::ServerError(_)
+                    | PlexErrorKind::ServerNotFound | PlexErrorKind::ServerSelectionRequired
+                    | PlexErrorKind::IdentityMismatch
+                    // Only finding the server sets this here: something else answers at its address.
+                    | PlexErrorKind::InvalidResponse) => crate::server_lookup::PLEX_NO_ANSWER.into(),
+                _ => error,
+            }),
+        }
+    }
+
     pub async fn resolve_media_locator(
         &self,
         locator: &MediaLocator,
+    ) -> Result<String, String> {
+        self.media_address(locator, &mut None).await
+    }
+
+    async fn media_address(
+        &self,
+        locator: &MediaLocator,
+        failure: &mut Option<PlexErrorKind>,
     ) -> Result<String, String> {
         crate::music_sources::require_locator(locator)?;
         let MediaLocator::Plex {
@@ -4737,23 +4834,18 @@ impl PlexClient {
             .connection_manager
             .snapshot()
             .map_err(|error| error.public_message())?;
+        let mut note = |kind: PlexErrorKind| {
+            let message = PlexError { operation: "resolver a faixa", kind: kind.clone() }.public_message();
+            *failure = Some(kind);
+            message
+        };
         let selected_server_id = snapshot
             .identity
             .as_ref()
             .map(|identity| identity.machine_identifier.as_str())
-            .ok_or_else(|| {
-                PlexError {
-                    operation: "resolver a faixa",
-                    kind: PlexErrorKind::ServerSelectionRequired,
-                }
-                .public_message()
-            })?;
+            .ok_or_else(|| note(PlexErrorKind::ServerSelectionRequired))?;
         if selected_server_id != server_id {
-            return Err(PlexError {
-                operation: "resolver a faixa",
-                kind: PlexErrorKind::IdentityMismatch,
-            }
-            .public_message());
+            return Err(note(PlexErrorKind::IdentityMismatch));
         }
 
         if self.playback_mode == "local" {
@@ -4773,13 +4865,14 @@ impl PlexClient {
             .connection_manager
             .resolve()
             .await
-            .map_err(|error| error.public_message())?;
+            .map_err(|error| {
+                let message = error.public_message();
+                *failure = Some(error.kind);
+                message
+            })?;
         if connection.server_id != *server_id {
-            return Err(PlexError {
-                operation: "resolver a faixa",
-                kind: PlexErrorKind::IdentityMismatch,
-            }
-            .public_message());
+            *failure = Some(PlexErrorKind::IdentityMismatch);
+            return Err(PlexError { operation: "resolver a faixa", kind: PlexErrorKind::IdentityMismatch }.public_message());
         }
         Ok(authenticated_plex_url(
             &connection.base_url,

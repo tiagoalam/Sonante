@@ -1,10 +1,11 @@
 //! Loopback-only media bridge. MPD receives no server address or credentials.
 use super::{api, UNAVAILABLE};
+use reqwest::header::{CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{tcp::OwnedReadHalf, TcpListener, TcpStream},
     sync::{Notify, Semaphore},
 };
 /// A server whose original files this bridge delivers. The secret and the
@@ -103,6 +104,133 @@ async fn reject(stream: &mut TcpStream, status: &str) -> Result<(), String> {
         .await
         .map_err(|_| UNAVAILABLE.into())
 }
+/// How long a server that dropped the connection has to send anything again.
+const RESUME_WITHIN: Duration = Duration::from_secs(30);
+const FIRST_WAIT: Duration = Duration::from_millis(500);
+const LONGEST_WAIT: Duration = Duration::from_secs(8);
+
+/// What the first answer said of the body it was sending: enough to ask for the rest of
+/// it and to know that the rest is of the same file.
+struct Body {
+    /// Position in the file of the next byte, and past the last one of this body.
+    next: u64,
+    end: u64,
+    total: u64,
+    etag: Option<String>,
+    modified: Option<String>,
+}
+
+fn text(response: &reqwest::Response, name: reqwest::header::HeaderName) -> Option<String> {
+    Some(response.headers().get(name)?.to_str().ok()?.to_owned())
+}
+
+fn content_range(response: &reqwest::Response) -> Option<(u64, u64, u64)> {
+    let value = text(response, CONTENT_RANGE)?;
+    let (span, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let (first, last) = span.split_once('-')?;
+    let (first, last, total) = (first.parse().ok()?, last.parse().ok()?, total.parse().ok()?);
+    (first <= last && last < total).then_some((first, last, total))
+}
+
+impl Body {
+    /// `None` when the server does not say how long the file is: nothing to resume.
+    fn of(response: &reqwest::Response) -> Option<Self> {
+        let (next, end, total) = match response.status().as_u16() {
+            200 => response.content_length().map(|length| (0, length, length))?,
+            206 => content_range(response).map(|(first, last, total)| (first, last + 1, total))?,
+            _ => return None,
+        };
+        if response.content_length().is_some_and(|length| length != end - next) {
+            return None;
+        }
+        Some(Self {
+            next,
+            end,
+            total,
+            // A weak tag does not promise the same bytes.
+            etag: text(response, ETAG).filter(|tag| !tag.starts_with("W/")),
+            modified: text(response, LAST_MODIFIED),
+        })
+    }
+
+    fn range(&self) -> String {
+        if self.end == self.total {
+            format!("bytes={}-", self.next)
+        } else {
+            format!("bytes={}-{}", self.next, self.end - 1)
+        }
+    }
+
+    /// Exactly the bytes asked for, of the same file. Anything in doubt is not spliced.
+    fn continued_by(&self, response: &reqwest::Response) -> bool {
+        response.status().as_u16() == 206
+            && content_range(response) == Some((self.next, self.end - 1, self.total))
+            && response.content_length().is_none_or(|length| length == self.end - self.next)
+            && self.etag.as_ref().is_none_or(|tag| text(response, ETAG).as_ref() == Some(tag))
+            && self.modified.as_ref().is_none_or(|date| text(response, LAST_MODIFIED).as_ref() == Some(date))
+    }
+}
+
+/// Runs `work` unless the engine closes its connection (stop, another track) or the
+/// server connection is retired, which end the request at once.
+async fn unless_abandoned<C: Upstream, T>(
+    engine: &mut OwnedReadHalf,
+    connection: &C,
+    work: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+    tokio::pin!(work);
+    let mut ignored = [0u8; 64];
+    loop {
+        tokio::select! {
+            done = &mut work => return Ok(done),
+            read = engine.read(&mut ignored) => {
+                if matches!(read, Ok(0) | Err(_)) {
+                    return Err(UNAVAILABLE.into());
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                if !connection.active() {
+                    return Err(UNAVAILABLE.into());
+                }
+            }
+        }
+    }
+}
+
+/// Asks again, with growing waits, for the rest of a body that was cut. `quiet` is since
+/// when nothing has arrived; an error ends the stream as a cut always did.
+async fn resume<C: Upstream>(
+    engine: &mut OwnedReadHalf,
+    connection: &C,
+    song: &str,
+    body: &Body,
+    quiet: tokio::time::Instant,
+    wait: &mut Duration,
+) -> Result<reqwest::Response, String> {
+    let deadline = quiet + RESUME_WITHIN;
+    loop {
+        if tokio::time::Instant::now() + *wait >= deadline {
+            return Err(UNAVAILABLE.into());
+        }
+        unless_abandoned(engine, connection, tokio::time::sleep(*wait)).await?;
+        *wait = (*wait * 2).min(LONGEST_WAIT);
+        if !connection.active() {
+            return Err(UNAVAILABLE.into());
+        }
+        let request = connection.original(song)?.header(RANGE, body.range());
+        let answer = unless_abandoned(engine, connection, tokio::time::timeout_at(deadline, request.send())).await?;
+        match answer {
+            Ok(Ok(response)) if body.continued_by(&response) => return Ok(response),
+            // A server that is restarting or busy may still come back.
+            Ok(Ok(response))
+                if response.status().is_server_error() || matches!(response.status().as_u16(), 408 | 429) => {}
+            Ok(Ok(_)) => return Err(UNAVAILABLE.into()),
+            Ok(Err(_)) => {}
+            Err(_) => return Err(UNAVAILABLE.into()),
+        }
+    }
+}
+
 async fn serve<C: Upstream>(mut stream: TcpStream, connection: &C) -> Result<(), String> {
     let port = stream.local_addr().map_err(|_| UNAVAILABLE)?.port();
     let mut buffer = Vec::new();
@@ -200,17 +328,44 @@ async fn serve<C: Upstream>(mut stream: TcpStream, connection: &C) -> Result<(),
         .map_err(|_| UNAVAILABLE)?
         .map_err(|_| UNAVAILABLE)?;
     if let Some(witness) = witness.as_mut() {
+        let mut body = Body::of(&response);
+        let (mut from_engine, mut to_engine) = stream.into_split();
+        let mut quiet = None;
+        let mut wait = FIRST_WAIT;
         loop {
             witness.waiting();
-            let Some(chunk) = response.chunk().await.map_err(|_| UNAVAILABLE)? else { break };
+            let received = unless_abandoned(&mut from_engine, connection, response.chunk()).await?;
+            let chunk = match received {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) if body.as_ref().is_none_or(|body| body.next >= body.end) => break,
+                _ => {
+                    // Whatever follows, this stream met a network failure.
+                    witness.interrupted();
+                    let body = body.as_ref().filter(|body| body.next < body.end).ok_or(UNAVAILABLE)?;
+                    let since = *quiet.get_or_insert_with(tokio::time::Instant::now);
+                    response = resume(&mut from_engine, connection, &song, body, since, &mut wait).await?;
+                    continue;
+                }
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            (quiet, wait) = (None, FIRST_WAIT);
             witness.received(&chunk);
+            if let Some(body) = body.as_mut() {
+                // More than announced is not the file that was promised.
+                body.next += chunk.len() as u64;
+                if body.next > body.end {
+                    return Err(UNAVAILABLE.into());
+                }
+            }
             if !connection.active() {
                 return Err(UNAVAILABLE.into());
             }
             // A paused engine reads nothing for as long as the pause lasts. It closes
             // the socket when it gives the stream up; only a retired connection is
             // dropped from this side.
-            let write = stream.write_all(&chunk);
+            let write = to_engine.write_all(&chunk);
             tokio::pin!(write);
             loop {
                 match tokio::time::timeout(Duration::from_secs(5), &mut write).await {
@@ -249,6 +404,148 @@ mod tests {
         assert!(range("bytes=10-"));
         assert!(range("bytes=-10"));
         assert!(!range("bytes=-"));
+    }
+
+    struct Fixture { base: String, client: reqwest::Client }
+
+    impl Upstream for Fixture {
+        fn active(&self) -> bool { true }
+        fn secret(&self) -> &str { "secret" }
+        fn original(&self, _: &str) -> Result<reqwest::RequestBuilder, String> {
+            Ok(self.client.get(&self.base))
+        }
+    }
+
+    fn bridge(base: String) -> (Arc<Fixture>, Arc<Notify>, String) {
+        let fixture = Arc::new(Fixture { base, client: api::client().unwrap() });
+        let (listener, port) = bind().unwrap();
+        let stop = Arc::new(Notify::new());
+        start(listener, Arc::downgrade(&fixture), stop.clone());
+        let url = format!("http://127.0.0.1:{port}/nav/secret/{}", api::proxy_id("song").unwrap());
+        (fixture, stop, url)
+    }
+
+    const LENGTH: usize = 300_000;
+
+    fn file() -> Vec<u8> {
+        (0..LENGTH).map(|at| (at / 7 + at / 253) as u8).collect()
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Fault { None, OtherTag, NoRange, Refused, Gone }
+
+    /// Answers each request with what it asks for, dropping the connection after
+    /// `cuts[n]` bytes of the n-th body. Returns the address and the ranges asked.
+    fn server(cuts: &'static [usize], fault: Fault) -> (String, Arc<std::sync::Mutex<Vec<Option<String>>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/track.flac", listener.local_addr().unwrap());
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            let data = file();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    request.push(byte[0]);
+                }
+                let range = String::from_utf8_lossy(&request).to_ascii_lowercase()
+                    .lines().find_map(|line| line.strip_prefix("range: bytes=").map(str::to_owned));
+                let number = { let mut seen = seen.lock().unwrap(); seen.push(range.clone()); seen.len() - 1 };
+                if number > 0 && matches!(fault, Fault::Refused | Fault::Gone) {
+                    let status = if fault == Fault::Refused { "401 Unauthorized" } else { "503 Service Unavailable" };
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+                let (mut first, mut last, mut status, mut extra) = (0, data.len() - 1, "200 OK", String::new());
+                if let Some(range) = range.filter(|_| fault != Fault::NoRange) {
+                    let (from, to) = range.split_once('-').unwrap();
+                    first = from.parse().unwrap();
+                    last = to.parse().unwrap_or(last);
+                    status = "206 Partial Content";
+                    extra = format!("Content-Range: bytes {first}-{last}/{}\r\n", data.len());
+                }
+                let tag = if fault == Fault::OtherTag && number > 0 { "two" } else { "one" };
+                let body = &data[first..=last];
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: audio/flac\r\nETag: \"{tag}\"\r\n\
+                    {extra}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(&body[..cuts.get(number).copied().unwrap_or(body.len()).min(body.len())]);
+            }
+        });
+        (address, asked)
+    }
+
+    /// What the engine receives of a request to the bridge.
+    fn engine(url: &str, range: Option<&str>) -> Vec<u8> {
+        use std::io::{Read, Write};
+        let (host, path) = url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+        let mut stream = std::net::TcpStream::connect(host).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let range = range.map(|range| format!("Range: {range}\r\n")).unwrap_or_default();
+        write!(stream, "GET /{path} HTTP/1.1\r\n{range}\r\n").unwrap();
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        let body = answer.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
+        answer.split_off(body)
+    }
+
+    #[test]
+    fn a_dropped_server_connection_is_resumed_at_the_next_byte() {
+        let (address, asked) = server(&[1000, 100_000], Fault::None);
+        let (_fixture, stop, url) = bridge(address);
+        assert!(engine(&url, None) == file());
+        assert_eq!(*asked.lock().unwrap(), [None, Some("1000-".into()), Some("101000-".into())]);
+        stop.notify_one();
+        // The engine's own request for a stretch of the file.
+        let (address, asked) = server(&[500], Fault::None);
+        let (_fixture, stop, url) = bridge(address);
+        assert!(engine(&url, Some("bytes=2000-9999")) == file()[2000..10_000]);
+        assert_eq!(*asked.lock().unwrap(), [Some("2000-9999".into()), Some("2500-9999".into())]);
+        stop.notify_one();
+    }
+
+    #[test]
+    fn nothing_in_doubt_is_spliced() {
+        for fault in [Fault::OtherTag, Fault::NoRange, Fault::Refused] {
+            let (address, asked) = server(&[1000], fault);
+            let (_fixture, stop, url) = bridge(address);
+            assert!(engine(&url, None) == file()[..1000], "{fault:?}");
+            assert_eq!(asked.lock().unwrap().len(), 2, "{fault:?}");
+            stop.notify_one();
+        }
+    }
+
+    #[test]
+    fn leaving_the_track_ends_the_retries_at_once() {
+        use std::io::Write;
+        let (address, asked) = server(&[1000], Fault::Gone);
+        let (_fixture, stop, url) = bridge(address);
+        let (host, path) = url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+        let mut stream = std::net::TcpStream::connect(host).unwrap();
+        write!(stream, "GET /{path} HTTP/1.1\r\n\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(2500));
+        let before = asked.lock().unwrap().len();
+        assert!(before >= 2, "it was retrying");
+        drop(stream);
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(asked.lock().unwrap().len(), before);
+        stop.notify_one();
+    }
+
+    /// For tools/audio-check/drop.py: the bridge in front of its fake server, until
+    /// standard input closes.
+    #[test]
+    #[ignore = "serves the bridge for tools/audio-check"]
+    fn serve_bridge_for_audio_check() {
+        let root = std::path::PathBuf::from(std::env::var("SONANTE_AUDIO_CHECK_ROOT").unwrap());
+        let (_fixture, stop, url) = bridge(std::env::var("SONANTE_AUDIO_CHECK_UPSTREAM").unwrap());
+        std::fs::write(root.join("url.tmp"), url).unwrap();
+        std::fs::rename(root.join("url.tmp"), root.join("url")).unwrap();
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        stop.notify_one();
     }
 
     #[test]

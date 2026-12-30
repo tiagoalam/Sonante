@@ -3776,7 +3776,7 @@ mod tests {
 
     #[test]
     fn eq_input_accepts_native_dsd_and_pcm() {
-        let mut status = audio::PlaybackStatus {
+        let mut status = audio::PlaybackStatus { sound_delay_ms: 0,
             snapshot_consistent: true,
             processing: None,
             options: None,
@@ -3789,7 +3789,7 @@ mod tests {
             volume: audio::VolumeStatus { value: 20, muted: false, writable: true, available: true,
                 backend: audio::VolumeBackend::MpdSoftware, direct_gain: None, direct_token: None, shared_token: None },
             is_updating: false,
-            playback_error: None,
+            playback_error: None, opening: false, notice: None
         };
         assert!(validate_selected_eq_input(&status, None).is_ok(), "selecting Equalizer permits native DSD conversion");
 

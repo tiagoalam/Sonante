@@ -27,6 +27,8 @@ pub(crate) struct CueSheet {
     /// track.
     pub files: Vec<PathBuf>,
     pub tracks: Vec<CueTrack>,
+    /// The sheet was not UTF-8 and was read as UTF-16 or Windows-1252.
+    pub recoded: bool,
 }
 
 #[derive(Default)]
@@ -46,14 +48,44 @@ struct RawTrack {
     tags: Tags,
 }
 
-/// Parse UTF-8 CUE text. Callers must still bind every FILE reference to an
+/// Windows-1252 from 0x80 to 0x9F; the rest of the bytes are their own code points.
+const WINDOWS_1252: [char; 32] = [
+    '\u{20AC}', '\u{81}', '\u{201A}', '\u{192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{2C6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8D}', '\u{17D}', '\u{8F}',
+    '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{2DC}', '\u{2122}', '\u{161}', '\u{203A}', '\u{153}', '\u{9D}', '\u{17E}', '\u{178}',
+];
+
+/// UTF-8 as always; otherwise UTF-16 by its mark, or Windows-1252, as the Windows rippers write.
+fn decode(bytes: &[u8]) -> Result<(std::borrow::Cow<'_, str>, bool), String> {
+    let utf16 = |little: bool| {
+        if bytes.len() % 2 != 0 { return Err("CUE sheet is not valid UTF-16".to_owned()); }
+        let units = bytes[2..].chunks_exact(2)
+            .map(|pair| if little { u16::from_le_bytes([pair[0], pair[1]]) } else { u16::from_be_bytes([pair[0], pair[1]]) });
+        char::decode_utf16(units).collect::<Result<String, _>>()
+            .map(|text| (text.into(), true)).map_err(|_| "CUE sheet is not valid UTF-16".to_owned())
+    };
+    match bytes {
+        [0xFF, 0xFE, ..] => utf16(true),
+        [0xFE, 0xFF, ..] => utf16(false),
+        _ => Ok(match std::str::from_utf8(bytes) {
+            Ok(text) => (text.into(), false),
+            Err(_) => (bytes.iter().map(|&byte| match byte {
+                0x80..=0x9F => WINDOWS_1252[usize::from(byte - 0x80)],
+                _ => char::from(byte),
+            }).collect::<String>().into(), true),
+        }),
+    }
+}
+
+/// Parse CUE text. Callers must still bind every FILE reference to an
 /// enumerated regular file in the same source before persisting the result.
 pub(crate) fn parse(bytes: &[u8]) -> Result<CueSheet, String> {
     if bytes.len() > MAX_CUE_BYTES {
         return Err("CUE sheet exceeds the configured size limit".into());
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| "CUE sheet is not valid UTF-8")?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let (text, recoded) = decode(bytes)?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut files = Vec::<PathBuf>::new();
     let mut global = Tags::default();
     let mut tracks = Vec::<RawTrack>::new();
@@ -193,6 +225,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<CueSheet, String> {
     Ok(CueSheet {
         files,
         tracks: output,
+        recoded,
     })
 }
 
@@ -377,6 +410,28 @@ mod tests {
         assert_eq!(sheet.tracks[1].performers, ["Convidada A", "Convidada B"]);
         assert_eq!(sheet.tracks[1].end_frame, None);
         assert_eq!(sheet.tracks[1].date.as_deref(), Some("1999-03"));
+    }
+
+    #[test]
+    fn sheets_from_windows_rippers_are_read_and_utf8_as_before() {
+        let text = "TITLE \"Coração “ao vivo” – João\"\r\nFILE \"a.wav\" WAVE\r\nTRACK 01 AUDIO\r\nINDEX 01 00:00:00\r\n";
+        let windows: Vec<u8> = text.chars().map(|c| match c {
+            '“' => 0x93, '”' => 0x94, '–' => 0x96, other => u8::try_from(u32::from(other)).unwrap(),
+        }).collect();
+        let utf16 = |little: bool| {
+            let mut bytes = if little { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] };
+            for unit in text.encode_utf16() { bytes.extend(if little { unit.to_le_bytes() } else { unit.to_be_bytes() }); }
+            bytes
+        };
+        for (bytes, recoded) in [(windows, true), (utf16(true), true), (utf16(false), true), (text.as_bytes().to_vec(), false)] {
+            let sheet = parse(&bytes).unwrap();
+            assert_eq!(sheet.tracks[0].album.as_deref(), Some("Coração “ao vivo” – João"));
+            assert_eq!((sheet.files, sheet.recoded), (vec![PathBuf::from("a.wav")], recoded));
+        }
+        // Not text at all, an odd UTF-16 and a lone surrogate are still refused.
+        assert!(parse(&[0x00, 0x81, 0x9D, 0xFF, 0x10]).is_err());
+        assert!(parse(&[0xFF, 0xFE, 0x41]).is_err());
+        assert!(parse(&[0xFF, 0xFE, 0x00, 0xD8]).is_err());
     }
 
     #[test]

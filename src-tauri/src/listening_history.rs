@@ -1435,7 +1435,7 @@ mod tests {
         assert!(restarted.take_pending_event().is_some());
     }
     fn playback(state: &str, elapsed: f64, repeat: bool) -> PlaybackStatus {
-        PlaybackStatus {
+        PlaybackStatus { sound_delay_ms: 0,
             snapshot_consistent: true,
             processing: None,
             options: Some(crate::playback_options::PlaybackOptions {
@@ -1464,7 +1464,7 @@ mod tests {
                 shared_token: None,
             },
             is_updating: false,
-            playback_error: None,
+            playback_error: None, opening: false, notice: None
         }
     }
     #[test]

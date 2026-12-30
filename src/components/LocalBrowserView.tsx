@@ -1554,7 +1554,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
       {isApplianceLibraryRoot && <ApplianceLibraryToolbar title={t("appliance.library")} count={headerCount}
         sourceNavigation={applianceSourceNavigation} librarySelection={applianceLibrarySelection} categories={sourceTabs(true)} sort={sourceSort(true)}
         filters={applianceFilters} status={applianceStatus} />}
-      <div className={isApplianceLibraryRoot ? "hidden" : sqliteBacked
+      <div data-appliance-detail-header={appliance && (selectedAlbum || selectedArtist) ? "true" : undefined} className={isApplianceLibraryRoot ? "hidden" : sqliteBacked
         ? "grid min-h-[84px] shrink-0 grid-cols-[minmax(0,1fr)] items-center gap-3 px-4 py-3 sm:grid-cols-[minmax(220px,1fr)_minmax(0,1.8fr)_auto] sm:gap-3 sm:px-8"
         : windowsLibraryStatus !== undefined
           ? "flex items-center justify-between gap-3 px-8 pt-8 pb-4"

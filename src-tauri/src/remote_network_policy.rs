@@ -249,7 +249,6 @@ impl InterfaceSnapshot {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn identity(&self) -> &InterfaceIdentity {
         &self.identity
     }
@@ -259,17 +258,14 @@ impl InterfaceSnapshot {
         self.kind
     }
 
-    #[cfg(test)]
     pub(crate) fn state(&self) -> OperationalState {
         self.state
     }
 
-    #[cfg(test)]
     pub(crate) fn addresses(&self) -> &[Ipv4Assignment] {
         &self.addresses
     }
 
-    #[cfg(test)]
     pub(crate) fn routes(&self) -> &[Ipv4Route] {
         &self.routes
     }
@@ -305,6 +301,11 @@ impl NetworkSnapshot {
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// The same view, kept under the generation of the listeners that use it.
+    pub(crate) fn at_generation(&self, generation: u64) -> Self {
+        Self { generation, interfaces: self.interfaces.clone() }
     }
 
     pub(crate) fn interfaces(&self) -> &[InterfaceSnapshot] {

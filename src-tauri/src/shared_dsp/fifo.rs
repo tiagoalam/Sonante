@@ -22,6 +22,8 @@ pub(super) struct Lease {
     pub pipe: PathBuf,
     pub pipe_identity: (u64, u64),
     pub root_identity: (u64, u64),
+    /// The sample format this session's CamillaDSP reads from the pipe.
+    pub capture_format: std::sync::OnceLock<String>,
     phase: Mutex<Phase>,
     pub protected: Arc<AtomicBool>,
 }
@@ -48,6 +50,7 @@ impl Lease {
             pipe,
             pipe_identity,
             root_identity,
+            capture_format: Default::default(),
             phase: Mutex::new(Phase::Granted),
             protected: Arc::new(AtomicBool::new(true)),
         })
@@ -70,6 +73,9 @@ impl Lease {
     }
 }
 impl Reservation {
+    pub fn capture_format(&self) -> &str {
+        self.0.capture_format.get().map_or("", String::as_str)
+    }
     pub fn consume(self, attempt: u64) -> Result<Consumed, Error> {
         {
             let mut p = self.0.phase.lock().map_err(|_| Error::CleanupFailed)?;
@@ -125,14 +131,20 @@ mod tests {
 }
 #[cfg(test)]
 pub(crate) fn test_reservation(path: PathBuf) -> Reservation {
+    test_reservation_reading(path, super::CAPTURE_FORMAT)
+}
+#[cfg(test)]
+pub(crate) fn test_reservation_reading(path: PathBuf, format: &str) -> Reservation {
     use std::os::unix::fs::MetadataExt;
     let root = std::fs::symlink_metadata(path.parent().unwrap()).unwrap();
     let file = std::fs::symlink_metadata(&path).unwrap();
-    Reservation(Lease::new(
+    let lease = Lease::new(
         1,
         2,
         path,
         (file.dev(), file.ino()),
         (root.dev(), root.ino()),
-    ))
+    );
+    lease.capture_format.set(format.into()).unwrap();
+    Reservation(lease)
 }

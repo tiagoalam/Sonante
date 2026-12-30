@@ -43,6 +43,23 @@ const REALIGN_LEFT: f64 = 4.0;
 /// The first buffers of a track are being written; the drawing cannot join well yet.
 const FIRST_BUFFERS: f64 = 1.5;
 
+/// How far the engine's `elapsed` runs ahead of the sound while music plays: what a lyric
+/// line waits for, with or without the drawing. It is the output buffers, so seeking, pausing
+/// and changing track leave it as it was (measured by `tools/audio-check/lyrics.py`; the
+/// shorter wait of the drawing after a seek through the equalizer is its own alone).
+pub(crate) fn sound_delay_ms(direct: bool, equalizer: bool, pid: u32) -> u32 {
+    let measured = if equalizer { EQ_MS }
+        else if direct { direct_buffered_ms(pid).unwrap_or(DIRECT_FALLBACK_MS) }
+        else { SHARED_MS };
+    (measured as i32 + adjustment()).clamp(0, MAX_MS as i32) as u32
+}
+
+/// Fine adjustment for the closing test and Bluetooth; adds or removes ms.
+fn adjustment() -> i32 {
+    std::env::var("SONANTE_DRAW_DELAY_MS").ok()
+        .and_then(|value| value.trim().parse::<i32>().ok()).unwrap_or(0).clamp(-2000, 2000)
+}
+
 /// Delay and generation in one word: a new generation discards waiting frames.
 #[derive(Clone, Default)]
 pub(crate) struct DrawDelay(Arc<AtomicU64>);
@@ -143,9 +160,7 @@ pub(crate) struct Timeline {
 
 impl Timeline {
     pub(crate) fn new(delay: DrawDelay, pid: u32) -> Self {
-        // Fine adjustment for the closing test and Bluetooth; adds or removes ms.
-        let adjust_ms = std::env::var("SONANTE_DRAW_DELAY_MS").ok()
-            .and_then(|value| value.trim().parse::<i32>().ok()).unwrap_or(0).clamp(-2000, 2000);
+        let adjust_ms = adjustment();
         Self { delay, pid, adjust_ms, route: None, playing: false, position: None, together: false, lead_ms: 0,
             format: None, restarts: RESTARTS.load(Ordering::Acquire), commands: &RESTARTS, steady: None, aligned: false }
     }
@@ -499,6 +514,13 @@ mod tests {
             timeline.follow("enableoutput 1", &[]);
             assert_eq!(wait(&delay), u64::from(expected));
         }
+    }
+
+    #[test]
+    fn the_lyrics_wait_for_the_same_buffers_as_the_drawing() {
+        // Without a card to read, Direct takes the measured value.
+        assert_eq!([sound_delay_ms(false, false, 0), sound_delay_ms(true, false, 0), sound_delay_ms(false, true, 0)],
+            [SHARED_MS, DIRECT_FALLBACK_MS, EQ_MS]);
     }
 
     #[test]

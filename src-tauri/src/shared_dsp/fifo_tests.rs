@@ -1,6 +1,6 @@
 use super::*;
 fn lease() -> Arc<fifo::Lease> {
-    fifo::Lease::new(23, 7, "/fixture/pcm.s32le".into(), (1, 2), (1, 3))
+    fifo::Lease::new(23, 7, "/fixture/pcm.f32le".into(), (1, 2), (1, 3))
 }
 #[test]
 fn reservation_consumption_and_release_are_single_use() {

@@ -1,7 +1,7 @@
 import { ensureDirectOutputChoice } from "./config";
 import { createLocalCoverBatch, type LocalCoverReply } from "../utils/localCoverBatch";
 import { localSourceReadQueue as runLocalSourceRead } from "../utils/localSourceReadQueue";
-import { beginPlaybackIntent, configurePlaybackIntents, playbackIntentToken, type PlaybackIntent } from "../utils/playbackIntent";
+import { beginPlaybackIntent, configurePlaybackIntents, isServerRefusal, playbackIntentToken, type PlaybackIntent } from "../utils/playbackIntent";
 import { invoke as nativeInvoke } from "@tauri-apps/api/core";
 import { MpdStatusSnapshot, PlaybackStatus, PlaybackOptions, PlaybackOptionAction, TrackMetadata } from "../types/audio";
 import type { CurrentMedia } from "../types/audio";
@@ -104,6 +104,9 @@ function decodeLocalSourceAvailability(value: unknown): LocalSourceAvailabilityO
   return { admission: "not_product_admission", sources, observed_conflict: value.observed_conflict };
 }
 
+// The application's notice already says which server; to the screen the request is just over.
+const quietServerRefusal = (error: unknown): never => { throw isServerRefusal(error) ? "PLAYBACK_SUPERSEDED" : error; };
+
 export type QueuePreviewTrack = TrackMetadata & {
   playback_index?: number;
   unavailable?: boolean;
@@ -139,7 +142,7 @@ export const audioService = {
   playTracks: async (tracks: TrackMetadata[], startIndex: number, intent: PlaybackIntent = beginPlaybackIntent(), explicitSelection = tracks.length === 1 || startIndex > 0): Promise<{ skipped_count: number }> => {
     rejectUnresolvedSqliteLocators(tracks.map(track => track.uri ?? ""));
     const sacd=tracks.some(track=>track.media_locator?.kind==="local"&&track.media_locator.uri.startsWith("sqlite-sacd://"));
-    return requestedPlayback<{ skipped_count: number }>("play_tracks", { tracks, startIndex, explicitSelection },intent,sacd);
+      return requestedPlayback<{ skipped_count: number }>("play_tracks", { tracks, startIndex, explicitSelection },intent,sacd).catch(quietServerRefusal);
   },
   setDirectMute: async (request: { muted: boolean; token: string }): Promise<void> => {
     if(!request.muted){const intent=beginPlaybackIntent();await playbackIntentToken(intent);await ensureDirectOutputChoice(intent);if(!intent.current())throw 'PLAYBACK_SUPERSEDED';}
@@ -158,7 +161,7 @@ export const audioService = {
     return runLocalSourceRead.control(() => {
       if (!intent.current()) throw "PLAYBACK_SUPERSEDED";
       // Insertion does not open the DAC or request Direct gain-policy changes.
-      return invoke<number>("enqueue_tracks", { tracks, placement, intent: token });
+      return invoke<number>("enqueue_tracks", { tracks, placement, intent: token }).catch(quietServerRefusal);
     });
   },
   getQueue: (): Promise<QueuePreviewTrack[]> => invoke<TrackMetadata[]>("get_queue"),

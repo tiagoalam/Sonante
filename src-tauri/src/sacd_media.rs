@@ -16,6 +16,27 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+/// The reader of a track that can start now: exact when the saved index is complete,
+/// otherwise provisional. `None` when the image has to be indexed before it plays.
+/// `probe` checks that the image offers provisional positions; once per image is enough.
+pub(crate) fn open_playback_reader(
+    database_path: &Path,
+    cache_directory: &Path,
+    encoded_locator: &str,
+    probe: bool,
+) -> Result<Option<SacdDsfReader>, String> {
+    let locator = SacdTrackLocator::parse(encoded_locator)?;
+    let catalog = Catalog::open(database_path)?;
+    let (track, file) = catalog.open_verified_sacd_image(&locator)?;
+    let manager = SacdIndexManager::new(cache_directory)?;
+    if let Some(indexed) = manager.open_complete(track.clone(), &file, SacdIndexCancellation::default())? {
+        return indexed.into_dsf_reader(file).map(Some).map_err(|error| error.to_string());
+    }
+    // Any failure here leaves the path that indexes first, which reports its own errors.
+    Ok(SacdDsfReader::open_provisional(track, file, SacdIndexCancellation::default(), probe, None)
+        .unwrap_or(None))
+}
+
 static INDEX_WORKER_ACTIVE: OnceLock<AtomicBool> = OnceLock::new();
 #[cfg(test)]
 pub(crate) static SACD_TEST_LOCK: Mutex<()> = Mutex::new(());

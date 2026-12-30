@@ -394,15 +394,36 @@ async fn request_guarded(
         }
     }
 }
-fn text(value: Option<&Value>, required: bool) -> Result<String, String> {
+/// What is shown for a title the server does not have.
+pub const NO_ALBUM_TITLE: &str = "Álbum Desconhecido";
+pub const NO_SONG_TITLE: &str = "Desconhecido";
+
+/// A line break or another control character in a tag is shown as a space.
+pub fn shown(value: &str) -> String {
+    value.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+/// A text of the server as it is shown. The size is still limited.
+fn text(value: Option<&Value>) -> Result<String, String> {
     let value = value.and_then(Value::as_str).unwrap_or("");
-    if (required && value.trim().is_empty())
-        || value.len() > 2048
-        || value.chars().any(char::is_control)
-    {
+    if value.len() > 2048 {
         return Err(PROTOCOL.into());
     }
-    Ok(value.to_owned())
+    Ok(shown(value))
+}
+fn title(value: Option<&Value>, absent: &str) -> Result<String, String> {
+    let title = text(value)?;
+    Ok(if title.trim().is_empty() { absent.to_owned() } else { title })
+}
+/// Whether an item can be opened. One that cannot is left out of its list; the others stay.
+pub fn identified(value: &Value) -> bool {
+    value["id"].as_str().is_some_and(id)
+}
+/// The albums of a list that have an identity. A list with entries and not one identity is
+/// an unusable answer, not an empty library.
+pub fn albums(rows: &[Value]) -> Result<Vec<Album>, String> {
+    let albums = rows.iter().filter(|row| identified(row)).map(album).collect::<Result<Vec<_>, String>>()?;
+    if albums.is_empty() && !rows.is_empty() { return Err(PROTOCOL.into()); }
+    Ok(albums)
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -418,9 +439,9 @@ pub struct Album {
 }
 pub fn album(value: &Value) -> Result<Album, String> {
     let album = Album {
-        id: text(value.get("id"), true)?,
-        title: text(value.get("name"), true)?,
-        artist: text(value.get("artist"), false)?,
+        id: value["id"].as_str().filter(|v| id(v)).ok_or(PROTOCOL)?.to_owned(),
+        title: title(value.get("name"), NO_ALBUM_TITLE)?,
+        artist: text(value.get("artist"))?,
         artist_id: value["artistId"].as_str().filter(|artist_id| id(artist_id)).map(str::to_owned),
         year: value["year"]
             .as_u64()
@@ -435,9 +456,6 @@ pub fn album(value: &Value) -> Result<Album, String> {
             .filter(|n| *n <= 100000)
             .map(|n| n as u32),
     };
-    if !id(&album.id) {
-        return Err(PROTOCOL.into());
-    }
     Ok(album)
 }
 #[derive(Clone, Serialize)]
@@ -459,10 +477,11 @@ pub fn songs(value: &Value) -> Result<Vec<Song>, String> {
     if rows.len() > 5000 {
         return Err(PROTOCOL.into());
     }
-    let artist = text(value.get("artist"), false)?;
-    let title = text(value.get("name"), false)?;
+    let artist = text(value.get("artist"))?;
+    let album_title = text(value.get("name"))?;
     let mut out = rows
         .iter()
+        .filter(|v| identified(v))
         .map(|v| {
             let song = Song {
                 starred: match v.get("starred") {
@@ -470,23 +489,20 @@ pub fn songs(value: &Value) -> Result<Vec<Song>, String> {
                     Some(Value::String(value)) if !value.is_empty() && value.len() <= 48 => true,
                     _ => return Err(PROTOCOL.into()),
                 },
-                id: text(v.get("id"), true)?,
-                title: text(v.get("title"), true)?,
+                id: v["id"].as_str().filter(|v| id(v)).ok_or(PROTOCOL)?.to_owned(),
+                title: title(v.get("title"), NO_SONG_TITLE)?,
                 artist: if v["artist"].as_str().is_some_and(|v| !v.trim().is_empty()) {
-                    text(v.get("artist"), false)?
+                    text(v.get("artist"))?
                 } else {
                     artist.clone()
                 },
-                album: title.clone(),
+                album: album_title.clone(),
                 duration: v["duration"]
                     .as_f64()
                     .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 86400.0),
                 disc: v["discNumber"].as_u64().filter(|n| *n < 1000).unwrap_or(1) as u32,
                 track: v["track"].as_u64().filter(|n| *n < 100000).unwrap_or(0) as u32,
             };
-            if !id(&song.id) {
-                return Err(PROTOCOL.into());
-            }
             Ok(song)
         })
         .collect::<Result<Vec<_>, String>>()?;

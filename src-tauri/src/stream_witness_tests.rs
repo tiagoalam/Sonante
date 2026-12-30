@@ -33,6 +33,25 @@ fn the_header_is_read_only_from_a_plain_flac_stream() {
 }
 
 #[test]
+fn a_resumed_stream_is_not_called_bit_perfect() {
+    let _alone = alone();
+    let root = directory("resumed");
+    let log = root.join("mpd.log");
+    fs::write(&log, "started\n").unwrap();
+    set_engine_log(Some(log));
+    let body = { let mut b = header(24, 96_000, 2); b.resize(1000, 7); b };
+    let mut stream = begin("resumed", false, 200, Some(1000));
+    stream.waiting();
+    stream.received(&body[..400]);
+    stream.interrupted();
+    stream.waiting();
+    stream.received(&body[400..]);
+    stream.finish();
+    drop(stream);
+    assert_eq!(verdict("resumed"), Verdict::Faulty(Fault::Cut));
+}
+
+#[test]
 fn each_fault_of_a_transfer_stays_until_the_stream_is_neither_current_nor_next() {
     let _alone = alone();
     let root = directory("unit");

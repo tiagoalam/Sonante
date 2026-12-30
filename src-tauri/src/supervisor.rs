@@ -476,6 +476,13 @@ impl MpdSupervisor {
         self.applied_audio_route = None;
     }
 
+    /// See `draw_delay::sound_delay_ms`; zero without an engine.
+    pub(crate) fn sound_delay_ms(&self) -> u32 {
+        let Some(pid) = self.observed_process_pid() else { return 0 };
+        let shared = matches!(self.volume_backend, VolumeBackend::PipeWire | VolumeBackend::MpdSoftware);
+        crate::draw_delay::sound_delay_ms(!shared, self.shared_eq_pipe.is_some(), pid)
+    }
+
     pub(crate) fn shared_mute_context(&self) -> Option<String> {
         let pid=self.observed_process_pid()?;
         matches!(self.volume_backend,VolumeBackend::PipeWire|VolumeBackend::MpdSoftware)
@@ -893,6 +900,9 @@ impl MpdSupervisor {
         let certificates = Self::curl_certificate_section(
             Path::new(ENGINE_CA_BUNDLE), &FALLBACK_CA_BUNDLES.map(Path::new))?;
         let extra_options = format!("{extra_options}{certificates}");
+        let extra_options = format!("{extra_options}{}", Self::mp3_decoder_section(engine.has_mad_decoder()));
+        let resampler = Self::equalizer_resampler_section(&audio_output_section, || engine.has_soxr_resampler());
+        let extra_options = format!("{extra_options}{resampler}");
 
         // Sem state_file: o MPD inicia em modo neutro/stop sem tocar sozinho
         let audio_buffer_size = cfg.audio_buffer_size_kb.to_string();
@@ -923,6 +933,11 @@ impl MpdSupervisor {
         preserve_mute: bool,
     ) -> Result<LibrarySyncResult, String> {
         if self.eq_reservation.is_some() || self.pending_eq_reservation.is_some(){return Err("EQ_FIFO_USE_UNCONFIRMED".into())}
+        // Refused before anything is touched: the engine would write one format and
+        // CamillaDSP read another.
+        if !crate::shared_dsp::formats_match(crate::shared_dsp::ENGINE_FORMAT, reservation.capture_format()) {
+            return Err("EQ_PCM_FORMAT_MISMATCH".into());
+        }
         let attempt=self.route_generation.checked_add(1).ok_or("EQ_ATTEMPT_EXHAUSTED")?;
         let consumed=reservation.consume(attempt).map_err(|e|e.to_string())?;
         let pipe=consumed.pipe().to_path_buf();
@@ -993,7 +1008,7 @@ impl MpdSupervisor {
         let parent = path.parent().ok_or("EQ_PIPE_UNSAFE")?;
         let m = fs::symlink_metadata(path).map_err(|_| "EQ_PIPE_UNAVAILABLE")?;
         let dir = fs::symlink_metadata(parent).map_err(|_| "EQ_PIPE_UNAVAILABLE")?;
-        if !path.is_absolute() || path.file_name().and_then(|s|s.to_str()) != Some("pcm.s32le")
+        if !path.is_absolute() || path.file_name().and_then(|s|s.to_str()) != Some("pcm.f32le")
             || parent.parent() != Some(Self::runtime_dir().as_path())
             || !parent.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("shared-eq-") && s.len()==42)
             || !m.file_type().is_fifo() || m.uid()!=unsafe{libc::getuid()} || m.nlink()!=1 || m.mode()&0o777!=0o600
@@ -1015,10 +1030,27 @@ impl MpdSupervisor {
     sonante_strict_eq "yes"
     sonante_continuity "{marker}"
     path "{path}"
-    format "48000:32:2"
+    format "{}"
     mixer_type "{mixer}"
     always_on "yes"
-}}"#, Self::SHARED_EQ_OUTPUT_NAME))
+}}"#, Self::SHARED_EQ_OUTPUT_NAME, crate::shared_dsp::ENGINE_FORMAT))
+    }
+
+    /// The engine's mpg123 reader drops the last tens of milliseconds of every MP3;
+    /// libmad plays to the end. Without libmad, mpg123 stays.
+    fn mp3_decoder_section(has_mad: bool) -> &'static str {
+        if has_mad { "\ndecoder {\n    plugin \"mpg123\"\n    enabled \"no\"\n}\n" } else { "" }
+    }
+
+    /// The equalizer takes 48 kHz. MPD's default converter (libsamplerate) rolls off the
+    /// top of a 44.1 kHz source (-4 dB at 18 kHz); libsoxr is flat to 20 kHz. Only the
+    /// engine that feeds the equalizer changes, and only one that has libsoxr.
+    fn equalizer_resampler_section(output: &str, has_soxr: impl FnOnce() -> bool) -> &'static str {
+        if output.contains(&format!("name \"{}\"", Self::SHARED_EQ_OUTPUT_NAME)) && has_soxr() {
+            "\nresampler {\n    plugin \"soxr\"\n    quality \"high\"\n}\n"
+        } else {
+            ""
+        }
     }
 
     fn render_config(
@@ -2352,6 +2384,54 @@ mod tests {
 
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
 
+    /// Writes the engine configuration the application would write, for tools/audio-check.
+    /// Refuses to run unless the whole profile lives under the directory given to it.
+    #[test]
+    #[ignore = "writes the engine configuration for tools/audio-check"]
+    fn export_engine_config_for_audio_check() {
+        let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is required"));
+        let root = PathBuf::from(var("SONANTE_AUDIO_CHECK_ROOT"));
+        for path in [MpdSupervisor::sonante_config_dir(), MpdSupervisor::runtime_dir(), dirs::data_local_dir().unwrap()] {
+            assert!(path.starts_with(&root), "profile outside the check directory: {}", path.display());
+        }
+        let engine = crate::mpd_engine::MpdEngine::startup_fixture(
+            PathBuf::from(var("SONANTE_AUDIO_CHECK_ENGINE")), Some(var("SONANTE_AUDIO_CHECK_ENGINE_SHA256")));
+        let mut cfg = AppConfig {
+            audio_output_type: "alsa".into(),
+            alsa_device: var("SONANTE_AUDIO_CHECK_DEVICE"),
+            dop_enabled: var("SONANTE_AUDIO_CHECK_DOP") == "yes",
+            local_folders: vec![var("SONANTE_AUDIO_CHECK_MUSIC")],
+            ..AppConfig::default()
+        };
+        let mut supervisor = MpdSupervisor::new_with_runtime_paths(&root.join("mpd.socket"), &root.join("mpd.pid"));
+        // The equalizer route: the engine writes into a pipe that stands for CamillaDSP.
+        if std::env::var_os("SONANTE_AUDIO_CHECK_EQ").is_some() {
+            use std::os::unix::fs::DirBuilderExt;
+            let directory = MpdSupervisor::runtime_dir().join(format!("shared-eq-{}", "0".repeat(32)));
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(&directory).unwrap();
+            // The engine reports a stalled pipe into this file; empty means none.
+            let marker = directory.join("continuity.state");
+            fs::write(&marker, b"").unwrap();
+            fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+            let pipe = directory.join("pcm.f32le");
+            let path = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a path that lives through the call.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            fs::set_permissions(&pipe, fs::Permissions::from_mode(0o600)).unwrap();
+            cfg.audio_output_type = "pipewire".into();
+            cfg.alsa_device = "default".into();
+            cfg.coordinated_audio_mode = Some(crate::config::CoordinatedAudioMode::Equalizer);
+            if let Ok(preset) = std::env::var("SONANTE_AUDIO_CHECK_PRESET") {
+                let output = root.join("dsp-out.raw").to_string_lossy().into_owned();
+                let camilla = crate::shared_dsp::audio_check_config(&preset, &pipe, &output);
+                fs::write(root.join("camilla.json"), camilla.to_string()).unwrap();
+            }
+            supervisor.shared_eq_pipe = Some(pipe);
+        }
+        let (conf, _, _) = supervisor.ensure_config_file(&cfg, None, &engine, None).unwrap();
+        fs::copy(conf, root.join("app-mpd.conf")).unwrap();
+    }
+
     fn test_runtime_paths(test_name: &str) -> (PathBuf, PathBuf, PathBuf) {
         let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir()
@@ -2363,6 +2443,65 @@ mod tests {
         let socket_path = dir.join("mpd.socket");
         let pid_path = dir.join("mpd.pid");
         (dir, socket_path, pid_path)
+    }
+
+    #[test]
+    fn the_equalizer_route_refuses_to_start_with_a_crossed_sample_format() {
+        use crate::shared_dsp::{formats_match, CAPTURE_FORMAT, ENGINE_FORMAT};
+        assert!(formats_match(ENGINE_FORMAT, CAPTURE_FORMAT));
+        for (engine, capture) in [("48000:32:2", CAPTURE_FORMAT), (ENGINE_FORMAT, "S32_LE"),
+            ("48000:32:2", "S32_LE"), (ENGINE_FORMAT, ""), ("44100:f:2", CAPTURE_FORMAT)] {
+            assert!(!formats_match(engine, capture), "{engine} with {capture:?}");
+        }
+        let (root, socket, pid) = test_runtime_paths("eq-format");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let pipe = root.join("pcm.f32le");
+        let path = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a path that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
+        for stale in ["", "S32_LE"] {
+            let reservation = crate::shared_dsp::fifo::test_reservation_reading(pipe.clone(), stale);
+            let refused = supervisor.start_reserved_eq_output(&AppConfig::default(), reservation, false);
+            assert_eq!(refused.err().as_deref(), Some("EQ_PCM_FORMAT_MISMATCH"), "{stale:?}");
+            assert!(!supervisor.has_eq_reservation());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mpg123_is_disabled_only_for_an_engine_with_libmad() {
+        let (root, _, _) = test_runtime_paths("mad-probe");
+        for (name, decoders, expected) in [("with", " [mpg123] mp3\n [mad] mp3 mp2", true), ("without", " [mpg123] mp3", false)] {
+            let program = root.join(name);
+            fs::write(&program, format!("#!/bin/sh\nprintf 'Decoder plugins:\\n{}\\n'\n", decoders.replace('\n', "\\n"))).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            let engine = crate::mpd_engine::MpdEngine::startup_fixture(program, None);
+            let section = MpdSupervisor::mp3_decoder_section(engine.has_mad_decoder());
+            assert_eq!(section.contains("plugin \"mpg123\"") && section.contains("enabled \"no\""), expected, "{name}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_the_equalizer_engine_with_soxr_gets_the_soxr_resampler() {
+        let eq = format!("audio_output {{\n    type \"fifo\"\n    name \"{}\"\n}}", MpdSupervisor::SHARED_EQ_OUTPUT_NAME);
+        let other = MpdSupervisor::audio_output_section(true, "default", "no", None).unwrap();
+        let section = MpdSupervisor::equalizer_resampler_section(&eq, || true);
+        assert!(section.contains("resampler {") && section.contains("plugin \"soxr\"") && section.contains("quality \"high\""));
+        assert_eq!(MpdSupervisor::equalizer_resampler_section(&eq, || false), "");
+        assert_eq!(MpdSupervisor::equalizer_resampler_section(&other, || true), "");
+
+        // What the engine declares decides it.
+        let (root, _, _) = test_runtime_paths("soxr-probe");
+        for (name, filters, expected) in [("with", " libsamplerate soxr", true), ("without", " libsamplerate", false)] {
+            let program = root.join(name);
+            fs::write(&program, format!("#!/bin/sh\necho 'Filters:'\necho '{filters}'\necho\necho 'Tag plugins: soxr'\n")).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            let engine = crate::mpd_engine::MpdEngine::startup_fixture(program, None);
+            assert_eq!(engine.has_soxr_resampler(), expected, "{name}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3542,7 +3681,7 @@ mod tests {
         };
         let eq_dir = root.join(format!("shared-eq-{}", "a".repeat(32)));
         fs::DirBuilder::new().mode(0o700).create(&eq_dir).unwrap();
-        let pipe = eq_dir.join("pcm.s32le");
+        let pipe = eq_dir.join("pcm.f32le");
         let c_path = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
         let mut supervisor = MpdSupervisor::new("/fixture/mpd.sock");
@@ -3579,7 +3718,7 @@ mod tests {
                     assert!(output.contains("sonante_direct_strict \"no\""));
                 } else if eq {
                     assert!(output.contains("type \"fifo\""));
-                    assert!(output.contains("format \"48000:32:2\""));
+                    assert!(output.contains("format \"48000:f:2\""));
                 } else {
                     assert!(output.contains("device \"default\""));
                 }
@@ -3643,7 +3782,7 @@ mod tests {
         let (_root, socket, pid) = test_runtime_paths("null-output-eq");
         let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
         supervisor.null_output_test_mode = true;
-        supervisor.shared_eq_pipe = Some(PathBuf::from("/tmp/unused-shared-eq/pcm.s32le"));
+        supervisor.shared_eq_pipe = Some(PathBuf::from("/tmp/unused-shared-eq/pcm.f32le"));
         let cfg = AppConfig::default();
         let result = supervisor.start_inner(&cfg, None, false);
         assert!(matches!(result, Err(error) if error == "NULL_OUTPUT_TEST_EQ_DISABLED"));
@@ -3719,7 +3858,7 @@ mod tests {
     fn shared_eq_pipe_is_published_only_after_start_confirmation() {
         let (root, socket, pid) = test_runtime_paths("eq-pipe-publish-after-start");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        let requested = root.join("shared-eq-new/pcm.s32le");
+        let requested = root.join("shared-eq-new/pcm.f32le");
         let cfg = AppConfig::default();
         let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
 
@@ -3743,8 +3882,8 @@ mod tests {
     fn failed_start_before_previous_stop_preserves_live_process_and_effective_pipe() {
         let (root, socket, pid) = test_runtime_paths("eq-pipe-before-stop-failure");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        let previous = root.join("shared-eq-previous/pcm.s32le");
-        let requested = root.join("shared-eq-requested/pcm.s32le");
+        let previous = root.join("shared-eq-previous/pcm.f32le");
+        let requested = root.join("shared-eq-requested/pcm.f32le");
         let cfg = AppConfig::default();
         let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
         supervisor.shared_eq_pipe = Some(previous.clone());
@@ -3770,8 +3909,8 @@ mod tests {
     fn confirmed_previous_process_stop_clears_effective_pipe_before_new_start() {
         let (root, socket, pid) = test_runtime_paths("eq-pipe-cleared-after-stop");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        let previous = root.join("shared-eq-previous/pcm.s32le");
-        let requested = root.join("shared-eq-requested/pcm.s32le");
+        let previous = root.join("shared-eq-previous/pcm.f32le");
+        let requested = root.join("shared-eq-requested/pcm.f32le");
         let cfg = AppConfig::default();
         let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
         supervisor.shared_eq_pipe = Some(previous);
@@ -3794,7 +3933,7 @@ mod tests {
     fn failed_new_start_does_not_publish_requested_pipe() {
         let (root, socket, pid) = test_runtime_paths("eq-pipe-new-start-failure");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        let requested = root.join("shared-eq-requested/pcm.s32le");
+        let requested = root.join("shared-eq-requested/pcm.f32le");
         let cfg = AppConfig::default();
         let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
 
@@ -3814,7 +3953,7 @@ mod tests {
     fn failed_cleanup_retains_unconfirmed_child_fifo_without_publishing_it() {
         let (root, socket, pid) = test_runtime_paths("eq-pipe-cleanup-uncertain");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        let requested = root.join("shared-eq-requested/pcm.s32le");
+        let requested = root.join("shared-eq-requested/pcm.f32le");
         let cfg = AppConfig::default();
         let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
 
@@ -3837,7 +3976,7 @@ mod tests {
     fn shutdown_cancellation_clears_request_but_retains_live_child_identity() {
         let (root, socket, pid) = test_runtime_paths("eq-pipe-shutdown-cancelled-start");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        let requested = root.join("shared-eq-requested/pcm.s32le");
+        let requested = root.join("shared-eq-requested/pcm.f32le");
         let cfg = AppConfig::default();
         let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
 
@@ -3880,7 +4019,7 @@ mod tests {
     fn next_output_transition_reaps_uncertain_eq_child_before_using_no_eq_output() {
         let (root, socket, pid) = test_runtime_paths("eq-pipe-subsequent-transition");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        let old_request = root.join("shared-eq-obsolete/pcm.s32le");
+        let old_request = root.join("shared-eq-obsolete/pcm.f32le");
         let cfg = AppConfig::default();
         let mut supervisor = MpdSupervisor::new_with_runtime_paths(&socket, &pid);
         let failed = supervisor.start_admitted_with(&cfg, Some(old_request.clone()), |supervisor| {
@@ -4235,7 +4374,7 @@ mod tests {
 mod fifo_reservation_tests {
  use super::*;
  use std::os::unix::ffi::OsStrExt;
- fn pipe(parent:&std::path::Path)->PathBuf{let path=parent.join("pcm.s32le");let c=std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();assert_eq!(unsafe{libc::mkfifo(c.as_ptr(),0o600)},0);path}
+ fn pipe(parent:&std::path::Path)->PathBuf{let path=parent.join("pcm.f32le");let c=std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();assert_eq!(unsafe{libc::mkfifo(c.as_ptr(),0o600)},0);path}
  #[test]fn failed_validation_releases_new_reservation_without_stopping_old_shared_child(){
   let root=tempfile::tempdir().unwrap();let path=pipe(root.path());let lease=crate::shared_dsp::fifo::test_reservation(path.clone());
   let mut supervisor=MpdSupervisor::new_with_runtime_paths(&root.path().join("socket"),&root.path().join("pid"));
@@ -4261,7 +4400,7 @@ mod fifo_retry_tests {
  use std::os::unix::ffi::OsStrExt;
  #[test]
  fn intermediate_startup_cleanup_keeps_reservation_for_compatibility_retry(){
-  let root=tempfile::tempdir().unwrap();let path=root.path().join("pcm.s32le");let c=std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();assert_eq!(unsafe{libc::mkfifo(c.as_ptr(),0o600)},0);
+  let root=tempfile::tempdir().unwrap();let path=root.path().join("pcm.f32le");let c=std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();assert_eq!(unsafe{libc::mkfifo(c.as_ptr(),0o600)},0);
   let consumed=crate::shared_dsp::fifo::test_reservation(path.clone()).consume(1).unwrap_or_else(|_|panic!("consume"));
   let mut supervisor=MpdSupervisor::new_with_runtime_paths(&root.path().join("socket"),&root.path().join("pid"));
   supervisor.eq_reservation=Some(consumed);supervisor.reserved_start_in_progress=true;
@@ -4280,7 +4419,7 @@ mod fifo_retry_tests {
 mod fifo_new_child_tests {
  use super::*;use std::os::unix::ffi::OsStrExt;
  #[test]fn spawned_unconfirmed_child_keeps_consumed_reservation_without_published_pipe(){
-  let root=tempfile::tempdir().unwrap();let path=root.path().join("pcm.s32le");let c=std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();assert_eq!(unsafe{libc::mkfifo(c.as_ptr(),0o600)},0);
+  let root=tempfile::tempdir().unwrap();let path=root.path().join("pcm.f32le");let c=std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();assert_eq!(unsafe{libc::mkfifo(c.as_ptr(),0o600)},0);
   let mut supervisor=MpdSupervisor::new_with_runtime_paths(&root.path().join("socket"),&root.path().join("pid"));
   supervisor.eq_reservation=Some(crate::shared_dsp::fifo::test_reservation(path.clone()).consume(1).unwrap_or_else(|_|panic!("consume")));
   supervisor.process=Some(std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap());let pid=supervisor.process.as_ref().unwrap().id();
@@ -4293,7 +4432,7 @@ mod fifo_new_child_tests {
 mod fifo_pending_restart_tests {
  use super::*;use std::os::unix::ffi::OsStrExt;
  #[test]fn raw_eq_restart_cannot_reuse_an_old_pending_reservation(){
-  let root=tempfile::tempdir().unwrap();let path=root.path().join("pcm.s32le");let c=std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();assert_eq!(unsafe{libc::mkfifo(c.as_ptr(),0o600)},0);
+  let root=tempfile::tempdir().unwrap();let path=root.path().join("pcm.f32le");let c=std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();assert_eq!(unsafe{libc::mkfifo(c.as_ptr(),0o600)},0);
   let mut supervisor=MpdSupervisor::new_with_runtime_paths(&root.path().join("socket"),&root.path().join("pid"));
   supervisor.pending_eq_reservation=Some(crate::shared_dsp::fifo::test_reservation(path.clone()).consume(1).unwrap_or_else(|_|panic!("consume")));
   assert_eq!(supervisor.start_admitted_with_eq_pipe(&AppConfig::default(),None,Some(path),false).err().as_deref(),Some("EQ_FIFO_RESERVATION_REQUIRED"));

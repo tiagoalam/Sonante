@@ -4,7 +4,7 @@ import type { CurrentMedia, PlaybackStatus } from "../types/audio";
 import { audioService, type LocalLyricsLookup } from "../services/audio";
 import { currentMediaKey } from "../utils/playerNavigation";
 import { parseLrc, type LrcParseResult } from "../utils/lrcParser";
-import { activeLrcEventIndex } from "../utils/lrcPlayback";
+import { activeLrcEventIndex, lyricsPosition } from "../utils/lrcPlayback";
 import { automaticLyricsMatches, hasSupportedLyricsIdentity, LYRICS_PREFERENCE_EVENT, lyricsFailureReason, lyricsKey, lyricsQuery, LyricsClient, readLyricsOnlinePreference, type LyricsRecord, type PersistedLyricsChoice, type LegacyLyricsCacheEntry } from "../utils/trackLyrics";
 
 type LyricsViewState =
@@ -230,7 +230,20 @@ export const TrackLyrics: React.FC<{ track: PlaybackStatus | null; presentation?
   const displayed = chosen ? remote : value?.kind === "found" ? { kind: "found" as const, parsed: value.parsed }
     : null;
   // elapsed is the current queue item's clock (including a CUE segment); the range start is not added/subtracted here.
-  const positionMs = track && Number.isFinite(track.elapsed) && track.elapsed >= 0 ? Math.floor(track.elapsed * 1_000) : 0;
+  // The status is read once a second: between two readings the clock goes on by itself.
+  const synchronized = displayed?.kind === "found" && displayed.parsed.kind === "synchronized";
+  const playing = track?.state === "play";
+  const [now, setNow] = useState(() => Date.now());
+  const observed = useRef({ elapsed: track?.elapsed, key, playing, at: Date.now() });
+  // Resuming restarts the count too: the first reading may still carry the elapsed of the pause.
+  if (observed.current.elapsed !== track?.elapsed || observed.current.key !== key || (playing && !observed.current.playing)) observed.current = { elapsed: track?.elapsed, key, playing, at: Date.now() };
+  observed.current.playing = playing;
+  useEffect(() => {
+    if (!synchronized || !playing || typeof window === "undefined" || !window.setInterval) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 100);
+    return () => window.clearInterval(timer);
+  }, [synchronized, playing]);
+  const positionMs = track ? lyricsPosition(track.elapsed, observed.current.at, Math.max(now, observed.current.at), playing, track.sound_delay_ms) : 0;
   const activeIndex = displayed?.kind === "found" && displayed.parsed.kind === "synchronized" ? activeLrcEventIndex(displayed.parsed, positionMs) : null;
   const activeOrder = activeIndex !== null && displayed?.kind === "found" && displayed.parsed.kind === "synchronized" ? displayed.parsed.events[activeIndex].order : null;
 

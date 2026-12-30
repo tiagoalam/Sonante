@@ -822,7 +822,9 @@ impl Catalog {
             row.1,
             row.4,
         );
-        if identity != expected || !scanner::identity_matches(&file, expected) {
+        if !identity_still_matches(expected, identity, scanner::device_number_is_unstable(&file))
+            || !scanner::identity_matches(&file, identity)
+        {
             return Err("SACD image identity changed since cataloging".into());
         }
         Ok(())
@@ -839,19 +841,30 @@ impl Catalog {
             resolved.size,
             resolved.mtime_ns,
         )?;
-        if identity
-            != (
-                resolved.device,
-                resolved.inode,
-                resolved.size,
-                resolved.mtime_ns,
-                resolved.ctime_ns,
-            )
-        {
+        let stored = (
+            resolved.device,
+            resolved.inode,
+            resolved.size,
+            resolved.mtime_ns,
+            resolved.ctime_ns,
+        );
+        if !identity_still_matches(stored, identity, scanner::device_number_is_unstable(&file)) {
             return Err("SACD image identity changed since cataloging".into());
         }
         Ok((resolved, VerifiedTrackFile { file, identity }))
     }
+}
+
+/// Whether an opened image (device, inode, size, mtime, ctime) is the one catalogued.
+/// As for CUE audio, only the device number is skipped, and only where the filesystem
+/// does not keep it stable (NFS).
+pub(crate) fn identity_still_matches(
+    stored: (u64, u64, i64, i64, i64),
+    observed: (u64, u64, i64, i64, i64),
+    ignore_device: bool,
+) -> bool {
+    (ignore_device || stored.0 == observed.0)
+        && (stored.1, stored.2, stored.3, stored.4) == (observed.1, observed.2, observed.3, observed.4)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

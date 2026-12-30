@@ -2,6 +2,10 @@
 #![allow(dead_code)]
 #[path = "../src/installed_runtimes.rs"] mod installed_runtimes;
 #[path = "../src/mpd_engine.rs"] mod mpd_engine;
+// The one thing mpd_engine asks of the supervisor; the probe starts only `--version`.
+mod supervisor {
+    pub(crate) fn spawn_private_mpd(command: &mut std::process::Command) -> std::io::Result<std::process::Child> { command.spawn() }
+}
 fn main() {
     assert!(!cfg!(debug_assertions), "run this probe with --release");
     let direct=mpd_engine::MpdEngine::resolve().expect("installed Direct selection");

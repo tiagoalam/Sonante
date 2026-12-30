@@ -1276,6 +1276,10 @@ mod platform {
     /// True when the filesystem under `file` reports a device number that
     /// is not stable across mounts (NFS), so it cannot be part of an identity.
     pub(crate) fn device_number_is_unstable(file: &File) -> bool {
+        #[cfg(test)]
+        if super::TREAT_AS_NFS.get() {
+            return true;
+        }
         filesystem_identity(file) == FileSystemIdentity::Nfs
     }
 
@@ -1600,6 +1604,61 @@ mod platform {
         Err("cannot allocate a unique staged tag file".into())
     }
 
+    /// How long a file must have been left alone before it is taken as whole.
+    const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// Whether some process still has the file open for writing. A read lease is
+    /// refused while there is a writer; filesystems and owners without leases
+    /// answer otherwise and are judged by the quiet period alone.
+    fn open_for_writing(file: &File) -> bool {
+        const F_SETSIG: i32 = 10;
+        let fd = file.as_raw_fd();
+        unsafe {
+            // Were the lease broken before it is given back, the default signal
+            // would end the process; SIGURG is ignored unless asked for.
+            if libc::fcntl(fd, F_SETSIG, libc::SIGURG) != 0 { return false; }
+            if libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) != 0 {
+                return std::io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN);
+            }
+            libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK);
+        }
+        false
+    }
+
+    /// The file as it is now below the root, once nobody is writing it: a regular
+    /// file, not a link, untouched for `SETTLE` (waiting for that if it has just
+    /// been saved) and not open for writing.
+    pub(crate) fn settled_file(root: &Path, relative: &Path) -> Result<DiskFile> {
+        let look = || -> Result<DiskFile> {
+            let (parent, leaf) = open_parent(root, relative)?;
+            let handle = open_child(&parent, &leaf)?;
+            let metadata = handle.metadata().map_err(|error| format!("cannot inspect audio file: {error}"))?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err("audio entry is no longer a regular file".into());
+            }
+            let (device, inode, size, mtime_ns, ctime_ns) = catalog_stamp(&handle, &metadata)?;
+            Ok(DiskFile { relative: relative.to_path_buf(), size, mtime_ns, device, inode, ctime_ns })
+        };
+        let same = |a: &DiskFile, b: &DiskFile| (a.inode, a.size, a.mtime_ns, a.ctime_ns) == (b.inode, b.size, b.mtime_ns, b.ctime_ns);
+        let mut file = look()?;
+        let changed = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(file.mtime_ns.max(file.ctime_ns).max(0) as u64);
+        // A server clock ahead of this one makes the age unknown: wait the whole period.
+        let age = std::time::SystemTime::now().duration_since(changed).unwrap_or_default();
+        if age < SETTLE {
+            std::thread::sleep(SETTLE - age);
+            let now = look()?;
+            if !same(&file, &now) { return Err("audio file is still being written".into()); }
+            file = now;
+        }
+        let (parent, leaf) = open_parent(root, relative)?;
+        let handle = open_child(&parent, &leaf)?;
+        let readable = OpenOptions::new().read(true).custom_flags(O_CLOEXEC | 0x800)
+            .open(descriptor_path(&handle))
+            .map_err(|error| format!("cannot open validated audio file: {error}"))?;
+        if open_for_writing(&readable) { return Err("audio file is still being written".into()); }
+        Ok(file)
+    }
+
     /// Verify that a cataloged file is still a regular file reachable below
     /// the anchored source root. The returned path is for consumers such as
     /// MPD that must open the file themselves; callers should keep the check
@@ -1907,6 +1966,10 @@ mod platform {
         Err("secure descriptor-anchored file checks are currently supported only on Linux".into())
     }
 
+    pub(crate) fn settled_file(_root: &Path, _relative: &Path) -> Result<DiskFile> {
+        Err("secure descriptor-anchored file checks are currently supported only on Linux".into())
+    }
+
     pub(crate) fn directory_has_cue(_root: &Path, _relative: &Path) -> Result<bool> {
         Err("secure CUE checks are currently supported only on Linux".into())
     }
@@ -1974,10 +2037,14 @@ pub(crate) fn trash_file_absent(_: &Path, _: &Path) -> Result<bool> {
     Err("source origin proof requires Linux".into())
 }
 
+// Lets a test stand a local directory in for a network share.
+#[cfg(test)]
+thread_local!(pub(crate) static TREAT_AS_NFS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
 pub(crate) use platform::walk_with_progress;
 pub(crate) use platform::{
     device_number_is_unstable, directory_has_cue, identity_matches, open_verified_file, read_relative_file,
-    replace_verified_file, verify_relative_file, walk, with_open_file, with_verified_file,
+    replace_verified_file, settled_file, verify_relative_file, walk, with_open_file, with_verified_file,
 };
 
 #[cfg(all(test, target_os = "linux"))]

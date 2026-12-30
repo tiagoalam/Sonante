@@ -1,6 +1,6 @@
 [package]
 name = "sonante"
-version = "0.9.6"
+version = "0.9.7"
 description = "Linux audio player for Local, Plex and Subsonic/OpenSubsonic libraries"
 authors = ["Tiago Alam"]
 license = "GPL-3.0-only"
@@ -47,6 +47,8 @@ tokio = { version = "1", features = ["time", "sync", "macros", "net", "io-util",
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 serde_json = "1"
 sha2 = "0.10"
+# Several server lookups at once, results in the order asked.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "=0.3.4"
 qrcode = { version = "=0.14.1", default-features = false, features = ["svg"] }
 md5 = "=0.8.0"
@@ -95,6 +97,10 @@ getrandom = "=0.3.4"
 rfd = "0.17.2"
 windows = { version = "=0.61.3", features = ["Foundation", "Media", "Win32_System_WinRT", "Win32_Devices_FunctionDiscovery", "Win32_Graphics_Imaging", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Globalization", "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Threading", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WNet", "Win32_Networking_WinSock", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+# A clock the tests move, for waits measured in seconds.
+tokio = { version = "1", features = ["test-util"] }
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

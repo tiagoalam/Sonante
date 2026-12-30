@@ -63,13 +63,7 @@ pub(crate) fn classify_path(path: &Path) -> LocalMediaClass {
         return LocalMediaClass::Ignored;
     };
 
-    if [
-        "flac", "mp3", "wav", "aif", "aiff", "ogg", "oga", "opus", "aac", "m4a", "mp4", "wv",
-        "mpc", "dsf", "dff",
-    ]
-    .iter()
-    .any(|allowed| extension.eq_ignore_ascii_case(allowed))
-    {
+    if sonante_sqlite_catalog::is_audio_extension(extension) {
         LocalMediaClass::PlayableAudio
     } else if extension.eq_ignore_ascii_case("cue") {
         LocalMediaClass::ControlSidecar
@@ -7900,7 +7894,7 @@ mod tests {
     fn classifies_the_exact_playable_audio_allowlist() {
         for extension in [
             "flac", "mp3", "wav", "aif", "aiff", "ogg", "oga", "opus", "aac", "m4a", "mp4", "wv",
-            "mpc", "dsf", "dff",
+            "mpc", "dsf", "dff", "ape", "wma",
         ] {
             assert_eq!(
                 classify_path(Path::new(&format!("track.{extension}"))),
@@ -7914,6 +7908,13 @@ mod tests {
                 LocalMediaClass::PlayableAudio,
                 "{extension}"
             );
+        }
+    }
+
+    #[test]
+    fn what_no_distributed_engine_lists_is_not_audio() {
+        for extension in ["aifc", "wave", "WAVE", "m4b", "tta", "caf", "mka"] {
+            assert_eq!(classify_path(Path::new(&format!("track.{extension}"))), LocalMediaClass::Ignored, "{extension}");
         }
     }
 
@@ -7941,10 +7942,8 @@ mod tests {
             "disc.iso",
             "track.wave",
             "track.aifc",
-            "track.ape",
             "track.tta",
             "track.tak",
-            "track.wma",
             "track.caf",
             "track.mka",
             "track.unknown",

@@ -353,7 +353,7 @@ mod normal_protocol_tests {
                     Command::Prepare(_, _, r) => {
                         observed.send(r.record.identity).unwrap();
                         r.send(Ok(Prepared {
-                            pipe: "/fixture/pcm.s32le".into(),
+                            pipe: "/fixture/pcm.f32le".into(),
                             generation: 77,
                         }))
                         .ok();

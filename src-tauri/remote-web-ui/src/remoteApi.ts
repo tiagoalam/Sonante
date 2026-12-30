@@ -48,15 +48,25 @@ export type RemoteBitPerfect = {
   device_model: string; usb_controller: string; engine: string;
 };
 
+export interface RemoteServerSkip { server: string; sign_in: boolean; count: number }
+export type RemoteNotice = { id: number } & (
+  | { kind: "server_skipped" | "server_refused" | "queue_refused"; servers: RemoteServerSkip[] }
+  | { kind: "tracks_failed"; title: string; count: number }
+);
+
 export type RemoteSnapshot = {
   bit_perfect?: RemoteBitPerfect;
   /** `vu` and `spectrum` are the drawings in use; absent before Sonante 0.9.4. */
   screen?: { layout: ScreenLayout | null; revision: string; confirmation?: string | null; vu?: string; spectrum?: string };
+  opening?: boolean;
+  notice?: RemoteNotice | null;
   playback_error?: { code: "output_busy" | "output_unavailable" | "format_unsupported" | "dop_unsupported" | "dsd_conversion_requires_authorization" | "playback_error" | "queue_uncertain" | "persistence_failed" } | null;
   schema: 1;
   available: boolean;
   state: "play" | "pause" | "stop" | "";
   elapsed: number;
+  sound_delay_ms?: number;
+  age_ms?: number;
   duration: number;
   media: string;
   title: string;

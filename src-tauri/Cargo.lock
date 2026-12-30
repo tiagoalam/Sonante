@@ -3990,13 +3990,14 @@ dependencies = [
 
 [[package]]
 name = "sonante"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "alsa",
  "audioadapter-buffers",
  "base64 0.22.1",
  "chrono",
  "dirs 5.0.1",
+ "futures-util",
  "gdk-pixbuf",
  "getrandom 0.3.4",
  "gio",
@@ -4037,6 +4038,7 @@ dependencies = [
 name = "sonante-sqlite-catalog"
 version = "0.1.0"
 dependencies = [
+ "icu_normalizer",
  "libc",
  "lofty",
  "rusqlite",

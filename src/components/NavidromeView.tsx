@@ -1,3 +1,4 @@
+import { normalizeLocalNavigationText } from "../utils/localAlbumNavigation";
 import { AlbumEditionsButton } from './AlbumEditionsButton';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, Heart, Info, LoaderCircle, ListPlus, Play, Server } from 'lucide-react';
@@ -299,8 +300,8 @@ export function NavidromeView({ available, albumSort, onAlbumSortChange, active 
         <Heart size={17} fill={isFavorite(album) ? 'currentColor' : 'none'} />
         {t(isFavorite(album) ? 'favorites.removeFavorite' : 'common.addFavorite')}
     </button>;
-    const queryLower = query.toLocaleLowerCase();
-    const matchedFavorites = favorites.filter(album => `${album.title}\n${album.artist}`.toLocaleLowerCase().includes(queryLower));
+    const queryLower = normalizeLocalNavigationText(query);
+    const matchedFavorites = favorites.filter(album => normalizeLocalNavigationText(`${album.title}\n${album.artist}`).includes(queryLower));
     if (sort === 'name') matchedFavorites.sort((a, b) => a.title.localeCompare(b.title) || a.artist.localeCompare(b.artist));
     const visibleAlbums = favoritesOnly ? matchedFavorites : feed.albums;
     const busy = category ? categoryBusy : (!favoritesOnly && feed.loading) || (favoritesOnly && !favoritesReady && !favoriteError);

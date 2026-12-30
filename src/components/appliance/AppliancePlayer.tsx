@@ -248,7 +248,7 @@ export function AppliancePlayer({ immersiveView, onChooseImmersiveView, status, 
           <button type="button" className="appliance-control-button appliance-option-button" disabled={!canChangeOptions} aria-label={randomLabel} aria-pressed={Boolean(status.options?.random)} onClick={() => void changeOption("toggle_random")}><Shuffle aria-hidden="true" /></button>
           <button type="button" className="appliance-control-button" disabled={!canControl} aria-label={t("player.previous")} onClick={() => void run("previous")}><SkipBack aria-hidden="true" /></button>
           <button type="button" className="appliance-play-button" disabled={!canControl} aria-label={status.state === "play" ? t("player.pause") : t("player.play")} onClick={() => void run("togglePlay")}>
-            {status.state === "play" ? <Pause fill="currentColor" aria-hidden="true" /> : <Play fill="currentColor" aria-hidden="true" />}
+            {status.state === "play" || status.opening ? <Pause fill="currentColor" aria-hidden="true" /> : <Play fill="currentColor" aria-hidden="true" />}
           </button>
           <button type="button" className="appliance-control-button" disabled={!canControl} aria-label={t("player.next")} onClick={() => void run("next")}><SkipForward aria-hidden="true" /></button>
           <button type="button" className="appliance-control-button appliance-option-button" disabled={!canChangeOptions} aria-label={repeatLabel} aria-pressed={repeatActive} onClick={() => void changeOption("cycle_repeat")}><Repeat aria-hidden="true" />{repeat === "one" && <span className="appliance-repeat-one" aria-hidden="true">1</span>}</button>
@@ -284,7 +284,7 @@ export function ApplianceMiniPlayer({ status, health, onOpenPlayer, onOpenQueue 
     ? duration === null ? position : Math.min(position, duration)
     : 0;
   const playbackState = !available ? "unavailable" : status.state === "play" ? "playing" : status.state === "pause" ? "paused" : "stopped";
-  const playbackStateLabel = t(`signalPath.${playbackState}Compact`);
+  const playbackStateLabel = available && status.opening ? t("navidrome.preparing") : t(`signalPath.${playbackState}Compact`);
   return <div className="appliance-mini-player" data-playback-state={playbackState}>
     <button type="button" className="appliance-mini-track" onClick={onOpenPlayer} aria-label={t("appliance.openPlayer")}>
       <span className="appliance-mini-art"><TrackArtwork track={status} alt="" /></span>
@@ -304,7 +304,7 @@ export function ApplianceMiniPlayer({ status, health, onOpenPlayer, onOpenQueue 
       <div className="appliance-mini-controls">
         <button type="button" disabled={!available} aria-label={t("player.previous")} onClick={() => void audioService.previous().catch(error => logError("player.previous", error))}><SkipBack aria-hidden="true" /></button>
         <button type="button" disabled={!available} aria-label={status.state === "play" ? t("player.pause") : t("player.play")} onClick={() => void audioService.togglePlay().catch(error => logError("player.toggle", error))}>
-          {status.state === "play" ? <Pause fill="currentColor" aria-hidden="true" /> : <Play fill="currentColor" aria-hidden="true" />}
+          {status.state === "play" || status.opening ? <Pause fill="currentColor" aria-hidden="true" /> : <Play fill="currentColor" aria-hidden="true" />}
         </button>
         <button type="button" disabled={!available} aria-label={t("player.next")} onClick={() => void audioService.next().catch(error => logError("player.next", error))}><SkipForward aria-hidden="true" /></button>
       </div>

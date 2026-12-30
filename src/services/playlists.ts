@@ -1,6 +1,6 @@
 import { localSourceReadQueue } from "../utils/localSourceReadQueue.ts";
 import { ensureDirectOutputChoice } from "./config";
-import { beginPlaybackIntent, playbackIntentToken, type PlaybackIntent } from "../utils/playbackIntent";
+import { beginPlaybackIntent, isServerRefusal, playbackIntentToken, type PlaybackIntent } from "../utils/playbackIntent";
 import { invoke } from "@tauri-apps/api/core";
 
 import type {
@@ -40,7 +40,8 @@ export const playlistsService = {
       return localSourceReadQueue.control(async()=>{
         if(!intent.current())throw "PLAYBACK_SUPERSEDED";
         await ensureDirectOutputChoice(intent);if(!intent.current())throw "PLAYBACK_SUPERSEDED";
-        return invoke<{ skipped_count: number }>("play_playlist", { playlistId, startItemId, shuffle, intent:token });
+        return invoke<{ skipped_count: number }>("play_playlist", { playlistId, startItemId, shuffle, intent:token })
+          .catch((error: unknown) => { throw isServerRefusal(error) ? "PLAYBACK_SUPERSEDED" : error; });
       });
     })(),
 };

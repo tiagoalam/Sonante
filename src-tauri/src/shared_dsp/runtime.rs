@@ -370,7 +370,7 @@ impl<T: RuntimeTransport> CamillaRuntimeController<T> {
             || config
                 .pointer("/devices/capture/format")
                 .and_then(Value::as_str)
-                != Some("S32_LE")
+                != Some(super::CAPTURE_FORMAT)
             || config
                 .pointer("/devices/samplerate")
                 .and_then(Value::as_u64)
@@ -931,7 +931,7 @@ mod tests {
     fn consumer_clock_topology_requires_no_resampler_and_disabled_rate_adjust() {
         let (controller,state)=fixture(48000);let preset=flat_preset();
         let dsp=serde_json::to_value(convert_preset(&preset,pcm(48000)).unwrap()).unwrap();
-        let baseline=json!({"title":"private_token","devices":{"samplerate":48000,"target_level":4096,"enable_rate_adjust":false,"capture":{"type":"RawFile","channels":2,"format":"S32_LE","filename":"cap"},"playback":{"node_name":"play"}},"filters":dsp["filters"],"pipeline":dsp["pipeline"]});
+        let baseline=json!({"title":"private_token","devices":{"samplerate":48000,"target_level":4096,"enable_rate_adjust":false,"capture":{"type":"RawFile","channels":2,"format":"F32_LE","filename":"cap"},"playback":{"node_name":"play"}},"filters":dsp["filters"],"pipeline":dsp["pipeline"]});
         *state.config.lock().unwrap()=baseline.clone();controller.confirm_initial(&preset,pcm(48000)).unwrap();
         for resampler in [json!({"type":"AsyncSinc","profile":"Balanced"}),json!({"type":"AsyncPoly","interpolation":"Linear"})] {
             let mut wrong=baseline.clone();wrong["devices"]["resampler"]=resampler;*state.config.lock().unwrap()=wrong;
@@ -1097,7 +1097,7 @@ mod tests {
         let dsp = controller
             .expected_render(&preset, pcm(48000), false)
             .unwrap();
-        let baseline = json!({"title":"private_token","devices":{"samplerate":48000,"target_level":4096,"enable_rate_adjust":false,"capture":{"type":"RawFile","channels":2,"format":"S32_LE","filename":"cap"},"playback":{"node_name":"play"}},"filters":dsp["filters"],"pipeline":dsp["pipeline"]});
+        let baseline = json!({"title":"private_token","devices":{"samplerate":48000,"target_level":4096,"enable_rate_adjust":false,"capture":{"type":"RawFile","channels":2,"format":"F32_LE","filename":"cap"},"playback":{"node_name":"play"}},"filters":dsp["filters"],"pipeline":dsp["pipeline"]});
         *state.config.lock().unwrap() = baseline.clone();
         controller.confirm_initial(&preset, pcm(48000)).unwrap();
         for (pointer, value) in [

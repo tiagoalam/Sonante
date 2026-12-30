@@ -115,10 +115,7 @@ impl Policy {
         // Never give MPD a local playlist, virtual CUE target, or other
         // file capable of naming additional media. SQLite CUE ranges name
         // their already resolved physical audio file above.
-        let extension = physical.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-        if crate::local_media::classify_path(&physical) != crate::local_media::LocalMediaClass::PlayableAudio
-            && !["aifc", "ape", "wave", "wma"].iter().any(|ext| extension.eq_ignore_ascii_case(ext))
-        {
+        if crate::local_media::classify_path(&physical) != crate::local_media::LocalMediaClass::PlayableAudio {
             return Err(BLOCKED.into());
         }
         let id = self.source_for(&physical)?;

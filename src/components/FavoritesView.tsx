@@ -1,3 +1,4 @@
+import { normalizeLocalNavigationText } from "../utils/localAlbumNavigation";
 import type { AppConfig, MusicSource } from "../types/config";
 import { CoverPlay } from "./source/CoverPlay";
 import { sourceEnabled, MUSIC_SOURCES } from "../utils/musicSources";
@@ -276,8 +277,8 @@ export const FavoritesView: React.FC<Props> = ({ config, onFavoritesChanged, isP
   const currentList = favorites.filter((f) => f.source === activeTab && Boolean(f.id));
   const filtered = currentList.filter(
     (f) =>
-      (f.title || "").toLowerCase().includes(search.toLowerCase()) ||
-      (f.artist || "").toLowerCase().includes(search.toLowerCase())
+      normalizeLocalNavigationText(f.title || "").includes(normalizeLocalNavigationText(search)) ||
+      normalizeLocalNavigationText(f.artist || "").includes(normalizeLocalNavigationText(search))
   );
   const sqliteAlbumForFavorite = (favorite: FavoriteAlbum): LocalAlbum | null =>
     localAlbumForFavorite(favorite, localAlbums, sqliteBacked);

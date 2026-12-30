@@ -1,4 +1,17 @@
 {
+  "playbackNotice": {
+    "queueUnreachable": "Nada entrou na fila: o {{server}} não respondeu.",
+    "queueSignIn": "Nada entrou na fila: é preciso entrar de novo no {{server}}.",
+    "trackFailed": "Não foi possível tocar “{{title}}”.",
+    "tracksFailed_one": "{{count}} faixa não pôde ser tocada.",
+    "tracksFailed_other": "{{count}} faixas não puderam ser tocadas.",
+    "skippedUnreachable_one": "{{count}} faixa ficou de fora: o {{server}} não respondeu.",
+    "skippedUnreachable_other": "{{count}} faixas ficaram de fora: o {{server}} não respondeu.",
+    "skippedSignIn_one": "{{count}} faixa ficou de fora: é preciso entrar de novo no {{server}}.",
+    "skippedSignIn_other": "{{count}} faixas ficaram de fora: é preciso entrar de novo no {{server}}.",
+    "unreachable": "Nada foi tocado: o {{server}} não respondeu.",
+    "signIn": "Nada foi tocado: é preciso entrar de novo no {{server}}."
+  },
   "interfaceMode": {
     "title": "Apresentação",
     "desktop": "Desktop",
@@ -171,7 +184,7 @@
       "error": "DSP indisponível · verificar estado",
       "loading": "Carregando…"
     },
-    "pcmFormat": "PCM 48 kHz / 32-bit",
+    "pcmFormat": "PCM 48 kHz / 32-bit float",
     "dbUnit": "dB",
     "hzUnit": "Hz",
     "flat": "Flat",
