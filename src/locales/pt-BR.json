@@ -1,5 +1,15 @@
 {
+  "serverListens": {
+    "title": "Informar ao servidor o que foi ouvido",
+    "help": "Desligado até você ligar, uma chave por servidor. Quando uma faixa daquele servidor conta como ouvida (a mesma regra do Scrobbling: mais de 30 segundos, metade dela ou 4 minutos), o Sonante envia a ele o identificador da faixa e, ao Subsonic e ao Jellyfin, quando ela foi ouvida; ao Subsonic, também que ela está tocando agora. O Plex e o Jellyfin ainda mostram, na atividade deles, a faixa tocando ou pausada, e a retiram quando ela para, o app fecha ou a chave é desligada. Só as faixas daquele servidor vão para ele: nunca Local, rádio ou UPnP. Os favoritos continuam só no Sonante. Desligar uma chave descarta o que aguardava envio.",
+    "double": "Se o seu servidor já envia o que você ouve ao Last.fm e você também usa o Scrobbling aqui, a mesma audição pode contar em dobro.",
+    "enable": "Informar ao {{server}}",
+    "plex": "No Plex, a barra da atividade para em 89% da faixa, para a audição não contar em dobro. O Plex marca a faixa como tocada; segundo a documentação dele, isso não cria uma entrada no histórico de reprodução do Plex.",
+    "pending": "Aguardando envio: {{number}}",
+    "unavailable": "Este ajuste não está disponível."
+  },
   "playbackNotice": {
+    "continued": "Continuando com “{{album}}”, de {{artist}}.",
     "queueUnreachable": "Nada entrou na fila: o {{server}} não respondeu.",
     "queueSignIn": "Nada entrou na fila: é preciso entrar de novo no {{server}}.",
     "trackFailed": "Não foi possível tocar “{{title}}”.",
@@ -657,6 +667,14 @@
     "syncedTooltip": "Biblioteca Sincronizada"
   },
   "collections": {
+    "play": {
+      "button": "Tocar",
+      "albumsSkipped_one": "{{count}} disco indisponível foi pulado.",
+      "albumsSkipped_other": "{{count}} discos indisponíveis foram pulados.",
+      "nothing": "Nada desta coleção pode ser tocado agora.",
+      "tooLong": "Esta coleção é longa demais para a fila.",
+      "failed": "Não foi possível tocar a coleção."
+    },
     "navTitle": "Coleções pessoais",
     "processing": "Adicionando álbuns…",
     "partialResult": "Alguns álbuns não puderam ser adicionados",
@@ -1145,6 +1163,15 @@
     "legacyLocalRequiresResolution": "Este favorito Local não pôde ser associado com segurança à biblioteca atual. Adicione o álbum novamente pela tela Local.",
     "back": "Voltar aos Favoritos",
     "tracks": "faixas"
+  },
+  "booklet": {
+    "button": "Encarte",
+    "openPdf": "Abrir no programa do sistema",
+    "failed": "Não foi possível abrir este arquivo.",
+    "loading": "Abrindo…",
+    "previous": "Página anterior",
+    "next": "Próxima página",
+    "close": "Fechar o encarte"
   },
   "localBrowser": {
     "audioFilter": {
@@ -2843,8 +2870,17 @@
     "help": "Vale só enquanto há música tocando. Ao pausar, parar ou fechar o Sonante, a tela volta a seguir o sistema."
   },
   "sleepTimer": {
+    "until": {
+      "track": "Parar no fim da faixa",
+      "disc": "Parar no fim do disco"
+    },
+    "short": {
+      "track": "faixa",
+      "disc": "disco"
+    },
+    "nothing": "Não há nada tocando que tenha um fim.",
     "title": "Temporizador",
-    "help": "Para a reprodução ao terminar o prazo. A fila será preservada.",
+    "help": "Para a reprodução no momento escolhido. A fila será preservada.",
     "remaining_one": "Parar em {{count}} minuto",
     "remaining_other": "Parar em {{count}} minutos",
     "option_one": "Parar em {{count}} minuto",
@@ -4100,5 +4136,21 @@
     "arrangers": "Arranjo",
     "albums": "Discos de {{name}}",
     "more": "e mais {{count}}"
+  },
+  "surprise": {
+    "button": "Disco surpresa",
+    "play": "Tocar",
+    "again": "Sortear outro",
+    "close": "Fechar",
+    "drawing": "Sorteando…",
+    "none": "Não há disco para sortear aqui.",
+    "failed": "Não foi possível sortear um disco.",
+    "playFailed": "Não foi possível tocar o disco."
+  },
+  "continueSimilar": {
+    "title": "Quando a fila terminar",
+    "enable": "Continuar com música parecida",
+    "help": "Acrescenta um disco inteiro da mesma fonte, pela sugestão do próprio servidor ou por gênero e época, e toca. Nunca com repetição, rádio ou UPnP, nem depois de parar, pausar ou do temporizador.",
+    "failed": "Não foi possível salvar esta opção."
   }
 }

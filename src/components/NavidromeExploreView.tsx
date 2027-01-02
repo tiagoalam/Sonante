@@ -4,6 +4,8 @@ import {navidromeError} from '../services/navidrome';
 import {useRemoteSource} from './source/RemoteSource';
 import type {NavidromeAlbum,NavidromeExplore,NavidromeStatus} from '../types/navidrome';
 import {NavidromeView} from './NavidromeView';
+import {SurpriseAlbum} from './SurpriseAlbum';
+import {remoteSurprise} from './surpriseSources';
 import {NavidromeArtistView} from './deferredViews';
 import {NavidromeDiscoveryCard} from './NavidromeDiscoveryCard';
 import {usePlaybackAttempt} from '../utils/usePlaybackAttempt';
@@ -28,11 +30,12 @@ export function NavidromeExploreView({available,active=true,revision=0,onConfigu
  useEffect(()=>{if(!album&&container)container.scrollTop=position.current;},[album,container]);
  const shelves=[{title:t('navidrome.exploreSuggested'),albums:data?.suggested??[]},{title:t('navidrome.exploreAdded'),albums:data?.added??[]},{title:t('navidrome.exploreFavorites'),albums:favorites}];
  const appliance=Boolean(applianceNavigation);
- const applianceToolbar=applianceNavigation&&<ApplianceExploreToolbar {...applianceNavigation} renewAction={<button type="button" className="appliance-explore-icon-button" aria-label={t('explore.renew')} title={t('explore.renew')} disabled={loading||!active} onClick={()=>setRetry(v=>v+1)}><RefreshCw aria-hidden="true"/></button>}/>;
+ const surprise=connection?.connection_id?<SurpriseAlbum compact={appliance} scope={`${connection.account_id}:explore`} disabled={!active} playable={available} draw={last=>remoteSurprise(navidromeService,connection.connection_id!,null,last)}/>:null;
+ const applianceToolbar=applianceNavigation&&<ApplianceExploreToolbar {...applianceNavigation} renewAction={<>{surprise}<button type="button" className="appliance-explore-icon-button" aria-label={t('explore.renew')} title={t('explore.renew')} disabled={loading||!active} onClick={()=>setRetry(v=>v+1)}><RefreshCw aria-hidden="true"/></button></>}/>;
  if(album&&connection?.account_id){const detail=<NavidromeView appliance={appliance} playbackStatus={playbackStatus} embedded available={available&&active} initialAlbum={{id:album,account_id:connection.account_id}} onAlbumBack={()=>setAlbum(null)} backLabel={t('explore.title')}/>;return applianceToolbar?<>{applianceToolbar}{detail}</>:detail;}
  return <>{applianceToolbar}{artistTarget&&<NavidromeArtistView appliance={appliance} playbackStatus={playbackStatus} artist={artistTarget} available={available&&active} active={active} revision={revision} onBack={()=>setArtistTarget(null)}/>}
  <section data-appliance-explore={appliance ? "true" : undefined} hidden={!!artistTarget} className={`${artistTarget?'hidden':'flex'} min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--theme-surface-base,#121212)]`}>
-  {!applianceNavigation&&<header className="flex shrink-0 flex-wrap items-center justify-between gap-4 border-b border-[color:var(--theme-border-soft,#262626)] px-8 py-6"><div><h1 className="text-2xl font-bold">{t('explore.title')}</h1><p className="mt-1 text-sm text-[color:var(--theme-fg-muted,#888)]">{t('navidrome.exploreSubtitle')}</p></div><button type="button" disabled={loading||!active} onClick={()=>setRetry(v=>v+1)} className="inline-flex items-center gap-2 rounded-lg border border-[color:var(--theme-border-soft,#333)] px-3 py-2 text-xs disabled:opacity-40"><RefreshCw size={14}/>{t('explore.renew')}</button></header>}
+  {!applianceNavigation&&<header className="flex shrink-0 flex-wrap items-center justify-between gap-4 border-b border-[color:var(--theme-border-soft,#262626)] px-8 py-6"><div><h1 className="text-2xl font-bold">{t('explore.title')}</h1><p className="mt-1 text-sm text-[color:var(--theme-fg-muted,#888)]">{t('navidrome.exploreSubtitle')}</p></div><div className="flex items-center gap-2">{surprise}<button type="button" disabled={loading||!active} onClick={()=>setRetry(v=>v+1)} className="inline-flex items-center gap-2 rounded-lg border border-[color:var(--theme-border-soft,#333)] px-3 py-2 text-xs disabled:opacity-40"><RefreshCw size={14}/>{t('explore.renew')}</button></div></header>}
   <div data-appliance-explore-content={appliance ? "true" : undefined} ref={setContainer} onScroll={event=>{position.current=event.currentTarget.scrollTop;}} className={applianceNavigation?"min-h-0 flex-1 overflow-y-auto px-8 pt-2 pb-8":"min-h-0 flex-1 overflow-y-auto p-8"}><PlaybackRequestNotice failure={request.failure}/>
    {loading&&<p role="status" className="flex items-center gap-2 text-sm"><LoaderCircle size={16} className="animate-spin"/>{t('navidrome.loading')}</p>}
    {error&&<p role="alert" className="mb-5 text-sm text-[color:var(--theme-fg-error,#f99)]">{t(`navidrome.errors.${error}`)}</p>}

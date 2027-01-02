@@ -34,6 +34,7 @@ export async function openBrowser() {
   const mouse = (type, x, y, buttons = 0) => send('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : 'left', buttons, clickCount: 1 });
   const page = {
     evaluate,
+    url,
     async load(scenario, width = 1920, height = 1080) {
       if (script) await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: script });
       ({ identifier: script } = await send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__SCENARIO__=${JSON.stringify(scenario)};localStorage.clear();\n${mock}` }));

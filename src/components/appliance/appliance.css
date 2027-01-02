@@ -81,6 +81,8 @@
   background: var(--theme-play-bg, var(--theme-fg-accent, #e5a00d));
   content: "";
 }
+.appliance-nav-search { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.appliance-nav-search svg { width: 1em; height: 1em; }
 .appliance-header-actions {
   display: flex;
   align-items: center;
@@ -286,6 +288,10 @@
 }
 .appliance-library-count { color: color-mix(in srgb, var(--theme-fg-primary, #f3f0e9) 66%, transparent); font-size: 14px; white-space: nowrap; }
 .appliance-library-toolbar [data-source-navigation] > button { min-height: 48px; font-size: 15px; }
+.appliance-library-sources { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.appliance-collections-entry { display: flex; align-items: center; gap: 8px; min-height: 56px; padding: 0 12px; border-radius: 8px; cursor: pointer;
+  background: var(--theme-surface-panel, #181818); color: var(--theme-fg-secondary, #aaa); font-size: 15px; font-weight: 600; white-space: nowrap; }
+.appliance-collections-entry[aria-pressed="true"] { background: #e5a00d; color: #000; }
 .appliance-library-controls { justify-content: flex-start; gap: 10px; }
 .appliance-library-categories { display: flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: thin; }
 .appliance-library-category {
@@ -1528,6 +1534,9 @@
   .appliance-mini-copy { gap: 2px; }
 
   .appliance-library-toolbar { display: flex; align-items: center; gap: 8px; padding: 4px 12px; }
+  .appliance-shell ~ div [data-collections-header] { flex-wrap: nowrap; align-items: center; gap: 8px; padding: 4px 12px; }
+  .appliance-shell ~ div [data-collections-header] :is(p, span.rounded-xl) { display: none; }
+  .appliance-shell ~ div [data-collections-header] h1 { font-size: 18px; }
   .appliance-library-heading { flex: 0 0 auto; flex-wrap: nowrap; gap: 8px; }
   .appliance-library-title-group { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .appliance-library-context { flex-wrap: nowrap; justify-content: flex-start; gap: 8px; }

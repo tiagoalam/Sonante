@@ -3,7 +3,9 @@
 mod http;
 mod model;
 use http::{Api, Failure};
-use model::{NowPlaying, Observation, Pending, Provider, Target, Track, Tracker};
+use model::{NowPlaying, Pending, Provider};
+/// The listening rule, also used for what the servers are told.
+pub(crate) use model::{Observation, Target, Track, Tracker};
 use serde::{Deserialize, Serialize};
 use std::{
     io::Read,
@@ -225,6 +227,7 @@ pub(crate) fn start(app: &AppHandle) {
     if crate::null_output_test_mode() {
         return;
     }
+    crate::server_listens::start(app);
     let transactions = app.state::<crate::ConfigTransactionState>();
     if transactions.shutdown_requested() || transactions.shutdown_started() {
         return;
@@ -247,6 +250,7 @@ pub(crate) fn start(app: &AppHandle) {
     };
 }
 pub(crate) fn shutdown(app: &AppHandle) {
+    crate::server_listens::shutdown(app);
     let state = app.state::<State>();
     state.stopped.store(true, Ordering::Release);
     state.actor_available.store(false, Ordering::Release);

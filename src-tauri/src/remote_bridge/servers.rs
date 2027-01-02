@@ -49,15 +49,19 @@ impl MusicServer {
 
     /// The live connection and the account, or nothing while the source is off or not set up.
     pub(super) fn context(self, app: &AppHandle) -> Result<Option<(String, String)>, String> {
+        tauri::async_runtime::block_on(self.context_async(app))
+    }
+    /// The same from inside the runtime, where blocking on it panics.
+    pub(super) async fn context_async(self, app: &AppHandle) -> Result<Option<(String, String)>, String> {
         let (connection, account) = match self {
             Self::Jellyfin => {
                 if !music_sources::jellyfin() { return Ok(None); }
-                let status = tauri::async_runtime::block_on(jellyfin::jellyfin_status(app.clone()))?;
+                let status = jellyfin::jellyfin_status(app.clone()).await?;
                 (status.connection_id, status.account_id)
             }
             Self::Subsonic => {
                 if !music_sources::navidrome() { return Ok(None); }
-                let status = tauri::async_runtime::block_on(navidrome::navidrome_status(app.clone()))?;
+                let status = navidrome::navidrome_status(app.clone()).await?;
                 (status.connection_id, status.account_id)
             }
         };

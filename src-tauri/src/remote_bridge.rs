@@ -7,9 +7,16 @@ mod album_sort;
 mod collection_suggestions;
 mod personal_collections;
 mod servers;
+mod similar;
+pub(crate) use similar::{similar_record, Found};
 mod menu;
 pub(crate) use edits::{PlaylistEdit,TrackFavorite};
-pub(crate) use personal_collections::CollectionEdit;
+pub(crate) use personal_collections::{CollectionEdit, CollectionPlay};
+/// "Play" of a personal collection, from the computer or the Appliance.
+#[tauri::command]
+pub(crate) async fn play_personal_collection(app: AppHandle, id: i64, intent: Option<String>) -> Result<personal_collections::CollectionPlayed, String> {
+    Adapter(app).play_collection(id, None, intent, None).await
+}
 #[cfg(test)]
 pub(crate) use edits::clear_shown_queue;
 use crate::{
@@ -1682,8 +1689,8 @@ impl Backend for Adapter {
                 })
             });
         }
-        if let Command::SleepTimer { minutes, revision } = command {
-            return remote::authorized_effect(&current, || crate::sleep_timer::set_observed(app, minutes, revision));
+        if let Command::SleepTimer { minutes, until, revision } = command {
+            return remote::authorized_effect(&current, || crate::sleep_timer::set_observed(app, minutes, until, revision));
         }
         if let Command::Power { operation, ticket } = &command {
             return app.state::<crate::remote_power::State>().run(*operation, ticket, &current);
@@ -1725,7 +1732,10 @@ impl Backend for Adapter {
                     PlaybackOptionAction::ToggleRandom
                 } else { PlaybackOptionAction::CycleRepeat };
                 crate::with_playback_control(&audio.0, &transactions, |engine| {
-                    remote::authorized_effect(&current, || engine.change_playback_option(action, expected))
+                    remote::authorized_effect(&current, || match crate::sleep_timer::cancel_for_repeat(app, engine, action)? {
+                        Some(_) => Ok(()),
+                        None => engine.change_playback_option(action, expected).map(|_| ()),
+                    })
                 })?;
             }
             Command::SharedMute { muted, context } => {
@@ -2677,6 +2687,7 @@ impl Backend for Adapter {
             "/api/v1/library/favorites/track" => self.track_favorite(body, current),
             "/api/v1/library/playlists/edit" => self.playlist_edit(body, current),
             "/api/v1/library/personal-collections/edit" => self.personal_collection_edit(body, current),
+            "/api/v1/library/personal-collections/play" => self.personal_collection_play(body, current),
             "/api/v1/library/history/play" => {
                 #[derive(serde::Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -3312,6 +3323,14 @@ pub(crate) mod tests {
         for hidden in ["private-server", "12345678", "private/path", "private-locator", "private-song", "private-connection", "token=secret"] {
             assert!(!payload.contains(hidden));
         }
+    }
+
+    #[test]
+    fn the_computer_gets_the_folders_of_a_record_and_the_phone_does_not() {
+        let album = private_album_fixture();
+        let local = serde_json::to_value(&album).unwrap();
+        assert_eq!(local["folder_segments"], serde_json::json!(album.folder_segments));
+        assert!(!album.folder_segments.is_empty());
     }
 
     #[test]

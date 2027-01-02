@@ -52,10 +52,10 @@ class DistributionPackagesTest(unittest.TestCase):
         # The runtime descriptor bytes are pinned per release directory. The 0.8.6 ARM64
         # descriptor is new (corrected homologation manifest); x86_64 stays 0.8.5-identical.
         profiles = {
-            'deb-amd64': ('x86_64', '', '59c3c4158331cdd13a54a4963b4659249d3c66b6546df710554773346e33d0c6'),
-            'deb-arm64': ('aarch64', '', 'e3d8b23445256df6e46706987b62a25627f77f71faeb1b354bb4b729ecc2f3e0'),
-            'arch-x86_64': ('x86_64', 'arch', '4a1ade72cbb4bb83193d2aaac56b82b85fb5c6c2d3342fea5c439b4363c92918'),
-            'rpm-x86_64': ('x86_64', 'fedora', '9efc6ab7a92e7250657bb4864e290f9f84cc504bd6ec261eab96ded55556c027'),
+            'deb-amd64': ('x86_64', '', '7ad349ea6326c4d0d6358d5d504585819cd30fa10f1b3ce1792d12d259ccfda5'),
+            'deb-arm64': ('aarch64', '', 'e2c21b67f8937128271a825c14caa42b808b19711397b795f70aff1e8e4a2976'),
+            'arch-x86_64': ('x86_64', 'arch', 'e0ce4a59e4b5b3280f6fed13c685d45f73b749f469d13e85ff3f1bd71de5273e'),
+            'rpm-x86_64': ('x86_64', 'fedora', 'a580131a127a242936e8e690f0ad361f45097fbee8eff0f419b08324f7a444ad'),
         }
         rust = Path('src-tauri/src/installed_runtimes.rs').read_text()
         build = Path('scripts/ci-distribution.sh').read_text()
@@ -163,7 +163,7 @@ class DistributionPackagesTest(unittest.TestCase):
         base_bytes = base_path.read_bytes()
         descriptor, manifest = distribution.runtime.descriptor('x86_64', 'fedora')
         self.assertEqual(hashlib.sha256(descriptor).hexdigest(),
-                         '9efc6ab7a92e7250657bb4864e290f9f84cc504bd6ec261eab96ded55556c027')
+                         'a580131a127a242936e8e690f0ad361f45097fbee8eff0f419b08324f7a444ad')
         self.assertEqual(base_path.read_bytes(), base_bytes)
         self.assertEqual(hashlib.sha256(base_bytes).hexdigest(),
                          '59c3c4158331cdd13a54a4963b4659249d3c66b6546df710554773346e33d0c6')

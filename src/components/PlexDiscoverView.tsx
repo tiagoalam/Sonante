@@ -72,9 +72,10 @@ interface Props {
   onPlayAlbum?: (album: PlexAlbum, current: () => boolean) => Promise<void>;
   onPlayMix?: (tracks: PlexMixTrack[]) => Promise<void>; isPlaybackAvailable?: boolean;
   onSaveMix?: (name: string, items: NewPlaylistItem[]) => Promise<unknown>;
+  surprise?: (compact: boolean) => React.ReactNode;
   applianceNavigation?: ApplianceExploreNavigation;
 }
-export const PlexDiscoverView: React.FC<Props> = ({ session, scope, active, selection, libraries, librariesLoading, librariesError, onLibraryChange, onOpenAlbum, onOpenArtist, onLibrary, onRetryLibraries, onPlayMix, onPlayAlbum, onSaveMix, isPlaybackAvailable = false, applianceNavigation }) => {
+export const PlexDiscoverView: React.FC<Props> = ({ session, scope, active, selection, libraries, librariesLoading, librariesError, onLibraryChange, onOpenAlbum, onOpenArtist, onLibrary, onRetryLibraries, onPlayMix, onPlayAlbum, onSaveMix, isPlaybackAvailable = false, applianceNavigation, surprise }) => {
   const { t } = useTranslation(); const state = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
   const viewport = useRef<HTMLDivElement>(null); const lastDetail = useRef<string | null>(null);
   const lastAlbum = useRef<{ key: string; target: HTMLButtonElement } | null>(null);
@@ -179,7 +180,7 @@ export const PlexDiscoverView: React.FC<Props> = ({ session, scope, active, sele
         title={t("discover.refreshDiscover")} disabled={!active || loading} onClick={() => session.retry()}><RefreshCw aria-hidden="true" /></button>
     : null;
   return <main data-plex-discover data-appliance-explore={applianceNavigation ? "true" : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--theme-surface-base,#121212)]">
-    {applianceNavigation ? <ApplianceExploreToolbar {...applianceNavigation} librarySelector={applianceLibrarySelector} renewAction={applianceRenew} />
+    {applianceNavigation ? <ApplianceExploreToolbar {...applianceNavigation} librarySelector={applianceLibrarySelector} renewAction={<>{surprise?.(true)}{applianceRenew}</>} />
       : <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[color:var(--theme-border-soft,#262626)] px-6 py-4 sm:px-8">
       <div className="flex items-center gap-2 text-sm font-semibold"><Compass size={18} className="text-[color:var(--theme-fg-accent,#E5A00D)]" />{t("sidebar.plex")} <span className="text-[color:var(--theme-fg-faint,#555555)]">/</span> {t("explore.title")}</div>
       <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -189,6 +190,7 @@ export const PlexDiscoverView: React.FC<Props> = ({ session, scope, active, sele
             <option value="all">{t("discover.allLibraries")}</option>{libraries.map(item => <option key={item.key} value={item.key}>{item.title}</option>)}
           </select>
         </label>
+        {surprise?.(false)}
         {available && !state.detail && !mix.opened && !state.decades.opened && !state.styles.opened && action(t("discover.refreshDiscover"), () => session.retry(), loading)}
       </div>
     </header>}

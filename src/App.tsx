@@ -119,6 +119,8 @@ import { createLibraryActivityVisibility } from "./utils/libraryActivityLifecycl
 import { applianceLibraryNavigationFor } from "./utils/applianceNavigation";
 import { FavoritesView } from "./components/FavoritesView";
 import { PersonalCollectionSelectionProvider, usePersonalCollectionSelection } from "./components/PersonalCollectionSelection";
+import { SurpriseAlbum } from "./components/SurpriseAlbum";
+import { plexSurprise } from "./components/surpriseSources";
 import { PersonalCollectionsView } from "./components/PersonalCollectionsView";
 import { PlaylistPickerModal } from "./components/PlaylistPickerModal";
 import type { SettingsPage } from "./components/SettingsPages";
@@ -1891,9 +1893,8 @@ export function App() {
           localAlbumCatalog.onMpdStatus(snapshot.playback.is_updating, snapshot.manual_check_playback === true, snapshot.manual_check_artwork === true);
           setMpdHealth(snapshot.health);
           setPlaybackStatus({ ...snapshot.playback, output_observation: snapshot.output_observation ?? null, engine_evidence: snapshot.engine_evidence ?? null, bit_perfect: snapshot.bit_perfect ?? null, bit_perfect_port: snapshot.bit_perfect_port ?? null, shared_dsp: snapshot.shared_dsp ?? null, audio_route: audioRouteSnapshotRef.current });
-        } else if (snapshot.health.state === "available") {
-          clearPlaybackEvidence({ state: "unavailable", reason: "protocol_unavailable" });
         } else {
+          // Healthy and without a reading: a silence too short to tell.
           clearPlaybackEvidence(snapshot.health);
         }
       } catch (err) {
@@ -2730,7 +2731,8 @@ export function App() {
         : null;
   const plexSearch = (appliance: boolean) => <SourceSearch appliance={appliance} value={searchQuery} onChange={setSearchQuery} placeholder={t("plex.searchPlaceholder")} />;
   const plexAlbumViews = (plexSearching || hasPlexSubview || plexViewMode === "albums")
-    && <AlbumViewControls value={plexAlbumPresentation} onChange={changePlexAlbumPresentation} />;
+    && <>{activePlexGenre !== null && !plexSearching && <SurpriseAlbum scope={`plex:${selectedLibrary?.key}:genre:${activePlexGenre}`} playable={isPlaybackAvailable}
+      draw={last => plexSurprise(selectedPlexGenreAlbums, last)} />}<AlbumViewControls value={plexAlbumPresentation} onChange={changePlexAlbumPresentation} /></>;
   const plexRefreshing = plexLoadState === "libraries_loading" || plexLoadState === "catalog_loading";
   const plexRefresh = (appliance: boolean) => <SourceRefresh appliance={appliance} label={t("sqliteLibrary.refreshLibrary")}
     busy={plexRefreshing} disabled={plexRefreshing || plexSearching || hasPlexSubview} onRefresh={() => { void refreshPlexBrowser(); }} />;
@@ -2956,10 +2958,24 @@ export function App() {
   };
   const applianceLibrarySource = centralSection === "local" || centralSection === "plex" ? centralSection : remoteSection;
   const applianceLibrarySources = (["local", "plex", "navidrome", "jellyfin"] as const).filter(source => sourceEnabled(config, source));
-  const applianceLibrarySourceNavigation = interfaceMode === "appliance" && applianceLibrarySource
-    ? <LibrarySourceTabs source={applianceLibrarySource} onChange={openApplianceSource} idPrefix="appliance-library-source"
-        label={t("appliance.library")} sources={applianceLibrarySources}
-        labels={{ local: t("sources.names.local"), plex: t("sources.names.plex"), navidrome: t("navidrome.title"), jellyfin: t("jellyfin.title") }} compact />
+  const applianceOnCollections = centralSection === "collections" && sqliteMode;
+  const openApplianceCollections = () => {
+    setAppliancePage("library");
+    setApplianceLocalAlbumId(null);
+    resetAllNavigation();
+    mainSectionPreference.navigate("collections");
+  };
+  // The personal collections gather every source, so their entry sits beside the sources.
+  const applianceLibrarySourceNavigation = interfaceMode === "appliance" && (applianceLibrarySource || applianceOnCollections)
+    ? <div className="appliance-library-sources">
+        <LibrarySourceTabs source={applianceLibrarySource ?? null} onChange={openApplianceSource} idPrefix="appliance-library-source"
+          label={t("appliance.library")} sources={applianceLibrarySources}
+          labels={{ local: t("sources.names.local"), plex: t("sources.names.plex"), navidrome: t("navidrome.title"), jellyfin: t("jellyfin.title") }} compact />
+        {sqliteMode && <button type="button" data-appliance-collections className="appliance-collections-entry"
+          aria-pressed={applianceOnCollections} title={t("collections.navTitle")} onClick={() => { if (!applianceOnCollections) openApplianceCollections(); }}>
+          <Layers3 size={17} aria-hidden="true" /><span>{t("collections.navTitle")}</span>
+        </button>}
+      </div>
     : undefined;
   const openApplianceRecentAlbum = (album: LocalAlbum) => {
     setAppliancePage("library");
@@ -3243,7 +3259,7 @@ export function App() {
         <div id={showExploreTabs && interfaceMode !== "appliance" ? "explore-source-panel" : undefined} role={showExploreTabs && interfaceMode !== "appliance" ? "tabpanel" : undefined}
           aria-labelledby={showExploreTabs && interfaceMode !== "appliance" ? `explore-source-${activeExploreSource}` : undefined}
           className={isExploreSection ? `flex min-h-0 min-w-0 flex-1 ${interfaceMode === "appliance" ? "flex-col" : ""}` : "contents"}>
-        {centralSection && (centralSection === 'local' || centralSection === 'plex' || centralSection === 'navidrome' || centralSection === 'jellyfin' || centralSection === 'explore') && !sourceEnabled(config, centralSection === 'explore' ? 'local' : centralSection) ? <main className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center"><p className="text-sm text-[color:var(--theme-fg-secondary,#999)]">{t('sources.disabledNotice')}</p><button type="button" className="rounded-lg bg-[var(--theme-control-accent,#E5A00D)] px-4 py-2 text-sm font-semibold text-[color:var(--theme-control-on-accent,#000)]" onClick={() => configureSource(centralSection === 'explore' ? 'local' : centralSection)}>{t('sources.enableConfigure')}</button></main> : centralSection === "collections" && sqliteMode ? <PersonalCollectionsView sourceContext={collectionSourceContext} requestedCollectionId={collectionToOpen} onRequestHandled={() => setCollectionToOpen(null)} onOpenAlbum={(member, target) => { void openCollectionAlbum(member, target); }} onContextChange={() => { collectionNavigationGeneration.current++; }} /> : remoteSection && navidromeArea === "explore" ? <RemoteSource key={remoteSection} kind={remoteSection}><NavidromeExploreView playbackStatus={playbackStatus} available={isPlaybackAvailable} active={!playerTarget && !showSettings && !showAbout && !nowPlayingEmbedded} revision={remoteConfiguration.revision} onConfigure={() => configureSource(remoteSection)} applianceNavigation={applianceExploreNavigation} /></RemoteSource> : remoteSection ? <RemoteSource key={remoteSection} kind={remoteSection}><NavidromeView albumSort={librarySort(remoteSection)} onAlbumSortChange={order => chooseLibrarySort(remoteSection, order)} playbackStatus={playbackStatus} onCatalogAvailability={phase => sourceReadiness.report(remoteSection, phase)} available={isPlaybackAvailable} active={!playerTarget&&!showSettings&&!showAbout&&!nowPlayingEmbedded} onConfigure={() => configureSource(remoteSection)} appliance={interfaceMode === "appliance"} applianceSourceNavigation={applianceLibrarySourceNavigation} /></RemoteSource> : centralSection === "search" ? (
+        {centralSection && (centralSection === 'local' || centralSection === 'plex' || centralSection === 'navidrome' || centralSection === 'jellyfin' || centralSection === 'explore') && !sourceEnabled(config, centralSection === 'explore' ? 'local' : centralSection) ? <main className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center"><p className="text-sm text-[color:var(--theme-fg-secondary,#999)]">{t('sources.disabledNotice')}</p><button type="button" className="rounded-lg bg-[var(--theme-control-accent,#E5A00D)] px-4 py-2 text-sm font-semibold text-[color:var(--theme-control-on-accent,#000)]" onClick={() => configureSource(centralSection === 'explore' ? 'local' : centralSection)}>{t('sources.enableConfigure')}</button></main> : centralSection === "collections" && sqliteMode ? <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">{interfaceMode === "appliance" && <ApplianceLibraryToolbar title={t("appliance.library")} sourceNavigation={applianceLibrarySourceNavigation} />}<PersonalCollectionsView playbackAvailable={isPlaybackAvailable} sourceContext={collectionSourceContext} requestedCollectionId={collectionToOpen} onRequestHandled={() => setCollectionToOpen(null)} onOpenAlbum={(member, target) => { void openCollectionAlbum(member, target); }} onContextChange={() => { collectionNavigationGeneration.current++; }} /></div> : remoteSection && navidromeArea === "explore" ? <RemoteSource key={remoteSection} kind={remoteSection}><NavidromeExploreView playbackStatus={playbackStatus} available={isPlaybackAvailable} active={!playerTarget && !showSettings && !showAbout && !nowPlayingEmbedded} revision={remoteConfiguration.revision} onConfigure={() => configureSource(remoteSection)} applianceNavigation={applianceExploreNavigation} /></RemoteSource> : remoteSection ? <RemoteSource key={remoteSection} kind={remoteSection}><NavidromeView albumSort={librarySort(remoteSection)} onAlbumSortChange={order => chooseLibrarySort(remoteSection, order)} playbackStatus={playbackStatus} onCatalogAvailability={phase => sourceReadiness.report(remoteSection, phase)} available={isPlaybackAvailable} active={!playerTarget&&!showSettings&&!showAbout&&!nowPlayingEmbedded} onConfigure={() => configureSource(remoteSection)} appliance={interfaceMode === "appliance"} applianceSourceNavigation={applianceLibrarySourceNavigation} /></RemoteSource> : centralSection === "search" ? (
           <UnifiedSearchView config={config} navidromeConfigured={navidromeConfiguration.configured} navidromeRevision={navidromeConfiguration.revision} jellyfinConfigured={jellyfinConfiguration.configured} jellyfinRevision={jellyfinConfiguration.revision} plexIdentity={plexConnectionIdentity} status={playbackStatus}
             sqliteBacked={sqliteMode}
             sqliteIndexing={sqliteIndexing} sqliteSources={sqliteSources}
@@ -3348,6 +3364,9 @@ export function App() {
             <div className={(discoverAlbum?.identity === discoverIdentity || discoverArtist?.identity === discoverIdentity) ? "hidden" : "contents"}>
               <PlexDiscoverView session={plexDiscover} scope={discoverScope} active={!discoverAlbum && !discoverArtist && !playerTarget}
                 applianceNavigation={applianceExploreNavigation}
+                surprise={compact => <SurpriseAlbum compact={compact} scope={`plex:${discoverScope?.serverId}:${discoverSelectionId}`} disabled={!discoverScope} playable={isPlaybackAvailable}
+                  draw={async last => plexSurprise((await Promise.all(libraries.filter(library => discoverSelectionId === "all" || library.key === discoverSelectionId)
+                    .map(library => plexCatalog.loadLibrary(library)))).flat(), last)} />}
                 onSaveMix={async (name, items) => {
                   try { await playlistsService.createWithItems(name, items); }
                   catch (cause) { throw isDuplicatePlaylistNameError(cause) ? "playlists.duplicateName" : "playlists.createAndAddError"; }

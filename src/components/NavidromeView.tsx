@@ -31,6 +31,8 @@ import { readAlbumPresentation, saveAlbumPresentation, type AlbumPresentation } 
 import { NavidromeAlbumFeed, emptyNavidromeFeed } from '../utils/navidromeAlbumFeed';
 import { usePersonalCollectionSelection } from './PersonalCollectionSelection';
 import { Artwork } from './NavidromeArtwork';
+import { SurpriseAlbum } from './SurpriseAlbum';
+import { remoteSurprise } from './surpriseSources';
 
 export { Artwork } from './NavidromeArtwork';
 
@@ -341,7 +343,11 @@ export function NavidromeView({ available, albumSort, onAlbumSortChange, active 
             : value === 'name' ? 'navidrome.name' : value === 'artist' ? 'plex.sortArtistAsc' : 'plex.sortYearNewest') }))} />;
     const sourceRefresh = (forAppliance: boolean) => <SourceRefresh appliance={forAppliance} label={t('navidrome.refresh')} busy={busy} disabled={busy} onRefresh={refreshCatalog} />;
     const sourceTabs = (forAppliance: boolean) => <SourceTabs appliance={forAppliance} views={sourceViews(kind, isWindowsPreview() ? ['artists', 'years', 'genres'] : [])} value={view} onChange={chooseView} />;
-    const albumViewControls = !category && <AlbumViewControls value={presentation} onChange={changePresentation} />;
+    const albumViewControls = !category && <>
+        {inPlace && place.genre !== undefined && connectionId && <SurpriseAlbum compact={appliance} scope={`${connection?.account_id}:genre:${place.genre}`} disabled={!active} playable={available}
+            draw={last => remoteSurprise(navidromeService, connectionId, place.genre!, last)} />}
+        <AlbumViewControls value={presentation} onChange={changePresentation} />
+    </>;
     const applianceFilters = <>
         {sourceSearch(true)}
         <div className="appliance-library-filter-view-controls">{albumViewControls}</div>

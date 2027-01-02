@@ -15,7 +15,7 @@ const service = read("services/sqliteLibrary.ts");
 
 test("personal collections are a persisted main section gated by SQLite mode", () => {
   assert.match(app, /sqliteMode && <SidebarNavItem icon=\{Layers3\} label=\{t\("collections\.navTitle"\)\}/);
-  assert.match(app, /centralSection === "collections" && sqliteMode \? <PersonalCollectionsView/);
+  assert.match(app, /centralSection === "collections" && sqliteMode \? <div[^>]*>\{interfaceMode === "appliance" && <ApplianceLibraryToolbar[^>]*\/>\}<PersonalCollectionsView/);
   assert.match(app, /<PersonalCollectionSelectionProvider enabled=\{sqliteMode\}/);
 });
 

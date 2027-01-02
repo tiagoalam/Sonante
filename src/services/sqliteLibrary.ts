@@ -144,7 +144,11 @@ export type MigrationBackups = { count: number; totalBytes: number; folder: stri
 /** Bit depth and composers being read for a library indexed before they were kept. */
 export interface LibraryDetails { phase: "idle" | "reading" | "paused" | "waiting"; done: number; total: number }
 
+export type BookletFile = { name: string; kind: "image" | "pdf" };
 export const sqliteLibrary = {
+  albumBooklet: (albumId: string) => invoke<BookletFile[]>("sqlite_library_album_booklet", { albumId }),
+  bookletImage: (albumId: string, name: string) => invoke<string>("sqlite_library_booklet_image", { albumId, name }),
+  openBookletPdf: (albumId: string, name: string) => invoke<void>("sqlite_library_open_booklet_pdf", { albumId, name }),
   details: () => invoke<LibraryDetails>("sqlite_library_details"),
   pauseDetails: (paused: boolean) => invoke<LibraryDetails>("sqlite_library_details_pause", { paused }),
   trackComposers: (path: string) => invoke<string[]>("sqlite_library_track_composers", { path }),

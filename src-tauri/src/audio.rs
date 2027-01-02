@@ -1209,6 +1209,8 @@ pub struct AudioEngine {
     /// The selected track of the saved queue, kept apart while it is unavailable.
     parked: std::sync::Mutex<Option<Parked>>,
     commands: std::sync::atomic::AtomicU64,
+    /// The part of `commands` that starts, stops or moves the playback, not the queue edits.
+    transport: std::sync::atomic::AtomicU64,
     socket_path: String,
     music_dir: String,
     queue: Vec<TrackMetadata>,
@@ -3781,7 +3783,7 @@ impl AudioEngine {
             restored_resume,
             startup_restore,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(),
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(), transport: Default::default(),
         }
     }
 
@@ -4130,7 +4132,12 @@ impl AudioEngine {
         if self.validate_playback_intent(token).is_ok() { self.invalidate_playback_intents(); }
     }
 
+    #[track_caller]
     pub(crate) fn mark_queue_uncertain(&mut self) {
+        // Every way of losing the queue, with the line that decided it.
+        let from = std::panic::Location::caller();
+        eprintln!("[QueueUncertain] at={}:{} was_coherent={} queue={}", if from.file().ends_with("lib.rs") { "lib" } else { "audio" },
+            from.line(), self.queue_coherent, self.queue.len());
         self.queue_coherent = false;
         if self.direct_playback.as_ref().is_none_or(|gate|
             gate.startup() == crate::direct_playback::StartupPlayback::Ready)
@@ -4191,6 +4198,12 @@ impl AudioEngine {
     fn send_with_gate(socket:&str,gate:Option<&crate::direct_playback::Gate>,command:&str)->Result<Vec<String>,String>{
         match gate{Some(gate)=>gate.send(socket,command),None=>Self::send_command_to_socket(socket,command)}
     }
+    #[cfg(test)]
+    pub(crate) fn clone_queue_uris_for_test(&self) -> Result<usize, String> {
+        Ok(self.send_command("playlistinfo")?.iter().filter(|line| line.starts_with("file: ")).count())
+    }
+    #[cfg(test)]
+    pub(crate) fn ensure_queue_coherent_for_test(&self) -> bool { self.queue_coherent }
     /// As the application: the queue it knows about, and a command of the person.
     #[cfg(test)]
     pub(crate) fn command_for_test(&mut self, queue: Option<Vec<TrackMetadata>>, command: &str) -> Result<Vec<String>, String> {
@@ -4229,7 +4242,18 @@ impl AudioEngine {
 
     /// Counts what a person asked for: a change of intent, or a command that moves the
     /// playback or edits the queue.
-    fn commands_seen(&self) -> u64 {
+    pub(crate) fn status_lines(&self) -> Result<Vec<String>, String> {
+        self.send_command("status")
+    }
+
+    /// False while the last look at the engine went unanswered: a command would be refused.
+    pub(crate) fn accepts_commands(&self) -> bool {
+        self.direct_playback.as_ref().is_none_or(|gate| gate.is_available())
+    }
+
+    pub(crate) fn transport_seen(&self) -> u64 { self.transport.load(Ordering::Relaxed) }
+
+    pub(crate) fn commands_seen(&self) -> u64 {
         self.playback_intent.wrapping_add(self.commands.load(Ordering::Relaxed))
     }
 
@@ -4280,6 +4304,9 @@ impl AudioEngine {
         if ["play", "playid", "pause", "stop", "next", "previous", "seek", "seekid", "seekcur", "clear", "add",
             "addid", "delete", "deleteid", "move", "moveid", "shuffle", "swap", "load"].contains(&verb) {
             self.commands.fetch_add(1, Ordering::Relaxed);
+        }
+        if ["play", "playid", "pause", "stop", "next", "previous", "seek", "seekid", "seekcur", "clear"].contains(&verb) {
+            self.transport.fetch_add(1, Ordering::Relaxed);
         }
         Self::send_with_gate(&self.socket_path,self.direct_playback.as_deref(),command)
     }
@@ -6447,7 +6474,18 @@ impl AudioEngine {
         let socket = self.socket_path.clone();
         let gate = self.direct_playback.clone();
         self.enqueue_tracks_with_io(tracks, uris, placement,
-            |command| Self::send_with_gate(&socket, gate.as_deref(), command), |audio| audio.save_queue_cache())
+            |command| if command.starts_with("command_list_begin\naddid ") {
+                Self::send_queue_insert(&socket, gate.as_deref(), command)
+            } else { Self::send_with_gate(&socket, gate.as_deref(), command) }, |audio| audio.save_queue_cache())
+    }
+
+    /// The write that appends has the time of a queue replacement: the engine opens every new
+    /// file before answering, and at the end of the queue it may still be closing the output.
+    /// Sent once; only the answer is waited for.
+    fn send_queue_insert(socket: &str, gate: Option<&crate::direct_playback::Gate>, command: &str) -> Result<Vec<String>, String> {
+        let deadline = Instant::now() + MPD_QUEUE_REPLACE_BUDGET;
+        let send = |command: &str| Self::send_command_to_socket_with_read_retry(socket, command, deadline);
+        match gate { Some(gate) => gate.send_with(command, |_, command| send(command)), None => send(command) }
     }
 
     fn queue_insert_snapshot(send: &mut impl FnMut(&str) -> Result<Vec<String>, String>) -> Result<(MpdQueueStatus, Vec<MpdQueueEntry>), String> {
@@ -6460,8 +6498,25 @@ impl AudioEngine {
         Ok((after, entries))
     }
 
-    fn enqueue_tracks_with_io(&mut self, mut tracks: Vec<TrackMetadata>, uris: Vec<String>, placement: QueueInsertPlacement,
-        mut send: impl FnMut(&str) -> Result<Vec<String>, String>, mut persist: impl FnMut(&Self) -> Result<(), String>) -> Result<usize, String> {
+    fn enqueue_tracks_with_io(&mut self, tracks: Vec<TrackMetadata>, uris: Vec<String>, placement: QueueInsertPlacement,
+        mut send: impl FnMut(&str) -> Result<Vec<String>, String>, persist: impl FnMut(&Self) -> Result<(), String>) -> Result<usize, String> {
+        let (trace, started, before, added) = (crate::queue_trace::Trace::default(), Instant::now(), self.queue.len(), tracks.len());
+        let result = self.enqueue_traced(tracks, uris, placement, |command| {
+            let sent = Instant::now();
+            let result = send(command);
+            trace.command(command, sent, &result);
+            result
+        }, persist, &trace);
+        if let Err(error) = &result {
+            eprintln!("[QueueTrace] {} queue={before} added={added} queue_now={}", trace.line("add", error, started.elapsed()), self.queue.len());
+        }
+        result
+    }
+
+    fn enqueue_traced(&mut self, mut tracks: Vec<TrackMetadata>, uris: Vec<String>, placement: QueueInsertPlacement,
+        mut send: impl FnMut(&str) -> Result<Vec<String>, String>, mut persist: impl FnMut(&Self) -> Result<(), String>,
+        trace: &crate::queue_trace::Trace) -> Result<usize, String> {
+        trace.stage("guards");
         self.ensure_queue_structure_available()?;
         // A queue that was not saved is still the queue in use: the next save has it whole.
         self.ensure_startup_queue_ready()?;
@@ -6472,7 +6527,10 @@ impl AudioEngine {
             return Err("QUEUE_INSERT_UPNP_ACTIVE".into());
         }
         if tracks.len() != uris.len() { return Err("QUEUE_INSERT_INVALID".into()); }
-        let quoted = uris.iter().map(|uri| Self::quote_mpd_argument(uri).map_err(|_| "QUEUE_INSERT_INVALID".to_string())).collect::<Result<Vec<_>, _>>()?;
+        // The engine is given the file: a CUE track's own address is the application's, and its
+        // stretch of the file is set afterwards, on the entry the engine gave.
+        let quoted = uris.iter().map(|uri| expected_mpd_range(uri).and_then(|(path, _)| Self::quote_mpd_argument(&path))
+            .map_err(|_| "QUEUE_INSERT_INVALID".to_string())).collect::<Result<Vec<_>, _>>()?;
         for (track, uri) in tracks.iter_mut().zip(&uris) {
             match &track.media_locator {
                 Some(MediaLocator::Local { uri: expected }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(expected) => {
@@ -6491,6 +6549,7 @@ impl AudioEngine {
             Self::sanitize_track_artwork(track);
         }
         // Read-only preflight. No artwork/filesystem scan and no transport command.
+        trace.stage("preflight");
         let (before, entries) = Self::queue_insert_snapshot(&mut send).map_err(|_| "QUEUE_INSERT_UNAVAILABLE")?;
         if entries.len() != self.queue.len() || self.queue.iter().zip(&entries).any(|(track, entry)| match &track.media_locator {
             Some(MediaLocator::Local { uri }) if crate::sqlite_library::SqliteLibraryState::is_sqlite_track_locator(uri) => !queue_entry_matches_playback_uri(entry, &track.uri),
@@ -6498,7 +6557,11 @@ impl AudioEngine {
             Some(MediaLocator::Local { uri }) => uri != &entry.uri || entry.range.is_some(),
             None => track.uri != entry.uri || entry.range.is_some(),
             _ => false,
-        }) { self.mark_queue_uncertain(); return Err("PLAYBACK_QUEUE_UNCERTAIN".into()); }
+        }) {
+            let first = self.queue.iter().zip(&entries).position(|(track, entry)| !track.uri.is_empty() && track.uri != entry.uri);
+            trace.differs(format!("app={} engine={} first_uri_differs={first:?} state={:?}", self.queue.len(), entries.len(), before.state));
+            self.mark_queue_uncertain(); return Err("PLAYBACK_QUEUE_UNCERTAIN".into());
+        }
         let cursor = before.current_index.or_else(|| self.restored_resume.as_ref().map(|saved| saved.queue_index));
         let position = match placement { QueueInsertPlacement::End => entries.len(), QueueInsertPlacement::Next => cursor.map_or(0, |index| index + 1) };
         if position > entries.len() { return Err("QUEUE_INSERT_CHANGED".into()); }
@@ -6507,6 +6570,7 @@ impl AudioEngine {
             && before.state == PlaybackState::Playing
             && before.current_index.is_some_and(|index| index + 1 == position);
         if pause_for_range {
+            trace.stage("pause");
             if send("pause 1").is_err() {
                 let restored = Self::restore_insert_state_with_io(&mut send, &before, &entries, false);
                 if !restored { self.mark_queue_uncertain(); }
@@ -6516,6 +6580,7 @@ impl AudioEngine {
         let mut command = String::from("command_list_begin\n");
         for (offset, uri) in quoted.iter().enumerate() { command.push_str(&format!("addid {uri} {}\n", position + offset)); }
         command.push_str("command_list_end");
+        trace.stage("write");
         let response = match send(&command) {
             Ok(response) => response,
             Err(error) if crate::direct_playback::is_admission_refusal(&error) => {
@@ -6535,6 +6600,7 @@ impl AudioEngine {
         };
         // MPD command lists are not transactions. Require one unique new ID
         // per requested entry before rangeid or rollback can claim ownership.
+        trace.stage("ids");
         let ids = response.iter().map(|line| {
             line.strip_prefix("Id: ").and_then(|value| value.parse::<u64>().ok()).ok_or(())
         }).collect::<Result<Vec<_>, _>>();
@@ -6544,6 +6610,7 @@ impl AudioEngine {
                 && ids.iter().all(|id| !entries.iter().any(|entry| entry.id == *id)) => ids,
             _ => {
                 // A malformed/partial ID response cannot prove ownership.
+                trace.differs(format!("ids={} expected={count}", response.len()));
                 self.mark_queue_uncertain();
                 return Err("PLAYBACK_QUEUE_UNCERTAIN".into());
             }
@@ -6561,27 +6628,40 @@ impl AudioEngine {
                 }
             }
         }
+        trace.stage("proof");
         let proof = (|| {
             let (after, actual) = Self::queue_insert_snapshot(&mut send).map_err(|_| ())?;
             let mut expected = entries.clone();
             let new_entries = uris.iter().zip(&ids).map(|(uri, id)| expected_queue_entry(uri, *id, 0).map_err(|_| ())).collect::<Result<Vec<_>, _>>()?;
             expected.splice(position..position, new_entries);
             for (index, entry) in expected.iter_mut().enumerate() { entry.pos = index; }
-            if !queue_entries_match(&actual, &expected) { return Err(()); }
-            if before.state != PlaybackState::Playing && after.state != before.state { return Err(()); }
+            if !queue_entries_match(&actual, &expected) {
+                let first = actual.iter().zip(&expected).position(|(a, b)| a.id != b.id || a.pos != b.pos || a.uri != b.uri);
+                trace.differs(format!("expected={} engine={} first_entry_differs={first:?}", expected.len(), actual.len()));
+                return Err(());
+            }
+            if before.state != PlaybackState::Playing && after.state != before.state {
+                trace.differs(format!("state_before={:?} state_after={:?}", before.state, after.state));
+                return Err(());
+            }
             if before.state != PlaybackState::Playing && before.current_index.is_some() {
                 let old = before.current_index.and_then(|index| entries.get(index)).ok_or(())?;
                 let current = after.current_index.and_then(|index| actual.get(index)).ok_or(())?;
-                if old.id != current.id || (before.elapsed - after.elapsed).abs() > 0.25 { return Err(()); }
+                if old.id != current.id || (before.elapsed - after.elapsed).abs() > 0.25 {
+                    trace.differs(format!("position_before={:.2} position_after={:.2} same_entry={}", before.elapsed, after.elapsed, old.id == current.id));
+                    return Err(());
+                }
             }
             Ok((after, actual, expected))
         })();
         let (after_insert, _actual_insert, expected_insert) = match proof {
             Ok(proof) => proof,
             Err(()) => {
+            trace.stage("restore");
             let staged = ids.iter().zip(&uris).map(|(id, uri)| (*id, uri.clone())).collect::<Vec<_>>();
             let removed = Self::remove_owned_staged_entries(&mut send, &staged, &entries);
             let restored = removed && Self::restore_insert_state_with_io(&mut send, &before, &entries, pause_for_range);
+            trace.differs(format!("removed={removed} restored={restored}"));
             if !restored { self.mark_queue_uncertain(); }
             return Err(if restored { "CUE_RANGE_CONFIRMATION_FAILED" } else { "PLAYBACK_QUEUE_UNCERTAIN" }.into());
             }
@@ -6595,6 +6675,7 @@ impl AudioEngine {
         if let Some(saved) = &mut self.restored_resume { if saved.queue_index >= position { saved.queue_index += count; } }
         self.cache_persistence_pending = persist(self).is_err();
         if pause_for_range {
+            trace.stage("resume");
             if send("pause 0").is_err() {
                 self.mark_queue_uncertain();
                 return Err("CUE_QUEUE_CONFIRMED_RESUME_FAILED".into());
@@ -8766,6 +8847,28 @@ impl AudioEngine {
         expected: crate::playback_options::PlaybackOptions,
     ) -> Result<crate::playback_options::PlaybackOptions, String> {
         crate::playback_options::change(action, expected, |command| self.send_command(command))
+    }
+
+    pub(crate) fn arm_stop_after(&self, scope: crate::stop_after::Scope) -> Result<crate::stop_after::Armed, String> {
+        crate::stop_after::arm(scope, &mut |command| self.send_command(command))
+    }
+
+    pub(crate) fn tick_stop_after(&self, armed: &mut crate::stop_after::Armed) -> Result<crate::stop_after::Step, String> {
+        let queue = self.get_queue();
+        crate::stop_after::tick(armed, &mut |command| self.send_command(command), |current, next| {
+            !matches!((queue.get(current), queue.get(next)), (Some(a), Some(b)) if Self::same_record(a, b))
+        })
+    }
+
+    pub(crate) fn disarm_stop_after(&self, armed: &crate::stop_after::Armed) -> Result<(), String> {
+        crate::stop_after::disarm(armed, &mut |command| self.send_command(command))
+    }
+
+    /// Two tracks of one record: the same source and the same album name. The artist
+    /// is left out because it changes inside a compilation.
+    fn same_record(a: &TrackMetadata, b: &TrackMetadata) -> bool {
+        let source = |track: &TrackMetadata| track.media_locator.as_ref().map(std::mem::discriminant);
+        !a.album.trim().is_empty() && a.album == b.album && source(a) == source(b)
     }
 
     pub fn get_status(&self) -> Result<PlaybackStatus, String> {
@@ -12343,7 +12446,7 @@ mod tests {
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(),
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(), transport: Default::default(),
         };
 
         assert_eq!(
@@ -12606,7 +12709,7 @@ mod tests {
                 restored_resume: None,
                 startup_restore: StartupQueueRestore::Ready,
                 queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(),
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(), transport: Default::default(),
             };
             if command == "update" {
                 AudioEngine::update_library(&audio.socket_path).unwrap();
@@ -12627,7 +12730,7 @@ mod tests {
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(),
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(), transport: Default::default(),
         };
         assert!(AudioEngine::update_library(&audio.socket_path).is_err());
         server.join().unwrap();
@@ -13892,7 +13995,7 @@ mod tests {
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(),
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(), transport: Default::default(),
         }
     }
 
@@ -18489,7 +18592,7 @@ mod tests {
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(),
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(), transport: Default::default(),
         };
 
         assert_eq!(
@@ -18542,7 +18645,7 @@ mod tests {
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(),
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(), transport: Default::default(),
         };
         let status = PlaybackStatus { sound_delay_ms: 0,
             snapshot_consistent: true,
@@ -18586,7 +18689,7 @@ mod tests {
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(),
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(), transport: Default::default(),
         };
 
         assert!(matches!(
@@ -19588,7 +19691,7 @@ mod tests {
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(),
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(), transport: Default::default(),
         };
         let first = engine
             .device_switch_queue_restore_commands(
@@ -19894,7 +19997,7 @@ mod tests {
             restored_resume: None,
             startup_restore: StartupQueueRestore::Ready,
             queue_structure_reserved: Arc::new(AtomicU8::new(0)),
-            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(),
+            queue_coherent: true, pending_queue_recovery: None, cache_persistence_pending: false, playback_intent: 0, eq_intervention:Arc::new(AtomicU64::new(0)), direct_playback:None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(), transport: Default::default(),
         };
         assert!(engine.restore_after_device_switch(None, &[]).is_ok());
     }

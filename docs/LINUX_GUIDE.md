@@ -131,6 +131,12 @@ Artwork requests are handled through the backend; authenticated Plex URLs and ac
 
 Use Ctrl/Shift or the selection checkboxes to add multiple tracks to the queue or a playlist. Album menus load tracks only when an action needs them. **Recent history** keeps up to 100 tracks from your sources locally and can be cleared or disabled.
 
+**Tell the server what you listened to** (**Preferences → Network & Services**) has one key each for Plex, Subsonic and Jellyfin, all off from the factory. With a key on, when a track of that server counts as listened (longer than 30 seconds: half of it or 4 minutes), Sonante sends that server the track identifier; Subsonic and Jellyfin also get the time of the play, and Subsonic a "now playing".
+
+With the key on, Plex and Jellyfin also show what is playing now in their activity screens: playing, paused and the position, updated on a pause or a seek and every 10 seconds. The activity is removed when the music stops, the track changes, the source or the key is turned off, or Sonante closes; these reports are never kept or retried, and they do not count a play. The count is still the one report above, sent once. To keep it that way, the position told to Plex stops at 89% of the track, and the Jellyfin session is always closed as "failed", which removes the activity without changing play or skip counts.
+
+Plex marks the track as played, which according to its documentation adds no history entry. Up to 500 reports wait on disk (`server-listens.json`) while a server is away; turning a key off discards them. If your server forwards plays to Last.fm and you also scrobble from Sonante, a play may count twice.
+
 The sleep timer offers 15, 30 or 60 minutes from the player bar and Now Playing. It shows the remaining time and can be canceled; expiry stops playback without clearing the queue. Timers are session-only. The main Plex library also shows loading progress and a retry action when loading fails.
 
 ## Online radio
@@ -168,7 +174,7 @@ Navidrome supports manual and smart playlists, recent history, unified album/art
 
 ## Jellyfin
 
-Enable **Jellyfin** in **Preferences → Sources** and enter the server address, user name and password. The password is used once; only the session token is kept, in the owner-only `jellyfin.json` profile file. Sonante plays the original file (`/Items/{id}/File`, no transcoding) and writes nothing to the server: favorites and history are local. The API was checked against a 12.4.0 server; 10.11 was checked in the Jellyfin source code only. Personal collections, smart playlists, listening sessions, Compare versions and the Remote's library browsing include Jellyfin; the continuous A/B comparison does not. Sonante 0.9.4 and earlier do not show Jellyfin smart playlists or listening sessions (they are kept apart and left untouched), and cannot restore a backup that contains them. Earlier Sonante versions may refuse playlists with Jellyfin tracks.
+Enable **Jellyfin** in **Preferences → Sources** and enter the server address, user name and password. The password is used once; only the session token is kept, in the owner-only `jellyfin.json` profile file. Sonante plays the original file (`/Items/{id}/File`, no transcoding) and writes nothing to the server unless you turn on **Tell Jellyfin** in **Preferences → Network & Services** (off from the factory, see below). Favorites and the Recent history stay local. The API was checked against a 12.4.0 server; 10.11 was checked in the Jellyfin source code only. Personal collections, smart playlists, listening sessions, Compare versions and the Remote's library browsing include Jellyfin; the continuous A/B comparison does not. Sonante 0.9.4 and earlier do not show Jellyfin smart playlists or listening sessions (they are kept apart and left untouched), and cannot restore a backup that contains them. Earlier Sonante versions may refuse playlists with Jellyfin tracks.
 
 ## My headphones
 
@@ -303,7 +309,7 @@ cargo check --manifest-path src-tauri/Cargo.toml --locked
 python3 -m unittest discover -s tests -p '*packaging_test.py'
 ```
 
-The 0.9.7 package set contains DEB ARM64, DEB amd64, Arch x86_64 and Fedora/RPM x86_64 installers. Each target has an admitted source receipt, package record and independent installation check. These automated checks do not replace physical testing across devices and distributions. See [0.9.7 release provenance](releases/0.9.7/BUILD-PROVENANCE.md) and [complete-package assembly](../packaging/COMPLETE_PACKAGES.md). AppImage is not provided.
+The 0.9.8 package set contains DEB ARM64, DEB amd64, Arch x86_64 and Fedora/RPM x86_64 installers. Each target has an admitted source receipt, package record and independent installation check. These automated checks do not replace physical testing across devices and distributions. See [0.9.7 release provenance](releases/0.9.7/BUILD-PROVENANCE.md) and [complete-package assembly](../packaging/COMPLETE_PACKAGES.md). AppImage is not provided.
 
 ## Project status and scope
 

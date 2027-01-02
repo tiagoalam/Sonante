@@ -18,8 +18,11 @@ import distribution_packages as distribution
 
 legacy = importlib.import_module('complete-packages')
 ROOT = distribution.ROOT
-# Reused runtime source and dependency pins, not an approval of a new build.
-INPUT_LEDGER = ROOT / 'packaging/distribution-0.8.2/REDISTRIBUTION-02-RECEIPTS-DRAFT.json'
+# Reused runtime source and dependency pins, not an approval of a new build. A version
+# whose engines changed brings its own pins; the others reuse the 0.8.2 ones.
+INPUT_LEDGER = ROOT / 'packaging' / f'distribution-{distribution.VERSION}' / 'inputs-ledger.json'
+if not INPUT_LEDGER.is_file():
+    INPUT_LEDGER = ROOT / 'packaging/distribution-0.8.2/REDISTRIBUTION-02-RECEIPTS-DRAFT.json'
 APP_LIMIT = {'deb-arm64': '2.39', 'deb-amd64': '2.35',
              'rpm-x86_64': '2.35', 'arch-x86_64': '2.43'}
 

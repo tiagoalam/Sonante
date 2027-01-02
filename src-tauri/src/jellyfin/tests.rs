@@ -12,6 +12,7 @@ pub(crate) const TOKEN: &str = "PRIVATETOKEN123";
 pub(crate) fn song_id(n: usize) -> String { format!("{n:032x}") }
 
 pub(crate) struct Request { pub(crate) method: String, pub(crate) path: String, pub(crate) query: std::collections::HashMap<String, String>, authorization: String, range: Option<String>, body: String }
+impl Request { pub(crate) fn body(&self) -> &str { &self.body } }
 pub(crate) type Reply = (u16, &'static str, Vec<u8>, Vec<String>);
 pub(crate) struct Server { pub(crate) url: String, stop: Arc<AtomicBool>, seen: Arc<Mutex<Vec<String>>>, thread: Option<std::thread::JoinHandle<()>> }
 impl Server {
@@ -120,6 +121,7 @@ impl Active {
     pub(crate) async fn session(server: &Server) -> Self { Self::open(credentials(&server.url, USER, "session")).await }
     /// The account the saved references of this session carry.
     pub(crate) fn account(&self) -> String { super::scope(&self.connection.credentials) }
+    pub(crate) fn reporter(&self) -> super::Reporter { super::Reporter(self.connection.clone()) }
     pub(crate) async fn at(url: &str) -> Self { Self::open(credentials(url, USER, "session")).await }
     async fn open(c: Credentials) -> Self {
         let lock = LIVE.lock().await;

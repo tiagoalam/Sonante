@@ -3,6 +3,15 @@
 The Linux packaging pipeline builds application inputs for Ubuntu, Fedora and Arch, then `scripts/complete-packages.py` assembles complete DEB, Fedora-profile RPM and native Arch installers. In CI, the staged Arch source is built as the unprivileged `builder` with `makepkg --noconfirm --cleanbuild`; CI inspects the resulting package and supplies it to the complete-package assembler. Running `makepkg` directly produces the compiled application package input, not a standalone user installer. A complete installer includes the pinned MPD and CamillaDSP runtime payload. Distribute only the assembled package.
 
 The assembler checks input commit identity and checksums, compiled runtime descriptors, payload hashes, sizes, modes and metadata. It rejects missing or extra runtime resources, archive traversal, duplicate paths, links, special files, writable payloads, installer scripts and unreviewed application library dependencies. Ubuntu/Fedora objects retain GLIBC 2.35, GLIBCXX 3.4.30 and CXXABI 1.3.13 ceilings. Arch is checked against its GLIBC ceiling and the OpenSSL 3 SONAME and symbol-version contract. Compatibility libraries retain their original SONAMEs; no cross-ABI symlinks are used. Fedora uses its matching runtime descriptor and system Nettle dependency. These checks do not claim byte-reproducible binaries.
+## 0.9.8 packages
+
+The 0.9.8 packages (`sonante_0.9.8-1_amd64.deb`, `sonante_0.9.8-1_arm64.deb`,
+`sonante-0.9.8-1.x86_64.rpm` and `sonante-0.9.8-1-x86_64.pkg.tar.zst`) were built and
+qualified through the two-phase workflow. The `distribution-0.9.8` ledger holds the
+approved receipts. The runtime descriptors differ from the 0.9.7 ones in the private
+libcurl of the engines (8.24.0), so the input archives and the source materials are
+new (`packaging/distribution-0.9.8/inputs-ledger.json`). No new system dependency.
+Receipts and run IDs are in `docs/releases/0.9.8/BUILD-PROVENANCE.md`.
 
 ## 0.9.7 packages
 

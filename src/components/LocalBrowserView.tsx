@@ -10,6 +10,9 @@ import { AlbumViewControls } from "./AlbumViewControls";
 import { readAlbumPresentation, saveAlbumPresentation, type AlbumLayout, type AlbumPresentation } from "../utils/albumPresentation";
 import { useTrackSelection } from "./TrackSelection";
 import { loadLocalAlbumQueue } from "../utils/queueAlbumLoader";
+import { SurpriseAlbum } from "./SurpriseAlbum";
+import { AlbumBooklet } from "./AlbumBooklet";
+import { localSurprise } from "./surpriseSources";
 import { useQueueInsertion } from "./QueueInsertionMenu";
 import { checkLibrarySources, librarySourcesToCheck } from "../utils/libraryCheck";
 import { localQueueTrack } from "../utils/queueActions";
@@ -89,6 +92,8 @@ import { type VirtualAlbumGridHandle } from "./VirtualAlbumGrid";
 import { VirtualList, type VirtualListHandle } from "./VirtualList";
 import { AlbumArtworkPlaceholder } from "./AlbumArtworkPlaceholder";
 import { SOURCE_CAPABILITIES, sourceViews } from "../utils/sourceCapabilities";
+import { LocalFolderBrowser } from "./LocalFolderBrowser";
+import { rootFolder, type FolderPlace } from "../utils/localFolderTree";
 import { sourceAlbumSort } from "../utils/sourceSort";
 import { SourceAlbumCard, SourceArtistRow, SourceBack, SourceLetterIndex, SourceRefresh, SourceSearch, SourceSort, SourceState, SourceTabs, SourceToolbar, SourceYears } from "./source/SourceBrowser";
 import { ToolbarSelect } from "./ToolbarSelect";
@@ -716,6 +721,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     ? "normal" : undefined;
 
   const [currentPath, setCurrentPath] = useState<string>("");
+  const [folderPlace, setFolderPlace] = useState<FolderPlace>(rootFolder);
   const [items, setItems] = useState<LocalItem[]>([]);
   const [loadingFolders, setLoadingFolders] = useState<boolean>(false);
   const [folderCover, setFolderCover] = useState<string | null>(null);
@@ -1332,7 +1338,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   const tabCounts = {
     albums: scopedAlbums.length, artists: artists.length, genres: genreOptions.length,
     years: yearNavigation.decades.reduce((n, decade) => n + decade.years.length, 0) + Number(yearNavigation.unknownCount > 0),
-    folders: currentPath === "" ? sourceOptions.length : null,
+    folders: !sqliteBacked && currentPath === "" ? sourceOptions.length : null,
   };
   const headerCount = selectedAlbum
     ? selectedAlbum.artist
@@ -1351,7 +1357,9 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
               ? artistSearch.trim() ? t("common.filteredArtistsCount", { count: visibleArtists.length, total: artists.length }) : t("localBrowser.artistsCount", { count: visibleArtists.length })
               : viewMode === "years" || viewMode === "genres"
                 ? t("localBrowser.albumsCount", { count: scopedAlbums.length })
-                : localLibraryPathLabel(currentPath, sourceOptions) || t("localBrowser.root");
+                : sqliteBacked
+                  ? [...(folderPlace.source && sourceOptions.length > 1 ? [sourceOptions.find(source => source.id === folderPlace.source)?.label] : []), ...folderPlace.segments].join(" / ") || t("localBrowser.root")
+                  : localLibraryPathLabel(currentPath, sourceOptions) || t("localBrowser.root");
   const showLocalSourceHeader = !selectedAlbum && !selectedArtist && activeGenre === null
     && selectedYear === null && !unknownYearSelected && selectedDecade === null && currentPath === "";
 
@@ -1428,6 +1436,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     setSelectedYear(null);
     setUnknownYearSelected(false);
     setReturnTrail([]);
+    setFolderPlace(rootFolder);
     onClearInitialArtist?.();
   };
 
@@ -1454,7 +1463,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
   const isApplianceLibraryRoot = appliance && subview === "browser" && !metadataMode && !detailUnavailable
     && !selectedAlbum && !selectedArtist && currentPath === "";
   const tabTotals = SOURCE_CAPABILITIES.local.totals && catalog.loaded && !catalog.error ? tabCounts : null;
-  const sourceTabs = (forAppliance: boolean) => <SourceTabs appliance={forAppliance} views={sourceViews("local", sqliteBacked ? ["folders"] : [])}
+  const sourceTabs = (forAppliance: boolean) => <SourceTabs appliance={forAppliance} views={sourceViews("local")}
     value={viewMode} counts={tabTotals} onChange={view => { if (view !== "collections") selectViewMode(view); }} />;
   const showsAlbumList = viewMode === "albums" || (viewMode === "genres" && activeGenre !== null);
   const sourceSort = (forAppliance: boolean) => showsAlbumList
@@ -1465,8 +1474,9 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
     ? <SourceSearch appliance={forAppliance} value={albumSearch} onChange={setAlbumSearch} placeholder={t("localBrowser.filterPlaceholder")} />
     : viewMode === "artists" && !selectedArtist
       ? <SourceSearch appliance={forAppliance} value={artistSearch} onChange={setArtistSearch} placeholder={t("localBrowser.artistSearchPlaceholder")} /> : null;
-  const albumViewControls = (viewMode === "albums" || !!selectedArtist || activeGenre !== null || selectedYear !== null || unknownYearSelected)
-    && <AlbumViewControls value={albumPresentation} onChange={changeAlbumPresentation} />;
+  const albumViewControls = (viewMode === "albums" || (sqliteBacked && viewMode === "folders") || !!selectedArtist || activeGenre !== null || selectedYear !== null || unknownYearSelected)
+    && <>{activeGenre !== null && <SurpriseAlbum scope={`local:${activeSourceId ?? ""}:genre:${activeGenre}`} playable={isPlaybackAvailable}
+      draw={last => localSurprise(genreAlbums, last)} />}<AlbumViewControls value={albumPresentation} onChange={changeAlbumPresentation} /></>;
   const sourceRefresh = (forAppliance: boolean) => canSelectLibraryCheck && <SourceRefresh appliance={forAppliance} busy={checkingLibrary} disabled={checkDisabled}
     label={sqliteBacked ? t("sqliteLibrary.refreshLibrary") : t("localBrowser.checkLibrary.button")}
     title={t(checkingLibrary ? "localBrowser.checkLibrary.checking" : activeSourceId !== null || libraryPresentation.mode === "single" ? "localBrowser.checkLibrary.help" : "localBrowser.checkLibrary.helpAll")}
@@ -1488,7 +1498,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
       : <ToolbarSelect value={activeSourceId ?? ""} options={librarySelectOptions}
           onChange={nextValue => setSelectedSourceId(nextValue || null)} label={t("localBrowser.libraryScope")} className="appliance-library-selection-select" />}
   </div>;
-  const audioFilterControls = viewMode !== "folders" && audioOptions.formats.length > 0
+  const audioFilterControls = (viewMode !== "folders" || sqliteBacked) && audioOptions.formats.length > 0
     && <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
       <ToolbarSelect value={audioFilter.format} label={t("localBrowser.audioFilter.format")} className="max-w-44"
         options={[{ value: "", label: t("localBrowser.audioFilter.allFormats") },
@@ -1598,7 +1608,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
 
       {!isApplianceLibraryRoot && !selectedAlbum && !selectedArtist && sourceTabs(false)}
 
-      {!isApplianceLibraryRoot && !selectedAlbum && viewMode !== "folders" && (
+      {!isApplianceLibraryRoot && !selectedAlbum && (viewMode !== "folders" || sqliteBacked) && (
         <SourceToolbar
           library={libraryPresentation.mode !== "empty" && <div className="flex min-w-0 items-center gap-2 text-xs text-[color:var(--theme-fg-muted,#888888)]">
             <span className="shrink-0">{t("localBrowser.libraryScope")}</span>
@@ -1746,6 +1756,7 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
                     <Play size={16} fill="black" />
                     <span>{t("localBrowser.playAlbum")}</span>
                   </button>
+                  {sqliteBacked && !selectedAlbumIsSacd && <AlbumBooklet albumId={selectedAlbum.id} appliance={appliance} />}
                   {sqliteBacked && !selectedAlbumIsSacd && <button
                     type="button"
                     disabled={!canDiagnoseAlbum(selectedAlbum.id) || Boolean(tagEditorAlbum || tagEditorTrack || doctorAlbum || fileInfoTrack)}
@@ -2062,6 +2073,31 @@ export const LocalBrowserView: React.FC<LocalBrowserViewProps> = ({
             <SourceState kind="empty" message={t("localBrowser.emptyAlbums")} />
           ) : (
             <SourceYears navigation={yearNavigation} decade={selectedDecade} onDecade={setSelectedDecade} onYear={setSelectedYear} onUnknown={() => setUnknownYearSelected(true)} />
+          )
+        ) : sqliteBacked ? (
+          emptyCatalogState === "indexing" ? (
+            <SourceState kind="loading" message={t(catalogActivity === "indexing" ? "sidebar.indexingTooltip" : "localBrowser.organizing")} />
+          ) : emptyCatalogState === "error" ? null : (
+            <LocalFolderBrowser albums={scopedAlbums} sources={sourceOptions} place={folderPlace} onPlace={setFolderPlace}
+              presentation={albumPresentation} scrollContainer={scrollContainer} applianceGrid={isApplianceLibraryRoot}
+              empty={<SourceState kind="empty" message={t("localBrowser.emptyFolder")} />}
+              renderAlbum={(album, carousel) => (
+                <LocalAlbumCard preferFullArtwork={carousel?.focused} layout={albumPresentation.layout === 'carousel' || albumPresentation.layout === 'shelf' ? 'grid' : albumPresentation.layout}
+                  readEnabled={!metadataMode && catalog.loaded}
+                  album={album}
+                  isFavorite={isLocalAlbumFavorite(album)}
+                  onToggleFavorite={handleToggleFavoriteLocal}
+                  onClick={() => handleSelectAlbum(album)}
+                  onPlayQuick={(event) => {
+                    event.stopPropagation();
+                    handlePlayEntireAlbum(album);
+                  }}
+                  isPlaybackAvailable={isPlaybackAvailable && catalogConfirmed}
+                  onlineArtworkEnabled={onlineArtworkEnabled && !catalog.manualCheckPlayback}
+                  isLibraryUpdating={artworkBlocked}
+                  sqliteBacked={sqliteBacked}
+                />
+              )} />
           )
         ) : (
           <div className="space-y-4">

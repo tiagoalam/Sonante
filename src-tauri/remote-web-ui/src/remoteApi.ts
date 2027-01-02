@@ -52,6 +52,7 @@ export interface RemoteServerSkip { server: string; sign_in: boolean; count: num
 export type RemoteNotice = { id: number } & (
   | { kind: "server_skipped" | "server_refused" | "queue_refused"; servers: RemoteServerSkip[] }
   | { kind: "tracks_failed"; title: string; count: number }
+  | { kind: "continued"; album: string; artist: string }
 );
 
 export type RemoteSnapshot = {
@@ -248,7 +249,7 @@ export type RemoteCommand =
   | { action: "queue_move"; occurrence: string; target: string; revision: string }
   | ({ action: "queue_add"; album: string; placement: "end" | "next"; revision: string } & TrackSelection)
   | { action: "toggle_random" | "cycle_repeat"; expected: PlaybackOptions }
-  | { action: "sleep_timer"; minutes: SleepMinutes | null; revision: number }
+  | { action: "sleep_timer"; minutes: SleepMinutes | null; until?: "track" | "disc"; revision: number }
   | { action: "audio_retry" }
   | { action: "output"; target: "direct" | "shared" | "equalizer" | "confirm_direct"; device: string | null; revision: string }
   | { action: "music_folder"; key: string; operation: "use" | "remove" }
@@ -374,7 +375,7 @@ const PUBLIC_ERRORS = new Set<RemoteErrorCode>([
   "track_unavailable",
 ]);
 const ALLOWED_PATH =
-  /^\/api\/v1\/(?:state|lyrics|output|pair|control|queue\?offset=\d{1,6}|artwork\/[a-f0-9]{64}|queue-artwork\/[a-f0-9]{64}|library\/(?:sources|capabilities|audio|albums(?:\?[^#]{1,256}|\/[a-f0-9]{64})|folders\?[^#]{1,256}|artists\?[^#]{1,256}|genres\?[^#]{1,256}|years\?[^#]{1,256}|search\?[^#]{1,256}|favorites\?[^#]{1,256}|history(?:\?[^#]{1,32}|\/play)|explore\?[^#]{1,256}|rediscovery\?source=local|current-navigation\?[^#]{1,128}|album-artwork\/[a-f0-9]{64}|play|favorites\/toggle|personal-collections(?:\/edit|\?offset=\d{1,6}&limit=36|\/[a-f0-9]{64}\?offset=\d{1,6}&limit=8)|playlists(?:\?[^#]{1,256}|\/[a-f0-9]{64}(?:\?[^#]{1,256})?|\/(?:play|edit))|radio\/(?:filters|favorites(?:\?[^#]{1,256})?|search\?[^#]{1,256}|play|favorite)))$/u;
+  /^\/api\/v1\/(?:state|lyrics|output|pair|control|queue\?offset=\d{1,6}|artwork\/[a-f0-9]{64}|queue-artwork\/[a-f0-9]{64}|library\/(?:sources|capabilities|audio|albums(?:\?[^#]{1,256}|\/[a-f0-9]{64})|folders\?[^#]{1,256}|artists\?[^#]{1,256}|genres\?[^#]{1,256}|years\?[^#]{1,256}|search\?[^#]{1,256}|favorites\?[^#]{1,256}|history(?:\?[^#]{1,32}|\/play)|explore\?[^#]{1,256}|rediscovery\?source=local|current-navigation\?[^#]{1,128}|album-artwork\/[a-f0-9]{64}|play|favorites\/toggle|personal-collections(?:\/edit|\/play|\?offset=\d{1,6}&limit=36|\/[a-f0-9]{64}\?offset=\d{1,6}&limit=8)|playlists(?:\?[^#]{1,256}|\/[a-f0-9]{64}(?:\?[^#]{1,256})?|\/(?:play|edit))|radio\/(?:filters|favorites(?:\?[^#]{1,256})?|search\?[^#]{1,256}|play|favorite)))$/u;
 
 function artworkDiagnostic(source: string, stage: string, values: Record<string, string | number>): void {
   try {
@@ -627,6 +628,14 @@ export class RemoteApiClient {
     }
     return { ...parsePersonalCollection(raw), revision: raw.revision, offset, limit, total: raw.total,
       items: raw.items.map(parsePersonalCollectionMember) };
+  }
+
+  /** How many records and tracks stayed out. */
+  async playPersonalCollection(collection: string, revision: string, signal?: AbortSignal): Promise<{ skipped: number; albums: number }> {
+    const raw = await this.requestJson("/api/v1/library/personal-collections/play", { collection: parseMediaKey(collection), revision: parseMediaKey(revision) }, signal) as { accepted?: unknown; skippedCount?: unknown; unavailableAlbums?: unknown } | null;
+    if (raw?.accepted !== true) throw new RemoteApiError("unavailable");
+    const count = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0 ? Number(value) : 0;
+    return { skipped: count(raw.skippedCount), albums: count(raw.unavailableAlbums) };
   }
 
   /** False when an album was already in the collection. */

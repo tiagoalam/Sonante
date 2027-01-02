@@ -15,6 +15,8 @@ export interface LocalAlbumTagPresence {
 
 export interface LocalAlbum {
   id: string;
+  /** The catalog's folders from the library's root to the record. */
+  folder_segments?: string[];
   title: string;
   artist: string;
   /** All artists represented by the catalog entry; MPD albums may omit this. */

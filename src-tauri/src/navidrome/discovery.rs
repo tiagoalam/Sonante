@@ -480,3 +480,91 @@ mod messy_tags_tests {
         assert!(api::album(&serde_json::json!({"id":"a","name":long})).is_err(), "the size is still limited");
     }
 }
+
+/// The record of a queue, what the server offers as similar and what is like it in the
+/// library. `getSimilarSongs2` answers by artist, with whatever the server is set up with.
+pub(crate) async fn similar(connection_id: &str, album: &str) -> Result<crate::continue_similar::Similar, String> {
+    let c = current(connection_id)?;
+    let found = similar_on(&c, album).await?;
+    current(connection_id)?;
+    Ok(found)
+}
+async fn similar_on(c: &super::Connection, album: &str) -> Result<crate::continue_similar::Similar, String> {
+    use crate::continue_similar::{Record, Similar};
+    if !api::id(album) { return Err(INVALID.into()); }
+    let root = c.request("getAlbum", &[("id", album.to_owned())]).await?;
+    let value = &root["album"];
+    let record = |row: &Value, id: &str, title: &str| Some(Record {
+        key: row[id].as_str().filter(|key| api::id(key))?.to_owned(),
+        title: api::shown(row[title].as_str()?),
+        genres: row["genre"].as_str().map(api::shown).into_iter().collect(),
+        year: row["year"].as_u64().and_then(|year| u32::try_from(year).ok()),
+    });
+    let seed = record(value, "id", "name").ok_or(PROTOCOL)?;
+    let mut offered = Vec::new();
+    if let Some(artist) = value["artistId"].as_str().filter(|key| api::id(key)) {
+        if let Ok(root) = c.request("getSimilarSongs2", &[("id", artist.to_owned()), ("count", "50".into())]).await {
+            for song in root["similarSongs2"]["song"].as_array().into_iter().flatten() {
+                if let Some(found) = record(song, "albumId", "album") {
+                    if !offered.iter().any(|record: &Record| record.key == found.key) { offered.push(found); }
+                }
+            }
+        }
+    }
+    let params = if let Some(genre) = seed.genres.first() {
+        Some(vec![("type", "byGenre".to_owned()), ("genre", genre.clone())])
+    } else {
+        seed.year.map(|year| vec![("type", "byYear".to_owned()), ("fromYear", year.saturating_sub(5).to_string()), ("toYear", (year + 5).to_string())])
+    };
+    let mut library = Vec::new();
+    if let Some(mut params) = params {
+        params.push(("size", "100".into()));
+        let root = c.request("getAlbumList2", &params).await?;
+        for row in root["albumList2"]["album"].as_array().into_iter().flatten() {
+            let Some(mut found) = record(row, "id", "name") else { continue };
+            // Asked by genre: a server that does not repeat it on the row still meant it.
+            if !seed.genres.is_empty() { found.genres = seed.genres.clone(); }
+            library.push(found);
+        }
+    }
+    Ok(Similar { seed, offered, library })
+}
+#[cfg(test)]
+mod similar_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    #[tokio::test]
+    async fn similar_songs_of_the_artist_and_the_same_genre_are_read() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || (0..3).map(|_| {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let (mut data, mut byte) = (Vec::new(), [0]);
+            while !data.ends_with(b"\r\n\r\n") && socket.read(&mut byte).unwrap_or(0) == 1 { data.push(byte[0]); }
+            let line = String::from_utf8(data).unwrap().lines().next().unwrap().to_owned();
+            let payload = if line.contains("getSimilarSongs2") {
+                r#""similarSongs2":{"song":[{"albumId":"offered","album":"Offered","year":1976},{"albumId":"offered","album":"Offered"}]}"#
+            } else if line.contains("getAlbumList2") {
+                r#""albumList2":{"album":[{"id":"other","name":"Other","year":1970}]}"#
+            } else {
+                r#""album":{"id":"seed","name":"Seed","artistId":"artist","genre":"Samba","year":1975}"#
+            };
+            let body = format!(r#"{{"subsonic-response":{{"status":"ok",{payload}}}}}"#);
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            line
+        }).collect::<Vec<_>>());
+        let connection = super::super::Connection::open(api::Credentials {
+            connection_id: "similar".into(), server: format!("http://{address}/"), username: "user".into(), password: "secret".into(),
+            auth_method: api::AuthMethod::Password, api_version_index: Default::default(),
+        }).unwrap();
+        let found = similar_on(&connection, "seed").await.unwrap();
+        connection.retire();
+        let asked = peer.join().unwrap();
+        assert_eq!((found.seed.title.as_str(), found.seed.genres.clone()), ("Seed", vec!["Samba".to_string()]));
+        assert_eq!(found.offered.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["offered"]);
+        assert_eq!(found.library.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["other"]);
+        assert!(asked[1].contains("getSimilarSongs2") && asked[1].contains("id=artist"));
+        assert!(asked[2].contains("type=byGenre") && asked[2].contains("genre=Samba"));
+    }
+}

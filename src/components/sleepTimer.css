@@ -11,6 +11,7 @@
 .sleep-timer-menu p { font-size: 11px; line-height: 1.5; color: var(--theme-fg-muted,#aaa); }
 .sleep-timer .sleep-timer-menu button { cursor: pointer; text-align: left; border: 0; border-radius: 6px; padding: 8px; color: inherit; background: var(--theme-surface-hover,#ffffff08); font-size: 12px; }
 .sleep-timer .sleep-timer-menu button:hover { color: var(--theme-fg-accent,#e5a00d); background: var(--theme-surface-raised,#ffffff12); }
+.sleep-timer .sleep-timer-menu button[aria-pressed="true"] { color: var(--theme-fg-accent,#e5a00d); }
 .sleep-timer button:disabled { opacity: .4; cursor: wait; }
 .sleep-timer-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--theme-fg-error,#f88); }
 

@@ -6,6 +6,7 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager};
 const EVENT: &str = "sleep-timer://changed";
+use crate::stop_after::{Armed, Scope, Step};
 const REPLACED: &str = "SLEEP_TIMER_REPLACED";
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,12 +21,17 @@ pub struct Snapshot {
     revision: u64,
     phase: Phase,
     remaining_ms: u64,
+    /// Waiting for the end of a track or of a record instead of a deadline.
+    until: Option<Scope>,
 }
 struct Timer {
     revision: u64,
     generation: u64,
     phase: Phase,
     deadline: Option<Instant>,
+    until: Option<Scope>,
+    /// What has to be given back to MPD while `until` is armed.
+    end: Option<Armed>,
 }
 impl Default for Timer {
     fn default() -> Self {
@@ -34,6 +40,8 @@ impl Default for Timer {
             generation: 0,
             phase: Phase::Idle,
             deadline: None,
+            until: None,
+            end: None,
         }
     }
 }
@@ -61,9 +69,16 @@ impl Timer {
             Phase::Idle
         };
         self.deadline = minutes.map(|m| now + Duration::from_secs(u64::from(m) * 60));
+        self.until = None;
         Ok(self
             .deadline
             .map(|end| (self.generation, end.saturating_duration_since(now))))
+    }
+    /// Arms the wait for an end; `set` has already replaced whatever there was.
+    fn wait(&mut self, armed: Armed, until: Scope) {
+        self.phase = Phase::Armed;
+        self.until = Some(until);
+        self.end = Some(armed);
     }
     fn due(&self, generation: u64, now: Instant) -> Result<(), String> {
         if self.generation == generation
@@ -81,6 +96,7 @@ impl Timer {
         }
         self.phase = if ok { Phase::Expired } else { Phase::Failed };
         self.deadline = None;
+        self.until = None;
         self.revision = self.revision.saturating_add(1);
         true
     }
@@ -92,6 +108,7 @@ impl Timer {
                 .deadline
                 .map(|end| end.saturating_duration_since(now).as_millis() as u64)
                 .unwrap_or(0),
+            until: self.until,
         }
     }
 }
@@ -143,8 +160,8 @@ pub async fn get_sleep_timer(app: AppHandle) -> Result<Snapshot, String> {
     .map_err(|_| "SLEEP_TIMER_UNAVAILABLE".to_string())?
 }
 #[tauri::command]
-pub async fn set_sleep_timer(app: AppHandle, minutes: Option<u32>) -> Result<Snapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || set(app, minutes, None))
+pub async fn set_sleep_timer(app: AppHandle, minutes: Option<u32>, until: Option<Scope>) -> Result<Snapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || set(app, minutes, until, None))
         .await
         .map_err(|_| "SLEEP_TIMER_UNAVAILABLE".to_string())?
 }
@@ -152,21 +169,71 @@ pub async fn set_sleep_timer(app: AppHandle, minutes: Option<u32>) -> Result<Sna
 pub(crate) fn current(app: &AppHandle) -> Option<Snapshot> {
     Some(app.try_state::<State>()?.inner.lock().ok()?.snapshot(Instant::now()))
 }
-/// A phone changes only the timer that it was showing.
-pub(crate) fn set_observed(app: &AppHandle, minutes: Option<u32>, revision: u64) -> Result<(), String> {
-    set(app.clone(), minutes, Some(revision)).map(|_| ())
+/// "Stop at the end" is waiting: it outranks continuing with something similar.
+pub(crate) fn waiting_for_an_end(app: &AppHandle) -> bool {
+    app.try_state::<State>().is_some_and(|state| state.inner.lock().map_or(true, |timer| timer.until.is_some()))
 }
-fn set(app: AppHandle, minutes: Option<u32>, observed: Option<u64>) -> Result<Snapshot, String> {
+/// A phone changes only the timer that it was showing.
+pub(crate) fn set_observed(app: &AppHandle, minutes: Option<u32>, until: Option<Scope>, revision: u64) -> Result<(), String> {
+    set(app.clone(), minutes, until, Some(revision)).map(|_| ())
+}
+/// The repeat button while the stop waits for an end: it cancels the stop, and repeat is
+/// back as it was. `None` when there is nothing to cancel and the button does its usual.
+pub(crate) fn cancel_for_repeat(
+    app: &AppHandle,
+    engine: &crate::audio::AudioEngine,
+    action: crate::playback_options::PlaybackOptionAction,
+) -> Result<Option<crate::playback_options::PlaybackOptions>, String> {
+    if !matches!(action, crate::playback_options::PlaybackOptionAction::CycleRepeat) { return Ok(None); }
+    let Some(state) = app.try_state::<State>() else { return Ok(None) };
+    let mut timer = state.inner.lock().map_err(|_| "SLEEP_TIMER_UNAVAILABLE")?;
+    let Some(armed) = timer.end.take() else { return Ok(None) };
+    timer.set(None, Instant::now())?;
+    let snapshot = timer.snapshot(Instant::now());
+    drop(timer);
+    publish(app, snapshot);
+    engine.disarm_stop_after(&armed)?;
+    Ok(engine.get_status()?.options)
+}
+fn set(app: AppHandle, minutes: Option<u32>, until: Option<Scope>, observed: Option<u64>) -> Result<Snapshot, String> {
+    if minutes.is_some() && until.is_some() { return Err("SLEEP_TIMER_INVALID".into()); }
     let transactions = app.state::<crate::ConfigTransactionState>();
-    if minutes.is_some() && (transactions.shutdown_requested() || transactions.shutdown_started()) {
+    if (minutes.is_some() || until.is_some()) && (transactions.shutdown_requested() || transactions.shutdown_started()) {
         return Err("SLEEP_TIMER_UNAVAILABLE".into());
     }
     let state = app.state::<State>();
     // Setters serialize only this timer. Sleeping never holds these locks.
     let mut worker = state.worker.lock().map_err(|_| "SLEEP_TIMER_UNAVAILABLE")?;
+    // Audio -> timer, as everywhere else. The engine is needed only to arm or give back an end.
+    let audio = app.state::<crate::AudioState>();
+    let waiting = state.inner.lock().map_err(|_| "SLEEP_TIMER_UNAVAILABLE")?.end.is_some();
+    let engine = if waiting || until.is_some() {
+        Some(audio.0.lock().map_err(|_| "SLEEP_TIMER_UNAVAILABLE")?)
+    } else {
+        None
+    };
     let mut timer = state.inner.lock().map_err(|_| "SLEEP_TIMER_UNAVAILABLE")?;
     timer.require(observed)?;
-    let next = timer.set(minutes, Instant::now())?;
+    let previous_end = timer.end.take();
+    let mut next = timer.set(minutes, Instant::now())?;
+    let mut failed = None;
+    if let Some(engine) = engine.as_deref() {
+        if let Some(end) = previous_end {
+            if let Err(error) = engine.disarm_stop_after(&end) {
+                eprintln!("[SleepTimer] disarm_failed {}", crate::diagnostics::error_summary(&error));
+            }
+        }
+        if let Some(scope) = until {
+            match engine.arm_stop_after(scope).and_then(|mut armed| engine.tick_stop_after(&mut armed).map(|_| armed)) {
+                Ok(armed) => {
+                    timer.wait(armed, scope);
+                    next = Some((timer.generation, Duration::ZERO));
+                }
+                Err(error) => failed = Some(error),
+            }
+        }
+    }
+    drop(engine);
     if let Some(previous) = worker.take() {
         previous.abort();
     }
@@ -174,6 +241,10 @@ fn set(app: AppHandle, minutes: Option<u32>, observed: Option<u64>) -> Result<Sn
     if let Some((generation, delay)) = next {
         let handle = app.clone();
         *worker = Some(tauri::async_runtime::spawn(async move {
+            if until.is_some() {
+                watch(handle, generation).await;
+                return;
+            }
             tokio::time::sleep(delay).await;
             // Existing transport/admission is synchronous and may wait for AudioState.
             let failure_handle = handle.clone();
@@ -192,10 +263,46 @@ fn set(app: AppHandle, minutes: Option<u32>, observed: Option<u64>) -> Result<Sn
     drop(timer);
     drop(worker);
     publish(&app, snapshot.clone());
-    Ok(snapshot)
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(snapshot),
+    }
+}
+async fn watch(app: AppHandle, generation: u64) {
+    let mut failures = 0;
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let handle = app.clone();
+        let step = tauri::async_runtime::spawn_blocking(move || observe(&handle, generation)).await;
+        match step {
+            Ok(Ok(Some(Step::Waiting))) => failures = 0,
+            Ok(Ok(Some(Step::Done))) => return finish(&app, generation, Ok(())),
+            Ok(Ok(None)) => return,
+            // The engine may be restarting; ten seconds of silence is a failure.
+            _ => {
+                failures += 1;
+                if failures >= 20 { return finish(&app, generation, Err("SLEEP_TIMER_UNAVAILABLE".into())); }
+            }
+        }
+    }
+}
+/// One look at MPD. `None` when this wait is no longer the current one.
+fn observe(app: &AppHandle, generation: u64) -> Result<Option<Step>, String> {
+    let audio = app.state::<crate::AudioState>();
+    let state = app.state::<State>();
+    let engine = audio.0.lock().map_err(|_| "SLEEP_TIMER_UNAVAILABLE")?;
+    let mut timer = state.inner.lock().map_err(|_| "SLEEP_TIMER_UNAVAILABLE")?;
+    if timer.generation != generation { return Ok(None); }
+    let Some(armed) = timer.end.as_mut() else { return Ok(None) };
+    let step = engine.tick_stop_after(armed)?;
+    if step == Step::Done {
+        engine.disarm_stop_after(armed)?;
+        timer.end = None;
+    }
+    Ok(Some(step))
 }
 pub(crate) fn shutdown(app: &AppHandle) {
-    if let Err(error) = set(app.clone(), None, None) {
+    if let Err(error) = set(app.clone(), None, None, None) {
         eprintln!(
             "[SleepTimer] shutdown_unavailable {}",
             crate::diagnostics::error_summary(&error)
@@ -289,7 +396,7 @@ mod tests {
         timer.require(Some(timer.snapshot(now).revision)).unwrap();
         timer.require(None).unwrap();
         assert_eq!(serde_json::to_value(timer.snapshot(now)).unwrap(),
-            serde_json::json!({"revision": 1, "phase": "armed", "remaining_ms": 1_800_000}));
+            serde_json::json!({"revision": 1, "phase": "armed", "remaining_ms": 1_800_000, "until": null}));
     }
     #[test]
     fn canceled_replaced_or_early_deadlines_cannot_enter_the_transport_effect() {

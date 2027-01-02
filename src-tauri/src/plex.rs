@@ -2,6 +2,7 @@
 mod discover;
 #[path = "plex_source_info.rs"]
 mod source_info;
+mod listens;
 pub use source_info::PlexFileInfo;
 pub use discover::{PlexDiscoverPage, PlexDiscoverRecent, PlexDiscoverHub, PlexDiscoverArtistContent, PlexLibraryMixPage, PlexMixYears, PlexMixStyles, PlexStyleSelection};
 use crate::audio::MediaLocator;
@@ -5409,6 +5410,17 @@ impl PlexClient {
         let album = parse_exact_remote_album(&json, &connection, album_rating_key)?;
         self.validate_remote_metadata(&server_id, &album)?;
         Ok(album)
+    }
+
+    /// What the server itself calls similar to an album; often empty.
+    /// `GET /library/metadata/{ids}/similar` of the Plex Media Server API.
+    pub(crate) async fn similar_keys(&self, album_rating_key: &str) -> Result<Vec<String>, String> {
+        if !navigation_rating_key(album_rating_key) { return Err("REMOTE_INVALID".into()); }
+        let path = format!("/library/metadata/{album_rating_key}/similar?count=50");
+        let (json, _): (serde_json::Value, _) = self.connection_manager.request_json(&path, "consultar álbuns semelhantes")
+            .await.map_err(|error| error.public_message())?;
+        Ok(json["MediaContainer"]["Metadata"].as_array().into_iter().flatten()
+            .filter_map(|item| item["ratingKey"].as_str().filter(|key| navigation_rating_key(key)).map(str::to_owned)).collect())
     }
 
     pub async fn get_album_tracks(&self, album_rating_key: &str) -> Result<Vec<PlexTrack>, String> {

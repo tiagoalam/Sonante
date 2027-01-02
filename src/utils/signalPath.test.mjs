@@ -508,7 +508,8 @@ test("actual App polling carries route evidence and clears it when a newer snaps
     }
     assert.deepEqual(values[1], { ...status, output_observation: null, engine_evidence: null, bit_perfect: null, bit_perfect_port: null, shared_dsp: null, audio_route: null }, terminal);
     assert.equal(vars.audioRouteSnapshotRef.current, null);
-    assert.equal(healthStates.at(-1).state, terminal === "missing-route" ? "available" : terminal === "restoring" ? "starting" : "unavailable");
+    // Healthy without a reading is an engine silent for a moment: the evidence goes, no notice.
+    assert.equal(healthStates.at(-1).state, ["missing-route", "missing-playback"].includes(terminal) ? "available" : terminal === "restoring" ? "starting" : "unavailable");
     assert.equal(startupStates.at(-1), ["restoring", "recovery_required"].includes(terminal) ? terminal : "ready");
     assert.equal(startupQueueStates.at(-1), terminal === "recovery_required" ? "failed" : "ready");
     assert.equal(diagnostics.length, terminal === "rejected" ? 1 : 0);

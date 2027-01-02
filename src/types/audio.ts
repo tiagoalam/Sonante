@@ -154,6 +154,7 @@ export interface ServerSkip { server: string; sign_in: boolean; count: number }
 export type PlaybackNotice = { id: number } & (
   | { kind: "server_skipped" | "server_refused" | "queue_refused"; servers: ServerSkip[] }
   | { kind: "tracks_failed"; title: string; count: number }
+  | { kind: "continued"; album: string; artist: string }
 );
 
 export interface PlaybackStatus {

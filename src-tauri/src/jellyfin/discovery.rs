@@ -221,6 +221,41 @@ pub(super) async fn explore(connection_id: String) -> Result<Explore, String> {
     current(&connection_id)?;
     Ok(Explore { suggested: albums(&suggested, 18)?, added: albums(&added, 18)? })
 }
+/// The record of a queue, what Jellyfin offers as similar (`GET /Albums/{itemId}/Similar`)
+/// and what is like it in the library.
+pub(crate) async fn similar(connection_id: &str, album: &str) -> Result<crate::continue_similar::Similar, String> {
+    let c = current(connection_id)?;
+    let found = similar_on(&c, album).await?;
+    current(connection_id)?;
+    Ok(found)
+}
+async fn similar_on(c: &Connection, album: &str) -> Result<crate::continue_similar::Similar, String> {
+    use crate::continue_similar::{Record, Similar};
+    if !api::id(album) { return Err(INVALID.into()); }
+    let value = c.request(&format!("Items/{album}"), &[user(c)]).await?;
+    let record = |row: &Value| Some(Record {
+        key: row["Id"].as_str().filter(|key| api::id(key))?.to_owned(),
+        title: crate::navidrome::api::shown(row["Name"].as_str()?),
+        genres: row["Genres"].as_array().into_iter().flatten().filter_map(Value::as_str).take(16).map(crate::navidrome::api::shown).collect(),
+        year: row["ProductionYear"].as_u64().and_then(|year| u32::try_from(year).ok()),
+    });
+    let records = |root: &Value| root["Items"].as_array().into_iter().flatten().filter_map(record).collect::<Vec<_>>();
+    let seed = record(&value).ok_or(PROTOCOL)?;
+    let offered = c.request(&format!("Albums/{album}/Similar"), &[user(c), ("limit", "24".into()), ("fields", "Genres".into())])
+        .await.map(|root| records(&root)).unwrap_or_default();
+    let filter = if let Some(genre) = seed.genres.first() {
+        Some(("genres", genre.clone()))
+    } else {
+        seed.year.map(|year| ("years", (year.saturating_sub(5)..=year + 5).map(|year| year.to_string()).collect::<Vec<_>>().join(",")))
+    };
+    let mut library = Vec::new();
+    if let Some(filter) = filter {
+        let params = [user(c), ("includeItemTypes", "MusicAlbum".into()), ("recursive", "true".into()), ("limit", "100".into()),
+            ("fields", "Genres".into()), ("sortBy", "Random".into()), filter];
+        library = records(&c.request("Items", &params).await?);
+    }
+    Ok(Similar { seed, offered, library })
+}
 #[cfg(test)]
 mod messy_tags_tests {
     use super::*;
@@ -240,5 +275,27 @@ mod messy_tags_tests {
         assert_eq!(artist(&serde_json::json!({"Id":"0123456789abcdef0123456789abcde3","Name":"Ar\ntist"})).unwrap().name, "Ar tist");
         assert!(artist(&serde_json::json!({"Id":"0123456789abcdef0123456789abcde2"})).is_none());
         assert!(api::album(&serde_json::json!({"Id":"0123456789abcdef0123456789abcde0","Type":"MusicAlbum","Name":"x".repeat(2049)})).is_err(), "the size is still limited");
+    }
+}
+#[cfg(test)]
+mod similar_tests {
+    use super::super::tests::{json, fail, Active, Server};
+    #[tokio::test]
+    async fn the_servers_own_similar_records_and_the_same_genre_are_read() {
+        let (seed, offered, other) = ("1".repeat(32), "2".repeat(32), "3".repeat(32));
+        let row = |id: &str, name: &str| serde_json::json!({"Id": id, "Name": name, "Genres": ["Samba"], "ProductionYear": 1975});
+        let (first, second, third) = (row(&seed, "Seed"), row(&offered, "Offered"), row(&other, "Other"));
+        let server = Server::start(move |r| match r.path.strip_prefix("/jelly/").unwrap() {
+            p if p.starts_with("Albums/") && p.ends_with("/Similar") => json(serde_json::json!({"Items": [second.clone()]})),
+            p if p.starts_with("Items/") => json(first.clone()),
+            "Items" => { assert_eq!(r.query.get("genres").map(String::as_str), Some("Samba")); json(serde_json::json!({"Items": [third.clone()]})) }
+            _ => fail(404),
+        });
+        let _active = Active::session(&server).await;
+        let found = super::similar("session", &seed).await.unwrap();
+        assert_eq!((found.seed.title.as_str(), found.seed.year), ("Seed", Some(1975)));
+        assert_eq!(found.offered.iter().map(|r| r.key.clone()).collect::<Vec<_>>(), [offered]);
+        assert_eq!(found.library.iter().map(|r| r.key.clone()).collect::<Vec<_>>(), [other]);
+        assert!(server.seen().iter().any(|line| line.contains(&format!("Albums/{seed}/Similar"))));
     }
 }

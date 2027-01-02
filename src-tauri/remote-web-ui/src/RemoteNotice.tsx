@@ -3,6 +3,7 @@ import type { RemoteNotice } from "./remoteApi";
 
 const copy = {
   en: {
+    continued: (album: string, artist: string) => `Continuing with “${album}”, by ${artist}.`,
     trackFailed: (title: string) => `“${title}” could not be played.`,
     tracksFailed: (count: number) => `${count} tracks could not be played.`,
     noticeSkipped: (server: string, count: number) => count === 1 ? `1 track was left out: ${server} did not answer.` : `${count} tracks were left out: ${server} did not answer.`,
@@ -13,6 +14,7 @@ const copy = {
     noticeQueueSignIn: (server: string) => `Nothing was added to the queue: sign in to ${server} again on the computer.`,
   },
   "pt-BR": {
+    continued: (album: string, artist: string) => `Continuando com “${album}”, de ${artist}.`,
     trackFailed: (title: string) => `Não foi possível tocar “${title}”.`,
     tracksFailed: (count: number) => `${count} faixas não puderam ser tocadas.`,
     noticeSkipped: (server: string, count: number) => count === 1 ? `1 faixa ficou de fora: o ${server} não respondeu.` : `${count} faixas ficaram de fora: o ${server} não respondeu.`,
@@ -27,6 +29,7 @@ export type NoticeLocale = keyof typeof copy;
 
 export function noticeLines(notice: RemoteNotice, locale: NoticeLocale): string[] {
   const t = copy[locale] ?? copy.en;
+  if (notice.kind === "continued") return [t.continued(notice.album, notice.artist)];
   if (notice.kind === "tracks_failed") return [notice.count === 1 ? t.trackFailed(notice.title) : t.tracksFailed(notice.count)];
   return notice.servers.map(({ server, sign_in, count }) => notice.kind === "queue_refused"
     ? (sign_in ? t.noticeQueueSignIn : t.noticeQueue)(server)
@@ -40,7 +43,7 @@ export function RemoteNoticeToast({ notice, locale }: { notice?: RemoteNotice | 
   const [shown, setShown] = useState<RemoteNotice | null>(null);
   const id = notice?.id;
   useEffect(() => {
-    if (!notice || (notice.kind !== "tracks_failed" && !Array.isArray(notice.servers))) return;
+    if (!notice || (notice.kind !== "tracks_failed" && notice.kind !== "continued" && !Array.isArray(notice.servers))) return;
     setShown(notice);
     const timer = window.setTimeout(() => setShown(null), 8000);
     return () => window.clearTimeout(timer);

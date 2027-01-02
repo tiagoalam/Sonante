@@ -8,12 +8,19 @@ Cargo.lock and 358 vendored crate sources/notices, source archives and patches
 for the copied compatibility libraries, Rust standard-library sources/notices,
 and logical build commands with exact dependency/toolchain inputs.
 
+For the 0.9.8 packages, the corresponding source published with the release is
+sonante-0.9.8-runtime-sources.tar.zst (270207439 bytes, SHA256
+2abc3230b2f0d80175d7ec09cb088a84c56db734f5848c0655f8f9843f7fe35c).
+
 MPD 0.24.15, b1c87eb85e9b211369e42433526b55469bf1b6c9:
 https://github.com/MusicPlayerDaemon/MPD — GPL-2.0-or-later.
 CamillaDSP 4.1.3, 05e9cfcdf43c0dfe078ed3feb8af4c8bd701fd74:
 https://github.com/HEnquist/camilladsp — GPL-3.0-only OR MPL-2.0.
 Default websocket plus pipewire-backend remain enabled with the exact lock/vendor.
-Private curl 8.12.1, fmt 12.0.0, liburing 2.14 and PipeWire client/SPA 0.3.65
+Private curl 8.24.0 (curl-8.24.0.tar.xz, SHA256
+fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174, PGP signature checked;
+recipe in packaging/build-engine-curl.sh; x86_64 on Ubuntu 22.04, aarch64 on Debian 13),
+fmt 12.0.0, liburing 2.14 and PipeWire client/SPA 0.3.65
 are built from the recorded inputs; Ubuntu package descriptors/original tarballs
 and distribution patches cover the original compatibility libraries. For the
 0.7.4 Ubuntu/Arch runtime overlay, `SOURCE-MATERIALS.json` pins the original

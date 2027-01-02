@@ -29,6 +29,8 @@ pub enum Body {
     QueueRefused { servers: Vec<ServerSkip> },
     /// Tracks the engine could not play; the title is the first of them.
     TracksFailed { title: String, count: usize },
+    /// The queue ran out and a similar record was added.
+    Continued { album: String, artist: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

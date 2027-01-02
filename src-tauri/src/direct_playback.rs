@@ -74,6 +74,9 @@ impl Gate {
         b.instance_generation=b.instance_generation.wrapping_add(1);b.pid=None;
         b.available=true;b.direct=false;b.owned=None;
     }
+    pub(crate) fn is_available(&self) -> bool {
+        self.binding.read().is_ok_and(|binding| binding.available)
+    }
     pub(crate) fn set_available(&self, value: bool) {
         let mut binding = self.binding.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         binding.available = value;

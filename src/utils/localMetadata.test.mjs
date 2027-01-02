@@ -34,6 +34,7 @@ const componentMocks = new Map([
   ["PersonalCollectionSelection.tsx", dataModule('export const usePersonalCollectionSelection = () => ({enabled:false, albums:[], isSelected:()=>false, toggle(){}}); export const PersonalCollectionSelectionProvider = ({children}) => children;')],
   ["ExperimentalFeatures.tsx", dataModule('export const useExperimentalFeatures = () => false; export const BetaBadge = () => null;')],
   ["QueueInsertionMenu.tsx", dataModule('export const useQueueInsertion = () => ({open(){},trigger:()=>null,menu:null,notice:null});')],
+  ["SurpriseAlbum.tsx", dataModule("export const SurpriseAlbum = () => null;")], ["surpriseSources.tsx", dataModule("export const localSurprise = async () => null;")],
   ["TrackSelection.tsx", dataModule('export const useTrackSelection = () => ({click:()=>false,checked:()=>false,checkbox:()=>null,toolbar:null});')],
   ["queueAlbumLoader.ts", dataModule('export const loadQueuedAlbum = async () => []; export const loadLocalAlbumQueue = async () => [];')],
   ["audio.ts", audioUrl], ["favorites.ts", favoritesUrl], ["localArtworkSession.ts", artworkUrl],

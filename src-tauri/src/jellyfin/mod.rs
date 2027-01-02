@@ -4,7 +4,10 @@
 mod api;
 mod collections;
 mod discovery;
+pub(crate) use discovery::similar;
 mod library;
+mod listens;
+pub(crate) use listens::Reporter;
 mod store;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -208,6 +211,11 @@ fn status() -> Result<Status, String> {
         server_version: c.version.clone(),
         ..saved_status(Some(&c.credentials))
     })
+}
+/// The live connection, opened as when the source is visited.
+pub(crate) async fn reporter(app: &AppHandle) -> Result<Reporter, String> {
+    let status = jellyfin_status(app.clone()).await?;
+    Ok(Reporter(current(&status.connection_id.ok_or(UNAVAILABLE)?)?))
 }
 #[tauri::command]
 pub(crate) async fn jellyfin_status(app: AppHandle) -> Result<Status, String> {

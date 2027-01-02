@@ -3,7 +3,8 @@ import { Folder, Server } from "lucide-react";
 export type LibrarySource = "local" | "plex";
 type SupportedLibrarySource = LibrarySource | "navidrome" | "jellyfin";
 interface Props<S extends SupportedLibrarySource> {
-  source: S;
+  /** Null while the Library shows something that is not a source, as the personal collections. */
+  source: S | null;
   onChange: (source: S) => void;
   idPrefix: string;
   label: string;

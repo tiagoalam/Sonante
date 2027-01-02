@@ -83,10 +83,11 @@ export function ApplianceShell({ page, onPageChange, onOpenSearch, queueOpen = f
         {nav.map(item => <button key={item.page} type="button" aria-current={page === item.page ? "page" : undefined}
           className={page === item.page ? "appliance-nav-button is-active" : "appliance-nav-button"}
           onClick={() => onPageChange(item.page)}>{item.label}</button>)}
+        <button type="button" aria-current={page === "search" ? "page" : undefined}
+          className={page === "search" ? "appliance-nav-button appliance-nav-search is-active" : "appliance-nav-button appliance-nav-search"}
+          onClick={onOpenSearch}><Search aria-hidden="true" />{t("unifiedSearch.menu")}</button>
       </nav>
       <div className="appliance-header-actions">
-        <button type="button" className={page === "search" ? "appliance-icon-action is-active" : "appliance-icon-action"}
-          aria-label={t("unifiedSearch.menu")} title={t("unifiedSearch.menu")} onClick={onOpenSearch}><Search aria-hidden="true" /></button>
         <button type="button" className={queueOpen ? "appliance-icon-action is-active" : "appliance-icon-action"} aria-label={t("appliance.queue")} aria-pressed={queueOpen} title={t("appliance.queue")} onClick={onOpenQueue}><ListMusic aria-hidden="true" /></button>
         <button type="button" className="appliance-icon-action" aria-label={t("appliance.settings")} title={t("appliance.settings")} onClick={onOpenSettings}><Settings aria-hidden="true" /></button>
         <button type="button" className="appliance-icon-action appliance-fullscreen-action" aria-label={fullscreen ? t("appliance.exitFullscreen") : t("appliance.fullscreen")}

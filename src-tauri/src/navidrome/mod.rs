@@ -1,8 +1,11 @@
 //! Optional first-phase source. Initialized only on explicit Navidrome navigation.
 pub(crate) mod api;
 mod discovery;
+pub(crate) use discovery::similar;
 pub(crate) use discovery::{remote_categories, remote_filtered_albums, remote_starred};
 mod library;
+mod listens;
+pub(crate) use listens::Reporter;
 pub(crate) use library::{bind_tracks, with_bound_tracks, storage_locator, valid_account, account, smart_catalog, smart_favorites, available, resolve_saved};
 pub(crate) mod favorites;
 pub(crate) mod proxy;
@@ -247,6 +250,17 @@ fn status() -> Result<Status, String> {
         open_subsonic: info.is_some_and(|info| info.open_subsonic),
         extensions: info.map_or_else(Vec::new, |info| info.extensions.clone()),
     })
+}
+/// The live connection, opened as when the source is visited.
+pub(crate) async fn reporter(app: &AppHandle) -> Result<Reporter, String> {
+    let status = navidrome_status(app.clone()).await?;
+    Ok(Reporter(current(&status.connection_id.ok_or(UNAVAILABLE)?)?))
+}
+/// A connection of its own to a fake server, apart from the live one.
+#[cfg(test)]
+pub(crate) fn test_reporter(server: &str) -> Reporter {
+    Reporter(Connection::open(Credentials { connection_id: "session".into(), server: server.into(), username: "fixture-user".into(),
+        password: "fixture-password".into(), auth_method: api::AuthMethod::Password, api_version_index: Default::default() }).unwrap())
 }
 #[tauri::command]
 pub(crate) async fn navidrome_status(app: AppHandle) -> Result<Status, String> {

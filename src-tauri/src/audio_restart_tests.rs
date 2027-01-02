@@ -151,3 +151,70 @@ fn a_lost_or_silent_engine_is_replaced_and_the_queue_waits_stopped_where_it_was(
 
     supervisor.lock().unwrap().stop().unwrap();
 }
+
+/// At the end of the queue the engine answers nothing while its output closes. With the process
+/// alive, only a silence that goes on is told, to the computer, the Appliance and the phone.
+#[test]
+fn a_short_silence_of_the_engine_is_not_told_and_a_dead_process_is_at_once() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("mpd.socket").to_str().unwrap().to_owned();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let mute = Arc::new(AtomicBool::new(false));
+    let silenced = mute.clone();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            if silenced.load(Ordering::SeqCst) { held.push(stream); continue; }
+            let _ = stream.write_all(b"OK MPD 0.24.0\n");
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            if reader.read_line(&mut line).unwrap_or(0) == 0 { continue; }
+            let answer: &[u8] = if line.starts_with("status") { b"volume: 100\nstate: stop\nplaylistlength: 0\nOK\n" } else { b"OK\n" };
+            let _ = stream.write_all(answer);
+        }
+    });
+    let mut supervisor = MpdSupervisor::new_with_runtime_paths(std::path::Path::new(&socket), &folder.path().join("mpd.pid"));
+    let child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+    let pid = child.id();
+    supervisor.set_process_for_test(child, false);
+    let supervisor = Mutex::new(supervisor);
+    let audio = Mutex::new(AudioEngine::new(&socket, ""));
+    let gate = Gate::new(Arc::new(crate::config_save_operation::Coordinator::new()));
+    // What the computer and the Appliance read, and what the phone is told.
+    let read = || {
+        let snapshot = crate::collect_mpd_status_snapshot(&supervisor, &audio).unwrap();
+        let mut supervisor = supervisor.lock().unwrap();
+        let process = supervisor.observe_health().unwrap();
+        let phone = judge(gate.startup(), false, &process, supervisor.health(), false);
+        (snapshot.health, snapshot.playback.is_some(), phone)
+    };
+    let told = |reason| (MpdHealth::Unavailable(reason), false, Some(Trouble::NotResponding));
+    assert_eq!(read(), (MpdHealth::Available, true, None));
+    for _ in 0..2 {
+        mute.store(true, Ordering::SeqCst);
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_millis(1500) {
+            assert_eq!(read(), (MpdHealth::Available, false, None));
+        }
+        mute.store(false, Ordering::SeqCst);
+        assert_eq!(read(), (MpdHealth::Available, true, None), "an answer starts the count again");
+    }
+    mute.store(true, Ordering::SeqCst);
+    let since = Instant::now();
+    let seen = loop {
+        let seen = read();
+        if seen.0 != MpdHealth::Available { break seen; }
+        assert!(since.elapsed() < Duration::from_secs(6), "a silence that goes on is told");
+    };
+    assert!(since.elapsed() >= Duration::from_secs(3), "{:?}", since.elapsed());
+    assert_eq!(seen, told(MpdUnavailableReason::ProtocolUnavailable));
+    mute.store(false, Ordering::SeqCst);
+    assert_eq!(read(), (MpdHealth::Available, true, None));
+    mute.store(true, Ordering::SeqCst);
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(read(), (MpdHealth::Unavailable(MpdUnavailableReason::ProcessExited), false, Some(Trouble::Failed)));
+}

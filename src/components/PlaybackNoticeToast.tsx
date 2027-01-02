@@ -19,7 +19,9 @@ export function PlaybackNoticeToast({ notice }: { notice?: PlaybackNotice | null
   }, [id]);
   return <div role="status" aria-live="polite" className="pointer-events-none fixed inset-x-0 bottom-28 z-[200] flex justify-center px-4">
     {shown && <div data-playback-notice className="max-w-lg rounded-xl border border-[color:var(--theme-border-soft,#333333)] bg-[var(--theme-surface-raised,#202020)] px-4 py-2 text-center text-sm text-[color:var(--theme-fg-primary,#ffffff)] shadow-lg">
-      {shown.kind === "tracks_failed"
+      {shown.kind === "continued"
+        ? <p>{t("playbackNotice.continued", { album: shown.album, artist: shown.artist, interpolation: { escapeValue: false } })}</p>
+        : shown.kind === "tracks_failed"
         ? <p>{shown.count === 1 ? t("playbackNotice.trackFailed", { title: shown.title }) : t("playbackNotice.tracksFailed", { count: shown.count })}</p>
         : shown.servers.map(({ server, sign_in, count }) => <p key={server + sign_in}>{shown.kind === "queue_refused"
           ? sign_in ? t("playbackNotice.queueSignIn", { server }) : t("playbackNotice.queueUnreachable", { server })

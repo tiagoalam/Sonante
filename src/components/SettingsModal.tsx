@@ -34,6 +34,8 @@ import { KeepScreenOnPreference } from "./KeepScreenOnPreference";
 import { RemoteControlSetting } from "./RemoteControlSetting";
 import { UpnpSetting } from "./UpnpSetting";
 import { ScrobblingSetting } from "./ScrobblingSetting";
+import { ServerListensSetting } from "./ServerListensSetting";
+import { ContinueSimilarSetting } from "./ContinueSimilarSetting";
 import { LyricsOnlinePreference } from "./LyricsOnlinePreference";
 import { UpdateCheckPreference } from "./UpdateCheckPreference";
 import { BackupSetting } from "./BackupSetting";
@@ -807,9 +809,10 @@ export const SettingsModal: React.FC<Props> = ({
               ? <p className="settings-section-note text-[color:var(--theme-fg-muted,#888)]">{t("sqliteLibrary.settingsUnavailable")}</p>
               : nullOutputTestMode
                 ? <p role="status" className="settings-section-note text-[color:var(--theme-fg-muted,#888)]">{t("sqliteLibrary.nullOutputServicesUnavailable")}</p>
-                : <ScrobblingSetting />}
+                : <><ScrobblingSetting /><ServerListensSetting /></>}
           </>}
           audio={<>
+            <ContinueSimilarSetting />
             {/* Saída e dispositivo */}
             <div className="settings-section" data-settings-section="audio-output">
               <h3 className="settings-section-title">

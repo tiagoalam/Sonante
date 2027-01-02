@@ -19,6 +19,8 @@ import type { FavoriteAlbum } from "../types/favorite";
 import { ExploreGenreSlice } from "./ExploreGenreSlice";
 import { AlbumArtworkPlaceholder } from "./AlbumArtworkPlaceholder";
 import { CoverPlay } from "./source/CoverPlay";
+import { SurpriseAlbum } from "./SurpriseAlbum";
+import { localSurprise } from "./surpriseSources";
 import { ApplianceExploreToolbar, type ApplianceExploreNavigation } from "./appliance/ApplianceExploreToolbar";
 
 const genreIcons = { guitar: Guitar, piano: Piano, mic: Mic2, radio: Radio, headphones: Headphones, music: Music2, disc: Disc3, audio: AudioLines, playlist: ListMusic };
@@ -289,10 +291,14 @@ export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isC
     if (session.getSnapshot() !== before) Object.keys(shelfPositions.current).forEach(id => { shelfPositions.current[id] = 0; });
   };
   const canShowRenew = !slice && (waiting || selected.length > 0);
+  const surprise = (compact: boolean, genre: { name: string; entries: readonly ExploreEntry[] } | null) => <SurpriseAlbum compact={compact}
+    scope={`local:${context.local.sourceId ?? ""}:${genre?.name ?? ""}`} disabled={!active || !context.local.albums.length} playable={isPlaybackAvailable && !artworkBlocked}
+    draw={last => localSurprise(genre ? genre.entries.map(entry => entry.album) : context.local.albums, last)} />;
+  const sliceGenre = state.slice?.group.kind === "genre" ? { name: state.slice.group.name, entries: state.slice.entries } : null;
   const applianceToolbar = applianceNavigation && <ApplianceExploreToolbar {...applianceNavigation} librarySelector={sourceSelector}
-    renewAction={canShowRenew && <button type="button" className="appliance-explore-icon-button"
+    renewAction={<>{surprise(true, sliceGenre)}{canShowRenew && <button type="button" className="appliance-explore-icon-button"
       aria-label={t("explore.renew")} title={t("explore.renewHint")}
-      disabled={!active || waiting || session.candidateCount() < 2} onClick={renew}><RefreshCw aria-hidden="true" /></button>} />;
+      disabled={!active || waiting || session.candidateCount() < 2} onClick={renew}><RefreshCw aria-hidden="true" /></button>}</>} />;
   const renewShelf = (id: ExploreShelfId) => {
     const before = session.getSnapshot(); session.renewShelf(id);
     if (session.getSnapshot() !== before) shelfPositions.current[`explore-${id === "albums" ? "album" : id}-shelf`] = 0;
@@ -344,6 +350,7 @@ export const ExploreView: React.FC<Props> = ({ context, active, ensureLocal, isC
         <p className="mt-1 text-xs text-[color:var(--theme-fg-muted,#888888)]">{scope}</p>
       </div>
       {sourceSelector}
+      {surprise(false, sliceGenre)}
       {!slice && (waiting || selected.length > 0) && <button type="button" disabled={!active || waiting || session.candidateCount() < 2} onClick={renew}
         title={t("explore.renewHint")} className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs text-[color:var(--theme-fg-secondary,#AAAAAA)] hover:text-[color:var(--theme-fg-primary,#ffffff)] focus-visible:ring-1 focus-visible:ring-[color:var(--theme-border-accent,#E5A00D)] disabled:opacity-40">
         <RefreshCw size={14} />{t("explore.renew")}

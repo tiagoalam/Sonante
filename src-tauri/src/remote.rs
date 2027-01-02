@@ -240,7 +240,7 @@ pub(crate) enum Command {
     ToggleRandom { expected: crate::playback_options::PlaybackOptions },
     CycleRepeat { expected: crate::playback_options::PlaybackOptions },
     /// `minutes: null` cancels. `revision` is the timer on the phone.
-    SleepTimer { minutes: Option<u32>, revision: u64 },
+    SleepTimer { minutes: Option<u32>, #[serde(default)] until: Option<crate::stop_after::Scope>, revision: u64 },
     /// Restarts the audio engine of Sonante, while the state says that the audio needs it.
     AudioRetry {},
     /// Asked again on the phone first. `key` comes from the state; the phone never sends a path.
@@ -313,7 +313,7 @@ impl Command {
             Self::QueueAdd { album, track, index, revision, .. } =>
                 opaque(album) && valid_track_selection(*index, track.as_deref()) && queue_revision(revision),
             Self::ToggleRandom { .. } | Self::CycleRepeat { .. } | Self::AudioRetry {} => true,
-            Self::SleepTimer { minutes, .. } => minutes.is_none_or(|minutes| [15, 30, 60].contains(&minutes)),
+            Self::SleepTimer { minutes, until, .. } => minutes.is_none_or(|minutes| until.is_none() && [15, 30, 60].contains(&minutes)),
             Self::Power { ticket, .. } => valid_id(ticket),
             Self::MusicFolder { key, .. } => opaque(key),
             Self::Output { revision, device, .. } => media(revision) && device.as_deref().is_none_or(media),

@@ -664,6 +664,18 @@ fn dispatch(
             }
         }
         #[cfg(not(windows))]
+        ("POST", "/api/v1/library/personal-collections/play") => {
+            if !serde_json::from_slice::<crate::remote_bridge::CollectionPlay>(&req.body).is_ok_and(|request| request.valid()) {
+                return error(400, "invalid");
+            }
+            if !crate::remote::may_start_music(&shared.snapshot()) { return error(409, "unavailable"); }
+            match backend.library_action(&req.path, &req.body, current.clone()) {
+                Ok(payload) if current() => response(200, payload),
+                Ok(_) => error(401, "unauthorized"),
+                Err(e) => error(409, &crate::remote::public_error(&e)),
+            }
+        }
+        #[cfg(not(windows))]
         ("POST", "/api/v1/library/history/play") => {
             if !crate::remote::may_start_music(&shared.snapshot()) { return error(409, "unavailable"); }
             match backend.library_action(&req.path, &req.body, current.clone()) {
@@ -2291,6 +2303,19 @@ mod tests {
     }
     #[cfg(not(windows))]
     #[test]
+    fn playing_a_collection_takes_its_opaque_key_and_revision_only() {
+        let (shared, backend, token) = scene();
+        let key = "a".repeat(64);
+        let post = |body| run(request("POST", "/api/v1/library/personal-collections/play", &token, Some(body)), shared.clone(), backend.clone());
+        for body in [serde_json::json!({"collection": "7", "revision": key}), serde_json::json!({"collection": key}), serde_json::json!({"collection": key, "revision": key, "shuffle": true})] {
+            assert_eq!(post(body).status, 400);
+        }
+        assert_eq!(backend.effects.load(Ordering::SeqCst), 0);
+        assert_eq!(post(serde_json::json!({"collection": key, "revision": key})).status, 200);
+        assert_eq!(backend.effects.load(Ordering::SeqCst), 1);
+    }
+    #[cfg(not(windows))]
+    #[test]
     fn remote_mutation_schema_refuses_forged_selections_and_requires_delete_confirmation() {
         let (shared,backend,token) = scene();
         let album = "a".repeat(64);
@@ -2404,6 +2429,7 @@ mod tests {
             serde_json::json!({"action":"audio_headphone","revision":revision}),
             serde_json::json!({"action":"sleep_timer","minutes":30,"revision":0}),
             serde_json::json!({"action":"sleep_timer","minutes":null,"revision":1}),
+            serde_json::json!({"action":"sleep_timer","minutes":null,"until":"disc","revision":2}),
             serde_json::json!({"action":"power","operation":"restart","ticket":"0".repeat(32)}),
             serde_json::json!({"action":"audio_retry"}),
         ].into_iter().enumerate() {
@@ -2424,6 +2450,8 @@ mod tests {
                 "edit":"remove","reference":null}),
             serde_json::json!({"action":"audio_headphone","revision":"old"}),
             serde_json::json!({"action":"sleep_timer","minutes":45,"revision":0}),
+            serde_json::json!({"action":"sleep_timer","minutes":15,"until":"track","revision":0}),
+            serde_json::json!({"action":"sleep_timer","until":"queue","revision":0}),
             serde_json::json!({"action":"power","operation":"restart","ticket":""}),
             serde_json::json!({"action":"power","operation":"halt","ticket":"0".repeat(32)}),
         ] {
@@ -2431,7 +2459,7 @@ mod tests {
             assert_eq!(run(request("POST", "/api/v1/control", &token, Some(body)),
                 shared.clone(), backend.clone()).status, 400);
         }
-        assert_eq!(backend.calls.load(Ordering::SeqCst), 10);
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 11);
     }
 
     #[test]

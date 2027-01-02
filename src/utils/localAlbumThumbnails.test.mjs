@@ -290,7 +290,7 @@ test("SQLite grid paints and reads a persistent thumbnail without requesting sou
 
 
 test("an already complete DOM image retries after onLoad was refused, without another lookup", () => {
-  assert.equal((cardSource.match(/isLibraryUpdating=\{artworkBlocked\}/g) ?? []).length, 4);
+  assert.equal((cardSource.match(/isLibraryUpdating=\{artworkBlocked\}/g) ?? []).length, 5);
   const resolved = "data:image/png;base64,NORMAL";
   const card = renderCard({ confirmed: true, resolved, thumbnail: null });
   const img = card.elements.find(node => node.type === "img");

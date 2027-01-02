@@ -101,6 +101,22 @@ pub(super) async fn get(client: &Client, c: &Credentials, path: &str, params: &[
     json(c.request(client, path, params)?, JSON_LIMIT, Duration::from_secs(20)).await
 }
 
+pub(super) async fn post(client: &Client, c: &Credentials, path: &str, params: &[(&str, String)]) -> Result<(), String> {
+    let mut url = server(&c.server)?.join(path).map_err(|_| INVALID)?;
+    url.query_pairs_mut().extend_pairs(params.iter().map(|(k, v)| (*k, v.as_str())));
+    let response = client.post(url).header(AUTHORIZATION, authorization(&c.device_id, Some(&c.token)))
+        .timeout(Duration::from_secs(15)).send().await.map_err(transport)?;
+    http(response.status())
+}
+
+pub(super) async fn post_json(client: &Client, c: &Credentials, path: &str, body: &Value) -> Result<(), String> {
+    let url = server(&c.server)?.join(path).map_err(|_| INVALID)?;
+    let response = client.post(url).header(AUTHORIZATION, authorization(&c.device_id, Some(&c.token)))
+        .header(reqwest::header::CONTENT_TYPE, "application/json").body(body.to_string())
+        .timeout(Duration::from_secs(15)).send().await.map_err(transport)?;
+    http(response.status())
+}
+
 /// Confirms that the address answers as a Jellyfin server before any password is sent.
 pub(super) async fn identify(client: &Client, base: &Url) -> Result<(String, String), String> {
     let url = base.join("System/Info/Public").map_err(|_| INVALID)?;

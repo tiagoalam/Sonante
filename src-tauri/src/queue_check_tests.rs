@@ -86,6 +86,7 @@ fn answer(kind: &str, url: &reqwest::Url) -> (String, bool) {
     let query = |name: &str| url.query_pairs().find(|(key, _)| key == name).map(|(_, value)| value.into_owned()).unwrap_or_default();
     match kind {
         "plex" if path.starts_with("/identity") => (serde_json::json!({"MediaContainer":{"machineIdentifier":PLEX_ID}}).to_string(), false),
+        "plex" if path.ends_with("/similar") => (serde_json::json!({"MediaContainer":{"Metadata":[{"ratingKey":"77"},{"ratingKey":"../x"}]}}).to_string(), false),
         "plex" => match path.strip_prefix("/library/metadata/") {
             Some(key) => (serde_json::json!({"MediaContainer":{"size":1,"Metadata":[{"ratingKey":key,
                 "Media":[{"Part":[{"key":format!("/library/parts/{key}/file.flac"),"exists":true}]}]}]}}).to_string(), true),
@@ -512,4 +513,11 @@ fn the_plex_tracks_return_to_their_places_when_the_server_answers() {
     assert_eq!(mpd.queue.len(), QUEUE.len());
     assert!(mpd.queue[1].contains("parts/1/") && mpd.queue[5].contains("parts/5/"), "{:?}", mpd.queue);
     assert!(!mpd.commands.iter().any(|line| line == "play" || line.starts_with("play ")));
+}
+
+#[test]
+fn plex_is_asked_for_albums_similar_to_one() {
+    let rig = Rig::new([Some(Mode::Up(0)), None, None]);
+    assert_eq!(tauri::async_runtime::block_on(rig.client.similar_keys("5")), Ok(vec!["77".to_string()]));
+    assert!(tauri::async_runtime::block_on(rig.client.similar_keys("../5")).is_err());
 }

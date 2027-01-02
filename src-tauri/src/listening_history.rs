@@ -956,6 +956,9 @@ pub(crate) fn observe(app: &tauri::AppHandle, status: &PlaybackStatus) {
     if crate::scrobbling::is_enabled(app) {
         crate::scrobbling::observe(app, status, track.clone());
     }
+    if crate::server_listens::is_enabled(app) {
+        crate::server_listens::observe(app, status, track.clone());
+    }
     if let Some(state) = app.try_state::<HistoryState>() {
         if let Ok(mut store) = state.store.lock() {
             let now = SystemTime::now()

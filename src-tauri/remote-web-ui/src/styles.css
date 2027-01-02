@@ -1083,3 +1083,11 @@ div.action-error .icon-button { flex: none; }
 .output-panel h3, .output-panel p { margin: 0; }
 .output-choices { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
 .output-choices button { min-height: 48px; overflow-wrap: anywhere; }
+
+
+.home-surprise { display: inline-flex; align-items: center; justify-content: center; gap: 8px; width: 100%; margin-bottom: 16px; }
+.home-surprise-source { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.home-surprise-album { display: flex; flex-direction: column; align-items: center; gap: 4px; margin: 14px 0; text-align: center; }
+.home-surprise-album .detail-art { width: min(100%, 240px); height: auto; aspect-ratio: 1; }
+.home-surprise-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+.home-surprise-actions button { display: inline-flex; align-items: center; gap: 8px; }

@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.9.8 — stable release
+
+Tested with fake Plex, Subsonic and Jellyfin servers; a candidate of this version was used on a PC and on an Orange Pi, and the official packages were installed on both. Sonante is beta until version 1.0. See the [release notes](docs/releases/0.9.8/README.md).
+
+- One key per server in Preferences, off from the factory, tells it what was listened to, with the listening rule of Scrobbling. Pending reports survive a restart; turning a key off discards them.
+- With the key on, Plex and Jellyfin show the track playing or paused in their activity screens, without counting it twice.
+- A personal collection has a "Play" button: every record in the order shown, on the computer, the Appliance and the Remote; what is unavailable is skipped with a notice.
+- The sleep timer also stops at the end of the track or of the record, keeping the queue, on the computer, the Appliance and the Remote.
+- "Surprise record" in Explore, inside a genre and on the Remote's home shows a cover and a name; nothing plays before "Play".
+- Preferences has "Keep playing something similar", off from the factory: when the queue ends by itself, one whole record of the same source is added and played. It was tried in the app, without a sound card, with the local library and a fake Subsonic server; not with Jellyfin or Plex.
+- Fixed: adding a whole local record to the queue from the Remote was refused (also in 0.9.7).
+- Fixed: a high-resolution track from a fast server could end early, with no message (also in 0.9.7; seen on the Orange Pi, ARM64). The libcurl of the audio engines goes from 8.12.1 to 8.24.0. That version drops NTLM, TLS-SRP and SMB, which Sonante did not use, and refuses an HTTPS certificate that names the server only in its Common Name: this can affect an address the engine opens itself, such as a radio on a home server with a hand-made certificate.
+- Fixed: "Audio engine unavailable" showed for a moment at the end of the queue (also in 0.9.7).
+- Fixed: adding a record to the queue could end in "could not confirm playback" when the engine took more than half a second to accept it, as with a disk or a network folder that is slow to open the files, or right at the end of the queue (also in 0.9.7 by hand; with "Keep playing something similar" the music stopped there).
+- Fixed: adding a local record with a CUE sheet to the queue always failed with "could not confirm playback" (also in 0.9.7); with "Keep playing something similar" the music stopped when it picked one.
+- When adding to the queue or continuing fails, the terminal now says which step, how long it took, the kind of failure and what differed, without names or paths.
+- The Appliance reaches the personal collections from inside the Library, and "Search" is an item of its top menu.
+- Local has a "Folders" view with the SQLite catalog, on the computer and the Appliance: open, play and queue a record.
+- A local record whose folder holds PDFs or images besides the cover has a "Booklet" button: images open in the app, a PDF in the system's reader (images only in the Appliance).
+
+Screens were tested in a headless browser with a simulated app, at 1920x1080 and 800x480; audio was tested to files only, with no device.
+
 ## 0.9.7 — stable release
 
 Tested with synthetic files and the distributed engines writing to a virtual output; a candidate of this version was used on a PC and on an Orange Pi, and the official package was installed on the PC. Sonante is beta until version 1.0. See the [release notes](docs/releases/0.9.7/README.md).
@@ -97,7 +119,7 @@ This release consolidates the publicly released 0.8.3 line and improvements deve
 
 See the [0.8.3 release notes](docs/releases/0.8.3/README.md) and earlier entries below for the public history.
 
-## 0.8.3 — distribution preparation
+## 0.8.3 — published Linux release
 
 ### User changes
 

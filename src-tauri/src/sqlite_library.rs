@@ -2620,7 +2620,8 @@ pub struct LocalBrowserAlbumDto {
     pub(crate) added_at: Option<String>,
     pub(crate) genres: Vec<String>,
     pub(crate) folder_path: String,
-    #[serde(skip)]
+    /// Folder names below the library's root, for the folder view. The phone gets its own projection.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) folder_segments: Vec<String>,
     pub(crate) source_id: Option<String>,
     pub(crate) source_label: Option<String>,
@@ -3825,6 +3826,42 @@ pub async fn sqlite_library_local_album_tracks(
 }
 
 #[tauri::command]
+pub async fn sqlite_library_album_booklet(
+    state: State<'_, SqliteLibraryState>,
+    album_id: String,
+) -> Result<Vec<crate::booklet::BookletFile>, String> {
+    let state = SqliteLibraryState { inner: state.inner.clone() };
+    blocking(move || state.album_booklet(&album_id)).await
+}
+
+#[tauri::command]
+pub async fn sqlite_library_booklet_image(
+    state: State<'_, SqliteLibraryState>,
+    album_id: String,
+    name: String,
+) -> Result<String, String> {
+    let state = SqliteLibraryState { inner: state.inner.clone() };
+    blocking(move || state.booklet_image(&album_id, &name)).await
+}
+
+/// Opens one of the record's PDFs in the system's reader. The interface never names a path.
+#[tauri::command]
+pub async fn sqlite_library_open_booklet_pdf(
+    state: State<'_, SqliteLibraryState>,
+    album_id: String,
+    name: String,
+) -> Result<(), String> {
+    let state = SqliteLibraryState { inner: state.inner.clone() };
+    blocking(move || {
+        let path = state.booklet_pdf(&album_id, &name)?;
+        let mut child = std::process::Command::new("xdg-open").arg(path).spawn()
+            .map_err(|_| "BOOKLET_UNAVAILABLE".to_owned())?;
+        std::thread::spawn(move || { let _ = child.wait(); });
+        Ok(())
+    }).await
+}
+
+#[tauri::command]
 pub async fn sqlite_library_search_tracks(
     state: State<'_, SqliteLibraryState>,
     query: String,
@@ -4151,6 +4188,50 @@ pub struct RelocationDto {
 }
 
 impl SqliteLibraryState {
+    /// The library's folder and the record's folder inside it.
+    fn album_folder(&self, album_id: &str) -> Result<(i64, PathBuf, PathBuf), String> {
+        const MISSING: &str = "BOOKLET_UNAVAILABLE";
+        let (source_id, directory) = if album_id.starts_with("sqlite-sacd-album://") {
+            return Err(MISSING.into());
+        } else if album_id.starts_with("sqlite-cue-album:") {
+            let (source_id, _) = parse_sqlite_cue_album_id(album_id)?;
+            let view = self.current_view(source_id)?;
+            let group = cue_album_groups(view.cue_tracks()).into_iter()
+                .find(|group| cue_album_id(source_id, group) == album_id).ok_or(MISSING)?;
+            (source_id, group.folder)
+        } else {
+            let (source_id, identity) = parse_sqlite_album_id(album_id)?;
+            let view = self.current_view(source_id)?;
+            let id = AlbumId { source_id, identity };
+            let directory = view.albums().iter().find(|album| album.id == id).ok_or(MISSING)?.directory_hint.clone();
+            (source_id, directory)
+        };
+        Ok((source_id, self.source_folder(source_id)?, directory))
+    }
+
+    pub(crate) fn album_booklet(&self, album_id: &str) -> Result<Vec<crate::booklet::BookletFile>, String> {
+        let (_, root, directory) = self.album_folder(album_id)?;
+        Ok(crate::booklet::list(&root, &directory, audio::LOCAL_FOLDER_COVER_NAMES))
+    }
+
+    pub(crate) fn booklet_image(&self, album_id: &str, name: &str) -> Result<String, String> {
+        const MISSING: &str = "BOOKLET_UNAVAILABLE";
+        if !self.album_booklet(album_id)?.iter().any(|file| file.kind == "image" && file.name == name) {
+            return Err(MISSING.into());
+        }
+        let (source_id, _, directory) = self.album_folder(album_id)?;
+        // The catalog's own reader: anchored on the library's folder, no links, bounded.
+        let image = self.current_view(source_id)?
+            .read_source_artwork_in_directory(&directory, &[name], crate::booklet::MAX_IMAGE_BYTES)?
+            .ok_or(MISSING)?;
+        Ok(format!("data:{};base64,{}", image.mime_type, STANDARD.encode(image.bytes)))
+    }
+
+    pub(crate) fn booklet_pdf(&self, album_id: &str, name: &str) -> Result<PathBuf, String> {
+        let (_, root, directory) = self.album_folder(album_id)?;
+        crate::booklet::pdf(&root, &directory, name)
+    }
+
     pub(crate) fn missing_folders(&self) -> Result<Vec<i64>, String> {
         Ok(self.catalog()?.sources()?.into_iter()
             .filter(|source| folder_is_missing(&source.canonical_path))
@@ -7116,6 +7197,28 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn a_record_offers_the_pages_of_its_folder_and_reads_only_those() {
+        let temp = tempdir().unwrap();
+        let root = fixture_root(temp.path());
+        let jpeg = b"\xff\xd8\xffsynthetic-jpeg-bytes";
+        fs::write(root.join("cover.jpg"), jpeg).unwrap();
+        fs::write(root.join("back.jpg"), jpeg).unwrap();
+        fs::write(root.join("booklet.pdf"), b"%PDF-1.4 synthetic").unwrap();
+        let state = SqliteLibraryState::open(temp.path().join("db/catalog.sqlite3")).unwrap();
+        state.add_and_index(&root).unwrap();
+        let album = state.local_browser_albums().unwrap().remove(0);
+
+        let files = state.album_booklet(&album.id).unwrap();
+        assert_eq!(files.iter().map(|file| (file.name.as_str(), file.kind)).collect::<Vec<_>>(),
+            [("back.jpg", "image"), ("booklet.pdf", "pdf")]);
+        assert!(state.booklet_image(&album.id, "back.jpg").unwrap().starts_with("data:image/jpeg;base64,"));
+        assert!(state.booklet_image(&album.id, "cover.jpg").is_err());
+        assert!(state.booklet_image(&album.id, "../back.jpg").is_err());
+        assert!(state.booklet_pdf(&album.id, "booklet.pdf").unwrap().ends_with("booklet.pdf"));
+        assert!(state.booklet_pdf(&album.id, "back.jpg").is_err());
+    }
+
     #[test]
     fn local_album_artwork_rejects_a_symlink_cover_without_reading_its_target() {
         use std::os::unix::fs::symlink;

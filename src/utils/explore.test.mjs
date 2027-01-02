@@ -97,7 +97,9 @@ const componentUrl = dataModule(compile(source("../components/ExploreView.tsx"))
   .replace('from "./ExploreGenreSlice"', `from ${JSON.stringify(genreSliceUrl)}`)
   .replace('from "./AlbumArtworkPlaceholder"', `from ${JSON.stringify(placeholderUrl)}`)
   .replace('from "./appliance/ApplianceExploreToolbar"', `from ${JSON.stringify(applianceToolbarUrl)}`)
-  .replace('from "./source/CoverPlay"', `from ${JSON.stringify(coverPlayUrl)}`));
+  .replace('from "./source/CoverPlay"', `from ${JSON.stringify(coverPlayUrl)}`)
+  .replace('from "./SurpriseAlbum"', `from ${JSON.stringify(dataModule('export const SurpriseAlbum = () => null;'))}`)
+  .replace('from "./surpriseSources"', `from ${JSON.stringify(dataModule('export const localSurprise = async () => null;'))}`));
 const { ExploreGenreSlice } = await import(genreSliceUrl);
 const { ExploreView, ExploreAlbumCard, ExploreArtistArtwork: ExploreArtistPortrait, ExploreAlbumShelf } = await import(componentUrl);
 function host(Component, props) {

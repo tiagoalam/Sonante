@@ -154,7 +154,11 @@ test('actual timer controls expose options, direct cancellation, failure and cle
   const timerCss=readFileSync(new URL('../src/components/sleepTimer.css',import.meta.url),'utf8');assert.match(timerCss,/sleep-timer-compact summary \{[^}]*width: 36px; height: 36px;[^}]*border-color/);
   const buttons=nodes(tree,n=>n.type==='button');for(const count of [15,30,60])buttons.find(n=>text(n)===`Parar em ${count} minutos`).props.onClick();
   buttons.find(n=>n.props['aria-label']==='Cancelar temporizador').props.onClick();assert.deepEqual(changes,[15,30,60,null]);
-  view={...view,timer:{revision:2,phase:'failed',remaining_ms:0}};tree=render();assert.equal(intervals.size,0);assert.equal(nodes(tree,n=>n.props?.role==='alert').length,1);
+  assert.ok(!buttons.some(n=>text(n).includes('no fim')),'not offered where the backend has no `until`');
+  view={...view,timer:{revision:2,phase:'armed',remaining_ms:0,until:'disc'}};tree=render();assert.match(text(tree),/disco/);assert.doesNotMatch(text(tree),/Parando/);
+  for(const name of ['Parar no fim da faixa','Parar no fim do disco'])nodes(tree,n=>n.type==='button').find(n=>text(n)===name).props.onClick();assert.deepEqual(changes.slice(4),['track','disc']);
+  assert.deepEqual(decodeSleepTimer({revision:1,phase:'armed',remaining_ms:0,until:'track'}).until,'track');assert.throws(()=>decodeSleepTimer({revision:1,phase:'armed',remaining_ms:0,until:'queue'}));
+  view={...view,timer:{revision:3,phase:'failed',remaining_ms:0}};tree=render();assert.equal(intervals.size,0);assert.equal(nodes(tree,n=>n.props?.role==='alert').length,1);
   h.dispose();assert.equal(listeners.size,0);assert.equal(intervals.size,0);
  } finally {globalThis.window=oldWindow;globalThis.document=oldDocument}
 });

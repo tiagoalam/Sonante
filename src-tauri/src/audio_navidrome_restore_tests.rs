@@ -64,7 +64,7 @@ fn engine(queue: Vec<TrackMetadata>) -> AudioEngine {
         cache_persistence_pending: false,
         playback_intent: 0,
         eq_intervention: Arc::new(AtomicU64::new(0)),
-        direct_playback: None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(),
+        direct_playback: None, last_song: Default::default(), pending_restore: None, parked: Default::default(), commands: Default::default(), transport: Default::default(),
     }
 }
 /// Captures the complete batch with bounded waits, including simulated ACK/EOF.

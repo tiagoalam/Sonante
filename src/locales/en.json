@@ -1,5 +1,15 @@
 {
+  "serverListens": {
+    "title": "Tell the server what you listened to",
+    "help": "Off until you turn it on, one key per server. When a track of that server counts as listened (the same rule as Scrobbling: longer than 30 seconds, half of it or 4 minutes), Sonante sends it the identifier of the track and, to Subsonic and Jellyfin, when it was played; to Subsonic also that it is playing now. Plex and Jellyfin also show, in their activity screens, the track playing or paused, and drop it when it stops, the app closes or the key is turned off. Only tracks of that server go to it: never Local, radio or UPnP. Favorites stay in Sonante only. Turning a key off discards what was waiting to be sent.",
+    "double": "If your server already sends your plays to Last.fm and you also use Scrobbling here, the same play may be counted twice.",
+    "enable": "Tell {{server}}",
+    "plex": "In Plex, the activity bar stops at 89% of the track, so that a play is not counted twice. Plex marks the track as played; according to its documentation, this does not add an entry to the Plex play history.",
+    "pending": "Waiting to be sent: {{number}}",
+    "unavailable": "This setting is unavailable."
+  },
   "playbackNotice": {
+    "continued": "Continuing with “{{album}}”, by {{artist}}.",
     "queueUnreachable": "Nothing was added to the queue: {{server}} did not answer.",
     "queueSignIn": "Nothing was added to the queue: sign in to {{server}} again.",
     "trackFailed": "“{{title}}” could not be played.",
@@ -657,6 +667,14 @@
     "syncedTooltip": "Library Synchronized"
   },
   "collections": {
+    "play": {
+      "button": "Play",
+      "albumsSkipped_one": "{{count}} unavailable record was skipped.",
+      "albumsSkipped_other": "{{count}} unavailable records were skipped.",
+      "nothing": "Nothing in this collection can be played now.",
+      "tooLong": "This collection is too long for the queue.",
+      "failed": "The collection could not be played."
+    },
     "navTitle": "Personal collections",
     "processing": "Adding albums…",
     "partialResult": "Some albums could not be added",
@@ -1145,6 +1163,15 @@
     "legacyLocalRequiresResolution": "This saved Local favorite cannot be matched safely to the current library. Re-add the album from Local.",
     "back": "Back to Favorites",
     "tracks": "tracks"
+  },
+  "booklet": {
+    "button": "Booklet",
+    "openPdf": "Open in the system's reader",
+    "failed": "This file could not be opened.",
+    "loading": "Opening…",
+    "previous": "Previous page",
+    "next": "Next page",
+    "close": "Close the booklet"
   },
   "localBrowser": {
     "audioFilter": {
@@ -2843,8 +2870,17 @@
     "help": "Only while music is playing. On pause, stop or when Sonante closes, the screen follows the system again."
   },
   "sleepTimer": {
+    "until": {
+      "track": "Stop at the end of the track",
+      "disc": "Stop at the end of the record"
+    },
+    "short": {
+      "track": "track",
+      "disc": "record"
+    },
+    "nothing": "Nothing with an end is playing.",
     "title": "Sleep timer",
-    "help": "Stops playback when the time is up. Your queue is preserved.",
+    "help": "Stops playback at the chosen moment. Your queue is preserved.",
     "remaining_one": "Stop in {{count}} minute",
     "remaining_other": "Stop in {{count}} minutes",
     "option_one": "Stop in {{count}} minute",
@@ -4100,5 +4136,21 @@
     "arrangers": "Arranger",
     "albums": "Records with {{name}}",
     "more": "and {{count}} more"
+  },
+  "surprise": {
+    "button": "Surprise record",
+    "play": "Play",
+    "again": "Draw another",
+    "close": "Close",
+    "drawing": "Drawing…",
+    "none": "There is no record to draw here.",
+    "failed": "Could not draw a record.",
+    "playFailed": "Could not play the record."
+  },
+  "continueSimilar": {
+    "title": "When the queue ends",
+    "enable": "Keep playing something similar",
+    "help": "Adds one whole record of the same source, chosen by the server’s own suggestion or by genre and era, and plays it. Never with repeat, radio or UPnP, and never after stop, pause or the sleep timer.",
+    "failed": "Could not save this option."
   }
 }

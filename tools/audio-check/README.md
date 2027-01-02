@@ -36,3 +36,8 @@ Monkey's Audio não têm codificador aqui: `--samples` aponta uma pasta com um `
 `lyrics.py` mede, num PipeWire particular só com destino nulo (sem placa), quanto o relógio do
 motor anda à frente do som nas três rotas, depois de tocar, avançar, pausar e trocar de faixa.
 Em 2026-12-29: Shared e Direct 1040 ms, equalizador 552 ms, iguais nas quatro situações.
+
+## Acrescentar no fim da fila
+
+`continue.py` toca uma fila até o fim com uma saída que leva 2 s e 5 s para fechar e com arquivos que
+demoram a abrir, e deixa o vigia do próprio app acrescentar e tocar um disco, inclusive um com CUE. Precisa de cargo e cc.

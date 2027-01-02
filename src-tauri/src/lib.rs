@@ -15,6 +15,8 @@ mod alsa_preflight;
 mod analyzer;
 mod artwork_progress;
 mod audio;
+#[cfg(target_os = "linux")]
+mod booklet;
 #[allow(dead_code)]
 mod audio_transition;
 #[allow(dead_code)]
@@ -30,6 +32,9 @@ mod music_sources;
 mod playback_notice;
 mod failed_track;
 mod server_lookup;
+mod collection_play;
+mod continue_similar;
+mod server_listens;
 #[cfg(test)]
 mod queue_check_tests;
 mod playback_options;
@@ -41,6 +46,7 @@ mod album_file_sizes;
 mod bounded_artwork_io;
 mod config_save_operation;
 mod diagnostics;
+mod queue_trace;
 mod draw_delay;
 mod engine_start_diagnostics;
 #[cfg(target_os = "linux")]
@@ -134,6 +140,7 @@ mod shared_dsp;
 mod shared_mute;
 mod shared_volume;
 mod sleep_timer;
+mod stop_after;
 mod smart_playlists;
 mod record_credits;
 mod source_availability;
@@ -4792,7 +4799,7 @@ fn collect_mpd_status_snapshot_with_diagnostic(
                     .map_err(|e| format!("Falha ao concluir a saúde do MPD: {}", e))?;
                 diagnostic.phase("health.process");
                 match supervisor.observe_health()? {
-                    MpdProcessObservation::Running => supervisor.mark_unavailable(reason),
+                    MpdProcessObservation::Running => supervisor.note_unanswered(reason, std::time::Instant::now()),
                     MpdProcessObservation::NotRunning(health) => health,
                 }
             };
@@ -4803,13 +4810,17 @@ fn collect_mpd_status_snapshot_with_diagnostic(
 
 #[tauri::command]
 fn change_playback_option(
+    app: AppHandle,
     audio_state: State<AudioState>,
     transactions: State<ConfigTransactionState>,
     action: playback_options::PlaybackOptionAction,
     expected: playback_options::PlaybackOptions,
 ) -> Result<playback_options::PlaybackOptions, String> {
     with_playback_control(&audio_state.0, &transactions, |audio| {
-        audio.change_playback_option(action, expected)})
+        match sleep_timer::cancel_for_repeat(&app, audio, action)? {
+            Some(restored) => Ok(restored),
+            None => audio.change_playback_option(action, expected),
+        }})
 }
 
 #[tauri::command]
@@ -4981,6 +4992,7 @@ fn finish_playback_effect<T>(
         );
         let verified = before.and_then(|before| context.accepts_queue(&before));
         if let Err(error) = verified {
+            eprintln!("[QueueTrace] op=play stage=check_before {}", queue_trace::kind(&error));
             if error == "PLAYBACK_QUEUE_UNCERTAIN" { audio.mark_queue_uncertain(); }
             return Err(error);
         }
@@ -5000,7 +5012,8 @@ fn finish_playback_effect<T>(
                 _ => Err("PLAYBACK_QUEUE_UNCERTAIN".into()),
             }
         });
-        if after.is_err() {
+        if let Err(error) = &after {
+            eprintln!("[QueueTrace] op=play stage=check_after {} effect={}", queue_trace::kind(error), result.is_ok());
             audio.mark_queue_uncertain();
             return match result { Err(error) => Err(error), Ok(_) => Err("PLAYBACK_QUEUE_UNCERTAIN".into()) ,
             };
@@ -6943,6 +6956,27 @@ pub(crate) async fn wait_for_queue_replacement_admission(
     }).await.map_err(|_| "MPD_QUEUE_OBSERVATION_UNAVAILABLE".to_string())?
 }
 
+/// A track of a local record, as the queue takes it.
+pub(crate) fn local_album_track(item: audio::LocalItem) -> TrackMetadata {
+    let path = item.path;
+    // The catalog's locator is resolved when it is queued or played, as on the computer.
+    let uri = if SqliteLibraryState::is_sqlite_track_locator(&path) || SqliteLibraryState::is_sqlite_sacd_locator(&path) {
+        String::new()
+    } else {
+        path.clone()
+    };
+    TrackMetadata {
+        title: item.title.unwrap_or(item.name),
+        artist: item.artist.unwrap_or_default(),
+        album: item.album.unwrap_or_default(),
+        thumb: None,
+        plex_image: None,
+        media_locator: Some(MediaLocator::Local { uri: path }),
+        uri,
+        duration: item.duration,
+    }
+}
+
 /// Resolve the album through the same SQLite catalog for play, queue and playlist selection.
 pub(crate) async fn remote_local_album_tracks(
     app: AppHandle, album_id: String,
@@ -6954,19 +6988,7 @@ pub(crate) async fn remote_local_album_tracks(
         })
     }).await.map_err(|_| "REMOTE_UNAVAILABLE".to_string())??;
     if items.is_empty() || items.len() > 500 { return Err("REMOTE_UNAVAILABLE".into()); }
-    let tracks = items.into_iter().map(|item| {
-        let uri = item.path;
-        TrackMetadata {
-            title: item.title.unwrap_or(item.name),
-            artist: item.artist.unwrap_or_default(),
-            album: item.album.unwrap_or_default(),
-            thumb: None,
-            plex_image: None,
-            media_locator: Some(MediaLocator::Local { uri: uri.clone() }),
-            uri,
-            duration: item.duration,
-        }
-    }).collect::<Vec<_>>();
+    let tracks = items.into_iter().map(local_album_track).collect::<Vec<_>>();
     Ok(tracks)
 }
 
@@ -11764,6 +11786,8 @@ pub fn run() {
             if start_scrobbling {
                 scrobbling::start(app.handle());
             }
+            // Local: it does not wait for the network services, which may be held back.
+            continue_similar::start(app.handle());
             local_diagnostics::startup_moment("workers_started");
             if let Err(reason) = system_tray::install(app.handle()) {
                 eprintln!("[Tray] Optional system tray disabled: {reason}.");
@@ -11806,12 +11830,14 @@ pub fn run() {
         .manage(listening_history::HistoryState::default())
         .manage(radio::State::default())
         .manage(sleep_timer::State::default())
+        .manage(continue_similar::State::default())
         .manage({
             let power = remote_power::State::new(Box::new(remote_power::Logind));
             power.load(&MpdSupervisor::sonante_config_dir());
             power
         })
         .manage(scrobbling::State::default())
+        .manage(server_listens::State::default())
         .manage(smart_playlists::State::default())
         .manage(record_credits::State::default())
         .manage(PlaylistState(Mutex::new(PlaylistStore::default())))
@@ -11935,6 +11961,11 @@ pub fn run() {
             stop_radio,
             scrobbling::get_scrobbling,
             scrobbling::set_scrobbling,
+            server_listens::get_server_listens,
+            server_listens::set_server_listens,
+            continue_similar::get_continue_similar,
+            continue_similar::set_continue_similar,
+            remote_bridge::play_personal_collection,
             sleep_timer::get_sleep_timer,
             sleep_timer::set_sleep_timer,
             history_plex_navigation,
@@ -12093,6 +12124,9 @@ pub fn run() {
             sqlite_library::sqlite_library_import_legacy_sources,
             sqlite_library::sqlite_library_local_albums,
             sqlite_library::sqlite_library_local_album_tracks,
+            sqlite_library::sqlite_library_album_booklet,
+            sqlite_library::sqlite_library_booklet_image,
+            sqlite_library::sqlite_library_open_booklet_pdf,
             sqlite_library::sqlite_library_search_tracks,
             sqlite_library::sqlite_library_track_composers,
             record_credits::record_credits,

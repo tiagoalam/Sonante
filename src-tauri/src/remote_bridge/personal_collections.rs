@@ -77,7 +77,78 @@ fn saved_label(value: &str, max: usize) -> String {
     clean(value, max)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CollectionPlay { collection: String, revision: String }
+
+impl CollectionPlay {
+    pub(crate) fn valid(&self) -> bool { remote::opaque(&self.collection) && remote::opaque(&self.revision) }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct CollectionPlayed { pub(crate) skipped_count: usize, pub(crate) unavailable_albums: usize }
+
 impl Adapter {
+    /// The tracks of one record of a collection, from whichever source it belongs to.
+    fn collection_member_tracks(&self, member: &Member, current: &Guard, local: &LocalSnapshot) -> Result<Vec<crate::playlists::NewPlaylistItem>, String> {
+        let album = self.project_collection_album(member, current, local).map_err(str::to_owned)?;
+        let tracks = match self.album_selection(&album.id, current)?.0 {
+            // Read from the catalog itself: the phone's limit of one album does not apply.
+            RemoteAlbumRef::Local(selected) => tauri::async_runtime::block_on(async {
+                let library = self.0.state::<SqliteLibraryState>().inner().clone();
+                tauri::async_runtime::spawn_blocking(move || library.local_browser_album_tracks(&selected.id)).await
+                    .map_err(|_| "unavailable".to_owned())?
+            })?.into_iter().flat_map(|disc| disc.tracks).map(|item| {
+                let locator = MediaLocator::Local { uri: item.path };
+                crate::collection_play::item(locator, item.title.unwrap_or(item.name), item.artist.unwrap_or_default(), item.album.unwrap_or_default(), item.duration)
+            }).collect(),
+            _ => self.album_tracks(&album.id, current)?.0.into_iter().filter_map(|track| {
+                Some(crate::collection_play::item(track.media_locator?, track.title, track.artist, track.album, track.duration))
+            }).collect(),
+        };
+        Ok(tracks)
+    }
+    /// Reads every record and plays them as one playlist, with its way of skipping.
+    pub(super) async fn play_collection(&self, id: i64, revision: Option<(String, String)>, intent: Option<String>, guard: Option<Guard>) -> Result<CollectionPlayed, String> {
+        let current: Guard = guard.clone().unwrap_or_else(|| Arc::new(|| true));
+        // Admitted before the records are read: whatever is asked afterwards wins.
+        let intent = {
+            let audio = self.0.state::<crate::AudioState>();
+            let transactions = self.0.state::<crate::ConfigTransactionState>();
+            crate::admit_or_validate_playback(&audio.0, &transactions, intent)?
+        };
+        let (app, reading) = (self.0.clone(), current.clone());
+        let (name, albums) = tauri::async_runtime::spawn_blocking(move || {
+            let library = app.state::<SqliteLibraryState>().inner().clone();
+            let collection = library.remote_collections()?.into_iter().find(|collection| collection.id == id).ok_or("COLLECTION_NOT_FOUND")?;
+            let members = library.remote_collection_members(collection.id)?;
+            if let Some((key, revision)) = revision {
+                if collection_revision(&key, collection.updated_ns, &members)? != revision { return Err("REMOTE_CHANGED".to_owned()); }
+            }
+            let local = LocalSnapshot::new();
+            let adapter = Adapter(app.clone());
+            let mut albums = Vec::with_capacity(members.len());
+            for member in &members {
+                if !reading() { return Err("REMOTE_CHANGED".into()); }
+                albums.push(adapter.collection_member_tracks(member, &reading, &local).ok());
+            }
+            Ok::<_, String>((collection.name, albums))
+        }).await.map_err(|_| "COLLECTION_UNAVAILABLE".to_owned())??;
+        let (tracks, unavailable_albums) = crate::collection_play::join(albums)?;
+        let playlist = crate::collection_play::playable(name, tracks);
+        let result = crate::play_saved_playlist(&self.0, Some(intent), None, false, guard, || Ok(playlist)).await?;
+        Ok(CollectionPlayed { skipped_count: result.skipped_count, unavailable_albums })
+    }
+    pub(super) fn personal_collection_play(&self, body: &[u8], current: Guard) -> Result<serde_json::Value, String> {
+        let request: CollectionPlay = serde_json::from_slice(body).map_err(|_| "REMOTE_INVALID")?;
+        if !request.valid() { return Err("REMOTE_INVALID".into()); }
+        let id = self.0.state::<SqliteLibraryState>().remote_collections()?.into_iter()
+            .find(|collection| collection_key(collection) == request.collection).ok_or("REMOTE_CHANGED")?.id;
+        let played = tauri::async_runtime::block_on(self.play_collection(id, Some((request.collection, request.revision)), None, Some(current)));
+        let skipped = done_unsaved(played)?.map_or((0, 0), |played| (played.skipped_count, played.unavailable_albums));
+        Ok(serde_json::json!({"accepted": true, "skippedCount": skipped.0, "unavailableAlbums": skipped.1}))
+    }
+
     pub(super) fn personal_collection_edit(&self, body: &[u8], current: Guard) -> Result<serde_json::Value, String> {
         let edit: CollectionEdit = serde_json::from_slice(body).map_err(|_| "REMOTE_INVALID")?;
         if !edit.valid() { return Err("REMOTE_INVALID".into()); }

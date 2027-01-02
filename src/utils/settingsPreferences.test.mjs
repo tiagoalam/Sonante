@@ -139,6 +139,8 @@ async function modal(overrides = {}) {
       : React.createElement("div", { "data-equalizer-toggle": true, "data-shared": props.shared }, React.createElement("input", { type: "checkbox", role: "switch", disabled: props.disabled })); } },
     "./LyricsOnlinePreference": { LyricsOnlinePreference: function LyricsOnlinePreference() {} },
     "./ScrobblingSetting": { ScrobblingSetting: () => null },
+    "./ServerListensSetting": { ServerListensSetting: () => null },
+    "./ContinueSimilarSetting": { ContinueSimilarSetting: () => null },
     "./AppearanceSetting": { AppearanceSetting: function AppearanceSetting() {} },
     "../utils/usageMode": usageMode,
     "./UsageModeSetting": { UsageModeSetting: function UsageModeSetting() {} },

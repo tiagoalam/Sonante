@@ -298,7 +298,7 @@ test("Local UI keeps saved cards inert, and configuration binding precedes React
   assert.match(card, /onClick=\{readable \? onOpen : undefined\}/);
   assert.match(card, /disabled=\{!playable \|\| !readable\}/);
   assert.match(card, /disabled=\{!readable \|\| favoriteDisabled\}/);
-  assert.equal((source.match(/readEnabled=\{!metadataMode && catalog.loaded\}/g) ?? []).length, 4);
+  assert.equal((source.match(/readEnabled=\{!metadataMode && catalog.loaded\}/g) ?? []).length, 5);
   assert.match(source, /if \(sqliteBacked \|\| !selectedAlbum \|\| !catalog.loaded \|\| metadataMode/);
   const app = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
   assert.match(app, /localAlbumCatalog\.setPresentationContext\(next\.first_run \|\| !sourceEnabled\(next, "local"\) \? \[\] : next\.local_folders\);[\s\S]*?setConfigState\(next\)/);

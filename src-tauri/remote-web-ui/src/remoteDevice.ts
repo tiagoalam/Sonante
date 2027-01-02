@@ -4,7 +4,10 @@ import type { RemoteCommand, RemoteSnapshot } from "./remoteApi.ts";
 
 export type SleepMinutes = 15 | 30 | 60;
 export const sleepChoices: readonly SleepMinutes[] = [15, 30, 60];
-export type RemoteSleep = { revision: number; phase: "idle" | "armed" | "expired" | "failed"; remaining_ms: number };
+export type SleepEnd = "track" | "disc";
+export const sleepEnds: readonly SleepEnd[] = ["track", "disc"];
+/** `until` is absent when the device cannot stop at an end. */
+export type RemoteSleep = { revision: number; phase: "idle" | "armed" | "expired" | "failed"; remaining_ms: number; until?: SleepEnd | null };
 export type PowerAction = "power_off" | "restart";
 export type RemotePower = { ticket: string; actions: PowerAction[] };
 
@@ -19,6 +22,7 @@ export function validSleep(value: unknown): RemoteSleep | undefined {
   const sleep = value as RemoteSleep | null;
   return sleep && typeof sleep === "object" && Number.isSafeInteger(sleep.revision) && sleep.revision >= 0
     && ["idle", "armed", "expired", "failed"].includes(sleep.phase)
+    && (sleep.until == null || sleepEnds.includes(sleep.until))
     && Number.isFinite(sleep.remaining_ms) && sleep.remaining_ms >= 0 && sleep.remaining_ms <= 3_600_000 ? sleep : undefined;
 }
 
@@ -31,10 +35,11 @@ export function validPower(value: unknown): RemotePower | undefined {
 
 /** Whole minutes left, never 0 while armed; null when no timer is running. */
 export const sleepMinutesLeft = (snapshot: RemoteSnapshot | null): number | null =>
-  snapshot?.sleep?.phase === "armed" ? Math.max(1, Math.ceil(snapshot.sleep.remaining_ms / 60_000)) : null;
+  snapshot?.sleep?.phase === "armed" && !snapshot.sleep.until ? Math.max(1, Math.ceil(snapshot.sleep.remaining_ms / 60_000)) : null;
 
-export const makeSleepCommand = (sleep: RemoteSleep, minutes: SleepMinutes | null): RemoteCommand =>
-  ({ action: "sleep_timer", minutes, revision: sleep.revision });
+export const makeSleepCommand = (sleep: RemoteSleep, choice: SleepMinutes | SleepEnd | null): RemoteCommand =>
+  typeof choice === "string" ? { action: "sleep_timer", minutes: null, until: choice, revision: sleep.revision }
+    : { action: "sleep_timer", minutes: choice, revision: sleep.revision };
 
 /** The confirmation keeps the ticket it was opened with: it is good for one command, in this run of Sonante. */
 export const makePowerCommand = (power: RemotePower, operation: PowerAction): RemoteCommand | null =>

@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { sqliteLibrary, type PersonalCollection, type PersonalCollectionMember, type PersonalCollectionResolution } from "../services/sqliteLibrary";
 import { AlbumCatalog } from "./AlbumCatalog";
 import { AlbumViewControls } from "./AlbumViewControls";
+import { CollectionPlayButton } from "./CollectionPlayButton";
 import { readAlbumPresentation, saveAlbumPresentation, type AlbumPresentation } from "../utils/albumPresentation";
 import { PersonalCollectionArtwork } from "./PersonalCollectionArtwork";
 import { PersonalCollectionMosaic } from "./PersonalCollectionMosaic";
@@ -22,11 +23,12 @@ type Props = {
   requestedCollectionId?: number | null;
   onRequestHandled?: () => void;
   sourceContext?: { cacheRevision?: string };
+  playbackAvailable?: boolean;
 };
 type ResolutionState = { result: PersonalCollectionResolution | null; error: boolean };
 type MosaicEntry = { cacheIdentity: { collectionKey: string; baseKey: string } | null; cache: CollectionMosaicCacheHit | null };
 
-export function PersonalCollectionsView({ onOpenAlbum, onContextChange, requestedCollectionId, onRequestHandled, sourceContext }: Props) {
+export function PersonalCollectionsView({ onOpenAlbum, onContextChange, requestedCollectionId, onRequestHandled, sourceContext, playbackAvailable = false }: Props) {
   const { t } = useTranslation();
   const [collections, setCollections] = useState<PersonalCollection[]>([]);
   const [counts, setCounts] = useState<Record<number, number | null>>({});
@@ -285,12 +287,12 @@ export function PersonalCollectionsView({ onOpenAlbum, onContextChange, requeste
       cacheIdentity={entry?.cacheIdentity ?? null} cached={entry?.cache ?? null} />;
   };
 
-  const collectionHeader = <header className="flex flex-wrap items-start justify-between gap-4 border-b border-[color:var(--theme-border-soft,#262626)] px-6 py-6 sm:px-8">
+  const collectionHeader = <header data-collections-header className="flex flex-wrap items-start justify-between gap-4 border-b border-[color:var(--theme-border-soft,#262626)] px-6 py-6 sm:px-8">
     <div className="flex min-w-0 items-start gap-3">
       {selected ? <button type="button" onClick={back} aria-label={t("collections.back")} className="mt-1 rounded-lg p-2 text-[color:var(--theme-fg-secondary,#aaa)] hover:bg-[var(--theme-surface-raised,#252525)]"><ArrowLeft size={17} /></button> : <span className="mt-1 rounded-xl bg-[var(--theme-surface-raised,#242424)] p-2.5 text-[color:var(--theme-fg-accent,#E5A00D)]"><Layers3 size={21} /></span>}
       <div className="min-w-0"><h1 className="truncate text-2xl font-bold tracking-tight">{selected?.name ?? t("collections.title")}</h1><p className="mt-1 text-sm text-[color:var(--theme-fg-secondary,#aaa)]">{selected ? t("collections.albumCount", { count: members.length }) : t("collections.description")}</p></div>
     </div>
-    {selected ? <div className="flex flex-wrap shrink-0 gap-2"><AlbumViewControls collectionsOnly value={presentation} onChange={changePresentation} /><button type="button" disabled={busy} onClick={() => void rename()} className="inline-flex items-center gap-2 rounded-lg border border-[color:var(--theme-border-soft,#383838)] px-3 py-2 text-xs font-semibold hover:bg-[var(--theme-surface-raised,#252525)] disabled:opacity-40"><Pencil size={14} />{t("collections.rename")}</button><button type="button" disabled={busy} onClick={() => void removeCollection()} className="inline-flex items-center gap-2 rounded-lg border border-[color:var(--theme-border-soft,#383838)] px-3 py-2 text-xs font-semibold text-[color:var(--theme-fg-error,#f99)] hover:bg-[var(--theme-surface-raised,#252525)] disabled:opacity-40"><Trash2 size={14} />{t("collections.delete")}</button></div> : <form onSubmit={event => void create(event)} className="flex w-full flex-wrap gap-2 sm:w-auto"><input value={name} maxLength={256} onChange={event => setName(event.target.value)} aria-label={t("collections.namePlaceholder")} placeholder={t("collections.namePlaceholder")} className="min-w-48 flex-1 rounded-lg border border-[color:var(--theme-border-soft,#383838)] bg-[var(--theme-surface-panel,#191919)] px-3 py-2 text-sm outline-none focus:border-[color:var(--theme-border-accent,#E5A00D)] sm:w-56" /><button type="submit" disabled={busy || !name.trim()} className="inline-flex items-center gap-2 rounded-lg bg-[var(--theme-control-accent,#E5A00D)] px-3 py-2 text-xs font-bold text-[color:var(--theme-control-on-accent,#000)] disabled:opacity-40">{busy ? <LoaderCircle size={15} className="animate-spin" /> : <Plus size={15} />}{t("collections.create")}</button></form>}
+    {selected ? <div className="flex flex-wrap shrink-0 items-center gap-2"><CollectionPlayButton collection={selected.id} disabled={!playbackAvailable || busy || membersLoading || members.length === 0} /><AlbumViewControls collectionsOnly value={presentation} onChange={changePresentation} /><button type="button" disabled={busy} onClick={() => void rename()} className="inline-flex items-center gap-2 rounded-lg border border-[color:var(--theme-border-soft,#383838)] px-3 py-2 text-xs font-semibold hover:bg-[var(--theme-surface-raised,#252525)] disabled:opacity-40"><Pencil size={14} />{t("collections.rename")}</button><button type="button" disabled={busy} onClick={() => void removeCollection()} className="inline-flex items-center gap-2 rounded-lg border border-[color:var(--theme-border-soft,#383838)] px-3 py-2 text-xs font-semibold text-[color:var(--theme-fg-error,#f99)] hover:bg-[var(--theme-surface-raised,#252525)] disabled:opacity-40"><Trash2 size={14} />{t("collections.delete")}</button></div> : <form onSubmit={event => void create(event)} className="flex w-full flex-wrap gap-2 sm:w-auto"><input value={name} maxLength={256} onChange={event => setName(event.target.value)} aria-label={t("collections.namePlaceholder")} placeholder={t("collections.namePlaceholder")} className="min-w-48 flex-1 rounded-lg border border-[color:var(--theme-border-soft,#383838)] bg-[var(--theme-surface-panel,#191919)] px-3 py-2 text-sm outline-none focus:border-[color:var(--theme-border-accent,#E5A00D)] sm:w-56" /><button type="submit" disabled={busy || !name.trim()} className="inline-flex items-center gap-2 rounded-lg bg-[var(--theme-control-accent,#E5A00D)] px-3 py-2 text-xs font-bold text-[color:var(--theme-control-on-accent,#000)] disabled:opacity-40">{busy ? <LoaderCircle size={15} className="animate-spin" /> : <Plus size={15} />}{t("collections.create")}</button></form>}
   </header>;
 
   return <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--theme-surface-base,#121212)]">

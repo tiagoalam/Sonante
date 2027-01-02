@@ -1,3 +1,4 @@
+import { drawRemoteAlbum } from "./remoteSurprise.ts";
 import { bitPerfectLines } from "./remoteBitPerfect";
 import { RemoteNoticeToast } from "./RemoteNotice";
 import { reconcileScreen, type ScreenSelection } from "./screenSelection";
@@ -18,7 +19,7 @@ import {
   type PointerEvent,
   type ReactNode,
 } from "react";
-import {
+import { Dices,
   AudioLines,
   Check,
   ChevronLeft,
@@ -110,7 +111,7 @@ import {
   type QueueViewState, panelPoll, watchReturn, followPending, stateWatch, STATE_STALE_MS, reloadStuckPage, reloadedView, outageEnded, connectionLost } from "./remoteAsync.ts";
 import { ConnectionRetry, watchOnScreen } from "../../../src/utils/connectionRetry.ts";
 import { albumCardOpenHandler, artistNavigationDetail, beginAlbumNavigation, libraryDetailSurface, returnFromAlbum, type RemoteView } from "./remoteNavigation.ts";
-import { audioRetryOffered, type RemoteFolderProblem, makePowerCommand, makeSleepCommand, sleepChoices, sleepMinutesLeft, type PowerAction, type RemotePower } from "./remoteDevice.ts";
+import { audioRetryOffered, type RemoteFolderProblem, makePowerCommand, makeSleepCommand, sleepChoices, sleepEnds, sleepMinutesLeft, type PowerAction, type RemotePower } from "./remoteDevice.ts";
 import { albumSortApplies, albumSortFor, albumSortLabelKey, albumSortModesFor, parseAlbumSorts, withAlbumSort, type AlbumSorts } from "./remoteSort.ts";
 import { defaultRemoteHomeShortcuts, homeSuggestions, parseRemoteHomeShortcuts, reorderRemoteHomeShortcut, updateRemoteHomeShortcut, type RemoteHomeShortcut, HOME_TAB_STORAGE, homeRecentSources, homeServerNames, openHomeTab, type HomeSourceKind, homeFavoriteShelves, homeFavorites, type HomeFavoriteShelf } from "./remoteHome.ts";
 import { EqNumberInput } from "../../../src/components/EqNumberInput.tsx";
@@ -336,6 +337,13 @@ const copy = {
     playlistCount: "playable tracks",
     playPlaylist: "Play playlist",
     unavailableTracks: "Some tracks are unavailable from their source.",
+    surprise: "Surprise record",
+    surpriseAgain: "Draw another",
+    surpriseSource: "Source",
+    surpriseNone: "There is no record to draw here.",
+    surpriseFailed: "Could not draw a record.",
+    playCollection: "Play",
+    skippedAlbums: "Unavailable records skipped: {count}.",
     noPlaylistTracks: "This playlist has no tracks.",
     back: "Back",
     noRadioStations: "No stations match these filters.",
@@ -366,10 +374,12 @@ const copy = {
     playbackModes: "Playback modes",
     repeat: "Repeat",
     sleepTimer: "Sleep timer",
-    sleepTimerHelp: "Stops playback when the time is up. Your queue is preserved.",
+    sleepTimerHelp: "Stops playback at the chosen moment. Your queue is preserved.",
     sleepTimerOption: "Stop in {n} minutes",
     sleepTimerLeft: "Stops in {n} min",
     sleepTimerCancel: "Cancel timer",
+    sleepUntilTrack: "Stop at the end of the track",
+    sleepUntilDisc: "Stop at the end of the record",
     sleepTimerFailed: "The timer could not be confirmed. Playback may still be running.",
     deviceChanged: "This changed on the device. Check and try again.",
     deviceFailed: "The device did not accept the request.",
@@ -826,6 +836,13 @@ const copy = {
     playlistCount: "faixas reproduzíveis",
     playPlaylist: "Tocar playlist",
     unavailableTracks: "Algumas faixas estão indisponíveis na fonte de origem.",
+    surprise: "Disco surpresa",
+    surpriseAgain: "Sortear outro",
+    surpriseSource: "Fonte",
+    surpriseNone: "Não há disco para sortear aqui.",
+    surpriseFailed: "Não foi possível sortear um disco.",
+    playCollection: "Tocar",
+    skippedAlbums: "Discos indisponíveis pulados: {count}.",
     noPlaylistTracks: "Esta playlist não tem faixas.",
     back: "Voltar",
     noRadioStations: "Nenhuma estação corresponde aos filtros.",
@@ -856,10 +873,12 @@ const copy = {
     playbackModes: "Modos de reprodução",
     repeat: "Repetição",
     sleepTimer: "Temporizador",
-    sleepTimerHelp: "Para a reprodução ao terminar o prazo. A fila será preservada.",
+    sleepTimerHelp: "Para a reprodução no momento escolhido. A fila será preservada.",
     sleepTimerOption: "Parar em {n} minutos",
     sleepTimerLeft: "Para em {n} min",
     sleepTimerCancel: "Cancelar temporizador",
+    sleepUntilTrack: "Parar no fim da faixa",
+    sleepUntilDisc: "Parar no fim do disco",
     sleepTimerFailed: "Não foi possível confirmar o temporizador. A reprodução pode continuar ativa.",
     deviceChanged: "Isso mudou no aparelho. Confira e tente de novo.",
     deviceFailed: "O aparelho não aceitou o pedido.",
@@ -2765,6 +2784,60 @@ type HomeShelves = {
   rediscovery: Awaited<ReturnType<RemoteApiClient["getRediscovery"]>> | null;
 };
 
+function RemoteSurprise({ client, capabilities, locale, preferred, enabled, onPlay }: {
+  client: RemoteApiClient;
+  capabilities: RemoteCapabilities | null;
+  locale: Locale;
+  preferred: string | null;
+  enabled: boolean;
+  onPlay: (id: string, preparation?: LibraryAlbum["preparation"]) => void;
+}) {
+  const t = copy[locale];
+  const sources = capabilities?.sources.filter((source) => source.capabilities?.includes("albums")) ?? [];
+  const [open, setOpen] = useState(false);
+  const [chosen, setChosen] = useState<string | null>(null);
+  const [album, setAlbum] = useState<LibraryAlbum | null>(null);
+  const [state, setState] = useState<"drawing" | "ready" | "failed">("ready");
+  const request = useRef(0);
+  const last = useRef<Record<string, string>>({});
+  // The source open on the phone, or the first one.
+  const source = sources.find((item) => item.id === (chosen ?? preferred))?.id ?? sources[0]?.id;
+  useEffect(() => () => { request.current++; }, []);
+  if (!source) return null;
+  const draw = async (from: string) => {
+    const own = ++request.current;
+    setOpen(true); setState("drawing"); setAlbum(null);
+    try {
+      const drawn = await drawRemoteAlbum(client, from, last.current[from] ?? null);
+      if (request.current !== own) return;
+      if (drawn) last.current[from] = drawn.id;
+      setAlbum(drawn); setState("ready");
+    } catch {
+      if (request.current === own) setState("failed");
+    }
+  };
+  const close = () => { request.current++; setOpen(false); };
+  return <>
+    <button className="secondary-button home-surprise" type="button" onClick={() => void draw(source)}><Dices size={18} aria-hidden="true" />{t.surprise}</button>
+    {open ? <RemoteDialog title={t.surprise} onClose={close}>
+      {sources.length > 1 ? <label className="home-surprise-source">{t.surpriseSource}
+        <select value={source} onChange={(event) => { setChosen(event.target.value); void draw(event.target.value); }}>
+          {sources.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+        </select></label> : null}
+      {album ? <div className="home-surprise-album">
+        <AlbumArtwork client={client} artwork={album.artwork} source={remoteArtworkSource(album.sourceId)} alt="" className="detail-art" />
+        <strong>{album.title}</strong><small>{album.artist}</small>
+      </div> : <p className="collection-message" role="status">{state === "drawing" ? t.loading : state === "failed" ? t.surpriseFailed : t.surpriseNone}</p>}
+      <div className="home-surprise-actions">
+        {album ? <button className="primary-button" type="button" disabled={!enabled} onClick={() => { close(); onPlay(album.id, album.preparation); }}>
+          <Play size={17} fill="currentColor" aria-hidden="true" />{t.playCollection}</button> : null}
+        <button className="secondary-button" type="button" disabled={state === "drawing"} onClick={() => void draw(source)}>{t.surpriseAgain}</button>
+      </div>
+      <button className="secondary-button settings-dialog-close" type="button" onClick={close}>{t.closeDialog}</button>
+    </RemoteDialog> : null}
+  </>;
+}
+
 function HomeDashboard({
   client,
   capabilities,
@@ -2783,7 +2856,7 @@ function HomeDashboard({
   shortcuts,
   onShortcutsChange,
   onOpenScreen,
-  onPlayRecent,
+  surpriseSource, onPlayRecent,
 }: {
   client: RemoteApiClient;
   capabilities: RemoteCapabilities | null;
@@ -2802,6 +2875,7 @@ function HomeDashboard({
   shortcuts: RemoteHomeShortcut[];
   onShortcutsChange: (shortcuts: RemoteHomeShortcut[]) => void;
   onOpenScreen: () => void;
+  surpriseSource: string | null;
   onPlayRecent: (selection: string) => void;
 }) {
   const t = copy[locale];
@@ -2992,6 +3066,8 @@ function HomeDashboard({
         <input id="remote-global-search" type="search" value={searchTerm} onChange={(event) => onSearchChange(event.currentTarget.value)} placeholder={t.searchMusic} maxLength={120} />
         <button type="submit" aria-label={t.searchNav} title={t.searchNav}><ChevronRight size={20} aria-hidden="true" /></button>
       </form>
+      <RemoteSurprise client={client} capabilities={capabilities} locale={locale} preferred={surpriseSource} enabled={enabled}
+        onPlay={(id, preparation) => onPlay(id, undefined, preparation)} />
       <div className="section-heading home-shortcuts-heading"><h2>{t.homeShortcuts}</h2><button className="text-action" type="button" onClick={() => setCustomizing(true)}>{t.customizeHome}</button></div>
       <div className="home-card-grid">
         {!capabilities ? shortcuts.map((shortcut) => <span className="home-action-card home-placeholder" key={shortcut} aria-hidden="true" />) : null}
@@ -3444,13 +3520,14 @@ function CollectionPicker({ client, locale, album, onClose, onUnauthorized }: {
   </RemoteDialog>;
 }
 
-function PersonalCollectionsPanel({ client, locale, enabled, selected, onSelect, onOpenAlbum, onUnauthorized }: {
+function PersonalCollectionsPanel({ client, locale, enabled, selected, onSelect, onOpenAlbum, onPlay, onUnauthorized }: {
   client: RemoteApiClient;
   locale: Locale;
   enabled: boolean;
   selected: string | null;
   onSelect: (id: string) => void;
   onOpenAlbum: (id: string) => void;
+  onPlay: (id: string, revision: string) => void;
   onUnauthorized: () => void;
 }) {
   const t = copy[locale];
@@ -3558,7 +3635,9 @@ function PersonalCollectionsPanel({ client, locale, enabled, selected, onSelect,
         onClick={() => void load(selected)}><RefreshCw size={18} aria-hidden="true" /></button>
     </div>
     {selected ? active && <>
-      {!active.total ? <p className="collection-message">{t.emptyPersonalCollection}</p> : null}
+      {!active.total ? <p className="collection-message">{t.emptyPersonalCollection}</p>
+        : <button className="primary-button playlist-play-all" type="button" disabled={!enabled || mutation || loading}
+          onClick={() => onPlay(active.id, active.revision)}><Play size={17} fill="currentColor" aria-hidden="true" />{t.playCollection}</button>}
       <div className="library-grid">{active.items.map((member, index) => {
         const album = member.album;
         if (album) return <AlbumCard key={member.id} client={client} album={album} t={t} locale={locale}
@@ -4855,8 +4934,14 @@ function SleepTimerButton({ snapshot, connected, locale, onDevice }: {
   const sleep = snapshot?.sleep;
   if (!sleep) return null;
   const left = sleepMinutesLeft(snapshot);
-  const label = left === null ? t.sleepTimer : `${t.sleepTimer}: ${t.sleepTimerLeft.replace("{n}", String(left))}`;
-  const choose = async (minutes: (typeof sleepChoices)[number] | null) => {
+  const armed = sleep.phase === "armed";
+  const until = armed ? sleep.until : null;
+  const endName = { track: t.sleepUntilTrack, disc: t.sleepUntilDisc };
+  const waiting = until ? endName[until] : left === null ? null : t.sleepTimerLeft.replace("{n}", String(left));
+  const label = waiting === null ? t.sleepTimer : `${t.sleepTimer}: ${waiting}`;
+  // Only something playing or paused, with a duration, has an end to wait for.
+  const hasEnd = (snapshot?.state === "play" || snapshot?.state === "pause") && Number(snapshot.duration) > 0;
+  const choose = async (minutes: (typeof sleepChoices)[number] | (typeof sleepEnds)[number] | null) => {
     setBusy(true);
     setError(null);
     const code = await onDevice(makeSleepCommand(sleep, minutes));
@@ -4865,17 +4950,20 @@ function SleepTimerButton({ snapshot, connected, locale, onDevice }: {
     else setError(code === "changed" ? t.deviceChanged : t.sleepTimerFailed);
   };
   return <>
-    <button className={"icon-button sleep-button" + (left === null ? "" : " armed")} type="button" disabled={!connected} aria-label={label} title={label}
+    <button className={"icon-button sleep-button" + (armed ? " armed" : "")} type="button" disabled={!connected} aria-label={label} title={label}
       onClick={() => { setError(null); setOpen(true); }}>
       <Clock3 size={21} aria-hidden="true" />{left === null ? null : <span aria-hidden="true">{left}</span>}
     </button>
     {open ? <RemoteDialog title={t.sleepTimer} onClose={() => setOpen(false)}>
-      <p className="settings-dialog-copy">{left === null ? t.sleepTimerHelp : t.sleepTimerLeft.replace("{n}", String(left))}</p>
+      <p className="settings-dialog-copy">{waiting ?? t.sleepTimerHelp}</p>
       <div className="settings-dialog-options">
         {sleepChoices.map((minutes) => <button className="settings-choice" type="button" key={minutes} disabled={busy || !connected} onClick={() => void choose(minutes)}>
           <span>{t.sleepTimerOption.replace("{n}", String(minutes))}</span><ChevronRight size={18} aria-hidden="true" />
         </button>)}
-        {left === null ? null : <button className="settings-choice" type="button" disabled={busy || !connected} onClick={() => void choose(null)}>
+        {sleep.until === undefined ? null : sleepEnds.map((end) => <button className="settings-choice" type="button" key={end} aria-pressed={until === end} disabled={busy || !connected || !hasEnd} onClick={() => void choose(end)}>
+          <span>{endName[end]}</span><ChevronRight size={18} aria-hidden="true" />
+        </button>)}
+        {!armed ? null : <button className="settings-choice" type="button" disabled={busy || !connected} onClick={() => void choose(null)}>
           <span>{t.sleepTimerCancel}</span><X size={18} aria-hidden="true" />
         </button>}
       </div>
@@ -5093,6 +5181,7 @@ export default function App() {
   const [remoteError, setRemoteError] = useState<RemoteErrorCode | null>(null);
   const [listAction, setListAction] = useState(false);
   const [skippedTracks, setSkippedTracks] = useState(0);
+  const [skippedAlbums, setSkippedAlbums] = useState(0);
   const [listRevision, setListRevision] = useState(0);
   const [pairCode, setPairCode] = useState(() => {
     const fragment = new URLSearchParams(globalThis.location?.hash.slice(1) || "");
@@ -5478,6 +5567,7 @@ export default function App() {
     setControlBusy(true);
     setRemoteError(null);
     setSkippedTracks(0);
+    setSkippedAlbums(0);
     setListAction(fromList);
     const ownAuth = authGeneration.current;
     try {
@@ -5677,6 +5767,12 @@ export default function App() {
   const playPlaylist = (playlist: string, revision: string, index?: number) =>
     runPlaybackAction(() => client.playPlaylist(playlist, revision, index), true,
       { onSuccess: (skipped) => setSkippedTracks(Number(skipped) || 0) }, true, true);
+  const playCollection = (collection: string, revision: string) =>
+    runPlaybackAction(() => client.playPersonalCollection(collection, revision), true, { onSuccess: (result) => {
+      const played = result as { skipped: number; albums: number };
+      setSkippedTracks(played.skipped);
+      setSkippedAlbums(played.albums);
+    } }, true, true);
   const playRadioStation = (station: string) =>
     runPlaybackAction(() => client.playRadio(station), true, undefined, true, true);
 
@@ -6109,6 +6205,7 @@ export default function App() {
               {remoteError === "changed" && listAction ? <button className="secondary-button" type="button" onClick={refreshLists}>{t.refreshList}</button> : null}</ActionError> : null}
             {skippedTracks && !connectionNotice ? <p className="collection-message" role="status">
               {skippedTracks === 1 ? t.skippedOne : t.skippedMany.replace("{count}", String(skippedTracks))}</p> : null}
+            {skippedAlbums && !connectionNotice ? <p className="collection-message" role="status">{t.skippedAlbums.replace("{count}", String(skippedAlbums))}</p> : null}
             {notice && !connectionNotice ? <p className={notice === "outputBusy" ? "error-message action-error" : "collection-message"}
               role={notice === "outputBusy" ? "alert" : "status"}>{t[notice]}
               {audioRetryOffered(snapshot) ? <button className="secondary-button" type="button" disabled={audioRetrying} onClick={() => void retryAudio()}>{t.audioRetry}</button> : null}</p> : null}
@@ -6123,7 +6220,8 @@ export default function App() {
                 playlistEdit={capabilities?.features.playlistEdit === true}
                 onAddToQueue={addFromList}
                 onPlayRecent={(selection) => void runPlaybackAction(() => client.playRecentListening(selection), true, undefined, true, true)}
-                shortcuts={homeShortcuts} onShortcutsChange={changeHomeShortcuts} onOpenScreen={() => setScreenOverlayOpen(true)} />
+                shortcuts={homeShortcuts} onShortcutsChange={changeHomeShortcuts} onOpenScreen={() => setScreenOverlayOpen(true)}
+                surpriseSource={exploreSource} />
             ) : view === "now" ? (
               <NowPlaying
                 snapshot={snapshot}
@@ -6217,7 +6315,7 @@ export default function App() {
                   setSelectedPersonalCollection(id);
                   scrollTo(0);
                 }}
-                onOpenAlbum={openAlbum} onUnauthorized={handleLibraryUnauthorized} />
+                onOpenAlbum={openAlbum} onPlay={(id, revision) => void playCollection(id, revision)} onUnauthorized={handleLibraryUnauthorized} />
             ) : view === "radio" ? (
               <RadioPanel client={client} locale={locale} enabled={canStart} busy={controlBusy} onPlay={(station) => void playRadioStation(station)} onUnauthorized={handleLibraryUnauthorized} />
             ) : view === "audio" ? (

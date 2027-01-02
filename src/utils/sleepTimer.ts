@@ -1,15 +1,19 @@
-export interface SleepTimerSnapshot { revision: number; phase: "idle" | "armed" | "expired" | "failed"; remaining_ms: number }
-export interface SleepTimerView { timer: SleepTimerSnapshot | null; receivedAt: number; changing: boolean; error: boolean }
+export type SleepEnd = "track" | "disc";
+export type SleepChoice = 15 | 30 | 60 | SleepEnd | null;
+/** `until` is absent where stopping at an end is not offered. */
+export interface SleepTimerSnapshot { revision: number; phase: "idle" | "armed" | "expired" | "failed"; remaining_ms: number; until?: SleepEnd | null }
+export interface SleepTimerView { timer: SleepTimerSnapshot | null; receivedAt: number; changing: boolean; error: boolean | "nothing" }
 interface Transport {
   read: () => Promise<unknown>;
-  set: (minutes: 15 | 30 | 60 | null) => Promise<unknown>;
+  set: (choice: SleepChoice) => Promise<unknown>;
   listen: (changed: (value: unknown) => void) => Promise<() => void>;
 }
 export function decodeSleepTimer(value: unknown): SleepTimerSnapshot {
   const timer = value as SleepTimerSnapshot | null;
   if (!timer || !Number.isSafeInteger(timer.revision) || timer.revision < 0 || !["idle", "armed", "expired", "failed"].includes(timer.phase)
     || !Number.isFinite(timer.remaining_ms) || timer.remaining_ms < 0 || timer.remaining_ms > 3600_000 || timer.phase !== "armed" && timer.remaining_ms !== 0) throw Error("SLEEP_TIMER_UNAVAILABLE");
-  return { revision: timer.revision, phase: timer.phase, remaining_ms: timer.remaining_ms };
+  if (timer.until != null && !["track", "disc"].includes(timer.until)) throw Error("SLEEP_TIMER_UNAVAILABLE");
+  return { revision: timer.revision, phase: timer.phase, remaining_ms: timer.remaining_ms, ...(timer.until !== undefined && { until: timer.until }) };
 }
 export const remainingSleepMinutes = (view: SleepTimerView, now: number) => view.timer?.phase === "armed"
   ? Math.max(0, Math.ceil((view.timer.remaining_ms - Math.max(0, now - view.receivedAt)) / 60_000)) : 0;
@@ -50,11 +54,11 @@ export class SleepTimerStore {
     try { const value = await this.transport.read(); if (epoch === this.epoch) this.accept(value); }
     catch { if (epoch === this.epoch) this.update({ error: true }); }
   };
-  change = async (minutes: 15 | 30 | 60 | null) => {
+  change = async (choice: SleepChoice) => {
     if (this.view.changing) return;
     this.update({ changing: true, error: false });
-    try { this.accept(await this.transport.set(minutes)); }
-    catch { this.update({ error: true }); }
+    try { this.accept(await this.transport.set(choice)); }
+    catch (error) { this.update({ error: error === "SLEEP_TIMER_NOTHING_PLAYING" ? "nothing" : true }); }
     finally { this.update({ changing: false }); }
   };
 }

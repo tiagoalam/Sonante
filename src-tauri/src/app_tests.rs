@@ -1955,6 +1955,8 @@ mod tests {
             &dir.to_string_lossy(),
         ));
 
+        supervisor.lock().unwrap().silent_for_long_for_test();
+
         let snapshot = collect_mpd_status_snapshot(&supervisor, &audio).unwrap();
         assert_eq!(
             snapshot.health,
@@ -1975,6 +1977,8 @@ mod tests {
             &socket_path.to_string_lossy(),
             &dir.to_string_lossy(),
         ));
+
+        supervisor.lock().unwrap().silent_for_long_for_test();
 
         let snapshot = collect_mpd_status_snapshot(&supervisor, &audio).unwrap();
         assert_eq!(

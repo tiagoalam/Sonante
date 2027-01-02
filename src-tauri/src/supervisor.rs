@@ -92,6 +92,7 @@ pub(crate) fn write_mpd_config_file(directory: &Path, content: &[u8]) -> Result<
     root.validate()
 }
 
+const ENGINE_SILENCE_TOLERATED: Duration = Duration::from_secs(3);
 const MPD_LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 /// The only certificate bundle that the libcurl shipped with both engines looks for.
@@ -168,6 +169,8 @@ pub struct MpdSupervisor {
     owns_runtime_files: bool,
     owns_analyzer_fifo: bool,
     health: MpdHealth,
+    /// The process that stopped answering the reads of its state, and since when.
+    unanswered: Option<(u32, Instant)>,
     shared_volume_backend: Option<SharedVolumeBackend>,
     volume_backend: VolumeBackend,
     pub(crate) shared_mute: crate::shared_mute::Memory,
@@ -324,6 +327,7 @@ impl MpdSupervisor {
             owns_runtime_files: false,
             owns_analyzer_fifo: false,
             health: MpdHealth::Starting,
+            unanswered: None,
             shared_volume_backend: None,
             volume_backend: VolumeBackend::Unavailable,
             shared_mute: Default::default(),
@@ -361,6 +365,7 @@ impl MpdSupervisor {
             owns_runtime_files: false,
             owns_analyzer_fifo: false,
             health: MpdHealth::Starting,
+            unanswered: None,
             shared_volume_backend: None,
             volume_backend: VolumeBackend::Unavailable,
             shared_mute: Default::default(),
@@ -394,6 +399,12 @@ impl MpdSupervisor {
         self.owned_process_eq_pipe = Some(self.requested_eq_pipe().map(Path::to_path_buf));
         self.owns_runtime_files = owns_runtime_files;
         self.health = MpdHealth::Available;
+    }
+
+    /// As if the engine had not answered for long already: the next silent read is told.
+    #[cfg(test)]
+    pub(crate) fn silent_for_long_for_test(&mut self) {
+        self.unanswered = self.process.as_ref().map(|child| (child.id(), Instant::now() - ENGINE_SILENCE_TOLERATED));
     }
 
     #[cfg(test)]
@@ -624,7 +635,22 @@ impl MpdSupervisor {
         }
     }
 
+    /// A read of the state that got no answer, the process alive. The engine answers nothing while
+    /// its output closes, at the end of the queue for one, so only a silence that goes on is told.
+    pub(crate) fn note_unanswered(&mut self, reason: MpdUnavailableReason, now: Instant) -> MpdHealth {
+        if matches!(self.health, MpdHealth::Unavailable(_)) { return self.mark_unavailable(reason); }
+        let pid = self.process.as_ref().map(Child::id);
+        let since = match self.unanswered {
+            Some((silent, since)) if Some(silent) == pid => since,
+            _ => now,
+        };
+        self.unanswered = pid.map(|pid| (pid, since));
+        if now.saturating_duration_since(since) >= ENGINE_SILENCE_TOLERATED { return self.mark_unavailable(reason); }
+        self.health.clone()
+    }
+
     pub(crate) fn mark_available(&mut self) -> MpdHealth {
+        self.unanswered = None;
         if self.process.is_some() {
             self.health = MpdHealth::Available;
             if let Some(gate)=&self.playback_gate {gate.set_available(true);}
